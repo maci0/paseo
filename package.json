@@ -130,7 +130,10 @@
     "release:push": "node scripts/push-current-release-tag.mjs",
     "release:ship": "npm run release:push && npm run release:publish",
     "release:ship:beta": "npm run release:push && npm run release:publish:beta",
-    "release:reconcile": "node scripts/reconcile-release.mjs"
+    "release:reconcile": "node scripts/reconcile-release.mjs",
+    "build:bun": "bun scripts/build-bun.ts",
+    "test:bun": "bun scripts/test-bun.ts",
+    "build:desktop:bun": "bun scripts/build-desktop-bun.ts"
   },
   "devDependencies": {
     "@types/ws": "^8.5.14",
