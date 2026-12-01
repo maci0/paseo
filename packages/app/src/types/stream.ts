@@ -269,10 +269,7 @@ function produceUserMessage(
       return { items, index: -1, message: incoming, matched: false };
     }
     return {
-      items:
-        insertAt === items.length
-          ? [...items, incoming]
-          : [...items.slice(0, insertAt), incoming, ...items.slice(insertAt)],
+      items: [...items.slice(0, insertAt), incoming, ...items.slice(insertAt)],
       index: insertAt,
       message: incoming,
       matched: false,
@@ -1004,22 +1001,12 @@ function findSteeredAssistantIndex(
     : -1;
 }
 
-function appendAssistantMessage(
+function findAssistantAppendIndex(
   state: StreamItem[],
-  text: string,
-  timestamp: Date,
   source: StreamUpdateSource,
-  messageId?: string,
-  reservedItemIds?: ReadonlySet<string>,
-  timelineCursor?: TimelinePosition,
-  turnId?: string,
-  hydrationIds?: Set<string>,
-): StreamItem[] {
-  const { chunk, hasContent } = normalizeChunk(text);
-  if (!chunk) {
-    return state;
-  }
-
+  messageId: string | undefined,
+  turnId: string | undefined,
+): number {
   const lastIndex = state.length - 1;
   const last = state[lastIndex];
   let index = -1;
@@ -1038,7 +1025,26 @@ function appendAssistantMessage(
       index = lastIndex - 1;
     }
   }
+  return index;
+}
 
+function appendAssistantMessage(
+  state: StreamItem[],
+  text: string,
+  timestamp: Date,
+  source: StreamUpdateSource,
+  messageId?: string,
+  reservedItemIds?: ReadonlySet<string>,
+  timelineCursor?: TimelinePosition,
+  turnId?: string,
+  hydrationIds?: Set<string>,
+): StreamItem[] {
+  const { chunk, hasContent } = normalizeChunk(text);
+  if (!chunk) {
+    return state;
+  }
+
+  const index = findAssistantAppendIndex(state, source, messageId, turnId);
   const previous = state[index];
   if (previous?.kind === "assistant_message") {
     const updated: AssistantMessageItem = {

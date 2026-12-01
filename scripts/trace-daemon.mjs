@@ -123,7 +123,9 @@ export async function traceRuntimeClosure({
   const expanded = new Set(fileList);
   for (const pattern of additionalInputs) {
     if (pattern.includes("*")) {
-      for await (const file of glob(pattern.split(path.sep).join("/"), { cwd: canonicalRepoRoot })) {
+      for await (const file of glob(pattern.split(path.sep).join("/"), {
+        cwd: canonicalRepoRoot,
+      })) {
         expanded.add(path.relative(canonicalRepoRoot, path.resolve(canonicalRepoRoot, file)));
       }
     } else {
@@ -183,8 +185,9 @@ async function main() {
     process.platform === "win32" ? "conpty" : "pty",
   );
   const ptyNativeRoot = path.resolve(path.dirname(ptyLoader), ptyNativeDir);
-  const ptyNativeFiles = (await readdir(ptyNativeRoot, { withFileTypes: true }))
-    .map((entry) => path.join(ptyNativeRoot, entry.name, ...(entry.isDirectory() ? ["**"] : [])));
+  const ptyNativeFiles = (await readdir(ptyNativeRoot, { withFileTypes: true })).map((entry) =>
+    path.join(ptyNativeRoot, entry.name, ...(entry.isDirectory() ? ["**"] : [])),
+  );
 
   // Daemon entry points. Workers forked into their own Node processes have
   // independent require trees; nft does not follow fork boundaries, so trace
