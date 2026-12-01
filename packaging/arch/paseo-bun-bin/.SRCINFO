@@ -1,6 +1,6 @@
 pkgbase = paseo-bun-bin
 	pkgdesc = Paseo native Bun AOT desktop and daemon with Elysia, Tauri v2 and UI performance patches (release binaries)
-	pkgver = 0.18.1
+	pkgver = 0.18.2
 	pkgrel = 1
 	url = https://github.com/maci0/paseo-bun
 	arch = x86_64
@@ -13,11 +13,11 @@ pkgbase = paseo-bun-bin
 	depends = zlib
 	depends = git
 	optdepends = openssh: SSH connections and Git remotes
-	provides = paseo-bun=0.18.1
+	provides = paseo-bun=0.18.2
 	conflicts = paseo-bun
 	options = !strip
 	options = !debug
-	source = paseo-bun-desktop-0.18.1-linux-x64-aot.tar.gz::https://github.com/maci0/paseo-bun/releases/download/bun-aot-v0.18.1/paseo-bun-desktop-0.18.1-linux-x64-aot.tar.gz
-	sha256sums = 39a356faca2f2188a77dd27d48fbe502f5c07debdad44c3f0e854ece791f052a
+	source = paseo-bun-desktop-0.18.2-linux-x64-aot.tar.gz::https://github.com/maci0/paseo-bun/releases/download/bun-aot-v0.18.2/paseo-bun-desktop-0.18.2-linux-x64-aot.tar.gz
+	sha256sums = cbe8bbb222fa6f5ad1ea6f4249f39ea232af9d444ccd4c550d32582dfd81ef3c
 
 pkgname = paseo-bun-bin

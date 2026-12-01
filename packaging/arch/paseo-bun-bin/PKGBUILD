@@ -1,6 +1,6 @@
 # Maintainer: Paseo Bun contributors
 pkgname=paseo-bun-bin
-pkgver=0.18.1
+pkgver=0.18.2
 pkgrel=1
 pkgdesc='Paseo native Bun AOT desktop and daemon with Elysia, Tauri v2 and UI performance patches (release binaries)'
 arch=('x86_64')
@@ -11,10 +11,10 @@ optdepends=('openssh: SSH connections and Git remotes')
 provides=("paseo-bun=$pkgver")
 conflicts=('paseo-bun')
 options=('!strip' '!debug')
-_distver=0.18.1
+_distver=0.18.2
 _release=bun-aot-v${_distver}
 source=("paseo-bun-desktop-${_distver}-linux-x64-aot.tar.gz::${url}/releases/download/${_release}/paseo-bun-desktop-${_distver}-linux-x64-aot.tar.gz")
-sha256sums=('39a356faca2f2188a77dd27d48fbe502f5c07debdad44c3f0e854ece791f052a')
+sha256sums=('cbe8bbb222fa6f5ad1ea6f4249f39ea232af9d444ccd4c550d32582dfd81ef3c')
 
 check() {
   [[ $("$srcdir/paseo-bun/paseo-bun" --version) == "$pkgver" ]]
