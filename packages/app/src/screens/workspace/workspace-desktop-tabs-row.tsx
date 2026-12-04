@@ -97,6 +97,7 @@ import {
   useHorizontalScrollBoundary,
 } from "@/components/ui/horizontal-scroll-boundary";
 import { useSessionStore } from "@/stores/session-store";
+import { usePostRestoreRevealHold } from "@/screens/workspace/post-restore-reveal-holds";
 
 const DROPDOWN_WIDTH = 220;
 const DEFAULT_INLINE_ADD_BUTTON_RESERVED_WIDTH = 36;
@@ -662,6 +663,13 @@ function useMiddleClickClose(onClose: () => void) {
     const node = ref.current as unknown as HTMLElement | null;
     if (!node) return;
 
+    function handleMouseUp(event: MouseEvent) {
+      // Chromium can paste the Linux primary selection after auxclick moves focus.
+      if (event.button === 1) {
+        event.preventDefault();
+      }
+    }
+
     function handleAuxClick(event: MouseEvent) {
       if (event.button === 1) {
         event.preventDefault();
@@ -669,8 +677,12 @@ function useMiddleClickClose(onClose: () => void) {
       }
     }
 
+    node.addEventListener("mouseup", handleMouseUp);
     node.addEventListener("auxclick", handleAuxClick);
-    return () => node.removeEventListener("auxclick", handleAuxClick);
+    return () => {
+      node.removeEventListener("mouseup", handleMouseUp);
+      node.removeEventListener("auxclick", handleAuxClick);
+    };
   }, [onClose]);
 
   return ref;
@@ -1063,6 +1075,7 @@ export function WorkspaceDesktopTabsRow(props: WorkspaceDesktopTabsRowProps) {
       }),
     [presentations, props.tabs],
   );
+  usePostRestoreRevealHold(resolvedTabs.length < props.tabs.length);
 
   return (
     <>
@@ -1246,6 +1259,7 @@ function ResolvedWorkspaceDesktopTabsRow({
   useLayoutEffect(() => {
     publishMeasuredTrack();
   }, [publishMeasuredTrack]);
+  usePostRestoreRevealHold(tabs.length > 0 && trackSnapshot?.signature !== tabLabelSignature);
 
   const handleTabLabelLayout = useCallback(
     (key: string, label: string, event: LayoutChangeEvent) => {

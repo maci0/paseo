@@ -1,9 +1,8 @@
 # Paseo Bun + Elysia + Tauri v2 Edition
 
 This desktop distribution combines the native Bun AOT daemon and CLI, an
-Elysia HTTP host, and a Rust/Tauri v2 desktop window. It uses the production
-Paseo 0.18.2 React UI, including our indexed history-hydration performance
-patch. The architecture follows [dsh-bun](https://github.com/evinelias/dsh-bun).
+Elysia HTTP host, and a Rust/Tauri v2 desktop window. This checkout builds
+the Paseo 0.19.1 React UI with our indexed history-hydration patch. The architecture follows [dsh-bun](https://github.com/evinelias/dsh-bun).
 
 ## macOS and Windows
 

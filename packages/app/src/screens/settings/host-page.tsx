@@ -36,7 +36,7 @@ import {
 } from "@/screens/settings/terminal-profile-edit-modal";
 import { shouldUseDesktopDaemon } from "@/desktop/daemon/desktop-daemon";
 import { LocalDaemonSection } from "@/desktop/components/desktop-updates-section";
-import { WaysToConnect } from "@/devices";
+import { ConnectedDevicesView } from "@/devices";
 import { useDaemonConfig } from "@/hooks/use-daemon-config";
 import { useIsLocalDaemon } from "@/hooks/use-is-local-daemon";
 import { useHostFeature } from "@/runtime/host-features";
@@ -62,8 +62,7 @@ import { formatConnectionStatus, getConnectionStatusTone } from "@/utils/daemons
 import { ICON_SIZE } from "@/styles/theme";
 import type { Theme } from "@/styles/theme";
 import { useProviderIcon } from "@/components/provider-icons";
-import { BrowserToolsRow } from "./browser-tools-card";
-import { HostPaseoToolsRow } from "./paseo-tools-card";
+import { HostAgentToolsRow } from "./agent-tools-row";
 import { RestartRecoveryRow } from "./restart-recovery-card";
 import { IdleRuntimeCleanupRow } from "./idle-runtime-cleanup-card";
 import { restartDaemonFromSettings, updateDaemonFromSettings } from "./daemon-lifecycle";
@@ -239,7 +238,7 @@ export function HostDevicesPage({ serverId }: { serverId: string }) {
     return <HostNotFound />;
   }
 
-  return <WaysToConnect serverId={serverId} />;
+  return <ConnectedDevicesView serverId={serverId} />;
 }
 
 export function HostToolsPage({ serverId }: { serverId: string }) {
@@ -262,8 +261,7 @@ export function HostToolsPage({ serverId }: { serverId: string }) {
           </SettingsSection>
           <SettingsSection title={t("settings.host.tools.toolsTitle")}>
             <SettingsCard testID="host-page-inject-mcp-card">
-              <HostPaseoToolsRow serverId={serverId} />
-              <BrowserToolsRow serverId={serverId} />
+              <HostAgentToolsRow serverId={serverId} />
             </SettingsCard>
           </SettingsSection>
         </>

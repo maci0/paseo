@@ -1,6 +1,6 @@
 # Building Paseo with native Bun AOT
 
-Based on upstream Paseo 0.18.2 (`7762ce06398a365a31befd507da9319d0175b6b6`).
+Based on upstream Paseo 0.19.1 (`a9a803be528e84971cfd31ea960f9bd9c1ee2c6d`).
 The distribution follows [dsh-bun](https://github.com/maci0/dsh-bun)'s executable
 plus runtime-assets layout and reuses its MIT-licensed node-pty EAGAIN adapter.
 This fork now uses **native AOT**, rather than dsh-bun's runtime/JIT build.
@@ -37,8 +37,8 @@ dist/
     packages/                  daemon, workers, plugins, skills and native modules
     node_modules/              traced runtime dependencies and workspace links
     aot-entry.js               worker dispatcher used to compile the executable
-  paseo-bun-0.18.2-linux-x64-aot.tar.gz
-  paseo-bun-0.18.2-linux-x64-aot.tar.gz.sha256
+  paseo-bun-0.19.1-linux-x64-aot.tar.gz
+  paseo-bun-0.19.1-linux-x64-aot.tar.gz.sha256
 ```
 
 See [distribution instructions](bun-dist.md) for installation and upgrades.

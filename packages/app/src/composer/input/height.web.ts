@@ -33,6 +33,15 @@ const COPIED_STYLES = [
   "paddingLeft",
 ] as const;
 
+function prefixThroughHardLines(text: string, lines: number): string {
+  let lineEnd = -1;
+  for (let line = 0; line < lines; line += 1) {
+    lineEnd = text.indexOf("\n", lineEnd + 1);
+    if (lineEnd === -1) return text;
+  }
+  return text.slice(0, lineEnd + 1);
+}
+
 export function useComposerHeight({
   getText,
   textareaRef,
@@ -43,7 +52,6 @@ export function useComposerHeight({
 }: ComposerHeightArgs): ComposerHeightResult {
   const [height, setHeight] = useState(minHeight);
   const heightRef = useRef(minHeight);
-  const naturalHeightRef = useRef(minHeight);
   const paramsRef = useRef({ getText, minHeight, maxHeight, onRenderedLinesChange });
   paramsRef.current = { getText, minHeight, maxHeight, onRenderedLinesChange };
   const mirrorRef = useRef<HTMLTextAreaElement | null>(null);
@@ -69,17 +77,29 @@ export function useComposerHeight({
         mirror.style[property] = computedStyle[property];
       }
       mirror.style.width = `${sourceWidth}px`;
-      mirror.value = text.endsWith("\n") ? `${text} ` : text;
       const padding =
         parseFloat(computedStyle.paddingTop) + parseFloat(computedStyle.paddingBottom);
       const lineHeight = parseFloat(computedStyle.lineHeight);
-      const naturalHeight = mirror.scrollHeight;
-      naturalHeightRef.current = naturalHeight;
-      if (lineHeight > 0)
-        paramsRef.current.onRenderedLinesChange?.(
-          Math.round((naturalHeight - padding) / lineHeight),
-        );
-      setBoundedHeight(naturalHeight);
+      const { maxHeight: currentMax, onRenderedLinesChange: reportLines } = paramsRef.current;
+      // Complete hard lines can prove the height cap and the three-line fullscreen threshold.
+      // Keep measuring the whole draft when the prefix cannot prove both.
+      const measuredText =
+        Number.isFinite(currentMax) && lineHeight > 0
+          ? prefixThroughHardLines(
+              text,
+              Math.max(3, Math.ceil((currentMax - padding) / lineHeight)),
+            )
+          : text;
+      mirror.value = measuredText.endsWith("\n") ? `${measuredText} ` : measuredText;
+      let scrollHeight = mirror.scrollHeight;
+      if (measuredText !== text && scrollHeight < currentMax) {
+        mirror.value = text.endsWith("\n") ? `${text} ` : text;
+        scrollHeight = mirror.scrollHeight;
+      }
+      if (lineHeight > 0) {
+        reportLines?.(Math.round((scrollHeight - padding) / lineHeight));
+      }
+      setBoundedHeight(scrollHeight);
     },
     [setBoundedHeight, textareaRef],
   );
@@ -115,11 +135,7 @@ export function useComposerHeight({
 
   useLayoutEffect(() => {
     measure(getText());
-  }, [getText, measure, presentationKey]);
-
-  useLayoutEffect(() => {
-    setBoundedHeight(naturalHeightRef.current);
-  }, [maxHeight, minHeight, setBoundedHeight]);
+  }, [maxHeight, minHeight, getText, measure, presentationKey]);
 
   useEffect(() => {
     const source = textareaRef.current;
@@ -140,10 +156,7 @@ export function useComposerHeight({
     (_previousText: string, nextText: string) => measure(nextText),
     [measure],
   );
-  const reset = useCallback(() => {
-    naturalHeightRef.current = minHeight;
-    setBoundedHeight(minHeight);
-  }, [minHeight, setBoundedHeight]);
+  const reset = useCallback(() => setBoundedHeight(minHeight), [minHeight, setBoundedHeight]);
   // The mirror already clamps the textarea. Only its effective height changes the CSS rule.
   const visibleHeight = Math.min(height, maxHeight);
   const style = useMemo(() => ({ height: visibleHeight, minHeight }), [visibleHeight, minHeight]);

@@ -1,6 +1,6 @@
 # Paseo Bun + Elysia + Tauri v2
 
-The source checkout uses Paseo **0.18.2** with native Bun AOT CLI/daemon, an Elysia UI host,
+The source checkout uses Paseo **0.19.1** with native Bun AOT CLI/daemon, an Elysia UI host,
 a Rust/Tauri v2 desktop window, and our large-history UI performance patch.
 Packaging follows [dsh-bun](https://github.com/evinelias/dsh-bun).
 
