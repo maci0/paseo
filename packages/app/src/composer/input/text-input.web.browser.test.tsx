@@ -18,6 +18,8 @@ interface TextRecorder {
   onChangeText: (text: string) => void;
 }
 
+const draftStyle = { lineHeight: "20px" };
+
 const mountedInputs: MountedInput[] = [];
 
 function mountInput(
@@ -245,13 +247,7 @@ it("reuses a tall draft measurement until the cap exceeds the measured height", 
   function Draft({ maxHeight }: { maxHeight: number }) {
     const textareaRef = React.useRef<HTMLTextAreaElement>(null);
     const { style } = useComposerHeight({ getText, textareaRef, minHeight: 40, maxHeight });
-    return (
-      <textarea
-        ref={textareaRef}
-        style={{ lineHeight: "20px" }}
-        data-height={Number(style.height)}
-      />
-    );
+    return <textarea ref={textareaRef} style={draftStyle} data-height={Number(style.height)} />;
   }
 
   const host = document.createElement("div");
