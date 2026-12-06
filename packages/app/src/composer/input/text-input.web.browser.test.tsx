@@ -240,12 +240,18 @@ describe("ComposerTextInput web IME composition", () => {
   });
 });
 
-it("resizes a tall draft to a new cap without measuring its text again", async () => {
+it("reuses a tall draft measurement until the cap exceeds the measured height", async () => {
   const getText = vi.fn(() => "one line\n".repeat(50));
   function Draft({ maxHeight }: { maxHeight: number }) {
     const textareaRef = React.useRef<HTMLTextAreaElement>(null);
     const { style } = useComposerHeight({ getText, textareaRef, minHeight: 40, maxHeight });
-    return <textarea ref={textareaRef} data-height={Number(style.height)} />;
+    return (
+      <textarea
+        ref={textareaRef}
+        style={{ lineHeight: "20px" }}
+        data-height={Number(style.height)}
+      />
+    );
   }
 
   const host = document.createElement("div");
@@ -261,9 +267,12 @@ it("resizes a tall draft to a new cap without measuring its text again", async (
     getText.mockClear();
     render(80);
     expect(host.querySelector("textarea")?.dataset.height).toBe("80");
+    render(120);
+    expect(host.querySelector("textarea")?.dataset.height).toBe("120");
+    expect(getText).not.toHaveBeenCalled();
     render(180);
     expect(host.querySelector("textarea")?.dataset.height).toBe("180");
-    expect(getText).not.toHaveBeenCalled();
+    expect(getText).toHaveBeenCalledTimes(1);
   } finally {
     act(() => root.unmount());
     host.remove();
