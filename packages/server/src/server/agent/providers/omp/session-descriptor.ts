@@ -143,7 +143,8 @@ export async function resolveOmpSessionFile(
   for (const file of byName) {
     if (await headerSessionIdMatches(file, trimmed)) return file;
   }
-  const rest = byName.length > 0 ? files.filter((file) => !byName.includes(file)) : files;
+  const byNameSet = byName.length > 0 ? new Set(byName) : null;
+  const rest = byNameSet ? files.filter((file) => !byNameSet.has(file)) : files;
   for (const file of rest) {
     if (await headerSessionIdMatches(file, trimmed)) return file;
   }
