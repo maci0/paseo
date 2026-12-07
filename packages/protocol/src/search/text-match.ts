@@ -39,31 +39,27 @@ function isWordBoundaryChar(ch: string | undefined): boolean {
 }
 
 function scoreSubstringMatch(query: string, text: string): MatchScore | null {
-  let best: MatchScore | null = null;
+  let bestTier = TIER_SUBSEQUENCE;
+  let bestOffset = -1;
   let pos = 0;
   while (pos <= text.length - query.length) {
     const found = text.indexOf(query, pos);
     if (found === -1) break;
-    const before = found > 0 ? text[found - 1] : undefined;
-    const after = text[found + query.length];
-    const startsAtBoundary = found === 0 || isWordBoundaryChar(before);
-    const endsAtBoundary = after === undefined || isWordBoundaryChar(after);
-    let tier: number;
-    if (startsAtBoundary && endsAtBoundary) {
-      tier = TIER_WHOLE_WORD;
-    } else if (found === 0) {
-      tier = TIER_PREFIX;
-    } else if (startsAtBoundary) {
-      tier = TIER_WORD_START;
-    } else {
-      tier = TIER_SUBSTRING;
+    const startsAtBoundary = found === 0 || isWordBoundaryChar(text[found - 1]);
+    if (startsAtBoundary && isWordBoundaryChar(text[found + query.length])) {
+      // Later occurrences cannot beat the first whole-word match.
+      return { tier: TIER_WHOLE_WORD, offset: found };
     }
-    if (!best || tier < best.tier || (tier === best.tier && found < best.offset)) {
-      best = { tier, offset: found };
+    let tier = TIER_SUBSTRING;
+    if (found === 0) tier = TIER_PREFIX;
+    else if (startsAtBoundary) tier = TIER_WORD_START;
+    if (tier < bestTier) {
+      bestTier = tier;
+      bestOffset = found;
     }
     pos = found + 1;
   }
-  return best;
+  return bestOffset === -1 ? null : { tier: bestTier, offset: bestOffset };
 }
 
 function scoreSubsequenceMatch(query: string, text: string): MatchScore | null {
