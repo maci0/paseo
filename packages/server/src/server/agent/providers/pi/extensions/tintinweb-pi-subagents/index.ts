@@ -95,15 +95,65 @@ export const tintinwebPiSubagents: PiExtension = {
   createSession: () => {
     // Map insertion order follows tool-call starts, including during history replay.
     const attempts = new Map<string, string | undefined>();
+    // Per-agent index over `attempts` insertion positions, so `attempt` is a
+    // binary search instead of a scan of every spawn in the session. A call
+    // keeps its first-insertion position when its agent id lands later, so
+    // updates insert into the per-agent list at that position, not at the end.
+    const attemptPositionByCallId = new Map<string, number>();
+    const attemptsByAgentId = new Map<string, { positions: number[]; callIds: string[] }>();
+    const insertAttemptForAgent = (agentId: string, callId: string, position: number) => {
+      let entry = attemptsByAgentId.get(agentId);
+      if (!entry) {
+        entry = { positions: [], callIds: [] };
+        attemptsByAgentId.set(agentId, entry);
+      }
+      let low = 0;
+      let high = entry.positions.length;
+      while (low < high) {
+        const middle = (low + high) >>> 1;
+        if (entry.positions[middle]! < position) low = middle + 1;
+        else high = middle;
+      }
+      entry.positions.splice(low, 0, position);
+      entry.callIds.splice(low, 0, callId);
+    };
+    const removeAttemptForAgent = (agentId: string, position: number) => {
+      const entry = attemptsByAgentId.get(agentId);
+      if (!entry) return;
+      const index = entry.positions.indexOf(position);
+      if (index >= 0) {
+        entry.positions.splice(index, 1);
+        entry.callIds.splice(index, 1);
+      }
+      if (entry.positions.length === 0) attemptsByAgentId.delete(agentId);
+    };
+    const setAttempt = (callId: string, agentId: string | undefined) => {
+      if (!attempts.has(callId)) {
+        const position = attempts.size;
+        attempts.set(callId, agentId);
+        attemptPositionByCallId.set(callId, position);
+        if (agentId !== undefined) insertAttemptForAgent(agentId, callId, position);
+        return;
+      }
+      const previous = attempts.get(callId);
+      if (previous === agentId) return;
+      attempts.set(callId, agentId);
+      const position = attemptPositionByCallId.get(callId)!;
+      if (previous !== undefined) removeAttemptForAgent(previous, position);
+      if (agentId !== undefined) insertAttemptForAgent(agentId, callId, position);
+    };
     const followupStarts = new Map<string, number>();
     const attempt = (agentId: string, cutoff = Infinity) => {
-      let index = 0;
-      let latest: string | undefined;
-      for (const [callId, recordedAgentId] of attempts) {
-        if (index++ >= cutoff) break;
-        if (recordedAgentId === agentId) latest = callId;
+      const entry = attemptsByAgentId.get(agentId);
+      if (!entry) return undefined;
+      let low = 0;
+      let high = entry.positions.length;
+      while (low < high) {
+        const middle = (low + high) >>> 1;
+        if (entry.positions[middle]! < cutoff) low = middle + 1;
+        else high = middle;
       }
-      return latest;
+      return low === 0 ? undefined : entry.callIds[low - 1];
     };
     const readSessions = new Set<string>();
     const mapSpawn = (call: PiExtensionToolCall) => {
@@ -122,7 +172,7 @@ export const tintinwebPiSubagents: PiExtension = {
         log: "",
       };
       if (call.status === "running") {
-        if (!attempts.has(call.callId)) attempts.set(call.callId, undefined);
+        if (!attempts.has(call.callId)) setAttempt(call.callId, undefined);
         return {
           detail,
           subagents: [
@@ -144,7 +194,7 @@ export const tintinwebPiSubagents: PiExtension = {
               subagents: [{ type: "upsert" as const, id: call.callId, status: "failed" as const }],
             }
           : { detail };
-      attempts.set(call.callId, details.data.agentId);
+      setAttempt(call.callId, details.data.agentId);
       const file = outputFileFromToolResult(call.result);
       const childSessions = file && !readSessions.has(file) ? [{ id: call.callId, file }] : [];
       if (file) readSessions.add(file);

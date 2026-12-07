@@ -355,13 +355,24 @@ function resolveSkillContent(
   return buildMentionedSkillContent(rewrittenSegments);
 }
 
+// Command names come from the loaded slash-command catalog, so the set is
+// small; cache the compiled pattern per name instead of recompiling per prompt.
+const leadingCommandPatterns = new Map<string, RegExp>();
+function leadingCommandPattern(commandName: string): RegExp {
+  let pattern = leadingCommandPatterns.get(commandName);
+  if (!pattern) {
+    pattern = new RegExp(`^\\s*/${commandName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?:\\s+)?`);
+    if (leadingCommandPatterns.size >= 128) leadingCommandPatterns.clear();
+    leadingCommandPatterns.set(commandName, pattern);
+  }
+  return pattern;
+}
+
 function stripLeadingCommandFromSegments(
   segments: readonly PromptSegment[],
   commandName: string,
 ): PromptSegment[] {
-  const prefixPattern = new RegExp(
-    `^\\s*/${commandName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?:\\s+)?`,
-  );
+  const prefixPattern = leadingCommandPattern(commandName);
   const result: PromptSegment[] = [];
   let stripped = false;
   for (const segment of segments) {
