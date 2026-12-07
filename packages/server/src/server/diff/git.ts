@@ -303,30 +303,38 @@ async function readRevisionFiles(args: string[], options: GitCommandOptions, pat
   return reader.finish();
 }
 
-async function readCommitRenamePatch(
+const COMMIT_METADATA_ALLOWANCE = 64 * 1024;
+
+async function readCommitPatch(
   compare: Compare,
-  parent: string,
-  head: string,
+  baseSha: string,
+  headSha: string,
   pathspec: string[],
 ) {
   const result = await runGitCommand(
-    [...diffArguments(compare, parent, head), ...REVISION_LIST_ARGS, "--patch", ...pathspec],
+    [...diffArguments(compare, baseSha, headSha), ...REVISION_LIST_ARGS, "--patch", ...pathspec],
     {
       cwd: compare.cwd,
       envOverlay: { GIT_OPTIONAL_LOCKS: "0" },
-      maxOutputBytes: DEFAULT_MAX_OUTPUT_BYTES + 64 * 1024,
+      maxOutputBytes: DEFAULT_MAX_OUTPUT_BYTES + COMMIT_METADATA_ALLOWANCE,
     },
   );
-  if (result.truncated) return null;
+  const reader = revisionFileReader();
   // Raw and numstat paths are nonempty NUL-delimited fields. Git writes
   // an extra separator before the patch.
   const separator = result.stdout.indexOf("\0\0diff --git ");
-  if (separator < 0) return null;
-  const reader = revisionFileReader();
-  for (const field of result.stdout.slice(0, separator).split("\0")) reader.accept(field);
+  if (separator < 0 && (result.truncated || result.stdout !== "")) return null;
+  if (separator >= 0) {
+    const metadata = result.stdout.slice(0, separator);
+    if (result.truncated && Buffer.byteLength(metadata) + 2 > COMMIT_METADATA_ALLOWANCE) {
+      return null;
+    }
+    for (const field of metadata.split("\0")) reader.accept(field);
+  }
   const tracked = reader.finish();
-  if (!tracked || tracked.files.length !== 1 || !tracked.files[0]?.entry.oldPath) return null;
-  return { tracked, patch: { stdout: result.stdout.slice(separator + 2), truncated: false } };
+  if (!tracked || tracked.files.length > 1) return null;
+  const patch = result.truncated || separator < 0 ? "" : result.stdout.slice(separator + 2);
+  return { tracked, patch: { stdout: patch, truncated: result.truncated } };
 }
 
 export async function listComparison(
@@ -583,7 +591,10 @@ export async function listCommitPathComparison(
     commitPaths: [path],
   };
   const resolved = { baseSha, headSha: head, mergeBaseSha: "", comparisonBaseSha: baseSha };
-  const scoped = await readComparisonList(compare, resolved, null);
+  const rootPatch = parent
+    ? null
+    : await readCommitPatch(compare, baseSha, head, ["--", `:(literal)${path}`]);
+  const scoped = await readComparisonList(compare, resolved, null, rootPatch);
   const file = scoped.files.find((candidate) => candidate.entry.path === path);
   // A path-only diff cannot see rename partners outside its pathspec.
   if (!parent || !file || file.identity.split(" ", 5)[4]?.startsWith("M")) return scoped;
@@ -599,7 +610,7 @@ export async function listCommitPathComparison(
   if (target === undefined) return { ...scoped, files: [] };
   const paired = { ...compare, commitPaths: [target, path] };
   const pathspec = ["--", `:(literal)${target}`, `:(literal)${path}`];
-  const bundled = await readCommitRenamePatch(paired, parent, head, pathspec);
+  const bundled = await readCommitPatch(paired, parent, head, pathspec);
   return readComparisonList(paired, resolved, null, bundled);
 }
 
@@ -607,7 +618,7 @@ async function readComparisonList(
   compare: Compare,
   resolved: ResolvedComparison,
   privateIndex: Awaited<ReturnType<typeof prepareAllChangesIndex>>,
-  bundled?: Awaited<ReturnType<typeof readCommitRenamePatch>>,
+  bundled?: Awaited<ReturnType<typeof readCommitPatch>>,
 ): Promise<Comparison> {
   const { baseSha, headSha, mergeBaseSha, comparisonBaseSha } = resolved;
   const cwd = compare.cwd;
