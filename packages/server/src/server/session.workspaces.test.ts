@@ -2850,7 +2850,7 @@ test("active-scoped fetch_agents includes only unarchived agents in active works
     archivedWorkspace,
     workspaceInArchivedProject,
   ];
-  session.agentDirectory.listCandidates = async () => [
+  const listCandidates = vi.fn(async (_filter: { workspaceIds: Iterable<string> }) => [
     makeAgent({
       id: "agent-active",
       cwd: "/tmp/active",
@@ -2889,7 +2889,9 @@ test("active-scoped fetch_agents includes only unarchived agents in active works
       }),
       archivedAt,
     },
-  ];
+  ]);
+  session.agentDirectory.listCandidates = (filter) =>
+    listCandidates(filter as { workspaceIds: Iterable<string> });
 
   const result = await session.listFetchAgentsEntries({
     type: "fetch_agents_request",
@@ -2898,6 +2900,11 @@ test("active-scoped fetch_agents includes only unarchived agents in active works
     filter: { includeArchived: true },
   });
 
+  expect(listCandidates).toHaveBeenCalledWith(
+    expect.objectContaining({ workspaceIds: expect.anything(), includeArchived: false }),
+  );
+  const [filter] = listCandidates.mock.calls[0]!;
+  expect([...filter.workspaceIds]).toEqual(["ws-active"]);
   expect(agentIdsFromEntries(result.entries)).toEqual(["agent-active", "agent-subdir"]);
   expect(result.pageInfo.hasMore).toBe(false);
 });
