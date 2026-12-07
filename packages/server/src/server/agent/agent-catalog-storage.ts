@@ -39,6 +39,61 @@ export const agentCatalogSchema: SchemaModule = {
             (${WORKSPACE}, ${PROMPT_TIME} DESC) WHERE ${VISIBLE_PROMPT};
         `),
     },
+    {
+      up: (sql) =>
+        sql.exec(`
+          CREATE TABLE agent_catalog_provider_handles (
+            provider TEXT NOT NULL,
+            handle TEXT NOT NULL,
+            position INTEGER NOT NULL,
+            previous INTEGER NOT NULL,
+            PRIMARY KEY (provider, handle, position, previous)
+          ) WITHOUT ROWID;
+          CREATE INDEX agent_catalog_provider_handles_position
+            ON agent_catalog_provider_handles (position);
+          CREATE VIEW agent_catalog_record_handles AS
+            WITH persistence_handles AS (
+              SELECT position, json_extract(record, '$.persistence') AS value, 0 AS previous
+                FROM agent_catalog_records
+                WHERE json_type(record, '$.persistence') = 'object'
+              UNION ALL
+              SELECT position, entry.value, 1
+                FROM agent_catalog_records, json_each(record, '$.previousSessions') AS entry
+                WHERE entry.type = 'object'
+            )
+            SELECT DISTINCT
+              json_extract(persistence_handles.value, '$.provider') AS provider,
+              handle.value AS handle,
+              position,
+              previous
+            FROM persistence_handles, json_each(json_array(
+              json_extract(persistence_handles.value, '$.sessionId'),
+              json_extract(persistence_handles.value, '$.nativeHandle')
+            )) AS handle
+            WHERE handle.type = 'text'
+              AND json_type(persistence_handles.value, '$.provider') = 'text';
+          INSERT INTO agent_catalog_provider_handles SELECT * FROM agent_catalog_record_handles;
+          CREATE TRIGGER agent_catalog_provider_handles_insert AFTER INSERT ON agent_catalog_records
+            WHEN json_type(NEW.record, '$.persistence') = 'object'
+              OR json_type(NEW.record, '$.previousSessions') = 'array'
+            BEGIN
+              INSERT INTO agent_catalog_provider_handles
+                SELECT * FROM agent_catalog_record_handles WHERE position = NEW.position;
+            END;
+          CREATE TRIGGER agent_catalog_provider_handles_update AFTER UPDATE OF record ON agent_catalog_records
+            WHEN json_extract(NEW.record, '$.persistence') IS NOT json_extract(OLD.record, '$.persistence')
+              OR json_extract(NEW.record, '$.previousSessions') IS NOT json_extract(OLD.record, '$.previousSessions')
+            BEGIN
+              DELETE FROM agent_catalog_provider_handles WHERE position = OLD.position;
+              INSERT INTO agent_catalog_provider_handles
+                SELECT * FROM agent_catalog_record_handles WHERE position = NEW.position;
+            END;
+          CREATE TRIGGER agent_catalog_provider_handles_delete AFTER DELETE ON agent_catalog_records
+            BEGIN
+              DELETE FROM agent_catalog_provider_handles WHERE position = OLD.position;
+            END;
+        `),
+    },
   ],
 };
 
@@ -105,6 +160,26 @@ export class SqliteAgentCatalog {
       includeArchived ? `${WORKSPACE} = ?` : `${WORKSPACE} = ? AND ${ACTIVE}`,
       workspaceId,
     );
+  }
+
+  readProviderSession(
+    visit: (value: unknown) => void,
+    provider: string,
+    handle: string,
+    includePrevious: boolean,
+  ): void {
+    this.database.read((sql) => {
+      for (const row of sql.iterate<{ record: string }>(
+        `SELECT record FROM agent_catalog_records WHERE position IN (
+          SELECT position FROM agent_catalog_provider_handles
+            WHERE provider = ? AND handle = ?${includePrevious ? "" : " AND previous = 0"}
+        ) ORDER BY position`,
+        provider,
+        handle,
+      )) {
+        visit(JSON.parse(row.record));
+      }
+    });
   }
 
   latestPromptTimes(
