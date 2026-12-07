@@ -1,8 +1,6 @@
 import { memo, useCallback, useMemo, useState, useSyncExternalStore } from "react";
 import { StyleSheet } from "react-native-unistyles";
-// The sheet-aware list: inside a bottom sheet the tree scrolls with the sheet
-// gesture, and outside one it is the ordinary React Native FlatList.
-import { FlatList } from "@/components/ui/scroll-view";
+import { ChangesTreeList } from "./changes-tree-list";
 import type { WorkingDiffMode } from "@/git/diff-document";
 import { createChangedFileSelection } from "@/git/changed-file-selection";
 import { DiffFolderRow } from "@/git/diff-folder-row";
@@ -11,7 +9,6 @@ import {
   indexDiffFolderPaths,
   computeDirStats,
   compressSingleChildChains,
-  flattenDiffTree,
   type DiffTreeRow,
 } from "@/git/diff-tree";
 import { FileHeader } from "@/git/file-header";
@@ -38,10 +35,6 @@ export const ChangedFilesTree = memo(function ChangedFilesTree({
   const statsByNode = useMemo(() => computeDirStats(compressedTree), [compressedTree]);
   const folderPaths = useMemo(() => indexDiffFolderPaths(compressedTree), [compressedTree]);
   const collapsedFolders = useMemo(() => new Set(collapsedFolderPaths), [collapsedFolderPaths]);
-  const items = useMemo(
-    () => flattenDiffTree(compressedTree, collapsedFolders, statsByNode),
-    [collapsedFolders, compressedTree, statsByNode],
-  );
   const handleSelectFile = useCallback(
     (path: string) => {
       selection.select(path);
@@ -87,8 +80,10 @@ export const ChangedFilesTree = memo(function ChangedFilesTree({
   );
 
   return (
-    <FlatList
-      data={items}
+    <ChangesTreeList
+      tree={compressedTree}
+      collapsed={collapsedFolders}
+      stats={statsByNode}
       renderItem={renderItem}
       keyExtractor={keyExtractor}
       style={styles.scrollView}
