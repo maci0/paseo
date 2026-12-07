@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import {
   applyStreamEvent,
   createUserMessage,
+  replaceWithCanonicalStream,
   handoffCreatedAgentUserMessageToStream,
   hydrateStreamState,
   mergeToolCallDetail,
@@ -2613,6 +2614,39 @@ it("preserves daemon-uploaded images on canonical user_message events including 
   });
 });
 
+it("reopens a history by consuming its first eligible prompt across legacy and client IDs", () => {
+  const timestamp = new Date(1_000);
+  const local = createUserMessage({
+    id: "local",
+    clientMessageId: "first",
+    text: "same",
+    timestamp,
+  });
+  const stored = createUserMessage({
+    id: "stored",
+    clientMessageId: "second",
+    messageId: "provider",
+    text: "same",
+    timestamp,
+  });
+  const legacy = createUserMessage({
+    id: "legacy",
+    messageId: "provider",
+    text: "same",
+    timestamp,
+  });
+  const result = replaceWithCanonicalStream({
+    canonical: [legacy, stored],
+    previousTail: [local, stored],
+    previousHead: [],
+    sendingClientMessageIds: [],
+    preserveContinuity: true,
+    canonicalCoverage: { epoch: "e", endSeq: 2 },
+  });
+  expect(result.tail.map((row) => row.id)).toEqual(["local", "stored"]);
+  expect(result.acknowledgedClientMessageIds).toEqual(["first", "second"]);
+});
+
 describe("batched tool-call history hydration", () => {
   function tool(turnId: string, callId: string, status: "running" | "completed") {
     return {
@@ -2772,6 +2806,58 @@ describe("batched tool-call history hydration", () => {
       );
       expect(hydrateStreamState(updates, { source })).toEqual(expected);
     }
+  });
+
+  it("finalizes indexed reasoning across tool, prompt and end-of-history boundaries", () => {
+    const reasoning = (turnId: string, text: string) =>
+      ({
+        type: "timeline",
+        provider: "claude",
+        turnId,
+        item: { type: "reasoning", text },
+      }) satisfies AgentStreamEventPayload;
+    const updates = [
+      tool("a", "first", "completed"),
+      reasoning("a", "first chunk"),
+      reasoning("a", " next chunk"),
+      reasoning("b", "separate thought"),
+      tool("b", "second", "completed"),
+      reasoning("b", "tail thought"),
+    ].map((event, index) => ({ event, timestamp: new Date(1_000 + index) }));
+    const options = { source: "canonical" } as const;
+    const expected = updates.reduce<StreamItem[]>(
+      (items, { event, timestamp }) => reduceStreamUpdate(items, event, timestamp, options),
+      [],
+    );
+    const finalThought = expected.at(-1);
+    if (finalThought?.kind !== "thought") throw new Error("Expected a trailing thought");
+    finalThought.status = "ready";
+    expect(hydrateStreamState(updates, options)).toEqual(expected);
+  });
+
+  it("preserves reconciliation after appending distinct canonical prompts", () => {
+    const prompt = (turnId: string, text: string, messageId?: string, clientMessageId?: string) =>
+      ({
+        type: "timeline",
+        provider: "claude",
+        turnId,
+        item: { type: "user_message", text, messageId, clientMessageId },
+      }) satisfies AgentStreamEventPayload;
+    const updates = [
+      tool("a", "first", "completed"),
+      prompt("b", "distinct", "provider-b", "client-b"),
+      prompt("c", "same prompt from client", "provider-b-confirmed", "client-b"),
+      tool("c", "second", "completed"),
+      prompt("d", "legacy local prompt", undefined, "client-local"),
+      tool("d", "third", "completed"),
+      prompt("d", "legacy local prompt", "provider-d"),
+    ].map((event, index) => ({ event, timestamp: new Date(1_000 + index) }));
+    const options = { source: "canonical" } as const;
+    const expected = updates.reduce<StreamItem[]>(
+      (items, { event, timestamp }) => reduceStreamUpdate(items, event, timestamp, options),
+      [],
+    );
+    expect(hydrateStreamState(updates, options)).toEqual(expected);
   });
 
   it("keeps separate hydration results independent and preserves immutable live updates", () => {
