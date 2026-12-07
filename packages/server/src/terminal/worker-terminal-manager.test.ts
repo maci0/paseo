@@ -1069,6 +1069,7 @@ it("lists subdirectory terminals when querying the workspace root", async () => 
   const rootTerminals = await manager.getTerminals(rootCwd);
 
   expect(rootTerminals.map((terminal) => terminal.id)).toEqual([created.id]);
+  expect(manager.listTerminalSessions()).toEqual([created]);
 });
 
 it("lists terminals locally without waiting on the worker", async () => {

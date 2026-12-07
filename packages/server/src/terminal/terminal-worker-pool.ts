@@ -245,6 +245,16 @@ export function createTerminalWorkerPool(
       return routed(id).captureTerminal(id, captureOptions);
     },
 
+    listTerminalSessions() {
+      return [
+        ...new Map(
+          members().flatMap((member) =>
+            member.manager.listTerminalSessions().map((session) => [session.id, session] as const),
+          ),
+        ).values(),
+      ];
+    },
+
     listDirectories() {
       return [...new Set(members().flatMap((member) => member.manager.listDirectories()))];
     },

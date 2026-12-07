@@ -124,6 +124,7 @@ interface WorkerTerminalManagerOptions {
 
 /** The daemon's terminal manager: its terminals live in a worker that can outlive it. */
 export interface DaemonTerminalManager extends TerminalManager {
+  listTerminalSessions(): TerminalSession[];
   /** Registers every terminal the connected worker already runs. Resolves with their count. */
   adoptTerminals(): Promise<number>;
   /** Kills every terminal and verifies their programs ended. */
@@ -974,6 +975,10 @@ export function createWorkerTerminalManager(
         ...(options?.end === undefined ? {} : { end: options.end }),
         ...(options?.stripAnsi === undefined ? {} : { stripAnsi: options.stripAnsi }),
       })) as CaptureTerminalLinesResult;
+    },
+
+    listTerminalSessions(): TerminalSession[] {
+      return Array.from(recordsById.values(), (record) => record.session);
     },
 
     listDirectories(): string[] {

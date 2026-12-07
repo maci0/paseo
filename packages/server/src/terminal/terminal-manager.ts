@@ -112,6 +112,7 @@ export interface TerminalManager {
     options?: { start?: number; end?: number; stripAnsi?: boolean },
   ): Promise<CaptureTerminalLinesResult>;
   listDirectories(): string[];
+  listTerminalSessions?(): TerminalSession[];
   killAll(): void;
   subscribeTerminalsChanged(listener: TerminalsChangedListener): () => void;
   subscribeTerminalActivity(listener: TerminalActivityListener): () => void;
@@ -132,6 +133,17 @@ export interface LocalTerminalManager extends TerminalManager {
   getTerminal(id: string): LocalTerminalSession | undefined;
   getTerminalProcessId(id: string): number | null;
   getTerminalActivityToken(id: string): string | null;
+}
+
+/** Enumerate each terminal once, including terminals in nested directories. */
+export async function listAllTerminalSessions(
+  manager: Pick<TerminalManager, "listTerminalSessions" | "listDirectories" | "getTerminals">,
+): Promise<TerminalSession[]> {
+  if (manager.listTerminalSessions) return manager.listTerminalSessions();
+  const lists = await Promise.all(
+    manager.listDirectories().map((cwd) => manager.getTerminals(cwd)),
+  );
+  return [...new Map(lists.flat().map((session) => [session.id, session])).values()];
 }
 
 function createActivityToken(): string {
@@ -514,6 +526,10 @@ export function createTerminalManager(
         };
       }
       return session.captureLines(options);
+    },
+
+    listTerminalSessions(): TerminalSession[] {
+      return [...terminalsById.values()];
     },
 
     listDirectories(): string[] {
