@@ -29,6 +29,7 @@ import type { DaemonDatabase, ReadSql, SchemaModule, WriteSql } from "../../../d
 import type {
   AgentTimelineBackend,
   RetiredChildSelector,
+  RetiredToolCall,
   TimelineBackendAppendResult,
   TimelineBackendCommitProviderSwitchResult,
   TimelineBackendRetireResult,
@@ -139,12 +140,30 @@ ALTER TABLE timeline_scopes ADD COLUMN provider_switch TEXT;
 ALTER TABLE timeline_scopes ADD COLUMN active_segment_start_seq INTEGER NOT NULL DEFAULT 0;
 `;
 
+const PROMPT_MESSAGE_ID = "json_extract(row, '$.item.messageId')";
+const RETAINED_PROMPT_ID = `coalesce(json_extract(row, '$.providerMessageId'), ${PROMPT_MESSAGE_ID})`;
+const ACTIVE_PROMPT = "retired_by IS NULL AND item_type = 'user_message'";
+
 /** The timeline store's schema in the daemon database. */
 export const timelineSchema: SchemaModule = {
   name: "timeline",
   migrations: [
     { up: (sql) => sql.exec(SCHEMA_V1) },
     { breaking: true, up: (sql) => sql.exec(SCHEMA_V2) },
+    {
+      up: (sql) =>
+        sql.exec(
+          `CREATE INDEX timeline_rows_prompt_message ON timeline_rows
+           (scope_id, ${PROMPT_MESSAGE_ID}, seq_start) WHERE ${ACTIVE_PROMPT}`,
+        ),
+    },
+    {
+      up: (sql) =>
+        sql.exec(
+          `CREATE INDEX timeline_rows_retained_prompt ON timeline_rows
+           (scope_id, ${RETAINED_PROMPT_ID}, seq_start) WHERE ${ACTIVE_PROMPT}`,
+        ),
+    },
   ],
 };
 
@@ -233,9 +252,11 @@ export class SqliteTimelineBackend implements AgentTimelineBackend {
     return this.database.write((sql) => {
       const record = requireScope(sql, scope);
       const timestamp = new Date().toISOString();
+      // Only this transaction changes source coverage while the batch is folded.
+      let lastRange = entries.length ? lastSourceRange(sql, record.id) : undefined;
       const rows = entries.map((entry) => {
         const row = buildSourceRow(entry, record.next_seq, timestamp);
-        foldSourceRow(sql, record, row);
+        lastRange = foldSourceRow(sql, record, row, lastRange);
         record.next_seq = row.seq + 1;
         if (record.min_seq === 0) record.min_seq = row.seq;
         return row;
@@ -253,6 +274,35 @@ export class SqliteTimelineBackend implements AgentTimelineBackend {
       const identity = timelineItemIdentity(entry.item);
       if (identity === null || findIdentityRow(sql, id, identity)) return false;
       return hasRetiredKey(sql, id, "identity", identity);
+    });
+  }
+
+  findPromptSeq(scope: TimelineScope, messageId: string): number | undefined {
+    return this.database.read((sql) => {
+      const { id } = requireScope(sql, scope);
+      return sql.get<{ seq_start: number }>(
+        `SELECT seq_start FROM timeline_rows WHERE scope_id = ? AND ${ACTIVE_PROMPT}
+         AND ${PROMPT_MESSAGE_ID} = ? ORDER BY seq_start LIMIT 1`,
+        id,
+        messageId,
+      )?.seq_start;
+    });
+  }
+
+  findRetainedPromptSeq(
+    scope: TimelineScope,
+    retainedId: string,
+    segmentStartSeq: number,
+  ): number | undefined {
+    return this.database.read((sql) => {
+      const { id } = requireScope(sql, scope);
+      return sql.get<{ seq_start: number }>(
+        `SELECT seq_start FROM timeline_rows WHERE scope_id = ? AND ${ACTIVE_PROMPT}
+         AND ${RETAINED_PROMPT_ID} = ? AND seq_start > ? ORDER BY seq_start LIMIT 1`,
+        id,
+        retainedId,
+        segmentStartSeq,
+      )?.seq_start;
     });
   }
 
@@ -312,7 +362,7 @@ export class SqliteTimelineBackend implements AgentTimelineBackend {
       const record = requireScope(sql, scope);
       const timestamp = new Date().toISOString();
       const row = buildSourceRow(input.markerEntry, record.next_seq, timestamp);
-      foldSourceRow(sql, record, row);
+      foldSourceRow(sql, record, row, lastSourceRange(sql, record.id));
       record.next_seq = row.seq + 1;
       if (record.min_seq === 0) record.min_seq = row.seq;
       record.provider_switch = input.nextIntent
@@ -338,25 +388,47 @@ export class SqliteTimelineBackend implements AgentTimelineBackend {
         seq: record.next_seq,
         retireFromSeq: input.retireFromSeq,
       };
-      const retiredRows = readActiveRows(sql, record.id, { fromSeq: input.retireFromSeq });
-      sql.run(
+      const retiredToolCalls: RetiredToolCall[] = sql
+        .all<{ call_id: string; provider: string | null }>(
+          "SELECT row -> '$.item.callId' AS call_id, row -> '$.provider' AS provider " +
+            `FROM timeline_rows WHERE ${ACTIVE} AND item_type = 'tool_call' AND seq_start >= ? ORDER BY seq_start`,
+          record.id,
+          input.retireFromSeq,
+        )
+        .map(({ call_id, provider }) => ({
+          callId: JSON.parse(call_id) as string,
+          provider:
+            provider === null ? undefined : (JSON.parse(provider) as RetiredToolCall["provider"]),
+        }));
+      const { changes: retiredCount } = sql.run(
         "UPDATE timeline_rows SET retired_by = ?, identity_live = 0 " +
           `WHERE ${ACTIVE} AND seq_start >= ?`,
         retirement.seq,
         record.id,
         input.retireFromSeq,
       );
-      for (const row of retiredRows) {
-        if (row.item.type === "tool_call") {
-          addRetiredKey(sql, record.id, "identity", row.item.callId);
-        }
-        if (
-          row.turnId !== undefined &&
-          !hasActiveTurn(sql, record.id, row.turnId, record.active_segment_start_seq)
-        ) {
-          addRetiredKey(sql, record.id, "turn", row.turnId);
-        }
+      if (retiredToolCalls.length > 0) {
+        sql.run(
+          "INSERT OR IGNORE INTO timeline_retired_keys (scope_id, kind, key) " +
+            "SELECT scope_id, 'identity', identity FROM timeline_rows WHERE scope_id = ? " +
+            "AND retired_by = ? AND item_type = 'tool_call' AND identity IS NOT NULL",
+          record.id,
+          retirement.seq,
+        );
       }
+      sql.run(
+        "INSERT OR IGNORE INTO timeline_retired_keys (scope_id, kind, key) " +
+          "SELECT ?, 'turn', retired.turn_id FROM (" +
+          "SELECT DISTINCT turn_id FROM timeline_rows WHERE scope_id = ? AND retired_by = ? " +
+          "AND turn_id IS NOT NULL) AS retired WHERE NOT EXISTS (" +
+          "SELECT 1 FROM timeline_rows AS active WHERE active.scope_id = ? " +
+          "AND active.retired_by IS NULL AND active.turn_id = retired.turn_id AND active.seq_start > ?)",
+        record.id,
+        record.id,
+        retirement.seq,
+        record.id,
+        record.active_segment_start_seq,
+      );
       // Ranges of the retired rows stay covered, without a row. They start at or after their row.
       sql.run(
         "UPDATE timeline_source_ranges SET row_seq_start = NULL " +
@@ -379,24 +451,25 @@ export class SqliteTimelineBackend implements AgentTimelineBackend {
         retirement.retireFromSeq,
       );
       const retiredChildIds = [
-        ...input.selectChildren(retiredRows, listChildren(sql, scope.agentId)),
+        ...input.selectChildren(retiredToolCalls, listChildren(sql, scope.agentId)),
       ];
-      for (const subagentId of retiredChildIds) {
+      if (retiredChildIds.length > 0) {
         sql.run(
-          "UPDATE timeline_scopes SET child_retired = 1 WHERE agent_id = ? AND subagent_id = ?",
+          "UPDATE timeline_scopes SET child_retired = 1 WHERE agent_id = ? " +
+            "AND subagent_id IN (SELECT value FROM json_each(?))",
           scope.agentId,
-          subagentId,
+          JSON.stringify(retiredChildIds),
         );
       }
       record.next_seq = retirement.seq + 1;
       if (record.min_seq === 0) record.min_seq = retirement.seq;
       record.retirement_count += 1;
-      record.active_count -= retiredRows.length;
+      record.active_count -= retiredCount;
       record.active_max_seq_end = activeMaxSeqEnd(sql, record.id);
       record.rewind = null;
       saveScopeCounters(sql, record);
       sql.run("UPDATE timeline_scopes SET rewind = NULL WHERE id = ?", record.id);
-      return { retirement, retiredRows, retiredChildIds, head: describe(record) };
+      return { retirement, retiredChildIds, head: describe(record) };
     });
   }
 
@@ -615,7 +688,9 @@ function describe(record: ScopeRecord): TimelineHead {
   };
 }
 
-function toChild(subagentId: string, record: ScopeRecord): TimelineChild {
+type ChildScopeRecord = Pick<ScopeRecord, "descriptor" | "child_retired">;
+
+function toChild(subagentId: string, record: ChildScopeRecord): TimelineChild {
   return {
     subagentId,
     descriptor: record.descriptor
@@ -646,8 +721,8 @@ function requireScope(sql: ReadSql, scope: TimelineScope): ScopeRecord {
 
 function listChildren(sql: ReadSql, agentId: string): TimelineChild[] {
   return sql
-    .all<ScopeRecord & { subagent_id: string }>(
-      `SELECT ${SCOPE_COLUMNS}, subagent_id FROM timeline_scopes ` +
+    .all<ChildScopeRecord & { subagent_id: string }>(
+      "SELECT descriptor, child_retired, subagent_id FROM timeline_scopes " +
         "WHERE agent_id = ? AND subagent_id IS NOT NULL",
       agentId,
     )
@@ -724,7 +799,12 @@ function createScope(sql: WriteSql, scope: TimelineScope, seed: TimelineSeed): S
 }
 
 /** Folds one source row into the stored projection, mirroring `TimelineProjection.append`. */
-function foldSourceRow(sql: WriteSql, record: ScopeRecord, row: AgentTimelineRow): void {
+function foldSourceRow(
+  sql: WriteSql,
+  record: ScopeRecord,
+  row: AgentTimelineRow,
+  lastRange: SourceRangeRecord | undefined,
+): SourceRangeRecord {
   const identity = timelineItemIdentity(row.item);
   const identityRecord = identity === null ? undefined : findIdentityRow(sql, record.id, identity);
   if (identityRecord) {
@@ -743,8 +823,7 @@ function foldSourceRow(sql: WriteSql, record: ScopeRecord, row: AgentTimelineRow
         fold.row.seqStart,
         fold.row.seqEnd,
       );
-      coverSourceSeq(sql, record, row.seq, fold.row);
-      return;
+      return coverSourceSeq(sql, record, row.seq, fold.row, lastRange);
     }
   }
   const lastRow = isTextItemType(row.item.type) ? lastActiveTextRow(sql, record.id) : undefined;
@@ -753,8 +832,7 @@ function foldSourceRow(sql: WriteSql, record: ScopeRecord, row: AgentTimelineRow
     // `lastRow` has no text, so the merged text is this chunk alone.
     insertText(sql, record.id, fold.row.seqStart, row.seq, fold.row);
     saveRow(sql, record.id, fold.row);
-    coverSourceSeq(sql, record, row.seq, fold.row);
-    return;
+    return coverSourceSeq(sql, record, row.seq, fold.row, lastRange);
   }
   const steeredAssistant =
     fold.row.item.type === "assistant_message" && fold.row.item.messageId !== undefined
@@ -773,8 +851,7 @@ function foldSourceRow(sql: WriteSql, record: ScopeRecord, row: AgentTimelineRow
       updated.seqStart,
       updated.seqEnd,
     );
-    coverSourceSeq(sql, record, row.seq, updated);
-    return;
+    return coverSourceSeq(sql, record, row.seq, updated, lastRange);
   }
   if (fold.row.item.type === "provider_switch") {
     record.active_segment_start_seq = fold.row.seqStart;
@@ -801,7 +878,7 @@ function foldSourceRow(sql: WriteSql, record: ScopeRecord, row: AgentTimelineRow
     insertText(sql, record.id, fold.row.seqStart, row.seq, fold.row);
   }
   record.active_count += 1;
-  coverSourceSeq(sql, record, row.seq, fold.row);
+  return coverSourceSeq(sql, record, row.seq, fold.row, lastRange);
 }
 
 /** Records that `seq` is covered by `row`, extending the last source range when contiguous. */
@@ -810,9 +887,9 @@ function coverSourceSeq(
   record: ScopeRecord,
   seq: number,
   row: ProjectedTimelineRow,
-): void {
+  last: SourceRangeRecord | undefined,
+): SourceRangeRecord {
   record.active_max_seq_end = Math.max(record.active_max_seq_end, row.seqEnd);
-  const last = lastSourceRange(sql, record.id);
   if (last && last.row_seq_start === row.seqStart && last.end_seq + 1 === seq) {
     sql.run(
       "UPDATE timeline_source_ranges SET end_seq = ? WHERE scope_id = ? AND start_seq = ?",
@@ -820,9 +897,11 @@ function coverSourceSeq(
       record.id,
       last.start_seq,
     );
-    return;
+    last.end_seq = seq;
+    return last;
   }
   insertSourceRange(sql, record.id, seq, seq, row.seqStart);
+  return { start_seq: seq, end_seq: seq, row_seq_start: row.seqStart };
 }
 
 function lastSourceRange(sql: ReadSql, scopeId: number): SourceRangeRecord | undefined {
@@ -1085,14 +1164,14 @@ function findSteeredAssistantRow(
     scopeId,
   );
   if (!candidate || candidate.item_type !== "assistant_message") return undefined;
+  const previous = parseRow({ row: candidate.row });
+  if (!continuesAssistantMessage(previous, entry)) return undefined;
   const coverage = sql.get<{ max_end: number }>(
     `SELECT MAX(seq_end) AS max_end FROM timeline_rows WHERE ${ACTIVE} AND seq_start >= ?`,
     scopeId,
     candidate.seq_start,
   );
-  if (!coverage || coverage.max_end + 1 !== entry.seqStart) return undefined;
-  const previous = parseRow({ row: candidate.row });
-  return continuesAssistantMessage(previous, entry) ? previous : undefined;
+  return coverage && coverage.max_end + 1 === entry.seqStart ? previous : undefined;
 }
 
 function findIdentityRow(sql: ReadSql, scopeId: number, identity: string): RowRecord | undefined {
@@ -1118,22 +1197,6 @@ function findSubmittedPromptRecord(
   );
 }
 
-function hasActiveTurn(
-  sql: ReadSql,
-  scopeId: number,
-  turnId: string,
-  activeSegmentStartSeq: number,
-): boolean {
-  return (
-    sql.get(
-      `SELECT 1 FROM timeline_rows WHERE ${ACTIVE} AND seq_start > ? AND turn_id = ? LIMIT 1`,
-      scopeId,
-      activeSegmentStartSeq,
-      turnId,
-    ) !== undefined
-  );
-}
-
 function hasRetiredKey(sql: ReadSql, scopeId: number, kind: string, key: string): boolean {
   return (
     sql.get(
@@ -1142,15 +1205,6 @@ function hasRetiredKey(sql: ReadSql, scopeId: number, kind: string, key: string)
       kind,
       key,
     ) !== undefined
-  );
-}
-
-function addRetiredKey(sql: WriteSql, scopeId: number, kind: string, key: string): void {
-  sql.run(
-    "INSERT OR IGNORE INTO timeline_retired_keys (scope_id, kind, key) VALUES (?, ?, ?)",
-    scopeId,
-    kind,
-    key,
   );
 }
 
