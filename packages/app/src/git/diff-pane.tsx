@@ -1713,7 +1713,6 @@ export function ChangesSurface({
   const treeMode = useMemo(
     () => ({
       kind: "working" as const,
-      reviewActions,
       workspaceFileDragScope: workspaceId ? { serverId, workspaceId } : undefined,
       onOpenFile,
       onOpenToSide,
@@ -1727,7 +1726,6 @@ export function ChangesSurface({
       onRevert: onRevertPath,
     }),
     [
-      reviewActions,
       serverId,
       workspaceId,
       onOpenFile,
@@ -1743,10 +1741,11 @@ export function ChangesSurface({
   const workingMode = useMemo(
     () => ({
       ...treeMode,
+      reviewActions,
       focusPath: documentFocusRequest?.path,
       focusRequestId: documentFocusRequest?.revision,
     }),
-    [treeMode, documentFocusRequest?.path, documentFocusRequest?.revision],
+    [treeMode, reviewActions, documentFocusRequest?.path, documentFocusRequest?.revision],
   );
 
   const { bottom: bottomInset } = useSafeAreaInsets();
@@ -1976,7 +1975,7 @@ export function ChangesSurface({
       <View style={styles.diffContainer}>
         {bodyContent}
         {showJumpToFile ? (
-          <JumpToFile files={files} mode={treeMode} onSelectFile={handleSelectTreeFile} />
+          <JumpToFile files={treeFiles} mode={treeMode} onSelectFile={handleSelectTreeFile} />
         ) : null}
       </View>
 
