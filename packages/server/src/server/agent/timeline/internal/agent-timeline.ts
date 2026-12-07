@@ -1,3 +1,4 @@
+import type { SearchPageFilter } from "../../chat-search/page-filter.js";
 import { randomUUID } from "node:crypto";
 import type {
   AgentMetric,
@@ -442,8 +443,11 @@ export class AgentTimeline {
     scope: TimelineScope,
     afterSeq: number,
     throughSeq: number,
+    filter?: SearchPageFilter,
   ): Promise<TimelineSearchPage> {
-    return this.run(scope, () => this.backendFor(scope).searchRows(scope, afterSeq, throughSeq));
+    return this.run(scope, () =>
+      this.backendFor(scope).searchRows(scope, afterSeq, throughSeq, filter),
+    );
   }
 
   readRows(scope: TimelineScope): Promise<ProjectedTimelineRow[]> {
