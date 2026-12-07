@@ -54,6 +54,8 @@ function sumAll(values: readonly (number | null)[]): number | null {
   for (const value of values) {
     if (value === null || !Number.isFinite(value) || value < 0) return null;
     total += value;
+    // Finite inputs can still sum past the finite range (1e308 + 1e308).
+    if (!Number.isFinite(total)) return null;
   }
   return total;
 }
@@ -88,6 +90,8 @@ function speed(tokens: MeasuredTokens | null, modelMs: number | null): string | 
 }
 
 export function tokensMetric(tokens: { input: number; output: number }): AgentMetric[] {
+  // NaN fails `<= 0`, so a poisoned count would otherwise render a confident "0" pair.
+  if (!Number.isFinite(tokens.input) || !Number.isFinite(tokens.output)) return [];
   if (tokens.input + tokens.output <= 0) return [];
   return [{ label: "Tokens", value: formatTokenPair(tokens.input, tokens.output) }];
 }

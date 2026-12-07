@@ -738,7 +738,7 @@ async function getTrackedNumstatByPath(
 
     const additions = Number.parseInt(additionsField, 10);
     const deletions = Number.parseInt(deletionsField, 10);
-    if (Number.isNaN(additions) || Number.isNaN(deletions)) {
+    if (!Number.isSafeInteger(additions) || !Number.isSafeInteger(deletions)) {
       stats.set(path, null);
       continue;
     }
@@ -2799,7 +2799,7 @@ function parseNumstatLine(
   }
   const additions = Number.parseInt(additionsField, 10);
   const deletions = Number.parseInt(deletionsField, 10);
-  if (Number.isNaN(additions) || Number.isNaN(deletions)) {
+  if (!Number.isSafeInteger(additions) || !Number.isSafeInteger(deletions)) {
     return;
   }
   stats.set(path, { additions, deletions });
@@ -3145,7 +3145,11 @@ function parseCheckoutShortstat(text: string): CheckoutShortstat | null {
     deletions = Number.parseInt(delMatch[1], 10);
   }
 
-  if (additions === 0 && deletions === 0) {
+  if (
+    !Number.isSafeInteger(additions) ||
+    !Number.isSafeInteger(deletions) ||
+    (additions === 0 && deletions === 0)
+  ) {
     return null;
   }
 
