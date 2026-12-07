@@ -6,7 +6,11 @@ import type {
   AgentTimelineRow,
   TimelinePromptWindow,
 } from "../../agent-timeline-store-types.js";
-import { TimelineProjection, type ProjectedTimelineRow } from "../../timeline-projection.js";
+import {
+  TimelineProjection,
+  type ProjectedTimelineRow,
+  type TimelineSearchPage,
+} from "../../timeline-projection.js";
 import type { ProviderSubagentDescriptor } from "../../provider-subagents/store.js";
 import type {
   AgentTimelineBackend,
@@ -260,6 +264,11 @@ export class MemoryTimelineBackend implements AgentTimelineBackend {
       options,
       selectPage: (page) => state.projection.selectPage(page),
     });
+  }
+
+  searchRows(scope: TimelineScope, afterSeq: number, throughSeq: number): TimelineSearchPage {
+    const page = this.requireState(scope).projection.searchRows(afterSeq, throughSeq);
+    return { ...page, rows: page.rows.map(cloneRow) };
   }
 
   readRows(scope: TimelineScope): ProjectedTimelineRow[] {

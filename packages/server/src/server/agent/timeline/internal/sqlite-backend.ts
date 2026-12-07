@@ -10,7 +10,9 @@ import type {
 } from "../../agent-timeline-store-types.js";
 import { continuesAssistantMessage, readLastAssistantMessage } from "../../assistant-message.js";
 import {
+  SEARCH_SOURCE_PAGE_SIZE,
   TimelineProjection,
+  type TimelineSearchPage,
   coalesceTimelineRetirements,
   foldTimelineRow,
   mergeAssistantEntries,
@@ -488,6 +490,56 @@ export class SqliteTimelineBackend implements AgentTimelineBackend {
     });
   }
 
+  searchRows(scope: TimelineScope, afterSeq: number, throughSeq: number): TimelineSearchPage {
+    return this.database.read((sql) => {
+      const { id } = requireScope(sql, scope);
+      // Seek to the range that can straddle the cursor. Only the final source range
+      // owns a hit for a merged message, even when its chunks span multiple pages.
+      const ranges = sql.all<
+        ({ end_seq: number } & RowRecord) | { end_seq: number; seq_start: null }
+      >(
+        "SELECT ranges.end_seq, rows.seq_start, rows.item_type, rows.row " +
+          "FROM timeline_source_ranges AS ranges " +
+          "LEFT JOIN timeline_rows AS rows ON rows.scope_id = ranges.scope_id " +
+          "AND rows.seq_start = ranges.row_seq_start AND rows.seq_end = ranges.end_seq " +
+          "AND rows.retired_by IS NULL AND rows.item_type IN ('user_message', 'assistant_message') " +
+          "WHERE ranges.scope_id = ? AND ranges.start_seq >= COALESCE(" +
+          "(SELECT max(start_seq) FROM timeline_source_ranges WHERE scope_id = ? AND start_seq <= ?), ?) " +
+          "AND ranges.start_seq <= ? AND ranges.end_seq > ? ORDER BY ranges.start_seq LIMIT ?",
+        id,
+        id,
+        afterSeq,
+        afterSeq,
+        throughSeq,
+        afterSeq,
+        SEARCH_SOURCE_PAGE_SIZE,
+      );
+      const records = ranges
+        .filter(
+          (range): range is RowRecord & { end_seq: number } =>
+            range.end_seq <= throughSeq && range.seq_start !== null,
+        )
+        .sort((left, right) => left.seq_start - right.seq_start);
+      return {
+        rows: hydrateTextRows(records, () =>
+          readAnchoredTextChunks(
+            sql,
+            id,
+            JSON.stringify(
+              records
+                .filter(({ item_type }) => item_type === "assistant_message")
+                .map(({ seq_start }) => seq_start),
+            ),
+          ),
+        ).sort((left, right) => left.seqEnd - right.seqEnd),
+        endSeq:
+          ranges.length === SEARCH_SOURCE_PAGE_SIZE
+            ? Math.min(throughSeq, ranges[ranges.length - 1].end_seq)
+            : throughSeq,
+      };
+    });
+  }
+
   readRows(scope: TimelineScope): ProjectedTimelineRow[] {
     return this.database.read((sql) => readActiveRows(sql, requireScope(sql, scope).id, {}));
   }
@@ -956,14 +1008,16 @@ function readAnchoredRows(
     keys,
     scopeId,
   );
-  return hydrateTextRows(records, () =>
-    sql.iterate<TextChunk>(
-      "SELECT text.seq_start, text.text_json FROM json_each(?) AS keys " +
-        "CROSS JOIN timeline_text AS text ON text.scope_id = ? AND text.seq_start = keys.value " +
-        "ORDER BY text.seq_start, text.seq",
-      keys,
-      scopeId,
-    ),
+  return hydrateTextRows(records, () => readAnchoredTextChunks(sql, scopeId, keys));
+}
+
+function readAnchoredTextChunks(sql: ReadSql, scopeId: number, keys: string): Iterable<TextChunk> {
+  return sql.iterate<TextChunk>(
+    "SELECT text.seq_start, text.text_json FROM json_each(?) AS keys " +
+      "CROSS JOIN timeline_text AS text ON text.scope_id = ? AND text.seq_start = keys.value " +
+      "ORDER BY text.seq_start, text.seq",
+    keys,
+    scopeId,
   );
 }
 

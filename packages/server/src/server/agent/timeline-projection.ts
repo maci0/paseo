@@ -12,6 +12,13 @@ import { continuesAssistantMessage, lastAssistantMessageText } from "./assistant
 
 export type TimelineProjectionMode = "canonical" | "projected";
 
+export const SEARCH_SOURCE_PAGE_SIZE = 512;
+
+export interface TimelineSearchPage {
+  rows: ProjectedTimelineRow[];
+  endSeq: number;
+}
+
 export interface TimelineSeqRange {
   startSeq: number;
   endSeq: number;
@@ -730,11 +737,7 @@ export class TimelineProjection {
     }
   }
 
-  private selectAfter(input: ProjectedTimelinePageOptions): ProjectedTimelinePageSelection {
-    const startSeq = Math.max(
-      input.bounds.minSeq,
-      (input.cursorSeq ?? input.bounds.minSeq - 1) + 1,
-    );
+  private firstSourceRangeEndingAtOrAfter(startSeq: number): number {
     let low = 0;
     let high = this.sourceRanges.length;
     while (low < high) {
@@ -742,6 +745,34 @@ export class TimelineProjection {
       if (this.sourceRanges[middle].endSeq < startSeq) low = middle + 1;
       else high = middle;
     }
+    return low;
+  }
+
+  searchRows(afterSeq: number, throughSeq: number): TimelineSearchPage {
+    const start = this.firstSourceRangeEndingAtOrAfter(afterSeq + 1);
+    const rows: ProjectedTimelineRow[] = [];
+    let index = start;
+    for (; index < Math.min(start + SEARCH_SOURCE_PAGE_SIZE, this.sourceRanges.length); index++) {
+      const range = this.sourceRanges[index];
+      if (range.endSeq > throughSeq) break;
+      const row = this.rows[range.rowIndex];
+      if (
+        row?.seqEnd === range.endSeq &&
+        (row.item.type === "user_message" || row.item.type === "assistant_message")
+      )
+        rows.push(row);
+    }
+    const endSeq =
+      index - start === SEARCH_SOURCE_PAGE_SIZE ? this.sourceRanges[index - 1].endSeq : throughSeq;
+    return { rows, endSeq };
+  }
+
+  private selectAfter(input: ProjectedTimelinePageOptions): ProjectedTimelinePageSelection {
+    const startSeq = Math.max(
+      input.bounds.minSeq,
+      (input.cursorSeq ?? input.bounds.minSeq - 1) + 1,
+    );
+    const low = this.firstSourceRangeEndingAtOrAfter(startSeq);
     const indexes = new Set<number>();
     const covered: TimelineSeqRange[] = [];
     const limit = Math.max(0, Math.floor(input.limit ?? 0));

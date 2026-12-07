@@ -13,7 +13,11 @@ import type {
   AgentTimelineRow,
   TimelinePromptWindow,
 } from "../../agent-timeline-store-types.js";
-import type { ProjectedTimelineRow, TimelineRetirement } from "../../timeline-projection.js";
+import type {
+  ProjectedTimelineRow,
+  TimelineRetirement,
+  TimelineSearchPage,
+} from "../../timeline-projection.js";
 import type { ProviderSubagentDescriptor } from "../../provider-subagents/store.js";
 
 /** Root history uses `agentId` alone; provider-child history adds the child's id. */
@@ -215,6 +219,11 @@ export interface AgentTimelineBackend {
     scope: TimelineScope,
     options: AgentTimelineFetchOptions,
   ): MaybePromise<AgentTimelineFetchResult>;
+  searchRows(
+    scope: TimelineScope,
+    afterSeq: number,
+    throughSeq: number,
+  ): MaybePromise<TimelineSearchPage>;
   readRows(scope: TimelineScope): MaybePromise<ProjectedTimelineRow[]>;
   lastItem(scope: TimelineScope): MaybePromise<AgentTimelineItem | null>;
   /** The trailing run of assistant messages joined, skipping later non-assistant rows. */

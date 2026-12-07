@@ -12,7 +12,11 @@ import type {
   AgentTimelineRow,
   TimelinePromptWindow,
 } from "../../agent-timeline-store-types.js";
-import type { ProjectedTimelineRow, TimelineRetirement } from "../../timeline-projection.js";
+import type {
+  ProjectedTimelineRow,
+  TimelineRetirement,
+  TimelineSearchPage,
+} from "../../timeline-projection.js";
 import type { ProviderSubagentDescriptor } from "../../provider-subagents/store.js";
 import type {
   AgentTimelineBackend,
@@ -429,6 +433,14 @@ export class AgentTimeline {
     options: AgentTimelineFetchOptions = {},
   ): Promise<AgentTimelineFetchResult> {
     return this.run(scope, () => this.backendFor(scope).fetch(scope, options));
+  }
+
+  searchRows(
+    scope: TimelineScope,
+    afterSeq: number,
+    throughSeq: number,
+  ): Promise<TimelineSearchPage> {
+    return this.run(scope, () => this.backendFor(scope).searchRows(scope, afterSeq, throughSeq));
   }
 
   readRows(scope: TimelineScope): Promise<ProjectedTimelineRow[]> {

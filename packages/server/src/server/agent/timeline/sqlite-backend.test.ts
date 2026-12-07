@@ -210,6 +210,11 @@ function expectSameHistory(
   expect(sqlite.lastItem(target)).toEqual(memory.lastItem(target));
   expect(sqlite.lastAssistantMessage(target)).toEqual(memory.lastAssistantMessage(target));
   const maxSeq = memory.head(target)!.seq;
+  for (const afterSeq of [0, Math.floor(maxSeq / 2), maxSeq]) {
+    expect(sqlite.searchRows(target, afterSeq, maxSeq)).toEqual(
+      memory.searchRows(target, afterSeq, maxSeq),
+    );
+  }
   for (const direction of ["tail", "before", "after"] as const) {
     for (const wholeTurns of [false, true]) {
       for (const limit of [0, 1, 3, 10]) {

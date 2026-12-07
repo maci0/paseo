@@ -1,3 +1,4 @@
+import { readSearchBatches, searchTimeline } from "./chat-search/index.js";
 import type {
   AttachedAgentTool,
   PluginSessionsRuntime,
@@ -1947,6 +1948,24 @@ export class AgentManager {
     await this.requireHistory(id);
     const rows = await this.timeline.readRows({ agentId: id });
     return rows.map((row) => row.item);
+  }
+
+  async searchAgentTimeline(id: string, query: string, cursor?: number) {
+    await this.requireHistory(id);
+    const scope = { agentId: id };
+    const before = await this.timeline.describe(scope);
+    if (!before) throw new Error("History changed; search again");
+    const batches = readSearchBatches(
+      (afterSeq, throughSeq) => this.timeline.searchRows(scope, afterSeq, throughSeq),
+      before.seq,
+      cursor,
+    );
+    const result = await searchTimeline({ batches, query });
+    const after = await this.timeline.describe(scope);
+    if (after?.epoch !== before.epoch || after.retirementCount !== before.retirementCount) {
+      throw new Error("History changed; search again");
+    }
+    return { ...result, epoch: before.epoch, retirementCount: before.retirementCount };
   }
 
   async getTimelineRows(id: string): Promise<AgentTimelineRow[]> {

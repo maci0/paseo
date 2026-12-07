@@ -1,19 +1,37 @@
 import MarkdownIt from "markdown-it";
 import { setImmediate } from "node:timers/promises";
 import type { AgentTimelineRow } from "../agent-timeline-store-types.js";
-import { projectTimelineRows } from "../timeline-projection.js";
+import {
+  projectTimelineRows,
+  type TimelineProjectionEntry,
+  type TimelineSearchPage,
+} from "../timeline-projection.js";
 
 const markdown = new MarkdownIt({ html: false });
 const PAGE_SIZE = 200;
-interface SearchLocation {
+export interface SearchLocation {
   seq: number;
   role: "user" | "assistant";
   count: number;
 }
-interface SearchInput {
-  rows: readonly AgentTimelineRow[];
-  query: string;
-  cursor?: number;
+type SearchInput = { query: string; cursor?: number } & (
+  | { rows: readonly AgentTimelineRow[] }
+  | { batches: AsyncIterable<readonly TimelineProjectionEntry[]> }
+);
+
+/** A merged reply is searchable once its last source sequence is in the page's coverage. */
+export async function* readSearchBatches(
+  read: (afterSeq: number, throughSeq: number) => Promise<TimelineSearchPage>,
+  maxSeq: number,
+  cursor = 0,
+) {
+  while (cursor < maxSeq) {
+    const page = await read(cursor, maxSeq);
+    if (page.endSeq <= cursor) throw new Error("History search did not advance");
+    yield page.rows;
+    cursor = page.endSeq;
+    await setImmediate();
+  }
 }
 
 // Discovery is deliberately approximate. Only the client can verify displayed text, so
@@ -86,7 +104,8 @@ function countMatches(text: string, pattern: RegExp): number {
   return count;
 }
 
-export async function searchTimeline({ rows, query, cursor = 0 }: SearchInput) {
+export async function searchTimeline(input: SearchInput) {
+  const { query, cursor = 0 } = input;
   const locations: SearchLocation[] = [];
   if (!query.trim()) return { locations, nextCursor: null };
   const pattern = searchPattern(query);
@@ -95,15 +114,24 @@ export async function searchTimeline({ rows, query, cursor = 0 }: SearchInput) {
     .split(/\s+/)
     .map((term) => term.toLowerCase());
   let lastYield = performance.now();
-  for (const entry of projectTimelineRows({ rows, mode: "projected" })) {
-    if (entry.seqEnd <= cursor) continue;
-    const item = entry.item;
-    if (item.type !== "user_message" && item.type !== "assistant_message") continue;
-    const raw = item.text.replace(/\r/g, "");
-    if (!mayContainQuery(raw, terms)) continue;
-    const blocks = item.type === "assistant_message" ? searchableBlocks(raw) : [raw];
-    const count = blocks.reduce((sum, block) => sum + countMatches(block, pattern), 0);
-    if (count) {
+  const batches =
+    "batches" in input
+      ? input.batches
+      : [projectTimelineRows({ rows: input.rows, mode: "projected" })];
+  for await (const batch of batches) {
+    for (const entry of batch) {
+      if (performance.now() - lastYield >= 8) {
+        await setImmediate();
+        lastYield = performance.now();
+      }
+      if (entry.seqEnd <= cursor) continue;
+      const item = entry.item;
+      if (item.type !== "user_message" && item.type !== "assistant_message") continue;
+      const raw = item.text.replace(/\r/g, "");
+      if (!mayContainQuery(raw, terms)) continue;
+      const blocks = item.type === "assistant_message" ? searchableBlocks(raw) : [raw];
+      const count = blocks.reduce((sum, block) => sum + countMatches(block, pattern), 0);
+      if (!count) continue;
       if (locations.length === PAGE_SIZE) {
         return { locations, nextCursor: locations[PAGE_SIZE - 1]!.seq };
       }
@@ -112,10 +140,6 @@ export async function searchTimeline({ rows, query, cursor = 0 }: SearchInput) {
         role: item.type === "user_message" ? "user" : "assistant",
         count,
       });
-    }
-    if (performance.now() - lastYield >= 8) {
-      await setImmediate();
-      lastYield = performance.now();
     }
   }
   return { locations, nextCursor: null };

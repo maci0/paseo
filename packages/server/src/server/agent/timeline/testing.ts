@@ -10,7 +10,7 @@ import type {
   AgentTimelineRow,
   TimelinePromptWindow,
 } from "../agent-timeline-store-types.js";
-import type { ProjectedTimelineRow } from "../timeline-projection.js";
+import type { ProjectedTimelineRow, TimelineSearchPage } from "../timeline-projection.js";
 import type { ProviderSubagentDescriptor } from "../provider-subagents/store.js";
 import type {
   AgentTimelineBackend,
@@ -191,6 +191,13 @@ export class DeferredTimelineBackend implements AgentTimelineBackend {
     options: AgentTimelineFetchOptions,
   ): Promise<AgentTimelineFetchResult> {
     return this.defer(() => this.inner.fetch(scope, options));
+  }
+  searchRows(
+    scope: TimelineScope,
+    afterSeq: number,
+    throughSeq: number,
+  ): Promise<TimelineSearchPage> {
+    return this.defer(() => this.inner.searchRows(scope, afterSeq, throughSeq));
   }
   readRows(scope: TimelineScope): Promise<ProjectedTimelineRow[]> {
     this.readRowsCalls += 1;

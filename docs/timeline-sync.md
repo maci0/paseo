@@ -81,6 +81,14 @@ Client heartbeat reports presence:
 
 Heartbeat is used for notification routing. It must not be used as a correctness gate for `agent_stream` delivery. A stale mobile focus heartbeat may affect whether the user gets notified; it must not make timeline rows disappear from the live stream.
 
+## Chat search
+
+Search seeks through indexed source ranges and reads only user prompts and assistant replies.
+It releases the event loop between batches. A merged reply
+becomes searchable when the source cursor reaches its last chunk. Resume cursors refer to the
+last matching source sequence. A rewind invalidates the scan, so a result cannot mix retired
+rows with their replacements.
+
 ## Prompt outline paging
 
 The web outline initially requests the latest prompt page and uses sequence cursors to move
