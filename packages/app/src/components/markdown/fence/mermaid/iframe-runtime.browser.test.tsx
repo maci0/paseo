@@ -43,8 +43,16 @@ describe("MermaidIframeRuntime runtime fetch", () => {
     await act(async () => {
       root.render(
         <>
-          <MermaidIframeRuntime request={null} onRendered={onRendered} onRenderFailed={onRenderFailed} />
-          <MermaidIframeRuntime request={null} onRendered={onRendered} onRenderFailed={onRenderFailed} />
+          <MermaidIframeRuntime
+            request={null}
+            onRendered={onRendered}
+            onRenderFailed={onRenderFailed}
+          />
+          <MermaidIframeRuntime
+            request={null}
+            onRendered={onRendered}
+            onRenderFailed={onRenderFailed}
+          />
         </>,
       );
     });
@@ -67,14 +75,26 @@ describe("MermaidIframeRuntime runtime fetch", () => {
 
     await act(async () => {
       root.render(
-        <MermaidIframeRuntime request={null} onRendered={onRendered} onRenderFailed={onRenderFailed} />,
+        <MermaidIframeRuntime
+          request={null}
+          onRendered={onRendered}
+          onRenderFailed={onRenderFailed}
+        />,
       );
     });
     await act(async () => {
       root.render(
         <>
-          <MermaidIframeRuntime request={null} onRendered={onRendered} onRenderFailed={onRenderFailed} />
-          <MermaidIframeRuntime request={null} onRendered={onRendered} onRenderFailed={onRenderFailed} />
+          <MermaidIframeRuntime
+            request={null}
+            onRendered={onRendered}
+            onRenderFailed={onRenderFailed}
+          />
+          <MermaidIframeRuntime
+            request={null}
+            onRendered={onRendered}
+            onRenderFailed={onRenderFailed}
+          />
         </>,
       );
     });
@@ -91,7 +111,11 @@ describe("MermaidIframeRuntime runtime fetch", () => {
 
     await act(async () => {
       root.render(
-        <MermaidIframeRuntime request={FAILED_REQUEST} onRendered={onRendered} onRenderFailed={onRenderFailed} />,
+        <MermaidIframeRuntime
+          request={FAILED_REQUEST}
+          onRendered={onRendered}
+          onRenderFailed={onRenderFailed}
+        />,
       );
     });
 
