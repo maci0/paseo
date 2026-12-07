@@ -96,6 +96,18 @@ function mapRenamedTabId(
   return renamedTab && tabId === renamedTab.from ? renamedTab.to : tabId;
 }
 
+// Focus changes preserve the immutable tab ID array. Membership is rebuilt only when it changes.
+const tabMembership = new WeakMap<readonly string[], ReadonlySet<string>>();
+
+function getTabMembership(tabIds: readonly string[]): ReadonlySet<string> {
+  let membership = tabMembership.get(tabIds);
+  if (!membership) {
+    membership = new Set(tabIds);
+    tabMembership.set(tabIds, membership);
+  }
+  return membership;
+}
+
 export function syncPaneTabFocusHistory(input: {
   previousHistory: PaneTabFocusHistory | undefined;
   previousPanes: readonly PaneFocusSnapshot[];
@@ -110,7 +122,7 @@ export function syncPaneTabFocusHistory(input: {
   let changed = Object.keys(previous).length !== input.nextPanes.length;
 
   for (const pane of input.nextPanes) {
-    const openInPane = new Set(pane.tabIds);
+    const openInPane = getTabMembership(pane.tabIds);
     const priorEntries = previous[pane.id] ?? [];
     const updated: string[] = [];
     const seen = new Set<string>();
