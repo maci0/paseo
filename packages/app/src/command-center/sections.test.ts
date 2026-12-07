@@ -3,7 +3,7 @@ import type { CommandCenterContribution, CommandCenterSublist } from "./contribu
 import type { CommandCenterFileResult, CommandCenterWorkspaceResult } from "./results";
 import { COMMAND_CENTER_LIST_METRICS } from "./list-metrics";
 import { projectCommandCenterRows } from "./results";
-import { buildCommandCenterSections } from "./sections";
+import { buildCommandCenterSections, takeRecentWorkspaces } from "./sections";
 import type { CommandCenterTab } from "./tabs";
 import { createWorkspaceRanker } from "./workspace-search";
 
@@ -37,6 +37,23 @@ function workspace(
     openAgent: () => undefined,
   };
 }
+
+it("keeps input order across recency ties and excludes the open and background rows", () => {
+  const first = workspace("first", { daysAgo: 1 });
+  const second = workspace("second", { daysAgo: 1 });
+  const third = workspace("third", { daysAgo: 1 });
+  const newest = workspace("newest", { daysAgo: 0 });
+  const open = workspace("open", { daysAgo: 0 });
+  const background = workspace("background", { daysAgo: 0, background: true });
+  // The fixtures derive their timestamps from the clock; fix exact ties.
+  second.activityAt = first.activityAt;
+  third.activityAt = first.activityAt;
+  expect(takeRecentWorkspaces([first, open, second, third, background, newest], open.id)).toEqual([
+    newest,
+    first,
+    second,
+  ]);
+});
 
 function action(id: string, group: string, visibility: "always" | "query" = "always") {
   return {
