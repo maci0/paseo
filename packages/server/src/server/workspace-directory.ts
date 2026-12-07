@@ -14,7 +14,11 @@ import {
 } from "@getpaseo/protocol/agent-state-bucket";
 import { getParentAgentIdFromLabels } from "@getpaseo/protocol/agent-labels";
 import { SortablePager } from "./pagination/sortable-pager.js";
-import type { PersistedProjectRecord, PersistedWorkspaceRecord } from "./workspace-registry.js";
+import type {
+  PersistedProjectRecord,
+  PersistedWorkspaceRecord,
+  WorkspaceRegistry,
+} from "./workspace-registry.js";
 import { resolveProjectDisplayName } from "./workspace-registry.js";
 import {
   deriveTerminalActivityStatusBucket,
@@ -154,6 +158,16 @@ export function workspaceIdsOnCheckout(
   const resolvedCwd = resolve(cwd);
   return Array.from(workspaces)
     .filter((workspace) => !workspace.archivedAt && resolve(workspace.cwd) === resolvedCwd)
+    .map((workspace) => workspace.workspaceId);
+}
+
+export async function registeredWorkspaceIdsOnCheckout(
+  registry: WorkspaceRegistry,
+  cwd: string,
+): Promise<string[]> {
+  if (!registry.listAtPath) return workspaceIdsOnCheckout(await registry.listActive(), cwd);
+  return (await registry.listAtPath(cwd))
+    .filter((workspace) => !workspace.archivedAt)
     .map((workspace) => workspace.workspaceId);
 }
 

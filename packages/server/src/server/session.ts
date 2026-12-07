@@ -220,7 +220,7 @@ import {
   checkoutFromPersistedWorkspacePlacement,
   deriveWorkspaceDisplayName,
 } from "./workspace-registry-model.js";
-import { resolveWorkspaceIdForPath } from "./resolve-workspace-id-for-path.js";
+import { resolveRegisteredWorkspaceIdForPath } from "./resolve-workspace-id-for-path.js";
 import {
   resolveProjectDisplayName,
   resolveWorkspaceDisplayName,
@@ -315,7 +315,7 @@ import type { ForgeService } from "../services/forge-service.js";
 import {
   resolveWorkspaceRootAgent,
   summarizeFetchWorkspacesEntries,
-  workspaceIdsOnCheckout,
+  registeredWorkspaceIdsOnCheckout,
   WorkspaceDirectory,
   type WorkspaceUpdatesFilter,
 } from "./workspace-directory.js";
@@ -6866,8 +6866,7 @@ export class Session {
   // status/ownership attribution.
   private async findWorkspaceIdForCwd(cwd: string): Promise<string | null> {
     // Explicit archive administration must prefer an archived exact match to an active ancestor.
-    const workspaces = await this.workspaceRegistry.listAll();
-    return resolveWorkspaceIdForPath(cwd, workspaces);
+    return resolveRegisteredWorkspaceIdForPath(this.workspaceRegistry, cwd);
   }
 
   private matchesWorkspaceFilter(input: {
@@ -7491,10 +7490,10 @@ export class Session {
   // OWN cwd is this folder re-derives its git facts from that folder (id → cwd)
   // and emits its own per-id descriptor. This is a deliberate same-folder fan,
   // not a cwd → id ownership lookup: git never resolves which workspace owns a
-  // path. See `workspaceIdsOnCheckout`.
+  // path.
   private async emitWorkspaceUpdateForCwd(cwd: string, options?: {}): Promise<void> {
     if (this.workspaceUpdatesSubscriptions.size === 0) return;
-    const workspaceIds = workspaceIdsOnCheckout(await this.workspaceRegistry.listActive(), cwd);
+    const workspaceIds = await registeredWorkspaceIdsOnCheckout(this.workspaceRegistry, cwd);
     if (workspaceIds.length === 0) {
       return;
     }

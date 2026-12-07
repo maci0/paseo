@@ -1,11 +1,14 @@
 import type { JsonValue } from "@getpaseo/protocol/agent-types";
 import { promises as fs } from "node:fs";
+import { resolve as resolvePath } from "node:path";
 
 import type { Logger } from "pino";
 import { z } from "zod";
 
 import { writeJsonArrayFileAtomic } from "./atomic-file.js";
 import { readJsonRecordArray } from "./json-record-array.js";
+import type { DaemonDatabase } from "./database/index.js";
+import { SqliteWorkspaceRegistryStorage } from "./workspace-registry-storage.js";
 import { applyRecordPatch } from "./record-patch.js";
 import { areEquivalentPaths } from "../utils/path.js";
 import {
@@ -169,6 +172,7 @@ export interface WorkspaceRegistry {
   existsOnDisk(): Promise<boolean>;
   listAll(): Promise<PersistedWorkspaceRecord[]>;
   listActive(): Promise<PersistedWorkspaceRecord[]>;
+  listAtPath?(cwd: string): Promise<PersistedWorkspaceRecord[]>;
   get(workspaceId: string): Promise<PersistedWorkspaceRecord | null>;
   update(
     workspaceId: string,
@@ -221,6 +225,7 @@ class FileBackedRegistry<TRecord extends RegistryRecord> {
   private readonly cache = new Map<string, TRecord>();
   private mutationQueue: Promise<void> = Promise.resolve();
   private mutationsBlockedUntilRestart = false;
+  private readonly storage: SqliteWorkspaceRegistryStorage<TRecord> | undefined;
   private readonly writeRecords: (filePath: string, records: readonly TRecord[]) => Promise<void>;
 
   constructor(options: {
@@ -229,6 +234,7 @@ class FileBackedRegistry<TRecord extends RegistryRecord> {
     schema: z.ZodType<TRecord, unknown>;
     getId: (record: TRecord) => string;
     component: string;
+    storage?: { database: DaemonDatabase; getPath: (record: TRecord) => string };
     writeRecords?: (filePath: string, records: readonly TRecord[]) => Promise<void>;
   }) {
     this.filePath = options.filePath;
@@ -239,6 +245,12 @@ class FileBackedRegistry<TRecord extends RegistryRecord> {
       component: options.component,
     });
     this.writeRecords = options.writeRecords ?? writeJsonArrayFileAtomic;
+    if (options.storage) {
+      this.storage = new SqliteWorkspaceRegistryStorage(
+        options.storage.database,
+        options.storage.getPath,
+      );
+    }
   }
 
   async initialize(): Promise<void> {
@@ -246,6 +258,7 @@ class FileBackedRegistry<TRecord extends RegistryRecord> {
   }
 
   async existsOnDisk(): Promise<boolean> {
+    if (this.storage?.exists()) return true;
     try {
       await fs.access(this.filePath);
       return true;
@@ -267,6 +280,22 @@ class FileBackedRegistry<TRecord extends RegistryRecord> {
   async get(id: string): Promise<TRecord | null> {
     await this.load();
     return this.cache.get(id) ?? null;
+  }
+
+  protected async readAtPath(
+    cwd: string,
+    getPath: (record: TRecord) => string,
+  ): Promise<TRecord[]> {
+    await this.load();
+    const target = resolvePath(cwd);
+    if (!this.storage)
+      return Array.from(this.cache.values()).filter((record) => getPath(record) === target);
+    const records: TRecord[] = [];
+    for (const id of this.storage.idsAtPath(target)) {
+      const record = this.cache.get(id);
+      if (record) records.push(record);
+    }
+    return records;
   }
 
   async upsert(record: TRecord): Promise<void> {
@@ -298,7 +327,7 @@ class FileBackedRegistry<TRecord extends RegistryRecord> {
     return this.mutateRecord(id, (existing) => ({ next: null, result: existing }));
   }
 
-  private async mutateRecord<TResult>(
+  protected async mutateRecord<TResult>(
     id: string,
     updater: (existing: TRecord | null) => { next: TRecord | null; result: TResult },
   ): Promise<TResult> {
@@ -306,23 +335,29 @@ class FileBackedRegistry<TRecord extends RegistryRecord> {
       const existing = this.cache.get(id) ?? null;
       const { next, result } = updater(existing);
       if (next === existing) return result;
-      const records: TRecord[] = [];
-      for (const [key, value] of this.cache) {
-        if (key !== id) records.push(value);
-        else if (next) records.push(next);
-      }
-      if (next && !existing) records.push(next);
-      await this.writeRecords(this.filePath, records);
-      if (next) this.cache.set(id, next);
-      else this.cache.delete(id);
-      if (next && !next.archivedAt) {
-        if (existing?.archivedAt) this.rebuildActiveIndex();
-        else this.activeIds.add(id);
+      if (this.storage) {
+        this.storage.writeRecords(next ? [[id, next]] : [], next ? [] : [id]);
       } else {
-        this.activeIds.delete(id);
+        const records: TRecord[] = [];
+        for (const [key, value] of this.cache) {
+          if (key !== id) records.push(value);
+          else if (next) records.push(next);
+        }
+        if (next && !existing) records.push(next);
+        await this.writeRecords(this.filePath, records);
       }
+      if (this.applyRecord(id, next)) this.rebuildActiveIndex();
       return result;
     });
+  }
+
+  private applyRecord(id: string, next: TRecord | null): boolean {
+    const reactivated = Boolean(this.cache.get(id)?.archivedAt && next && !next.archivedAt);
+    if (next) this.cache.set(id, next);
+    else this.cache.delete(id);
+    if (next && !next.archivedAt) this.activeIds.add(id);
+    else this.activeIds.delete(id);
+    return reactivated;
   }
 
   private async load(): Promise<void> {
@@ -337,8 +372,16 @@ class FileBackedRegistry<TRecord extends RegistryRecord> {
 
   private async doLoad(): Promise<void> {
     this.cache.clear();
+    if (this.storage?.exists()) {
+      this.readPersistedRows(this.storage);
+      this.rebuildActiveIndex();
+      this.loaded = true;
+      return;
+    }
+    let foundSnapshot = false;
     try {
       const file = await fs.open(this.filePath, "r");
+      foundSnapshot = true;
       try {
         const { size } = await file.stat();
         if (size <= 64 * 1024 * 1024) {
@@ -359,50 +402,56 @@ class FileBackedRegistry<TRecord extends RegistryRecord> {
     } catch (error) {
       this.cache.clear();
       const code = (error as NodeJS.ErrnoException).code;
-      if (code !== "ENOENT") {
+      if (code !== "ENOENT" || foundSnapshot) {
+        if (this.storage) throw error;
         this.logger.error({ err: error, filePath: this.filePath }, "Failed to load registry file");
       }
+    }
+    if (foundSnapshot && this.storage && !this.storage.importSnapshot(this.cache)) {
+      this.readPersistedRows(this.storage);
     }
     this.rebuildActiveIndex();
     this.loaded = true;
   }
 
-  protected async mutateMany(
-    updater: (records: ReadonlyMap<string, TRecord>) => readonly TRecord[],
-  ): Promise<TRecord[]> {
-    return this.mutateCache((records) => {
-      const changed = updater(records);
-      if (changed.length === 0) return [];
-      const parsed = changed.map((record) => this.schema.parse(record));
-      for (const record of parsed) records.set(this.getId(record), record);
-      return parsed;
+  private readPersistedRows(storage: SqliteWorkspaceRegistryStorage<TRecord>): void {
+    this.cache.clear();
+    storage.readRecords((raw) => {
+      const record = this.schema.parse(raw);
+      this.cache.set(this.getId(record), record);
     });
   }
 
-  protected async mutateCache<TResult>(
-    updater: (records: Map<string, TRecord>) => TResult,
-    hooks?: {
-      forcePersist?: (result: TResult) => boolean;
-      beforeWrite?: (records: readonly TRecord[]) => Promise<void>;
-      afterWrite?: () => Promise<void>;
-      afterCommit?: () => void;
-    },
-  ): Promise<TResult> {
+  protected async applyUpdates<TResult>(input: {
+    stage: (records: ReadonlyMap<string, TRecord>) => {
+      updates: readonly TRecord[];
+      result: TResult;
+      forcePersist: boolean;
+    };
+    beforeWorkspaceWrite: () => Promise<void>;
+    afterWorkspaceWrite: () => Promise<void>;
+    afterCommit: () => void;
+  }): Promise<TResult> {
     return this.withMutation(async () => {
-      const staged = new Map(this.cache);
-      const result = updater(staged);
-      const recordsChanged = !mapsEqual(this.cache, staged);
-      if (!recordsChanged && !hooks?.forcePersist?.(result)) return result;
-      const records = Array.from(staged.values());
-      await hooks?.beforeWrite?.(records);
-      if (recordsChanged) await this.writeRecords(this.filePath, records);
-      await hooks?.afterWrite?.();
-      if (recordsChanged) {
-        this.cache.clear();
-        for (const [id, record] of staged) this.cache.set(id, record);
+      const { updates, result, forcePersist } = input.stage(this.cache);
+      if (updates.length === 0 && !forcePersist) return result;
+      const changed = new Map(updates.map((record) => [this.getId(record), record]));
+      await input.beforeWorkspaceWrite();
+      if (changed.size > 0) {
+        if (this.storage) this.storage.writeRecords(changed);
+        else {
+          const snapshot = new Map(this.cache);
+          for (const [id, record] of changed) snapshot.set(id, record);
+          await this.writeRecords(this.filePath, Array.from(snapshot.values()));
+        }
       }
-      this.rebuildActiveIndex();
-      hooks?.afterCommit?.();
+      await input.afterWorkspaceWrite();
+      let reactivated = false;
+      for (const [id, record] of changed) {
+        if (this.applyRecord(id, record)) reactivated = true;
+      }
+      if (reactivated) this.rebuildActiveIndex();
+      input.afterCommit();
       return result;
     });
   }
@@ -433,14 +482,6 @@ class FileBackedRegistry<TRecord extends RegistryRecord> {
   protected freezeMutationsUntilRestart(): void {
     this.mutationsBlockedUntilRestart = true;
   }
-}
-
-function mapsEqual<TKey, TValue>(left: Map<TKey, TValue>, right: Map<TKey, TValue>): boolean {
-  if (left.size !== right.size) return false;
-  for (const [key, value] of left) {
-    if (right.get(key) !== value) return false;
-  }
-  return true;
 }
 
 export class FileBackedProjectRegistry
@@ -603,6 +644,7 @@ export class FileBackedWorkspaceRegistry
     filePath: string,
     logger: Logger,
     options?: {
+      database?: DaemonDatabase;
       writeRecords?: (
         filePath: string,
         records: readonly PersistedWorkspaceRecord[],
@@ -615,8 +657,15 @@ export class FileBackedWorkspaceRegistry
       schema: PersistedWorkspaceRecordSchema,
       getId: (record) => record.workspaceId,
       component: "workspaces",
+      storage: options?.database
+        ? { database: options.database, getPath: (record) => resolvePath(record.cwd) }
+        : undefined,
       writeRecords: options?.writeRecords,
     });
+  }
+
+  listAtPath(cwd: string): Promise<PersistedWorkspaceRecord[]> {
+    return this.readAtPath(cwd, (record) => resolvePath(record.cwd));
   }
 
   subscribeToMutations(
@@ -841,20 +890,18 @@ export class FileBackedWorkspaceRegistry
     archivedAt: string,
     context?: WorkspaceArchiveContext,
   ): Promise<boolean> {
-    const [workspace] = await this.mutateMany((records) => {
-      const existing = records.get(workspaceId);
-      if (!existing || existing.archivedAt) return [];
-      return [
-        {
-          ...existing,
-          updatedAt: archivedAt,
-          archivedAt,
-          head: context?.head,
-          ...(context?.autoArchivedChangeRequestUrl
-            ? { autoArchivedChangeRequestUrl: context.autoArchivedChangeRequestUrl }
-            : {}),
-        },
-      ];
+    const workspace = await this.mutateRecord(workspaceId, (existing) => {
+      if (!existing || existing.archivedAt) return { next: existing, result: null };
+      const next = PersistedWorkspaceRecordSchema.parse({
+        ...existing,
+        updatedAt: archivedAt,
+        archivedAt,
+        head: context?.head,
+        ...(context?.autoArchivedChangeRequestUrl
+          ? { autoArchivedChangeRequestUrl: context.autoArchivedChangeRequestUrl }
+          : {}),
+      });
+      return { next, result: next };
     });
     if (!workspace) return false;
     this.clearAllDeferredHolds(workspaceId);
@@ -883,26 +930,20 @@ export class FileBackedWorkspaceRegistry
       result: TResult;
       forcePersist: boolean;
     };
-    beforeWorkspaceWrite: (records: readonly PersistedWorkspaceRecord[]) => Promise<void>;
+    beforeWorkspaceWrite: () => Promise<void>;
     afterWorkspaceWrite: () => Promise<void>;
     afterCommit: () => void;
     publish?: boolean;
   }): Promise<TResult> {
     let changed: PersistedWorkspaceRecord[] = [];
-    const committed = await this.mutateCache(
-      (records) => {
+    const committed = await this.applyUpdates({
+      ...input,
+      stage: (records) => {
         const staged = input.stage(records);
         changed = staged.updates.map((record) => PersistedWorkspaceRecordSchema.parse(record));
-        for (const record of changed) records.set(record.workspaceId, record);
-        return { result: staged.result, forcePersist: staged.forcePersist };
+        return { ...staged, updates: changed };
       },
-      {
-        forcePersist: (output) => output.forcePersist,
-        beforeWrite: input.beforeWorkspaceWrite,
-        afterWrite: input.afterWorkspaceWrite,
-        afterCommit: input.afterCommit,
-      },
-    );
+    });
     if (input.publish !== false) {
       await Promise.all(
         changed
@@ -912,7 +953,7 @@ export class FileBackedWorkspaceRegistry
           ),
       );
     }
-    return committed.result;
+    return committed;
   }
 
   blockAllMutationsUntilRestart(): void {

@@ -1035,11 +1035,8 @@ export class HubRelationshipHarness {
     return existsSync(this.root);
   }
 
-  private workspaceArchivedAt(workspaceId: string): string | null {
-    const records = JSON.parse(
-      readFileSync(path.join(this.paseoHome, "projects", "workspaces.json"), "utf8"),
-    ) as Array<{ workspaceId: string; archivedAt?: string | null }>;
-    return records.find((workspace) => workspace.workspaceId === workspaceId)?.archivedAt ?? null;
+  private async workspaceArchivedAt(workspaceId: string): Promise<string | null> {
+    return (await this.daemon!.workspaceRegistry.get(workspaceId))?.archivedAt ?? null;
   }
 
   async worktreeState(worktreePath: string): Promise<{ exists: boolean; listed: boolean }> {

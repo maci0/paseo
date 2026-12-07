@@ -1,11 +1,17 @@
 import os from "node:os";
 import path from "node:path";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync, readFileSync } from "node:fs";
 
 import { beforeEach, afterEach, describe, expect, test } from "vitest";
 
 import { createTestLogger } from "../test-utils/test-logger.js";
 import { writeJsonFileAtomic } from "./atomic-file.js";
+import { openDaemonDatabase, DatabaseSchemaTooNewError } from "./database/index.js";
+import { timelineSchema } from "./agent/timeline/index.js";
+import {
+  workspaceRegistrySchema,
+  WORKSPACE_REGISTRY_READER_VERSION,
+} from "./workspace-registry-storage.js";
 import { readJsonRecordArray } from "./json-record-array.js";
 import {
   createPersistedProjectRecord,
@@ -97,6 +103,68 @@ test("decodes workspace JSON records across chunk and escaped string boundaries"
   await readJsonRecordArray(shards(JSON.stringify(records)), (record) => restored.push(record));
   expect(restored).toEqual(records);
   await expect(readJsonRecordArray(shards("[{},]"), () => undefined)).rejects.toThrow(SyntaxError);
+});
+
+test("migrates a legacy workspace snapshot and persists only changed SQLite rows", async () => {
+  const directory = mkdtempSync(path.join(os.tmpdir(), "workspace-sqlite-"));
+  const file = path.join(directory, "workspaces.json");
+  const databasePath = path.join(directory, "paseo.db");
+  const logger = createTestLogger();
+  const modules = [timelineSchema, workspaceRegistrySchema];
+  const first = createPersistedWorkspaceRecord({
+    workspaceId: "first",
+    projectId: "project",
+    cwd: "/workspace",
+    kind: "directory",
+    displayName: "First",
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const snapshot = JSON.stringify([first, { ...first, workspaceId: "second" }]);
+  try {
+    writeFileSync(file, snapshot);
+    const database = openDaemonDatabase({ path: databasePath, modules, logger });
+    try {
+      const registry = new FileBackedWorkspaceRegistry(file, logger, { database });
+      expect((await registry.listActive()).map(({ workspaceId }) => workspaceId)).toEqual([
+        "first",
+        "second",
+      ]);
+      await registry.update("second", (record) => ({ ...record, title: "Updated" }));
+      expect(
+        (await registry.listAtPath("/workspace/./")).map(({ workspaceId }) => workspaceId),
+      ).toEqual(["first", "second"]);
+      expect(await registry.archive("second", first.updatedAt)).toBe(true);
+      await registry.update("second", (record) => ({ ...record, cwd: "/moved" }));
+      await registry.remove("first");
+      expect(readFileSync(file, "utf8")).toBe(snapshot);
+    } finally {
+      database.close();
+    }
+
+    const reopened = openDaemonDatabase({ path: databasePath, modules, logger });
+    try {
+      const registry = new FileBackedWorkspaceRegistry(file, logger, { database: reopened });
+      expect(await registry.listAll()).toMatchObject([
+        { workspaceId: "second", title: "Updated", archivedAt: first.updatedAt, cwd: "/moved" },
+      ]);
+      expect(await registry.listAtPath("/workspace")).toEqual([]);
+      expect((await registry.listAtPath("/moved"))[0]?.workspaceId).toBe("second");
+    } finally {
+      reopened.close();
+    }
+
+    expect(timelineSchema.migrations).toHaveLength(WORKSPACE_REGISTRY_READER_VERSION);
+    const previousTimeline = {
+      ...timelineSchema,
+      migrations: timelineSchema.migrations.slice(0, -1),
+    };
+    expect(() =>
+      openDaemonDatabase({ path: databasePath, modules: [previousTimeline], logger }),
+    ).toThrow(DatabaseSchemaTooNewError);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
 });
 
 describe("workspace registries", () => {

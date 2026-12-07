@@ -13,7 +13,7 @@ interface WorkspaceLabelCompoundRegistry {
       result: TResult;
       forcePersist: boolean;
     };
-    beforeWorkspaceWrite: (records: readonly PersistedWorkspaceRecord[]) => Promise<void>;
+    beforeWorkspaceWrite: () => Promise<void>;
     afterWorkspaceWrite: () => Promise<void>;
     afterCommit: () => void;
     publish?: boolean;
