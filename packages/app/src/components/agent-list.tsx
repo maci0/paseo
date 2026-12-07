@@ -15,6 +15,7 @@ import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 import { useIsCompactFormFactor } from "@/constants/layout";
 import { isWeb } from "@/constants/platform";
+import type { IndexedRows } from "@/hooks/history-page-rows";
 import { useTimeAgo } from "@/hooks/use-time-ago";
 import { type AggregatedAgent } from "@/hooks/use-aggregated-agents";
 import { useSessionStore } from "@/stores/session-store";
@@ -34,7 +35,7 @@ import {
 } from "./agent-list-date-sections";
 
 interface AgentListProps {
-  agents: AggregatedAgent[];
+  agents: IndexedRows<AggregatedAgent>;
   showCheckoutInfo?: boolean;
   isRefreshing?: boolean;
   onRefresh?: () => void;

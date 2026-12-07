@@ -17,6 +17,7 @@ import { useSessionStore } from "@/stores/session-store";
 import { normalizeAgentSnapshot } from "@/utils/agent-snapshots";
 import { resolveProjectPlacement } from "@/utils/project-placement";
 import { agentHistoryQueryKey, allAgentHistoryQueryKey } from "./agent-history-query-key";
+import { indexSortedHistoryPages } from "./history-page-rows";
 
 const AGENT_HISTORY_PAGE_LIMIT = 200;
 const AGENT_HISTORY_SORT: NonNullable<FetchAgentHistoryOptions["sort"]> = [
@@ -228,7 +229,7 @@ export async function fetchAgentHistoryBatch(input: {
   };
 }
 
-export function useAgentHistory(options: {
+interface AgentHistoryOptions {
   serverId?: string | null;
   enabled?: boolean;
   search?: string;
@@ -239,7 +240,11 @@ export function useAgentHistory(options: {
   searchableHostsOnly?: boolean;
   /** Keep the previous query's results until the next query's arrive. */
   keepPreviousResults?: boolean;
-}): AgentHistoryResult {
+}
+
+const EMPTY_PAGES: AgentHistoryBatchPage[] = [];
+
+function useAgentHistoryPages(options: AgentHistoryOptions) {
   const { t } = useTranslation();
   const daemons = useHosts();
   const runtime = getHostRuntimeStore();
@@ -365,18 +370,10 @@ export function useAgentHistory(options: {
     void fetchNextPage();
   }, [enabled, fetchNextPage, hasNextPage, isFetchingNextPage, targetHosts.length]);
 
-  const agents = useMemo(() => {
-    const pages = data?.pages ?? [];
-    const rows = pages.flatMap((page) =>
-      page.agents.map((agent) => {
-        const serverLabel = serverLabelById.get(agent.serverId) ?? agent.serverLabel;
-        return agent.serverLabel === serverLabel ? agent : { ...agent, serverLabel };
-      }),
-    );
-    return pages.length > 1 ? rows.sort(compareLatestActivity) : rows;
-  }, [data?.pages, serverLabelById]);
-  const isInitialLoad = isLoading && agents.length === 0;
-  const isRevalidating = isFetching && !isFetchingNextPage && agents.length > 0;
+  const pages = data?.pages ?? EMPTY_PAGES;
+  const hasAgents = pages.some((page) => page.agents.length > 0);
+  const isInitialLoad = isLoading && !hasAgents;
+  const isRevalidating = isFetching && !isFetchingNextPage && hasAgents;
   const isSearchTruncated = Boolean(search && data?.pages.some((page) => page.isSearchTruncated));
   const hostErrors = useMemo(
     () => collectAgentHistoryHostErrors({ pages: data?.pages ?? [], unreachableHosts }),
@@ -384,7 +381,8 @@ export function useAgentHistory(options: {
   );
 
   return {
-    agents,
+    pages,
+    serverLabelById,
     isLoading,
     isInitialLoad,
     isRevalidating,
@@ -398,4 +396,43 @@ export function useAgentHistory(options: {
     refreshAll,
     loadMore,
   };
+}
+
+function relabelAgent(agent: AggregatedAgent, serverLabels: ReadonlyMap<string, string>) {
+  const serverLabel = serverLabels.get(agent.serverId) ?? agent.serverLabel;
+  return agent.serverLabel === serverLabel ? agent : { ...agent, serverLabel };
+}
+
+export function useAgentHistory(options: AgentHistoryOptions): AgentHistoryResult {
+  const { pages, serverLabelById, ...result } = useAgentHistoryPages(options);
+  const agents = useMemo(() => {
+    const rows = pages.flatMap((page) =>
+      page.agents.map((agent) => relabelAgent(agent, serverLabelById)),
+    );
+    return pages.length > 1 ? rows.sort(compareLatestActivity) : rows;
+  }, [pages, serverLabelById]);
+  return { ...result, agents };
+}
+
+export function useIndexedAgentHistory(options: AgentHistoryOptions) {
+  const { pages, serverLabelById, ...result } = useAgentHistoryPages(options);
+  const agents = useMemo(() => {
+    const rows = indexSortedHistoryPages(
+      pages.map((page) => page.agents),
+      compareLatestActivity,
+    );
+    const relabeled = new WeakMap<AggregatedAgent, AggregatedAgent>();
+    return {
+      length: rows.length,
+      getRow(index: number) {
+        const agent = rows.getRow(index);
+        const cached = relabeled.get(agent);
+        if (cached) return cached;
+        const row = relabelAgent(agent, serverLabelById);
+        if (row !== agent) relabeled.set(agent, row);
+        return row;
+      },
+    };
+  }, [pages, serverLabelById]);
+  return { ...result, agents };
 }

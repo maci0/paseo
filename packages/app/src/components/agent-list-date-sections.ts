@@ -1,3 +1,5 @@
+import type { IndexedRows } from "@/hooks/history-page-rows";
+
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 export const DATE_SECTION_ORDER = ["today", "yesterday", "thisWeek", "thisMonth", "older"] as const;
@@ -46,14 +48,14 @@ interface DatedHistoryRow {
 }
 
 interface HistoryDateRows<Row extends DatedHistoryRow> {
-  rows: ArrayLike<Row>;
+  rows: IndexedRows<Row>;
   sections: HistoryDateSection[];
   length: number;
 }
 
 /** History already ranks rows newest first. Find section boundaries without walking those rows. */
 export function indexHistoryDateRows<Row extends DatedHistoryRow>(
-  rows: ArrayLike<Row>,
+  rows: IndexedRows<Row>,
   now?: Date,
 ): HistoryDateRows<Row> {
   const classify = createDateSectionClassifier(now);
@@ -65,7 +67,7 @@ export function indexHistoryDateRows<Row extends DatedHistoryRow>(
       let low = start;
       while (low < end) {
         const middle = low + Math.floor((end - low) / 2);
-        if (classify(rows[middle].lastActivityAt) === section) low = middle + 1;
+        if (classify(rows.getRow(middle).lastActivityAt) === section) low = middle + 1;
         else end = middle;
       }
     }
@@ -83,7 +85,7 @@ export function getHistoryDateRow<Row extends DatedHistoryRow>(
   for (const { start, end, header } of data.sections) {
     if (offset === 0) return header;
     const count = end - start;
-    if (offset <= count) return data.rows[start + offset - 1];
+    if (offset <= count) return data.rows.getRow(start + offset - 1);
     offset -= count + 1;
   }
   throw new RangeError(`History row index out of range: ${index}`);

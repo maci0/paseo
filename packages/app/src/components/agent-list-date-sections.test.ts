@@ -11,7 +11,10 @@ describe("indexed History rows", () => {
       { lastActivityAt: new Date(2026, 3, 1), id: "old" },
       { lastActivityAt: new Date(NaN), id: "unknown" },
     ];
-    const indexed = indexHistoryDateRows(agents, now);
+    const indexed = indexHistoryDateRows(
+      { length: agents.length, getRow: (index) => agents[index] },
+      now,
+    );
     expect(
       Array.from({ length: indexed.length }, (_, index) => getHistoryDateRow(indexed, index)),
     ).toEqual([
@@ -25,6 +28,16 @@ describe("indexed History rows", () => {
       agents[4],
     ]);
     expect(getHistoryDateRow(indexed, 2)).toBe(agents[1]);
-    expect(indexHistoryDateRows([], now).length).toBe(0);
+    expect(
+      indexHistoryDateRows(
+        {
+          length: 0,
+          getRow: () => {
+            throw new Error("Empty list");
+          },
+        },
+        now,
+      ).length,
+    ).toBe(0);
   });
 });
