@@ -32,7 +32,8 @@ export function formatProviderUsageLabel(id: string, label: string, t: TFunction
 }
 
 export function clampPct(value: number): number {
-  if (!Number.isFinite(value)) return 0;
+  // NaN has no share; infinities saturate to the ends instead of reading as empty.
+  if (Number.isNaN(value)) return 0;
   return Math.max(0, Math.min(100, value));
 }
 

@@ -147,6 +147,7 @@ export function windowFromUsedPct(input: {
  * Named API fields (weekly, monthly, etc.) use windowFromUsedPct instead.
  */
 export function windowFromReportedDuration(input: {
+  /** Whole seconds only: a fractional duration would mint a non-identity id like `1.5s`. */
   durationSeconds: number | null;
   /** Stable quota identity and provider name for a model- or feature-scoped limit. */
   scope?: { id: string; label: string };
@@ -159,7 +160,7 @@ export function windowFromReportedDuration(input: {
 }): UsageWindow {
   const reported = input.durationSeconds;
   const duration =
-    reported !== null && Number.isFinite(reported) && reported > 0 ? reported : undefined;
+    reported !== null && Number.isSafeInteger(reported) && reported > 0 ? reported : undefined;
   const name = duration === undefined ? input.unknown : durationWindowName(duration);
   const scope = input.scope;
   return windowFromUsedPct({

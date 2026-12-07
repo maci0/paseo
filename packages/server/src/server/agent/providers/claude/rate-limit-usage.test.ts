@@ -78,3 +78,18 @@ test("reads nothing from an event that is not an object", () => {
   expect(readClaudeRateLimitUsage(null)).toBeNull();
   expect(readClaudeRateLimitUsage({ status: "allowed" })).toEqual([]);
 });
+
+test("clamps utilization and drops an out-of-range reset epoch instead of throwing", () => {
+  expect(
+    readClaudeRateLimitUsage({
+      rateLimitType: "five_hour",
+      utilization: 1.5,
+      resetsAt: 1e18,
+    }),
+  ).toEqual([
+    expect.objectContaining({ usedPct: 100, remainingPct: 0, resetsAt: null, tone: "danger" }),
+  ]);
+  expect(readClaudeRateLimitUsage({ rateLimitType: "five_hour", utilization: -0.5 })).toEqual([
+    expect.objectContaining({ usedPct: 0, remainingPct: 100, tone: "ok" }),
+  ]);
+});
