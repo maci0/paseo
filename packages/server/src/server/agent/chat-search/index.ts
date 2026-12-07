@@ -1,5 +1,6 @@
 import MarkdownIt from "markdown-it";
 import { setImmediate } from "node:timers/promises";
+import { normalizeSearchText, stripSearchCarriageReturns } from "./search-text.js";
 import type { AgentTimelineRow } from "../agent-timeline-store-types.js";
 import { projectTimelineRows, type TimelineSearchPage } from "../timeline-projection.js";
 
@@ -75,24 +76,8 @@ function searchPattern(query: string): RegExp {
 // resolves and check each term, not the joined phrase, since terms may sit on
 // opposite sides of formatting. A term split by inline markup (`he**l**lo`)
 // misses this check; that is the accepted cost of skipping the parse.
-const SEARCH_ENTITY_DECODINGS: readonly (readonly [RegExp, string])[] = [
-  [/&amp;/g, "&"],
-  [/&lt;/g, "<"],
-  [/&gt;/g, ">"],
-  [/&quot;/g, '"'],
-  [/&#39;/g, "'"],
-  [/&apos;/g, "'"],
-  [/&nbsp;/g, " "],
-];
-
 function mayContainQuery(raw: string, terms: readonly string[]): boolean {
-  let haystack = raw;
-  if (raw.includes("&")) {
-    for (const [pattern, replacement] of SEARCH_ENTITY_DECODINGS) {
-      if (pattern.test(haystack)) haystack = haystack.replace(pattern, replacement);
-    }
-  }
-  const folded = haystack.toLowerCase();
+  const folded = normalizeSearchText(raw);
   for (const term of terms) {
     if (!folded.includes(term)) return false;
   }
@@ -127,7 +112,7 @@ export async function searchTimeline(input: SearchInput) {
         entry.seqEnd > cursor && (item.type === "user_message" || item.type === "assistant_message")
           ? item.text
           : undefined;
-      const raw = text?.includes("\r") ? text.replace(/\r/g, "") : text;
+      const raw = text === undefined ? undefined : stripSearchCarriageReturns(text);
       const candidate = raw !== undefined && mayContainQuery(raw, terms);
       // Check the clock before parsing Markdown and periodically while scanning misses.
       if ((candidate || (++inspected & 31) === 0) && performance.now() - lastYield >= 8) {

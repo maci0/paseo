@@ -1,3 +1,4 @@
+import type { SearchPageFilter } from "../../chat-search/page-filter.js";
 import type {
   AgentMetric,
   AgentPersistenceHandle,
@@ -234,6 +235,7 @@ export interface AgentTimelineBackend {
     scope: TimelineScope,
     afterSeq: number,
     throughSeq: number,
+    filter?: SearchPageFilter,
   ): MaybePromise<TimelineSearchPage>;
   readRows(scope: TimelineScope): MaybePromise<ProjectedTimelineRow[]>;
   lastItem(scope: TimelineScope): MaybePromise<AgentTimelineItem | null>;

@@ -1,3 +1,4 @@
+import { compileSearchPageFilter } from "./chat-search/page-filter.js";
 import { readSearchBatches, searchTimeline } from "./chat-search/index.js";
 import type {
   AttachedAgentTool,
@@ -2003,8 +2004,9 @@ export class AgentManager {
     const scope = { agentId: id };
     const before = await this.timeline.describe(scope);
     if (!before) throw new Error("History changed; search again");
+    const filter = compileSearchPageFilter(query);
     const batches = readSearchBatches(
-      (afterSeq, throughSeq) => this.timeline.searchRows(scope, afterSeq, throughSeq),
+      (afterSeq, throughSeq) => this.timeline.searchRows(scope, afterSeq, throughSeq, filter),
       before.seq,
       cursor,
       signal,

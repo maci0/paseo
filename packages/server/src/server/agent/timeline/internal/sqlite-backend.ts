@@ -9,6 +9,7 @@ import type {
   TimelinePromptWindow,
 } from "../../agent-timeline-store-types.js";
 import { continuesAssistantMessage, readLastAssistantMessage } from "../../assistant-message.js";
+import { buildSearchPageFilter, type SearchPageFilter } from "../../chat-search/page-filter.js";
 import {
   SEARCH_SOURCE_PAGE_SIZE,
   TimelineProjection,
@@ -168,6 +169,19 @@ export const timelineSchema: SchemaModule = {
     { up: () => undefined },
     // Agent catalog migration raises the minimum reader after committing its import.
     { up: () => undefined },
+    {
+      // Clear the masks in a migration if the filter format or normalization changes.
+      up: (sql) =>
+        sql.exec(
+          `CREATE TABLE timeline_search_pages (
+          scope_id INTEGER NOT NULL REFERENCES timeline_scopes (id) ON DELETE CASCADE,
+          end_seq INTEGER NOT NULL,
+          after_seq INTEGER NOT NULL,
+          bits BLOB NOT NULL,
+          PRIMARY KEY (scope_id, end_seq)
+        ) WITHOUT ROWID`,
+        ),
+    },
   ],
 };
 
@@ -226,6 +240,8 @@ function isTextItemType(type: string): type is TextItemType {
 /** Durable backend: history lives in the daemon database and survives restarts. */
 export class SqliteTimelineBackend implements AgentTimelineBackend {
   constructor(private readonly database: DaemonDatabase) {}
+
+  private searchIndexWritable = true;
 
   create(scope: TimelineScope, seed: TimelineSeed): TimelineHead {
     return this.database.write((sql) => describe(createScope(sql, scope, seed)));
@@ -568,56 +584,73 @@ export class SqliteTimelineBackend implements AgentTimelineBackend {
     });
   }
 
-  searchRows(scope: TimelineScope, afterSeq: number, throughSeq: number): TimelineSearchPage {
-    return this.database.read((sql) => {
-      const { id } = requireScope(sql, scope);
-      // Seek to the range that can straddle the cursor. Only the final source range
-      // owns a hit for a merged message, even when its chunks span multiple pages.
-      // Use the active sequence index to probe each source range once.
-      // Keep chunks JSON-encoded until JavaScript can join split surrogate pairs.
-      const ranges = sql.all<{
-        end_seq: number;
-        item_type: TimelineSearchRow["item"]["type"] | null;
-        text_json: string | null;
-      }>(
-        "SELECT ranges.end_seq, rows.item_type, CASE " +
-          "WHEN rows.item_type = 'assistant_message' THEN (" +
-          "SELECT '[' || coalesce(group_concat(text_json, ','), '') || ']' FROM (" +
-          "SELECT text_json FROM timeline_text WHERE scope_id = rows.scope_id " +
-          "AND seq_start = rows.seq_start ORDER BY seq)" +
-          ") ELSE rows.row -> '$.item.text' END AS text_json " +
-          "FROM timeline_source_ranges AS ranges " +
-          "LEFT JOIN timeline_rows AS rows INDEXED BY timeline_rows_active ON rows.scope_id = ranges.scope_id " +
-          "AND rows.seq_start = ranges.row_seq_start AND rows.seq_end = ranges.end_seq " +
-          "AND rows.retired_by IS NULL AND rows.item_type IN ('user_message', 'assistant_message') " +
-          "WHERE ranges.scope_id = ? AND ranges.start_seq >= COALESCE(" +
-          "(SELECT max(start_seq) FROM timeline_source_ranges WHERE scope_id = ? AND start_seq <= ?), ?) " +
-          "AND ranges.start_seq <= ? AND ranges.end_seq > ? ORDER BY ranges.start_seq LIMIT ?",
-        id,
-        id,
-        afterSeq,
-        afterSeq,
-        throughSeq,
-        afterSeq,
-        SEARCH_SOURCE_PAGE_SIZE,
-      );
-      const rows: TimelineSearchRow[] = [];
-      for (const { end_seq, item_type, text_json } of ranges) {
-        if (end_seq > throughSeq || item_type === null || text_json === null) continue;
-        const text =
-          item_type === "assistant_message"
-            ? (JSON.parse(text_json) as string[]).join("")
-            : (JSON.parse(text_json) as string);
-        rows.push({ seqEnd: end_seq, item: { type: item_type, text } });
+  searchRows(
+    scope: TimelineScope,
+    afterSeq: number,
+    throughSeq: number,
+    filter?: SearchPageFilter,
+  ): TimelineSearchPage {
+    const result = this.database.read((sql) => {
+      const record = requireScope(sql, scope);
+      const indexed = filter && record.active_count >= SEARCH_SOURCE_PAGE_SIZE * 4;
+      if (indexed) {
+        // Appends only move a changed message to a later sequence. Retirements
+        // remove matches, and a new scope cascades deletion of its old masks.
+        const cachedPages = sql.iterate<{ after_seq: number; end_seq: number; bits: Uint8Array }>(
+          "SELECT after_seq, end_seq, bits FROM timeline_search_pages WHERE scope_id = ? " +
+            "AND end_seq > ? ORDER BY end_seq LIMIT 64",
+          record.id,
+          afterSeq,
+        );
+        let progress = afterSeq;
+        for (const cached of cachedPages) {
+          if (cached.after_seq > progress) break;
+          const endSeq = Math.min(throughSeq, cached.end_seq);
+          if (filter(cached.bits)) {
+            return { page: readSearchPage(sql, record.id, progress, endSeq) };
+          }
+          progress = endSeq;
+          if (progress === throughSeq) break;
+        }
+        if (progress > afterSeq) return { page: { rows: [], endSeq: progress } };
       }
-      return {
-        rows,
-        endSeq:
-          ranges.length === SEARCH_SOURCE_PAGE_SIZE
-            ? Math.min(throughSeq, ranges[ranges.length - 1].end_seq)
-            : throughSeq,
-      };
+      const page = readSearchPage(sql, record.id, afterSeq, throughSeq);
+      // Only extend the canonical prefix, so arbitrary search cursors cannot create overlapping pages.
+      const aligned =
+        indexed &&
+        this.searchIndexWritable &&
+        page.full &&
+        (afterSeq === 0 ||
+          sql.get(
+            "SELECT 1 FROM timeline_search_pages WHERE scope_id = ? AND end_seq = ?",
+            record.id,
+            afterSeq,
+          ));
+      return { page, cache: aligned ? record : undefined };
     });
+    if (result.cache) {
+      const { id, epoch } = result.cache;
+      const { rows, endSeq } = result.page;
+      const bits = buildSearchPageFilter(rows);
+      try {
+        this.database.write((sql) => {
+          sql.run(
+            "INSERT OR IGNORE INTO timeline_search_pages (scope_id, end_seq, after_seq, bits) " +
+              "SELECT id, ?, ?, ? FROM timeline_scopes WHERE id = ? AND epoch = ?",
+            endSeq,
+            afterSeq,
+            bits,
+            id,
+            epoch,
+          );
+        });
+      } catch {
+        // A read can still succeed when SQLite cannot write the optional index.
+        this.searchIndexWritable = false;
+      }
+    }
+    const { rows, endSeq } = result.page;
+    return { rows, endSeq };
   }
 
   readRows(scope: TimelineScope): ProjectedTimelineRow[] {
@@ -738,6 +771,61 @@ function listChildren(sql: ReadSql, agentId: string, ids?: ReadonlySet<string>):
 }
 
 /** Replaces the scope's history, leaving a root's children as they are. */
+function readSearchPage(
+  sql: ReadSql,
+  id: number,
+  afterSeq: number,
+  throughSeq: number,
+): TimelineSearchPage & { full: boolean } {
+  // Seek to the range that can straddle the cursor. Only the final source range
+  // owns a hit for a merged message, even when its chunks span multiple pages.
+  // Use the active sequence index to probe each source range once.
+  // Keep chunks JSON-encoded until JavaScript can join split surrogate pairs.
+  const ranges = sql.all<{
+    end_seq: number;
+    item_type: TimelineSearchRow["item"]["type"] | null;
+    text_json: string | null;
+  }>(
+    "SELECT ranges.end_seq, rows.item_type, CASE " +
+      "WHEN rows.item_type = 'assistant_message' THEN (" +
+      "SELECT '[' || coalesce(group_concat(text_json, ','), '') || ']' FROM (" +
+      "SELECT text_json FROM timeline_text WHERE scope_id = rows.scope_id " +
+      "AND seq_start = rows.seq_start ORDER BY seq)" +
+      ") ELSE rows.row -> '$.item.text' END AS text_json " +
+      "FROM timeline_source_ranges AS ranges " +
+      "LEFT JOIN timeline_rows AS rows INDEXED BY timeline_rows_active ON rows.scope_id = ranges.scope_id " +
+      "AND rows.seq_start = ranges.row_seq_start AND rows.seq_end = ranges.end_seq " +
+      "AND rows.retired_by IS NULL AND rows.item_type IN ('user_message', 'assistant_message') " +
+      "WHERE ranges.scope_id = ? AND ranges.start_seq >= COALESCE(" +
+      "(SELECT max(start_seq) FROM timeline_source_ranges WHERE scope_id = ? AND start_seq <= ?), ?) " +
+      "AND ranges.start_seq <= ? AND ranges.end_seq > ? ORDER BY ranges.start_seq LIMIT ?",
+    id,
+    id,
+    afterSeq,
+    afterSeq,
+    throughSeq,
+    afterSeq,
+    SEARCH_SOURCE_PAGE_SIZE,
+  );
+  const rows: TimelineSearchRow[] = [];
+  for (const { end_seq, item_type, text_json } of ranges) {
+    if (end_seq > throughSeq || item_type === null || text_json === null) continue;
+    const text =
+      item_type === "assistant_message"
+        ? (JSON.parse(text_json) as string[]).join("")
+        : (JSON.parse(text_json) as string);
+    rows.push({ seqEnd: end_seq, item: { type: item_type, text } });
+  }
+  return {
+    rows,
+    full: ranges.length === SEARCH_SOURCE_PAGE_SIZE,
+    endSeq:
+      ranges.length === SEARCH_SOURCE_PAGE_SIZE
+        ? Math.min(throughSeq, ranges[ranges.length - 1].end_seq)
+        : throughSeq,
+  };
+}
+
 function createScope(sql: WriteSql, scope: TimelineScope, seed: TimelineSeed): ScopeRecord {
   const existing = findScope(sql, scope);
   if (existing) sql.run("DELETE FROM timeline_scopes WHERE id = ?", existing.id);
