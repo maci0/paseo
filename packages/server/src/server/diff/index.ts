@@ -65,7 +65,7 @@ interface Target {
 }
 export interface CommitFileRead extends Pick<
   CheckoutCommitFileDiffRequest,
-  "cwd" | "sha" | "path"
+  "cwd" | "sha" | "path" | "renameHint"
 > {
   signal?: AbortSignal;
 }
@@ -120,7 +120,13 @@ export class DiffSubscriptions {
     input.signal?.throwIfAborted();
     const { cwd, head, parent } = await this.resolveCommitRevision(input);
     input.signal?.throwIfAborted();
-    const comparison = await listCommitPathComparison(cwd, head, parent, input.path);
+    const comparison = await listCommitPathComparison(
+      cwd,
+      head,
+      parent,
+      input.path,
+      input.renameHint,
+    );
     try {
       input.signal?.throwIfAborted();
       const file = comparison.files.find((candidate) => candidate.entry.path === input.path);

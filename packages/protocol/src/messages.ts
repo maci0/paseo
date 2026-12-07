@@ -2906,6 +2906,7 @@ export const CheckoutCommitFileDiffRequestSchema = z.object({
   cwd: z.string(),
   sha: z.string(),
   path: z.string(),
+  renameHint: z.boolean().optional(),
   requestId: z.string(),
 });
 

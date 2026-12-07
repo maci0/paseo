@@ -897,7 +897,13 @@ test("scopes modified commit files while preserving cross-directory renames", as
       content: "after",
     });
     await edited.close();
-    const renamed = await listCommitPathComparison(cwd, head, base, "moved/renamed.txt");
+    const wrongHint = await listCommitPathComparison(cwd, head, base, "edited.txt", true);
+    expect((await readBody(wrongHint)).body.hunks[0].lines).toContainEqual({
+      type: "add",
+      content: "after",
+    });
+    await wrongHint.close();
+    const renamed = await listCommitPathComparison(cwd, head, base, "moved/renamed.txt", true);
     expect(
       renamed.files.find((file) => file.entry.path === "moved/renamed.txt")?.entry,
     ).toMatchObject({

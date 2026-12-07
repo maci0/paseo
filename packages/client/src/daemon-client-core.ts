@@ -5844,6 +5844,7 @@ export class DaemonClientCore {
     sha: string,
     path: string,
     requestId?: string,
+    options?: { renameHint?: boolean },
   ): Promise<{ file: ParsedDiffFile | null }> {
     const payload =
       await this.sendNamespacedCorrelatedSessionRequest<"checkout.commits.file_diff.response">({
@@ -5853,6 +5854,7 @@ export class DaemonClientCore {
           cwd,
           sha,
           path,
+          renameHint: options?.renameHint,
         },
         timeout: 60000,
       });
