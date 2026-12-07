@@ -143,6 +143,16 @@ test("profile populated sidebar interactions", async ({ page }, testInfo) => {
       });
     }
 
+    const chatTargets = await Promise.all(
+      agents.slice(0, 4).map((agent) => point(page, `workspace-tab-agent_${agent.id}`)),
+    );
+    for (let index = 0; index < samples; index++) {
+      const target = chatTargets[index % chatTargets.length]!;
+      await sample("chat-pointer-enter", async () => {
+        await page.mouse.move(target.x, target.y);
+      });
+    }
+
     const workspacePoint = targets[0]!;
     const key = workspacePoint.id.slice("sidebar-workspace-row-".length);
     for (let index = 0; index < 4; index++) {
