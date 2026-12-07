@@ -3217,6 +3217,9 @@ test("fetch_agent_history_request filters across history and paginates chronolog
     workspace,
   ];
   session.workspaceRegistry.get = async () => workspace;
+  const projectUnrelatedAgent = vi.fn(() => {
+    throw new Error("Unrelated history row should never be projected");
+  });
   session.agentDirectory.listCandidates = async () => [
     // Search keeps chronological order, skipping unrelated rows between pages.
     {
@@ -3230,14 +3233,16 @@ test("fetch_agent_history_request filters across history and paginates chronolog
       title: "Unbilled usage report",
     },
     {
-      ...makeAgent({
-        id: "unrelated",
-        cwd: historyCwd,
-        workspaceId: "ws-search",
-        status: "idle",
-        updatedAt: "2026-03-02T12:00:00.000Z",
-      }),
-      title: "Terminal resize fix",
+      stored: {
+        ...makeStoredAgent({
+          id: "unrelated",
+          cwd: historyCwd,
+          workspaceId: "ws-search",
+          updatedAt: "2026-03-02T12:00:00.000Z",
+        }),
+        title: "Terminal resize fix",
+      },
+      snapshot: projectUnrelatedAgent,
     },
     {
       ...makeAgent({
@@ -3273,6 +3278,7 @@ test("fetch_agent_history_request filters across history and paginates chronolog
   const second = filterByType(emitted, "fetch_agent_history_response")[1];
   expect(second.payload.entries.map((entry) => entry.agent.id)).toEqual(["strong"]);
   expect(second.payload.pageInfo.hasMore).toBe(false);
+  expect(projectUnrelatedAgent).not.toHaveBeenCalled();
 });
 
 test("fetch_agent_history_request rejects a malformed search cursor", async () => {

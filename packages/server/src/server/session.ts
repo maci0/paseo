@@ -6473,24 +6473,25 @@ export class Session {
         batch.map(async (candidate) => {
           const row = "stored" in candidate ? candidate.stored : candidate;
           const project = await getPlacement(row.workspaceId);
-          return project ? { agent: candidateSnapshot(candidate), project } : null;
+          if (!project || (matchesSearch && !matchesSearch({ agent: row, project }))) return null;
+          return { candidate, project };
         }),
       );
       for (const entry of batchEntries) {
         if (!entry) {
           continue;
         }
+        const agent = candidateSnapshot(entry.candidate);
         if (
           !matchesAgentUpdatesFilter({
-            agent: entry.agent,
+            agent,
             project: entry.project,
             filter,
           })
         ) {
           continue;
         }
-        if (matchesSearch && !matchesSearch(entry)) continue;
-        matchedEntries.push(entry);
+        matchedEntries.push({ agent, project: entry.project });
         if (matchedEntries.length > limit) {
           break;
         }
