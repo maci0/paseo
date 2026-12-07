@@ -58,12 +58,21 @@ export function readClaudeRateLimitUsage(info: unknown): UsageWindow[] | null {
 
 // The event reports utilization as a 0-1 fraction and resets in epoch seconds; the usage
 // endpoint, and so the report, uses percent and ISO timestamps.
+function epochSecondsToIso(seconds: number | null | undefined): string | null {
+  if (seconds == null) return null;
+  // A finite but out-of-range epoch (e.g. 1e18) would make toISOString() throw RangeError
+  // and abort the whole usage event; drop the timestamp instead.
+  const ms = seconds * 1000;
+  const date = new Date(ms);
+  return Number.isFinite(ms) && Number.isFinite(date.getTime()) ? date.toISOString() : null;
+}
+
 function observedWindow(
   spec: { id: string; label: string; shortLabel: string; durationSeconds: number },
   utilization: number,
   resetsAt: number | undefined,
 ): UsageWindow {
-  const usedPct = Math.round(utilization * 10_000) / 100;
+  const usedPct = Math.max(0, Math.min(100, Math.round(utilization * 10_000) / 100));
   return windowFromUsedPct({
     id: spec.id,
     label: spec.label,
@@ -71,7 +80,7 @@ function observedWindow(
     summary: true,
     utilizationPct: usedPct,
     durationSeconds: spec.durationSeconds,
-    resetsAt: resetsAt === undefined ? null : new Date(resetsAt * 1000).toISOString(),
+    resetsAt: epochSecondsToIso(resetsAt),
     tone: toneFromUsedPct(usedPct),
   });
 }
