@@ -1,8 +1,7 @@
 import { MockLoadTestAgentClient } from "./agent/providers/mock-load-test-agent.js";
 import { createPaseoApi } from "@getpaseo/client";
 import type { AgentManager } from "./agent/agent-manager.js";
-import { AgentStorage } from "./agent/agent-storage.js";
-import { createTestLogger } from "../test-utils/test-logger.js";
+import { withPersistedAgentStorage } from "./test-utils/persisted-agent-storage.js";
 import { execFileSync } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
@@ -1443,11 +1442,9 @@ test("a delete that cannot remove the agent's history fails and leaves the agent
     expect(afterFailure.entries.map((entry) => entry.agent.id)).toEqual([agent.id]);
 
     await admin.updateAgent(agent.id, { name: "After the failed delete" });
-    // A fresh reader of the agent directory sees only what reached disk.
-    const stored = await new AgentStorage(
-      path.join(daemon.paseoHome, "agents"),
-      createTestLogger(),
-    ).get(agent.id);
+    const stored = await withPersistedAgentStorage(daemon.paseoHome, (storage) =>
+      storage.get(agent.id),
+    );
     expect(stored?.title).toBe("After the failed delete");
 
     database.exec("DROP TRIGGER refuse_history_delete");

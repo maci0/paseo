@@ -1,4 +1,4 @@
-import { AgentStorage } from "../agent/agent-storage.js";
+import { withPersistedAgentStorage } from "../test-utils/persisted-agent-storage.js";
 import { createTestLogger } from "../../test-utils/test-logger.js";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
@@ -172,11 +172,8 @@ test.each([false, true])(
       await expect
         .poll(
           async () =>
-            (
-              await new AgentStorage(path.join(first.paseoHome, "agents"), createTestLogger()).get(
-                childId,
-              )
-            )?.lastStatus,
+            (await withPersistedAgentStorage(first.paseoHome, (storage) => storage.get(childId)))
+              ?.lastStatus,
         )
         .toBe("running");
       expect(
@@ -274,17 +271,13 @@ test.each([undefined, false, true])(
       await expect
         .poll(
           async () =>
-            (
-              await new AgentStorage(path.join(first.paseoHome, "agents"), createTestLogger()).get(
-                working.id,
-              )
-            )?.lastStatus,
+            (await withPersistedAgentStorage(first.paseoHome, (storage) => storage.get(working.id)))
+              ?.lastStatus,
         )
         .toBe("running");
-      const original = await new AgentStorage(
-        path.join(first.paseoHome, "agents"),
-        createTestLogger(),
-      ).get(working.id);
+      const original = await withPersistedAgentStorage(first.paseoHome, (storage) =>
+        storage.get(working.id),
+      );
       await client.close();
       client = undefined;
       await stopFixture(first.child, false);
@@ -292,9 +285,17 @@ test.each([undefined, false, true])(
       processes.push(second.child);
       client = new DaemonClient({ url: `ws://127.0.0.1:${second.port}/ws`, appVersion: "0.13.0" });
       await client.connect();
-      const storage = new AgentStorage(path.join(second.paseoHome, "agents"), createTestLogger());
       // Resume runs in the background; it is done once the saved intent is consumed.
-      await expect.poll(async () => (await storage.get(working.id))?.resumeOnStartup).toBe(false);
+      await expect
+        .poll(
+          async () =>
+            (
+              await withPersistedAgentStorage(second.paseoHome, (storage) =>
+                storage.get(working.id),
+              )
+            )?.resumeOnStartup,
+        )
+        .toBe(false);
       const resumePrompts = async () =>
         (await readFile(path.join(root, "all-prompts.jsonl"), "utf8"))
           .trim()
@@ -303,7 +304,9 @@ test.each([undefined, false, true])(
           .filter((entry) => entry.prompt === settings.resumePrompt);
       await expect.poll(resumePrompts).toHaveLength(enabled ? 1 : 0);
       expect((await client.fetchAgent(idle.id))?.agent.status).toBe("closed");
-      const restored = await storage.get(working.id);
+      const restored = await withPersistedAgentStorage(second.paseoHome, (storage) =>
+        storage.get(working.id),
+      );
       expect(restored?.persistence?.sessionId).toBe(original?.persistence?.sessionId);
     } finally {
       await client?.close();
@@ -332,11 +335,8 @@ test("a provider that is slow to reopen does not hold daemon startup", async () 
     await expect
       .poll(
         async () =>
-          (
-            await new AgentStorage(path.join(first.paseoHome, "agents"), createTestLogger()).get(
-              working.id,
-            )
-          )?.lastStatus,
+          (await withPersistedAgentStorage(first.paseoHome, (storage) => storage.get(working.id)))
+            ?.lastStatus,
       )
       .toBe("running");
     await client.close();
@@ -403,8 +403,14 @@ async function promptsContaining(root: string, text: string): Promise<string[]> 
 async function createBusyAgent(client: DaemonClient, paseoHome: string, cwd: string) {
   const agent = await client.createAgent({ provider: "claude", cwd, modeId: "full-access" });
   await client.sendMessage(agent.id, "HOLD_CHILD");
-  const storage = new AgentStorage(path.join(paseoHome, "agents"), createTestLogger());
-  await expect.poll(async () => (await storage.get(agent.id))?.lastStatus, SETTLE).toBe("running");
+  await expect
+    .poll(
+      async () =>
+        (await withPersistedAgentStorage(paseoHome, (storage) => storage.get(agent.id)))
+          ?.lastStatus,
+      SETTLE,
+    )
+    .toBe("running");
   return agent.id;
 }
 async function withDaemons(
@@ -506,15 +512,16 @@ test("Stop holds the queue and its finish notice across a restart until the next
         new URL(`http://127.0.0.1:${first.port}/mcp/agents?callerAgentId=${parent.id}`),
       ),
     );
+    const heldPrompt = "HELD_NOTE respond with exactly: HELD_DONE";
     await mcp.callTool({
       name: "send_agent_prompt",
-      arguments: { agentId, prompt: "HELD_NOTE", notifyOnFinish: true },
+      arguments: { agentId, prompt: heldPrompt, notifyOnFinish: true },
     });
     await mcp.close();
     await client.cancelAgent(agentId);
     await expect
       .poll(() => readSavedQueue(first.paseoHome, agentId), SETTLE)
-      .toMatchObject([{ text: "HELD_NOTE", held: true }]);
+      .toMatchObject([{ text: heldPrompt, held: true }]);
     await client.close();
     await stopFixture(first.child, false);
 
@@ -523,13 +530,15 @@ test("Stop holds the queue and its finish notice across a restart until the next
     expect(await readSavedQueue(second.paseoHome, agentId)).toMatchObject([{ held: true }]);
     await restarted.sendMessage(agentId, "NEXT_PROMPT respond with exactly: FOLLOW_UP_DONE");
 
-    // The only notice is for the turn that carried the held message.
+    // The direct turn runs first. The queued turn owns the finish notice.
     await expect.poll(() => readPrompts(root), SETTLE).toHaveLength(1);
     await expect.poll(() => readSavedQueue(second.paseoHome, agentId), SETTLE).toEqual([]);
     const prompts = await readAllPrompts(root);
-    const carried = prompts.findIndex((prompt) => prompt.includes("NEXT_PROMPT"));
-    expect(prompts[carried]).toContain("HELD_NOTE");
-    expect((await readPrompts(root))[0]).toContain("FOLLOW_UP_DONE");
+    const direct = prompts.findIndex((prompt) => prompt.includes("NEXT_PROMPT"));
+    const queued = prompts.findIndex((prompt) => prompt.includes("HELD_NOTE"));
+    expect(direct).toBeGreaterThanOrEqual(0);
+    expect(queued).toBeGreaterThan(direct);
+    expect((await readPrompts(root))[0]).toContain("HELD_DONE");
   });
 }, 60000);
 

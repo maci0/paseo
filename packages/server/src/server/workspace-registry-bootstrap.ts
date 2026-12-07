@@ -150,8 +150,8 @@ export async function bootstrapWorkspaceRegistries(options: {
       workspace.workspaceId,
     ]),
   );
-  // Startup backfill repairs agents without workspace membership, including archived history.
-  const records = await options.agentStorage.listAll();
+  // Only active agents materialize workspaces here. The ownership backfill also covers archived history.
+  const records = await options.agentStorage.listActive();
   // A legacy agent can outlive its working directory. Reconciliation treats a
   // missing directory as absent rather than asking Git about it; bootstrap must
   // do the same before materializing its first workspace record.
