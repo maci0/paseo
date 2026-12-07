@@ -311,12 +311,16 @@ export class WorkspaceDirectory {
     return this.buildDescriptorsForRecords({
       activeRecords,
       persistedProjects,
-      describe: (workspace, projectRecord) =>
-        this.deps.buildWorkspaceDescriptor({
-          workspace,
-          projectRecord,
-          includeGitData: options.includeGitData,
-        }),
+      describeBatch: (batch, projects) =>
+        Promise.all(
+          batch.map((workspace) =>
+            this.deps.buildWorkspaceDescriptor({
+              workspace,
+              projectRecord: projects.get(workspace.projectId) ?? null,
+              includeGitData: options.includeGitData,
+            }),
+          ),
+        ),
       requestedIds,
     });
   }
@@ -324,13 +328,13 @@ export class WorkspaceDirectory {
   private async buildDescriptorsForRecords<T extends WorkspacePageFields>(options: {
     activeRecords: PersistedWorkspaceRecord[];
     persistedProjects: PersistedProjectRecord[];
-    describe: (
-      workspace: PersistedWorkspaceRecord,
-      projectRecord: PersistedProjectRecord | null,
-    ) => T | Promise<T>;
+    describeBatch: (
+      workspaces: PersistedWorkspaceRecord[],
+      projects: ReadonlyMap<string, PersistedProjectRecord>,
+    ) => T[] | Promise<T[]>;
     requestedIds: Set<string> | undefined;
   }): Promise<Map<string, T>> {
-    const { activeRecords, persistedProjects, describe, requestedIds } = options;
+    const { activeRecords, persistedProjects, describeBatch, requestedIds } = options;
     const includedWorkspaces = requestedIds
       ? activeRecords.filter((workspace) => requestedIds.has(workspace.workspaceId))
       : activeRecords;
@@ -355,11 +359,8 @@ export class WorkspaceDirectory {
     // Bound pending descriptor and script reads independently of registry size.
     for (let start = 0; start < includedWorkspaces.length; start += 256) {
       const batch = includedWorkspaces.slice(start, start + 256);
-      const descriptors = await Promise.all(
-        batch.map((workspace) =>
-          describe(workspace, activeProjects.get(workspace.projectId) ?? null),
-        ),
-      );
+      const pending = describeBatch(batch, activeProjects);
+      const descriptors = Array.isArray(pending) ? pending : await pending;
       for (const [index, workspace] of batch.entries()) {
         const workspaceId = workspace.workspaceId;
         descriptorsByWorkspaceId.set(workspaceId, {
@@ -406,14 +407,19 @@ export class WorkspaceDirectory {
     for (const workspace of includedWorkspaces) {
       const workspaceId = workspace.workspaceId;
       const descriptor = descriptorsByWorkspaceId.get(workspaceId)!;
-      const contributingAgents = contributingAgentsByWorkspaceId.get(workspaceId) ?? [];
-      const activityEntries = activityEntriesByWorkspaceId.get(workspaceId) ?? [];
+      const contributingAgents = contributingAgentsByWorkspaceId.get(workspaceId);
+      const activityEntries = activityEntriesByWorkspaceId.get(workspaceId);
+      const previous = this.bucketHistoryByWorkspaceId.get(workspaceId);
+      if (!contributingAgents && !activityEntries && previous?.bucket === "done") {
+        descriptor.statusEnteredAt = previous.enteredAt;
+        continue;
+      }
       const result = this.resolveStatusEnteredAt({
         workspaceId,
         winningBucket: descriptor.status,
-        contributingAgents,
-        activityEntries,
-        previous: this.bucketHistoryByWorkspaceId.get(workspaceId) ?? null,
+        contributingAgents: contributingAgents ?? [],
+        activityEntries: activityEntries ?? [],
+        previous: previous ?? null,
         workspaceCreatedAt: workspace.createdAt,
         nowIso,
       });
@@ -799,9 +805,9 @@ export class WorkspaceDirectory {
         await this.buildDescriptorsForRecords<WorkspacePageCandidate>({
           activeRecords: candidateRecords,
           persistedProjects,
-          describe: (workspace, projectRecord) =>
+          describeBatch: (batch, projects) =>
             preview
-              ? {
+              ? batch.map((workspace) => ({
                   id: workspace.workspaceId,
                   projectId: workspace.projectId,
                   name: this.deps.resolveWorkspaceName(workspace, { includeGitData: true }),
@@ -811,14 +817,18 @@ export class WorkspaceDirectory {
                   archivingAt: null,
                   statusEnteredAt: null,
                   record: workspace,
-                  projectRecord,
-                }
-              : this.deps.buildWorkspaceDescriptor({
-                  workspace,
-                  projectRecord,
-                  includeGitData: true,
-                  includeScripts: !deferScripts,
-                }),
+                  projectRecord: projects.get(workspace.projectId) ?? null,
+                }))
+              : Promise.all(
+                  batch.map((workspace) =>
+                    this.deps.buildWorkspaceDescriptor({
+                      workspace,
+                      projectRecord: projects.get(workspace.projectId) ?? null,
+                      includeGitData: true,
+                      includeScripts: !deferScripts,
+                    }),
+                  ),
+                ),
           requestedIds,
         })
       ).values(),
