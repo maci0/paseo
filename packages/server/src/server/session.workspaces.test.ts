@@ -2842,9 +2842,11 @@ test("active-scoped fetch_agents includes only unarchived agents in active works
     updatedAt: "2026-03-01T12:00:00.000Z",
   });
 
-  session.projectRegistry.list = async () => [activeProject, archivedProject];
-  session.projectRegistry.get = async (projectId: string) =>
-    [activeProject, archivedProject].find((project) => project.projectId === projectId) ?? null;
+  session.projectRegistry.list = vi.fn(async () => [activeProject, archivedProject]);
+  session.projectRegistry.get = vi.fn(
+    async (projectId: string) =>
+      [activeProject, archivedProject].find((project) => project.projectId === projectId) ?? null,
+  );
   session.workspaceRegistry.listAll = session.workspaceRegistry.listActive = async () => [
     activeWorkspace,
     archivedWorkspace,
@@ -2900,6 +2902,8 @@ test("active-scoped fetch_agents includes only unarchived agents in active works
     filter: { includeArchived: true },
   });
 
+  expect(session.projectRegistry.list).not.toHaveBeenCalled();
+  expect(session.projectRegistry.get).toHaveBeenCalledTimes(2);
   expect(listCandidates).toHaveBeenCalledWith(
     expect.objectContaining({ workspaceIds: expect.anything(), includeArchived: false }),
   );

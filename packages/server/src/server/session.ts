@@ -222,6 +222,7 @@ import {
 } from "./workspace-registry-model.js";
 import { resolveRegisteredWorkspaceIdForPath } from "./resolve-workspace-id-for-path.js";
 import {
+  resolveActiveProjectWorkspaces,
   resolveProjectDisplayName,
   resolveWorkspaceDisplayName,
   resolveWorkspaceName,
@@ -6415,24 +6416,10 @@ export class Session {
   }
 
   private async listActiveProjectWorkspaces() {
-    const [persistedWorkspaces, persistedProjects] = await Promise.all([
-      this.workspaceRegistry.listActive(),
-      this.projectRegistry.list(),
-    ]);
-    const activeProjects = new Map<string, PersistedProjectRecord>();
-    for (const project of persistedProjects) {
-      if (!project.archivedAt) activeProjects.set(project.projectId, project);
-    }
-    const workspaces = new Map<
-      string,
-      { workspace: PersistedWorkspaceRecord; project: PersistedProjectRecord }
-    >();
-    for (const workspace of persistedWorkspaces) {
-      if (workspace.archivedAt) continue;
-      const project = activeProjects.get(workspace.projectId);
-      if (project) workspaces.set(workspace.workspaceId, { workspace, project });
-    }
-    return workspaces;
+    return resolveActiveProjectWorkspaces(
+      await this.workspaceRegistry.listActive(),
+      this.projectRegistry,
+    );
   }
 
   private async collectFetchAgentsEntries(params: {
