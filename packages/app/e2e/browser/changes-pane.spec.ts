@@ -2798,6 +2798,7 @@ async function selectChangedFileAndExpectFocused(page: Page, filePath: string): 
   });
 
   await tree.getByText(path.basename(filePath), { exact: true }).click();
+  await expect(tree.locator('[aria-selected="true"]')).toContainText(path.basename(filePath));
   const header = diffHeaderForPath(panel, filePath);
   await expect(header).toBeVisible();
   await expect.poll(() => scroller.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
