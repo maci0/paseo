@@ -921,24 +921,58 @@ function readActiveRows(
     fromSeq,
     beforeSeq,
   );
-  if (
-    !records.some(
-      (record) => record.item_type === "assistant_message" || record.item_type === "reasoning",
-    )
-  ) {
+  return hydrateTextRows(records, () =>
+    sql.iterate<TextChunk>(
+      "SELECT text.seq_start, text.text_json FROM timeline_text AS text " +
+        "JOIN timeline_rows AS rows ON rows.scope_id = text.scope_id AND rows.seq_start = text.seq_start " +
+        "WHERE text.scope_id = ? AND text.seq_start >= ? AND text.seq_start < ? " +
+        "AND rows.retired_by IS NULL ORDER BY text.seq_start, text.seq",
+      scopeId,
+      fromSeq,
+      beforeSeq,
+    ),
+  );
+}
+
+function readAnchoredRows(
+  sql: ReadSql,
+  scopeId: number,
+  anchors: Set<number>,
+): ProjectedTimelineRow[] {
+  if (anchors.size === 0) return [];
+  // Drive indexed lookups from the selected anchors, which may be far apart.
+  const keys = JSON.stringify([...anchors]);
+  const records = sql.all<RowRecord>(
+    "SELECT rows.seq_start, rows.item_type, rows.row FROM json_each(?) AS keys " +
+      "CROSS JOIN timeline_rows AS rows ON rows.scope_id = ? AND rows.seq_start = keys.value " +
+      "ORDER BY rows.seq_start",
+    keys,
+    scopeId,
+  );
+  return hydrateTextRows(records, () =>
+    sql.iterate<TextChunk>(
+      "SELECT text.seq_start, text.text_json FROM json_each(?) AS keys " +
+        "CROSS JOIN timeline_text AS text ON text.scope_id = ? AND text.seq_start = keys.value " +
+        "ORDER BY text.seq_start, text.seq",
+      keys,
+      scopeId,
+    ),
+  );
+}
+
+interface TextChunk {
+  seq_start: number;
+  text_json: string;
+}
+
+function hydrateTextRows(
+  records: RowRecord[],
+  readChunks: () => Iterable<TextChunk>,
+): ProjectedTimelineRow[] {
+  if (!records.some(({ item_type }) => isTextItemType(item_type))) {
     return records.map(parseRow);
   }
-
-  const textRows = sql.iterate<{ seq_start: number; text_json: string }>(
-    "SELECT text.seq_start, text.text_json FROM timeline_text AS text " +
-      "JOIN timeline_rows AS rows ON rows.scope_id = text.scope_id AND rows.seq_start = text.seq_start " +
-      "WHERE text.scope_id = ? AND text.seq_start >= ? AND text.seq_start < ? " +
-      "AND rows.retired_by IS NULL ORDER BY text.seq_start, text.seq",
-    scopeId,
-    fromSeq,
-    beforeSeq,
-  );
-  const chunks = textRows[Symbol.iterator]();
+  const chunks = readChunks()[Symbol.iterator]();
   try {
     let chunk = chunks.next();
     return records.map((record) => {
@@ -1219,9 +1253,7 @@ class StoredPageSelection {
       // Each retirement counts toward the limit, so a page stays bounded however many it crosses.
       if (limit > 0 && anchors.size + retirements.length >= limit) break;
     }
-    const entries = [...anchors]
-      .sort((left, right) => left - right)
-      .map((anchor) => readRow(this.sql, this.scopeId, anchor));
+    const entries = readAnchoredRows(this.sql, this.scopeId, anchors);
     const selected = selectProjectedEntriesAfter({
       entries,
       covered,
