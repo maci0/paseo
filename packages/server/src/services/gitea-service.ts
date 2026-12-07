@@ -95,6 +95,7 @@ const reviewCommentsLimit = pLimit(REVIEW_COMMENTS_FAN_OUT_CONCURRENCY);
 // short cache, each poll re-derives the PR head SHA from scratch (branch name +
 // PR lookup + PR view). The TTL keeps a new push visible within one poll cycle.
 const CURRENT_PR_HEAD_SHA_CACHE_TTL_MS = 30_000;
+const CURRENT_PR_HEAD_SHA_CACHE_MAX_ENTRIES = 512;
 // PullRequestFlowAGit in forgejo models/issues/pull.go
 const GITEA_PULL_REQUEST_FLOW_AGIT = 1;
 
@@ -427,11 +428,11 @@ export function parseGiteaHostFromRemoteUrl(url: string): string | null {
  * missing/non-numeric value so callers can decide on a fallback.
  */
 function parseGiteaInt(value: string | undefined): number | null {
-  if (value === undefined || value.trim() === "") {
+  if (value === undefined || !/^-?\d+$/.test(value.trim())) {
     return null;
   }
-  const parsed = Number.parseInt(value, 10);
-  return Number.isFinite(parsed) ? parsed : null;
+  const parsed = Number(value.trim());
+  return Number.isSafeInteger(parsed) ? parsed : null;
 }
 
 function parseGiteaBool(value: string | undefined): boolean {
@@ -1236,6 +1237,13 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
   const resolveCurrentBranch = options.resolveCurrentBranch ?? defaultResolveCurrentBranch;
   const now = options.now ?? Date.now;
   const currentPrHeadShaCache = new Map<string, { sha: string; expiresAt: number }>();
+  function pruneCurrentPrHeadShaCache(): void {
+    while (currentPrHeadShaCache.size > CURRENT_PR_HEAD_SHA_CACHE_MAX_ENTRIES) {
+      const oldestKey = currentPrHeadShaCache.keys().next().value;
+      if (!oldestKey) return;
+      currentPrHeadShaCache.delete(oldestKey);
+    }
+  }
 
   async function runRaw(
     args: string[],
@@ -1777,6 +1785,7 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
       sha: pr.headSha,
       expiresAt: nowMs + CURRENT_PR_HEAD_SHA_CACHE_TTL_MS,
     });
+    pruneCurrentPrHeadShaCache();
     return pr.headSha;
   }
 
@@ -1803,6 +1812,7 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
       sha: pr.headSha,
       expiresAt: nowMs + CURRENT_PR_HEAD_SHA_CACHE_TTL_MS,
     });
+    pruneCurrentPrHeadShaCache();
     return pr.headSha;
   }
 

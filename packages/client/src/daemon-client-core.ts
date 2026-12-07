@@ -185,6 +185,7 @@ import type {
   MutableDaemonConfigPatch,
 } from "@getpaseo/protocol/messages";
 import { isRelayClientWebSocketUrl } from "@getpaseo/protocol/daemon-endpoints";
+import { emitTerminalStage } from "./terminal-probe.js";
 import {
   asUint8Array,
   decodeTerminalStreamFrame,
@@ -8320,6 +8321,8 @@ export class DaemonClientCore {
     if (!frame) {
       return false;
     }
+    emitTerminalStage("daemon-client-binary-received");
+    emitTerminalStage("daemon-client-frame-decoded");
     this.traceInstant("paseo.ws.message.inbound", {
       envelopeType: "binary",
       messageType: "terminal",

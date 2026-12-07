@@ -38,6 +38,10 @@
       "types": "./dist/daemon-client-websocket-transport.d.ts",
       "default": "./dist/daemon-client-websocket-transport.js"
     },
+    "./internal/terminal-probe": {
+      "types": "./dist/terminal-probe.d.ts",
+      "default": "./dist/terminal-probe.js"
+    },
     "./node": {
       "types": "./dist/node/index.d.ts",
       "default": "./dist/node/index.js"

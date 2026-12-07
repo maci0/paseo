@@ -2585,14 +2585,20 @@ export function createGitHubService(options: CreateGitHubServiceOptions = {}): G
             const failed = jobs.filter(isFailedActionsJob);
             truncated ||= jobs.length >= ACTIONS_JOB_PAGE_MAX;
             truncated ||= failed.length > FAILED_CHECK_JOB_LIMIT;
-            for (const job of failed.slice(0, FAILED_CHECK_JOB_LIMIT)) {
-              const log = await getCachedCheckLogTail({
-                cwd: input.cwd,
-                repoPath,
-                job,
-                run,
-                cache: checkLogTailCache,
-              });
+            // Per-job log fetches are independent; keep result order.
+            const failedLogs = await Promise.all(
+              failed.slice(0, FAILED_CHECK_JOB_LIMIT).map((job) =>
+                getCachedCheckLogTail({
+                  cwd: input.cwd,
+                  repoPath,
+                  job,
+                  run,
+                  cache: checkLogTailCache,
+                }),
+              ),
+            );
+            for (const [index, log] of failedLogs.entries()) {
+              const job = failed[index]!;
               truncated ||= log?.logTruncated ?? false;
               failedJobs.push({
                 jobId: job.jobId,
@@ -3210,6 +3216,7 @@ async function runGhCommand(
 const GITHUB_COM_ISSUE_OR_PR_URL_PATTERN =
   /^https?:\/\/github\.com\/[^/\s]+\/[^/\s]+\/(?:pull|issues)\/(\d+)(?:[/?#].*)?$/i;
 
+const ENTERPRISE_ISSUE_OR_PR_URL_PATTERNS_MAX = 128;
 // Host is a single workspace remote host, so the cache stays tiny.
 const enterpriseIssueOrPrUrlPatterns = new Map<string, RegExp>();
 function buildEnterpriseIssueOrPrUrlPattern(host: string): RegExp {
@@ -3220,6 +3227,9 @@ function buildEnterpriseIssueOrPrUrlPattern(host: string): RegExp {
       `^https?://${escapedHost}/[^/\\s]+/[^/\\s]+/(?:pull|issues)/(\\d+)(?:[/?#].*)?$`,
       "i",
     );
+    if (enterpriseIssueOrPrUrlPatterns.size >= ENTERPRISE_ISSUE_OR_PR_URL_PATTERNS_MAX) {
+      enterpriseIssueOrPrUrlPatterns.clear();
+    }
     enterpriseIssueOrPrUrlPatterns.set(host, pattern);
   }
   return pattern;
