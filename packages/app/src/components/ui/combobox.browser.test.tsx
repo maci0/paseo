@@ -1,6 +1,6 @@
 import React, { useCallback, useMemo, useRef, useState } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, render } from "@testing-library/react";
+import { cleanup, fireEvent, render } from "@testing-library/react";
 import { View } from "react-native";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { userEvent } from "vitest/browser";
@@ -224,6 +224,18 @@ describe("Combobox WAI-ARIA and active-row scrolling", () => {
     cleanup();
   });
 
+  it("focuses desktop search in the opening commit", () => {
+    const { getByTestId } = render(
+      <CoreRegistriesProvider>
+        <LongOptionsComboboxSurface />
+      </CoreRegistriesProvider>,
+    );
+    fireEvent.click(getByTestId("long-picker-trigger"));
+    const search = document.querySelector('[data-testid="combobox-desktop-container"] input');
+    expect(search).toBeTruthy();
+    expect(document.activeElement).toBe(search);
+  });
+
   it("mounts and probes only displayed rows in a large host picker", async () => {
     const hosts = Array.from({ length: 2_000 }, (_, index) => ({
       serverId: `srv-${index}`,
@@ -342,8 +354,6 @@ describe("Combobox WAI-ARIA and active-row scrolling", () => {
     );
 
     await userEvent.click(getByTestId("picker-trigger"));
-    // SearchInput uses a 50ms autoFocus timer on web desktop.
-    await new Promise((resolve) => setTimeout(resolve, 75));
     await nextFrame();
 
     const searchInput = document.querySelector<HTMLInputElement>(
@@ -434,7 +444,6 @@ describe("Combobox WAI-ARIA and active-row scrolling", () => {
     );
 
     await userEvent.click(getByTestId("long-picker-trigger"));
-    await new Promise((resolve) => setTimeout(resolve, 75));
     await nextFrame();
 
     const listbox = document.querySelector<HTMLElement>(

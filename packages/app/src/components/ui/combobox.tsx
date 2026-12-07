@@ -235,13 +235,10 @@ export function SearchInput({
 }: SearchInputProps): ReactElement {
   const inputRef = useRef<EditingTextInputHandle>(null);
 
-  useEffect(() => {
-    if (autoFocus && IS_WEB && inputRef.current) {
-      const timer = setTimeout(() => {
-        inputRef.current?.focus();
-      }, 50);
-      return () => clearTimeout(timer);
-    }
+  useLayoutEffect(() => {
+    if (!autoFocus || !IS_WEB) return;
+    const input = inputRef.current?.getNativeRef();
+    if (input instanceof HTMLElement) input.focus({ preventScroll: true });
   }, [autoFocus]);
 
   return (
