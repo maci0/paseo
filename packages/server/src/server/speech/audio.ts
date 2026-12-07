@@ -101,8 +101,11 @@ export function pcm16leToFloat32(pcm16le: Buffer, gain: number = 1): Float32Arra
 export function float32ToPcm16le(samples: Float32Array): Buffer {
   const out = new Int16Array(samples.length);
   for (let i = 0; i < samples.length; i += 1) {
-    const clamped = Math.max(-1, Math.min(1, samples[i]));
-    out[i] = Math.round(clamped * 32767);
+    const v = Number.isFinite(samples[i]) ? samples[i] : 0;
+    const clamped = Math.max(-1, Math.min(1, v));
+    // 32768 scale (same as pcm16leToFloat32 inverse) so -1 maps to -32768,
+    // preserving the full-range asymmetry of signed 16-bit PCM.
+    out[i] = Math.round(clamped * 32768) === 32768 ? 32767 : Math.round(clamped * 32768);
   }
   return Buffer.from(out.buffer, out.byteOffset, out.byteLength);
 }

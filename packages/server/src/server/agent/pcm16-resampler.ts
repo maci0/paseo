@@ -54,8 +54,10 @@ export class Pcm16MonoResampler {
       const s0 = src[i];
       const s1 = src[i + 1];
       const sample = s0 + (s1 - s0) * frac;
-      const clamped = Math.max(-1, Math.min(1, sample));
-      const int16 = Math.round(clamped * 32767);
+      const safe = Number.isFinite(sample) ? sample : 0;
+      const clamped = Math.max(-1, Math.min(1, safe));
+      const scaled = Math.round(clamped * 32768);
+      const int16 = scaled === 32768 ? 32767 : scaled;
       out.push(int16);
       this.pos += this.step;
     }

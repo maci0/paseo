@@ -1370,6 +1370,15 @@ export default function contribute(plugin: unknown) {
     expect(() => parseListenString(String.raw`C:\some\path`)).toThrow();
   });
 
+  test("rejects out-of-range and truncated port strings", () => {
+    expect(() => parseListenString("99999")).toThrow();
+    expect(() => parseListenString("6767abc")).toThrow();
+    expect(() => parseListenString("127.0.0.1:99999")).toThrow();
+    expect(() => parseListenString("127.0.0.1:6767abc")).toThrow();
+    expect(() => parseListenString("127.0.0.1:-1")).toThrow();
+    expect(parseListenString("127.0.0.1:0")).toEqual({ type: "tcp", host: "127.0.0.1", port: 0 });
+  });
+
   test("parses Windows named pipes as managed IPC listen targets", () => {
     expect(parseListenString(String.raw`\\.\pipe\paseo-managed-test`)).toEqual({
       type: "pipe",
