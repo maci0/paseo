@@ -10,15 +10,26 @@ export function retainDiffFiles(
   incoming: ParsedDiffFile[],
 ): ParsedDiffFile[] {
   if (previous === incoming) return previous;
-  const byPath = new Map(previous.map((file) => [file.path, file]));
-  let unchanged = previous.length === incoming.length;
-  const files = incoming.map((file, index) => {
-    const old = byPath.get(file.path);
+  let byPath: Map<string, ParsedDiffFile> | undefined;
+  let files: ParsedDiffFile[] | undefined;
+  for (let index = 0; index < incoming.length; index++) {
+    const file = incoming[index]!;
+    const previousFile = previous[index];
+    let old: ParsedDiffFile | undefined = previousFile;
+    if (previousFile?.path !== file.path && previous.length > 0) {
+      if (!byPath) {
+        byPath = new Map();
+        for (const candidate of previous) byPath.set(candidate.path, candidate);
+      }
+      old = byPath.get(file.path);
+    }
     const retained = old && equalFile(old, file) ? old : file;
-    unchanged &&= retained === previous[index];
-    return retained;
-  });
-  return unchanged ? previous : files;
+    if (!files && retained !== previousFile) files = previous.slice(0, index);
+    files?.push(retained);
+  }
+  return (
+    files ?? (previous.length === incoming.length ? previous : previous.slice(0, incoming.length))
+  );
 }
 
 export function shareCheckoutDiff(previous: unknown, incoming: unknown): DiffPayload {
