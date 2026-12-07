@@ -20,11 +20,11 @@ export function buildTerminalFrame(input: {
   selection: TerminalSelectionRange | null;
 }): PaseoTerminalFrame {
   const grid = input.state.grid as NativeTerminalCell[][];
+  const columns = input.columns;
+  const resolver = input.resolver;
   return {
-    columns: input.columns,
-    rows: grid.map((cells) =>
-      buildRow({ cells, columns: input.columns, resolver: input.resolver }),
-    ),
+    columns,
+    rows: grid.map((cells) => buildRow({ cells, columns, resolver })),
     cursor: input.state.cursor.hidden
       ? null
       : { row: input.state.cursor.row, col: input.state.cursor.col },
@@ -43,10 +43,12 @@ function buildRow(input: {
   const cells: number[] = [];
   const styles: number[] = [];
   const style = { foreground: 0, background: 0, flags: 0 };
-  const lastColumn = Math.min(input.columns, input.cells.length);
+  const cellsRow = input.cells;
+  const resolve = input.resolver.resolve;
+  const lastColumn = Math.min(input.columns, cellsRow.length);
 
   for (let col = 0; col < lastColumn; col += 1) {
-    const cell = input.cells[col];
+    const cell = cellsRow[col];
     const span = cell.width ?? 1;
     if (span <= 0) {
       continue;
@@ -55,7 +57,7 @@ function buildRow(input: {
     text += cellText;
     cells.push(cellText.length, span);
 
-    input.resolver.resolve(cell, style);
+    resolve(cell, style);
     const previous = styles.length - 4;
     if (
       previous >= 0 &&

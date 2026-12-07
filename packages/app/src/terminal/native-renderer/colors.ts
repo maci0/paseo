@@ -31,6 +31,11 @@ const INDEXED_COLOR_MODE = 2;
 const RGB_COLOR_MODE = 3;
 const OPAQUE_BLACK = 0xff000000;
 const DIM_ALPHA = 0.65;
+const HEX_COLOR_RE = /^#([0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})$/;
+const FUNCTIONAL_COLOR_RE = /^rgba?\(([^)]*)\)$/;
+const COLOR_PARTS_RE = /[\s,/]+/;
+const parseCache = new Map<string, number>();
+const PARSE_CACHE_LIMIT = 256;
 
 /** Colors are unsigned ARGB. A background of 0 is the terminal background. */
 export interface ResolvedCellStyle {
@@ -52,7 +57,8 @@ export const NATIVE_TERMINAL_SELECTION_COLORS = {
 } as const;
 
 function build256Palette(theme: ITheme): number[] {
-  const palette = Array.from({ length: 256 }, () => OPAQUE_BLACK);
+  const palette: number[] = [];
+  for (let index = 0; index < 256; index += 1) palette.push(OPAQUE_BLACK);
 
   for (let index = 0; index < ANSI_THEME_KEYS.length; index += 1) {
     const key = ANSI_THEME_KEYS[index];
@@ -97,7 +103,17 @@ function argb(input: { alpha: number; red: number; green: number; blue: number }
 export function parseTerminalColor(value: string | undefined, fallback: number): number {
   if (!value) return fallback;
   const color = value.trim().toLowerCase();
-  const hex = /^#([0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})$/.exec(color)?.[1];
+  const cacheKey = `${fallback}:${color}`;
+  const cached = parseCache.get(cacheKey);
+  if (cached !== undefined) return cached;
+  const parsed = parseTerminalColorUncached(color, fallback);
+  if (parseCache.size >= PARSE_CACHE_LIMIT) parseCache.clear();
+  parseCache.set(cacheKey, parsed);
+  return parsed;
+}
+
+function parseTerminalColorUncached(color: string, fallback: number): number {
+  const hex = HEX_COLOR_RE.exec(color)?.[1];
   if (hex) {
     const digits = hex.length === 3 ? [...hex].map((digit) => digit + digit).join("") : hex;
     const channel = (offset: number) => Number.parseInt(digits.slice(offset, offset + 2), 16);
@@ -108,12 +124,9 @@ export function parseTerminalColor(value: string | undefined, fallback: number):
       blue: channel(4),
     });
   }
-  const functional = /^rgba?\(([^)]*)\)$/.exec(color)?.[1];
+  const functional = FUNCTIONAL_COLOR_RE.exec(color)?.[1];
   if (functional) {
-    const parts = functional
-      .split(/[\s,/]+/)
-      .filter(Boolean)
-      .map(Number);
+    const parts = functional.split(COLOR_PARTS_RE).filter(Boolean).map(Number);
     if (parts.length >= 3 && parts.every((part) => Number.isFinite(part))) {
       return argb({
         alpha: parts.length >= 4 ? parts[3] * 255 : 255,
