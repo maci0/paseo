@@ -164,6 +164,8 @@ export const timelineSchema: SchemaModule = {
            (scope_id, ${RETAINED_PROMPT_ID}, seq_start) WHERE ${ACTIVE_PROMPT}`,
         ),
     },
+    // Workspace storage raises the timeline minimum reader once it imports the JSON snapshot.
+    { up: () => undefined },
   ],
 };
 

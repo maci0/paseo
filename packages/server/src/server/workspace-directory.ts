@@ -14,7 +14,11 @@ import {
 } from "@getpaseo/protocol/agent-state-bucket";
 import { getParentAgentIdFromLabels } from "@getpaseo/protocol/agent-labels";
 import { SortablePager } from "./pagination/sortable-pager.js";
-import type { PersistedProjectRecord, PersistedWorkspaceRecord } from "./workspace-registry.js";
+import type {
+  PersistedProjectRecord,
+  PersistedWorkspaceRecord,
+  WorkspaceRegistry,
+} from "./workspace-registry.js";
 import { resolveProjectDisplayName } from "./workspace-registry.js";
 import {
   deriveTerminalActivityStatusBucket,
@@ -97,7 +101,11 @@ export interface WorkspaceDirectoryDeps {
     workspace: PersistedWorkspaceRecord;
     projectRecord?: PersistedProjectRecord | null;
     includeGitData: boolean;
+    includeScripts?: boolean;
   }): Promise<WorkspaceDescriptorPayload>;
+  workspaceScriptsSnapshot?(
+    workspace: PersistedWorkspaceRecord,
+  ): Promise<WorkspaceDescriptorPayload["scripts"]>;
 }
 
 export function summarizeFetchWorkspacesEntries(entries: Iterable<FetchWorkspacesResponseEntry>): {
@@ -150,6 +158,16 @@ export function workspaceIdsOnCheckout(
   const resolvedCwd = resolve(cwd);
   return Array.from(workspaces)
     .filter((workspace) => !workspace.archivedAt && resolve(workspace.cwd) === resolvedCwd)
+    .map((workspace) => workspace.workspaceId);
+}
+
+export async function registeredWorkspaceIdsOnCheckout(
+  registry: WorkspaceRegistry,
+  cwd: string,
+): Promise<string[]> {
+  if (!registry.listAtPath) return workspaceIdsOnCheckout(await registry.listActive(), cwd);
+  return (await registry.listAtPath(cwd))
+    .filter((workspace) => !workspace.archivedAt)
     .map((workspace) => workspace.workspaceId);
 }
 
@@ -279,9 +297,11 @@ export class WorkspaceDirectory {
     activeRecords: PersistedWorkspaceRecord[];
     persistedProjects: PersistedProjectRecord[];
     includeGitData: boolean;
+    includeScripts?: boolean;
     requestedIds: Set<string> | undefined;
   }): Promise<Map<string, WorkspaceDescriptorPayload>> {
-    const { activeRecords, persistedProjects, includeGitData, requestedIds } = options;
+    const { activeRecords, persistedProjects, includeGitData, includeScripts, requestedIds } =
+      options;
     const includedWorkspaces = activeRecords.filter(
       (workspace) => !requestedIds || requestedIds.has(workspace.workspaceId),
     );
@@ -313,6 +333,7 @@ export class WorkspaceDirectory {
           workspace,
           projectRecord: activeProjects.get(workspace.projectId) ?? null,
           includeGitData,
+          ...(includeScripts === false ? { includeScripts: false } : {}),
         }),
       ),
     );
@@ -731,8 +752,9 @@ export class WorkspaceDirectory {
     activeRecords: PersistedWorkspaceRecord[];
     persistedProjects: PersistedProjectRecord[];
     filter: FetchWorkspacesRequestFilter | undefined;
+    deferScripts: boolean;
   }): Promise<WorkspaceDescriptorPayload[]> {
-    const { activeRecords, persistedProjects, filter } = input;
+    const { activeRecords, persistedProjects, filter, deferScripts } = input;
     const candidateRecords = activeRecords.filter((workspace) =>
       this.matchesRecordFilter({ workspace, filter }),
     );
@@ -752,9 +774,25 @@ export class WorkspaceDirectory {
           activeRecords: candidateRecords,
           persistedProjects,
           includeGitData: true,
+          includeScripts: !deferScripts,
           requestedIds,
         })
       ).values(),
+    );
+  }
+
+  private async hydratePageScripts(
+    page: WorkspaceDescriptorPayload[],
+    records: PersistedWorkspaceRecord[],
+  ): Promise<WorkspaceDescriptorPayload[]> {
+    const readScripts = this.deps.workspaceScriptsSnapshot;
+    if (!readScripts || page.length === 0) return page;
+    const recordsById = new Map(records.map((record) => [record.workspaceId, record]));
+    return Promise.all(
+      page.map(async (workspace) => ({
+        ...workspace,
+        scripts: await readScripts(recordsById.get(workspace.id)!),
+      })),
     );
   }
 
@@ -773,10 +811,14 @@ export class WorkspaceDirectory {
       (workspace) => !this.deps.workspaceRegistry.isPublicationDeferred?.(workspace.workspaceId),
     );
     const listedCount = activeRecords.length;
+    const limit = request.page?.limit ?? 200;
+    // Scripts do not affect sorting or filtering and off-page configs need no read.
+    const deferScripts = listedCount > limit && this.deps.workspaceScriptsSnapshot !== undefined;
     let entries = await this.listCandidateDescriptors({
       activeRecords,
       persistedProjects,
       filter,
+      deferScripts,
     });
     entries = entries.filter((workspace) => this.matchesFilter({ workspace, filter }));
     const filteredCount = entries.length;
@@ -790,7 +832,6 @@ export class WorkspaceDirectory {
     }
 
     entries = this.pager.sorted(entries, sort);
-    const limit = request.page?.limit ?? 200;
     const pagedEntries = entries.slice(0, limit);
     const hasMore = entries.length > limit;
     const nextCursor =
@@ -823,7 +864,9 @@ export class WorkspaceDirectory {
     );
 
     return {
-      entries: pagedEntries,
+      entries: deferScripts
+        ? await this.hydratePageScripts(pagedEntries, activeRecords)
+        : pagedEntries,
       emptyProjects,
       pageInfo: {
         nextCursor,

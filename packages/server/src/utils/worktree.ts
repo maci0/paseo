@@ -4,6 +4,7 @@ import { copyFile, mkdir, readdir, rm, stat } from "fs/promises";
 import { join, basename, dirname, isAbsolute, resolve, sep } from "path";
 import net from "node:net";
 import { createHash } from "node:crypto";
+import { StringDecoder } from "node:string_decoder";
 import stripAnsi from "strip-ansi";
 import pLimit from "p-limit";
 import { execCommand } from "@getpaseo/plugin/server";
@@ -1264,17 +1265,23 @@ export async function readWorktreeRegistration(
   return session.readWorktrees(repository, async () => {
     const { entries } = await readGitWorktreeEntries(cwd, run);
     const registeredPaths = new Set(entries.map((entry) => resolve(entry.path)));
+    const compareAsWindows = process.platform === "win32";
+    const registeredMatcher = createPathContainmentMatcher({
+      roots: registeredPaths,
+      compareAsWindows,
+    });
     const resolvedPaths = new Map<string, Promise<string[]>>();
     return {
       entries,
       async contains(candidate) {
+        if (registeredMatcher.matchesExact(candidate)) return true;
+        const candidateVariants = await ownershipPathVariants(candidate);
+        if (candidateVariants.some((variant) => registeredMatcher.matchesExact(variant)))
+          return true;
         const matcher = createPathContainmentMatcher({
-          roots: await ownershipPathVariants(candidate),
-          compareAsWindows: process.platform === "win32",
+          roots: candidateVariants,
+          compareAsWindows,
         });
-        for (const registered of registeredPaths) {
-          if (matcher.matchesExact(registered)) return true;
-        }
         for (const registered of registeredPaths) {
           let variants = resolvedPaths.get(registered);
           if (!variants) {
@@ -1303,39 +1310,35 @@ interface ParsedWorktreeEntry extends ParsedPaseoWorktreeInfo {
  * line breaks or trailing whitespace, falling back to line-delimited `--porcelain`
  * (`exact: false`) on Git 2.35 and earlier.
  */
-async function readGitWorktreeEntries(
+export async function readGitWorktreeEntries(
   cwd: string,
   run: RunGitCommand = runGitCommand,
 ): Promise<{ entries: ParsedWorktreeEntry[]; exact: boolean }> {
-  const nulResult = await run(["worktree", "list", "--porcelain", "-z"], {
-    cwd,
-    envOverlay: READ_ONLY_GIT_ENV,
-    acceptExitCodes: [0, 129],
-  });
-  if (nulResult.exitCode === 0) {
-    return {
-      entries: parseWorktreeEntriesTokens(nulResult.stdout.split("\0"), false),
-      exact: true,
-    };
+  for (const exact of [true, false]) {
+    const reader = createWorktreeEntryReader(!exact);
+    const result = await run(["worktree", "list", "--porcelain", ...(exact ? ["-z"] : [])], {
+      cwd,
+      envOverlay: READ_ONLY_GIT_ENV,
+      acceptExitCodes: exact ? [0, 129] : [0],
+      maxOutputBytes: Infinity,
+      onStdout: reader.write,
+    });
+    if (result.truncated) throw new Error("Git worktree listing was truncated");
+    if (result.exitCode === 0) {
+      return { entries: reader.finish(result.stdout), exact };
+    }
   }
-  const { stdout } = await run(["worktree", "list", "--porcelain"], {
-    cwd,
-    envOverlay: READ_ONLY_GIT_ENV,
-  });
-  return {
-    entries: parseWorktreeEntriesTokens(stdout.split("\n"), true),
-    exact: false,
-  };
+  throw new Error("Git worktree listing failed");
 }
 
-function parseWorktreeEntriesTokens(
-  tokens: readonly string[],
-  lineDelimited: boolean,
-): ParsedWorktreeEntry[] {
+function createWorktreeEntryReader(lineDelimited: boolean) {
   const entries: ParsedWorktreeEntry[] = [];
+  const decoder = new StringDecoder("utf8");
+  const delimiter = lineDelimited ? "\n" : "\0";
   let current: ParsedWorktreeEntry | null = null;
+  let pending = "";
 
-  for (const rawToken of tokens) {
+  function readToken(rawToken: string): void {
     const token = lineDelimited ? rawToken.replace(/\r$/, "") : rawToken;
     if (token.startsWith("worktree ")) {
       if (current?.path) {
@@ -1343,11 +1346,11 @@ function parseWorktreeEntriesTokens(
       }
       // Preserve trailing spaces in worktree paths even on line-delimited output.
       current = { path: token.slice("worktree ".length) };
-      continue;
+      return;
     }
 
     if (!current) {
-      continue;
+      return;
     }
 
     if (token.startsWith("branch ")) {
@@ -1368,12 +1371,45 @@ function parseWorktreeEntriesTokens(
     }
   }
 
-  if (current?.path) {
-    entries.push(current);
+  function readChunk(chunk: string): void {
+    const text = pending + chunk;
+    let start = 0;
+    for (let end = text.indexOf(delimiter); end >= 0; end = text.indexOf(delimiter, start)) {
+      readToken(text.slice(start, end));
+      start = end + 1;
+    }
+    pending = text.slice(start);
   }
 
-  return entries;
+  return {
+    write(chunk: Buffer) {
+      readChunk(decoder.write(chunk));
+    },
+    finish(buffered: string) {
+      readChunk(decoder.end() + buffered);
+      if (pending) readToken(pending);
+      if (current?.path) entries.push(current);
+      return entries;
+    },
+  };
 }
+
+async function resolveWorktreeEntries<T>(
+  entries: readonly ParsedWorktreeEntry[],
+  read: (entry: ParsedWorktreeEntry) => Promise<T | null>,
+): Promise<T[]> {
+  const resolved: T[] = [];
+  const batchSize = 2_048;
+  for (let start = 0; start < entries.length; start += batchSize) {
+    const batch = await Promise.all(entries.slice(start, start + batchSize).map(read));
+    for (const entry of batch) {
+      if (entry !== null) resolved.push(entry);
+    }
+  }
+  return resolved;
+}
+
+const worktreeListingIo = pLimit(4);
 
 async function resolveWorktreeCreatedAtIso(worktreePath: string): Promise<string> {
   try {
@@ -1410,24 +1446,18 @@ export async function listGitWorktrees({ cwd }: { cwd: string }): Promise<GitWor
     envOverlay: READ_ONLY_GIT_ENV,
   });
   const cwdWorktree = await normalizePathForOwnership(toplevel.replace(/\r?\n$/, ""));
-  // Normalize + stat are independent per entry; ownership realpath is already
-  // bounded by ownershipIdentityIo (pLimit 2), so concurrency stays capped there.
-  const usable = entries.filter((entry) => !entry.unusable);
-  const resolved = await Promise.all(
-    usable.map(async (entry) => {
-      // A locked worktree whose directory was deleted is neither prunable nor workable.
-      if (!(await pathExists(entry.path))) return null;
-      const path = await normalizePathForOwnership(entry.path);
-      return {
-        path,
-        branchName: entry.branchName ?? null,
-        head: entry.head ?? null,
-        createdAt: await resolveWorktreeCreatedAtIso(path),
-        containsCwd: path === cwdWorktree,
-      };
-    }),
-  );
-  return resolved.filter((entry): entry is GitWorktree => entry !== null);
+  return resolveWorktreeEntries(entries, async (entry) => {
+    // A locked worktree whose directory was deleted is neither prunable nor workable.
+    if (entry.unusable || !(await pathExists(entry.path))) return null;
+    const path = await normalizePathForOwnership(entry.path);
+    return {
+      path,
+      branchName: entry.branchName ?? null,
+      head: entry.head ?? null,
+      createdAt: await resolveWorktreeCreatedAtIso(path),
+      containsCwd: path === cwdWorktree,
+    };
+  });
 }
 
 export interface ListPaseoWorktreesOptions {
@@ -1452,18 +1482,19 @@ async function listPaseoWorktreesAtRepositoryRoot({
 
   const mainCheckoutPath = await resolveRepoRootFromGitCommonDir(await getGitCommonDir(cwd));
   const roots = await ownershipPathVariants(projectWorktreesRoot);
-  const worktrees: PaseoWorktreeInfo[] = [];
-  // Inspect foreign paths sequentially; a large worktree list must not consume the FS pool.
-  for (const { unusable: _unusable, isBare: _isBare, ...entry } of entries) {
-    const path = await normalizePathForOwnership(entry.path);
-    if (
-      !roots.some((root) => getRelativePathInsideRoot(root, path) !== null) &&
-      !(path !== mainCheckoutPath && (await hasPaseoWorktreeMetadata(path)))
-    )
-      continue;
-    worktrees.push({ ...entry, path, createdAt: await resolveWorktreeCreatedAtIso(path) });
-  }
-  return worktrees;
+  // Share the I/O limit across listings so large repositories cannot monopolize the FS pool.
+  return resolveWorktreeEntries(entries, ({ unusable: _unusable, isBare: _isBare, ...entry }) =>
+    worktreeListingIo(async () => {
+      const path = await normalizePathForOwnership(entry.path);
+      if (
+        !roots.some((root) => getRelativePathInsideRoot(root, path) !== null) &&
+        !(path !== mainCheckoutPath && (await hasPaseoWorktreeMetadata(path)))
+      ) {
+        return null;
+      }
+      return { ...entry, path, createdAt: await resolveWorktreeCreatedAtIso(path) };
+    }),
+  );
 }
 
 /**
