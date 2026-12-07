@@ -1,7 +1,7 @@
 import { createFileRoute } from "@tanstack/react-router";
 import * as React from "react";
 import { useTranslation } from "react-i18next";
-import ReactMarkdown from "react-markdown";
+import ReactMarkdown, { type Components } from "react-markdown";
 import { UntranslatedNotice } from "~/components/untranslated-notice";
 import { getTranslator, type Locale, localizePath, routeLocale, useLocale } from "~/i18n";
 import { getPost, formatDate } from "~/posts";
@@ -32,8 +32,9 @@ export const Route = createFileRoute("/{-$locale}/blog/$")({
   component: BlogPost,
 });
 
-function markdownComponents(locale: Locale) {
+function markdownComponents(locale: Locale): Components {
   return {
+    img: ({ node: _node, ...props }) => <img {...props} loading="lazy" decoding="async" />,
     a: ({ href, children, ...props }: React.ComponentPropsWithoutRef<"a">) => {
       const isExternal = typeof href === "string" && /^https?:\/\//i.test(href);
 
@@ -75,7 +76,16 @@ function BlogPost() {
             rel="nofollow noopener noreferrer"
             className="flex items-center gap-3 text-foreground hover:text-primary transition-colors"
           >
-            <img src="/9viSwGkz_400x400.jpg" alt="Mo Boudra" className="size-6 rounded-full" />
+            <img
+              src="/mo-avatar-48.webp"
+              srcSet="/mo-avatar-48.webp 48w, /mo-avatar-96.webp 96w"
+              sizes="24px"
+              alt="Mo Boudra"
+              width={24}
+              height={24}
+              decoding="async"
+              className="size-6 rounded-full"
+            />
             <span className="font-medium">Mo Boudra</span>
           </a>
           <span>·</span>

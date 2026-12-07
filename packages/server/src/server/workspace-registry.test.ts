@@ -812,4 +812,26 @@ describe("workspace registries", () => {
     expect(await workspaceRegistry.waitForDeferredPublication(record.workspaceId)).toBe(false);
     expect(events).toEqual(["mutation-start:upsert", "mutation-end:upsert", "waiter-resolved"]);
   });
+
+  test("concurrent first loads share one load and keep a committed upsert", async () => {
+    // A second concurrent load must not clear the cache after upsert commits.
+    const record = createPersistedWorkspaceRecord({
+      workspaceId: "ws-concurrent-load",
+      projectId: "proj-1",
+      cwd: "/tmp/repo-concurrent-load",
+      kind: "local_checkout",
+      displayName: "main",
+      createdAt: "2026-03-01T00:00:00.000Z",
+      updatedAt: "2026-03-01T00:00:00.000Z",
+    });
+    await Promise.all([
+      workspaceRegistry.upsert(record),
+      workspaceRegistry.listAll(),
+      workspaceRegistry.initialize(),
+    ]);
+    expect(await workspaceRegistry.get(record.workspaceId)).toMatchObject({
+      workspaceId: record.workspaceId,
+    });
+    expect(await workspaceRegistry.listAll()).toHaveLength(1);
+  });
 });

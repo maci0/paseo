@@ -23,6 +23,8 @@ function PluginShot({ plugin }: { plugin: Plugin }) {
         <img
           {...pluginCardScreenshot(plugin.id, url)}
           alt=""
+          width={592}
+          height={370}
           loading="lazy"
           decoding="async"
           className="h-full w-full object-cover object-left-top"

@@ -15,6 +15,15 @@ function createMetricsWindow(concurrencyLimit = 2, maxProcessesPerSecond = 8) {
 }
 
 describe("GitCommandRuntimeMetricsWindow", () => {
+  test("reports null durations for an empty window instead of 0ms", () => {
+    const { metrics } = createMetricsWindow();
+    expect(metrics.snapshotAndReset()).toMatchObject({
+      submitted: 0,
+      queueWaitMs: { count: 0, p50Ms: null, p95Ms: null, maxMs: null },
+      executionMs: { count: 0, p50Ms: null, p95Ms: null, maxMs: null },
+    });
+  });
+
   test("separates queue wait from execution time", () => {
     const { metrics, advance } = createMetricsWindow();
     const command = metrics.submit("status");

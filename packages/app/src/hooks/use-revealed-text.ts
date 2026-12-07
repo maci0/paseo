@@ -86,5 +86,10 @@ export function useRevealedText(text: string, phase: MarkdownPhase): string {
     return visibleRevealedText(stateRef.current, { streaming: phase === "streaming" });
   }
   // Painted whole as it arrives, an arrival can still end inside a closing fence.
-  return phase === "streaming" ? withholdPartialClosingFence(text) : text;
+  // Share this reveal's own fence-memo slot (created by visibleRevealedText's
+  // lazily-initialised per-state slot, here via the state itself) instead of the
+  // module-level singleton shared by every alternating row.
+  return phase === "streaming"
+    ? withholdPartialClosingFence(text, (stateRef.current.fenceMemo ??= { text: "", result: "" }))
+    : text;
 }

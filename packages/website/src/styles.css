@@ -815,10 +815,7 @@
   --color-syn-punctuation: #c9d1d9;
   --color-syn-operator: #79c0ff;
 
-  --animate-flutter-left: flutter-left 0.6s ease-in-out infinite;
-  --animate-flutter-right: flutter-right 0.6s ease-in-out infinite;
   --animate-float: float 8s ease-in-out infinite;
-  --animate-flutter-body: flutter-body 0.5s ease-in-out infinite;
   --animate-synced-snake-dot: synced-snake-dot 950ms linear infinite;
 }
 
@@ -850,36 +847,6 @@
   83.333% {
     opacity: 0;
     animation-timing-function: steps(1, end);
-  }
-}
-
-@keyframes flutter-left {
-  0%,
-  100% {
-    transform: rotateY(0deg) rotateZ(0deg);
-  }
-  50% {
-    transform: rotateY(50deg) rotateZ(-5deg);
-  }
-}
-
-@keyframes flutter-right {
-  0%,
-  100% {
-    transform: rotateY(0deg) rotateZ(0deg);
-  }
-  50% {
-    transform: rotateY(-50deg) rotateZ(5deg);
-  }
-}
-
-@keyframes flutter-body {
-  0%,
-  100% {
-    transform: translateY(0) rotate(0deg);
-  }
-  50% {
-    transform: translateY(-2px) rotate(-3deg);
   }
 }
 

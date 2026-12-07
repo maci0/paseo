@@ -316,3 +316,25 @@ describe("download store transport selection", () => {
     expect(saver.savedFiles).toEqual([]);
   });
 });
+
+describe("formatSpeed and formatEta", () => {
+  it("labels binary speed units and rolls over at the displayed boundary", async () => {
+    const { formatSpeed } = await import("@/stores/download-store");
+    expect(formatSpeed(512)).toBe("512 B/s");
+    expect(formatSpeed(1024)).toBe("1.0 KiB/s");
+    expect(formatSpeed(1048576)).toBe("1.0 MiB/s");
+    expect(formatSpeed(1073741824)).toBe("1.0 GiB/s");
+    expect(formatSpeed(1048575)).toBe("1.0 MiB/s");
+    expect(formatSpeed(Number.NaN)).toBe("0 B/s");
+    expect(formatSpeed(-1)).toBe("0 B/s");
+  });
+
+  it("rounds ETA once so seconds never reaches 60", async () => {
+    const { formatEta } = await import("@/stores/download-store");
+    expect(formatEta(0)).toBe("< 1s");
+    expect(formatEta(45)).toBe("45s");
+    expect(formatEta(119.9)).toBe("2m 0s");
+    expect(formatEta(89.9)).toBe("1m 30s");
+    expect(formatEta(Number.NaN)).toBe("< 1s");
+  });
+});

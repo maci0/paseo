@@ -2,7 +2,7 @@ import { selectionRectangles } from "./hit-testing";
 import {
   DIFF_BODY_BORDER_HEIGHT,
   expandedBodyBorderTop,
-  fragmentWidthForRange,
+  visibleFileRange,
   visibleRowRange,
 } from "./model";
 import { codeLineNumberTone, codeTextColor } from "./palette";
@@ -89,7 +89,12 @@ export function paintWebViewport(input: PaintWebViewportInput): void {
   context.fillStyle = input.palette.border;
   const paintDocumentTop = input.scrollTop + paintTop;
   const paintDocumentBottom = paintDocumentTop + paintHeight;
-  for (const file of input.model.files) {
+  // Files are ordered by top/bottom, so binary-search the visible range;
+  // scanning every file per frame charged large diffs for off-screen files.
+  const fileRange = visibleFileRange(input.model.files, paintDocumentTop, paintHeight);
+  for (let fileIndex = fileRange.start; fileIndex < fileRange.end; fileIndex += 1) {
+    const file = input.model.files[fileIndex];
+    if (!file) continue;
     const borderTop = expandedBodyBorderTop(file);
     const isVisible =
       borderTop !== null &&
@@ -99,12 +104,10 @@ export function paintWebViewport(input: PaintWebViewportInput): void {
     context.fillRect(0, borderTop - input.scrollTop, input.viewportWidth, DIFF_BODY_BORDER_HEIGHT);
   }
 
-  for (const file of input.model.files) {
-    if (
-      file.headerHeight <= 0 ||
-      file.top + file.headerHeight <= paintDocumentTop ||
-      file.top >= paintDocumentBottom
-    ) {
+  for (let fileIndex = fileRange.start; fileIndex < fileRange.end; fileIndex += 1) {
+    const file = input.model.files[fileIndex];
+    if (!file) continue;
+    if (file.headerHeight <= 0 || file.top + file.headerHeight <= paintDocumentTop) {
       continue;
     }
     paintWebFileHeader({
@@ -346,24 +349,30 @@ function fragmentColorBands(
   fragment: DiffCell["fragments"][number],
   palette: DiffPalette,
 ): Array<{ x: number; width: number; color: string }> {
-  const ranges: Array<{ start: number; end: number; color: string }> = [];
+  const fallbackColor = cellForeground(cell, palette);
+  if (fragment.graphemes.length === 0) {
+    return [{ x: 0, width: Math.max(1, fragment.width), color: fallbackColor }];
+  }
+  if (cell.tokens.length === 0) {
+    return [{ x: 0, width: fragment.width, color: fallbackColor }];
+  }
+
+  const bands: Array<{ x: number; width: number; color: string }> = [];
+  let tokenIndex = 0;
+  let x = 0;
   for (const grapheme of fragment.graphemes) {
-    const syntaxRun = cell.tokens.find(
-      (run) => run.start <= grapheme.start && grapheme.start < run.end,
-    );
-    const color = syntaxRun?.color ?? cellForeground(cell, palette);
-    const previous = ranges.at(-1);
-    if (previous?.color === color) previous.end = grapheme.end;
-    else ranges.push({ start: grapheme.start, end: grapheme.end, color });
+    // The model emits ordered, non-overlapping token runs in source offsets.
+    let token = cell.tokens[tokenIndex];
+    while (token && token.end <= grapheme.start) {
+      token = cell.tokens[++tokenIndex];
+    }
+    const color = token && token.start <= grapheme.start ? token.color : fallbackColor;
+    const previous = bands.at(-1);
+    if (previous?.color === color) previous.width += grapheme.width;
+    else bands.push({ x, width: grapheme.width, color });
+    x += grapheme.width;
   }
-  if (ranges.length === 0) {
-    return [{ x: 0, width: Math.max(1, fragment.width), color: cellForeground(cell, palette) }];
-  }
-  return ranges.map((range) => ({
-    x: fragmentWidthForRange(fragment, fragment.start, range.start),
-    width: fragmentWidthForRange(fragment, range.start, range.end),
-    color: range.color,
-  }));
+  return bands;
 }
 
 function paintSelection(input: PaintWebViewportInput, selection: DiffSelection): void {

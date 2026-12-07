@@ -63,7 +63,6 @@ const AGENT_LIST_GRID_STYLE = {
 // one flattened texture), so the interior just needs the projection to be
 // strong enough to see: a tighter perspective gives the trio a real book-fold.
 const PHONE_PERSPECTIVE_STYLE = { minHeight: 480, perspective: 700 };
-import { CursorFieldProvider } from "~/components/butterfly";
 import { CommandDialog } from "~/components/command-dialog";
 import { AGENT_PAGES } from "~/data/agent-pages";
 import {
@@ -126,88 +125,86 @@ export function LandingPage({
   showHubEyebrow = false,
 }: LandingPageProps) {
   return (
-    <CursorFieldProvider>
-      <div className="min-h-screen bg-background">
-        <PageHeaderBand />
+    <div className="min-h-screen bg-background">
+      <PageHeaderBand />
 
-        <main>
-          {/* Opening bookend: centered hero, interactive desktop mockup, and phone trio */}
-          <ChapterBand spacing="none" ruled={false} ticks={false} framed={false}>
-            <div className="pt-12 pb-8 md:pt-16 md:pb-10">
-              <Hero title={title} subtitle={subtitle} showHubEyebrow={showHubEyebrow} />
-              <GetStarted />
+      <main>
+        {/* Opening bookend: centered hero, interactive desktop mockup, and phone trio */}
+        <ChapterBand spacing="none" ruled={false} ticks={false} framed={false}>
+          <div className="pt-12 pb-8 md:pt-16 md:pb-10">
+            <Hero title={title} subtitle={subtitle} showHubEyebrow={showHubEyebrow} />
+            <GetStarted />
+          </div>
+
+          <motion.div
+            initial={FADE_IN_UP_40}
+            animate={FADE_IN}
+            transition={EASE_OUT_08_DELAY_05}
+            className="relative pt-4 pb-6 md:pt-6 md:pb-8"
+          >
+            <div>
+              <HeroMockup />
             </div>
+          </motion.div>
 
-            <motion.div
-              initial={FADE_IN_UP_40}
-              animate={FADE_IN}
-              transition={EASE_OUT_08_DELAY_05}
-              className="relative pt-4 pb-6 md:pt-6 md:pb-8"
-            >
-              <div>
-                <HeroMockup />
-              </div>
-            </motion.div>
+          <TrustStrip />
 
-            <TrustStrip />
+          <PhoneShowcase />
+        </ChapterBand>
 
-            <PhoneShowcase />
-          </ChapterBand>
+        {/* Chapter 1: Community proof */}
+        <ChapterBand spacing="compact">
+          <SocialProofWall />
+        </ChapterBand>
 
-          {/* Chapter 1: Community proof */}
-          <ChapterBand spacing="compact">
-            <SocialProofWall />
-          </ChapterBand>
+        {/* Chapter 2: The product (Providers, Deployment, Extensibility, Automation) */}
+        <ChapterBand spacing="none">
+          <div className="py-16 md:py-20">
+            <MultiProviderSection />
+          </div>
+          <ChapterDivider />
+          <div className="py-16 md:py-20">
+            <TurnkeySection />
+          </div>
+          <ChapterDivider />
+          <div className="py-16 md:py-20">
+            <ExtensibleSection pluginCount={pluginCount} />
+          </div>
+          <ChapterDivider />
+          <div className="py-16 md:py-20">
+            <AutomationSection />
+          </div>
+        </ChapterBand>
 
-          {/* Chapter 2: The product (Providers, Deployment, Extensibility, Automation) */}
-          <ChapterBand spacing="none">
-            <div className="py-16 md:py-20">
-              <MultiProviderSection />
-            </div>
-            <ChapterDivider />
-            <div className="py-16 md:py-20">
-              <TurnkeySection />
-            </div>
-            <ChapterDivider />
-            <div className="py-16 md:py-20">
-              <ExtensibleSection pluginCount={pluginCount} />
-            </div>
-            <ChapterDivider />
-            <div className="py-16 md:py-20">
-              <AutomationSection />
-            </div>
-          </ChapterBand>
+        {/* Chapter 3: Paseo Hub */}
+        <ChapterBand spacing="chapter" tint="subtle">
+          <HubSection />
+        </ChapterBand>
 
-          {/* Chapter 3: Paseo Hub */}
-          <ChapterBand spacing="chapter" tint="subtle">
-            <HubSection />
-          </ChapterBand>
+        {/* Chapter 4: Open source philosophy and consolidated sponsorship */}
+        <ChapterBand spacing="none">
+          <div className="py-16 md:py-20">
+            <PhilosophySection />
+          </div>
+          <ChapterDivider />
+          <div className="py-16 md:py-20">
+            <HomepageSponsorsSection />
+          </div>
+        </ChapterBand>
 
-          {/* Chapter 4: Open source philosophy and consolidated sponsorship */}
-          <ChapterBand spacing="none">
-            <div className="py-16 md:py-20">
-              <PhilosophySection />
-            </div>
-            <ChapterDivider />
-            <div className="py-16 md:py-20">
-              <HomepageSponsorsSection />
-            </div>
-          </ChapterBand>
+        {/* Chapter 5: FAQ */}
+        <ChapterBand spacing="section">
+          <FAQ />
+        </ChapterBand>
 
-          {/* Chapter 5: FAQ */}
-          <ChapterBand spacing="section">
-            <FAQ />
-          </ChapterBand>
+        {/* Closing bookend: centered download CTA */}
+        <ChapterBand spacing="chapter" tint="subtle">
+          <ClosingCtaSection />
+        </ChapterBand>
+      </main>
 
-          {/* Closing bookend: centered download CTA */}
-          <ChapterBand spacing="chapter" tint="subtle">
-            <ClosingCtaSection />
-          </ChapterBand>
-        </main>
-
-        <SiteFooter width="default" sponsors={false} />
-      </div>
-    </CursorFieldProvider>
+      <SiteFooter width="default" sponsors={false} />
+    </div>
   );
 }
 

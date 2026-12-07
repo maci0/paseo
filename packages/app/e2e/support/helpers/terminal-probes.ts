@@ -286,6 +286,37 @@ export function summarizeTerminalRenderProbe(
   };
 }
 
+// Consuming pairing shared with the in-page probe below: each downstream
+// event matches at most one upstream event, in order, so a dropped frame
+// cannot be re-served to later keydowns and latencies after a drop stay
+// attributed to the keydown that produced them.
+export function pairStageLatencies<T extends { at: number }>(
+  from: readonly T[],
+  to: readonly { at: number }[],
+): number[] {
+  const values: number[] = [];
+  let cursor = 0;
+  for (const source of from) {
+    while (cursor < to.length && to[cursor].at < source.at) cursor += 1;
+    if (cursor >= to.length) break;
+    values.push(to[cursor].at - source.at);
+    cursor += 1;
+  }
+  return values;
+}
+
+export function pairCommitLatencies(
+  from: readonly { at: number }[],
+  writes: readonly { committedAt: number | null }[],
+): number[] {
+  return pairStageLatencies(
+    from,
+    writes.flatMap((write) =>
+      typeof write.committedAt === "number" ? [{ at: write.committedAt }] : [],
+    ),
+  );
+}
+
 export async function installTerminalKeystrokeStressProbe(page: Page): Promise<void> {
   await page.addInitScript(() => {
     interface TimedTextEvent {
@@ -388,23 +419,65 @@ export async function installTerminalKeystrokeStressProbe(page: Page): Promise<v
       const round2 = (value: number) => Math.round(value * 100) / 100;
       return {
         count: values.length,
-        minMs: round2(sorted[0] ?? 0),
+        // NaN, not 0: guarded by length above, but 0 here would read as the
+        // fastest latency if that guard ever moves.
+        minMs: round2(sorted[0] ?? NaN),
         p50Ms: round2(percentile(50)),
         p95Ms: round2(percentile(95)),
-        maxMs: round2(sorted[sorted.length - 1] ?? 0),
+        maxMs: round2(sorted[sorted.length - 1] ?? NaN),
         avgMs: round2(total / values.length),
       };
     }
 
-    function firstAtOrAfter<T extends { at: number }>(events: T[], at: number): T | null {
-      return events.find((event) => event.at >= at) ?? null;
+    // Consuming pairing: each downstream event is matched to at most one
+    // upstream event, in order. The old first-at-or-after pairing let one
+    // frame serve every earlier keydown, and dropping unmatched entries
+    // before indexing misattributed latencies after a mid-stream drop.
+    // Defined in the outer module (pairStageLatencies) and re-declared here
+    // for the serialized init script; keep the two in step.
+    function pairInPageLatencies<T extends { at: number }>(
+      from: T[],
+      to: { at: number }[],
+    ): number[] {
+      const values: number[] = [];
+      let cursor = 0;
+      for (const source of from) {
+        while (cursor < to.length && to[cursor].at < source.at) cursor += 1;
+        if (cursor >= to.length) break;
+        values.push(to[cursor].at - source.at);
+        cursor += 1;
+      }
+      return values;
     }
 
-    function firstCommitAtOrAfter(events: XtermWriteEvent[], at: number): XtermWriteEvent | null {
-      return (
-        events.find((event) => typeof event.committedAt === "number" && event.committedAt >= at) ??
-        null
+    function pairInPageCommitLatencies(
+      from: Array<{ at: number }>,
+      writes: XtermWriteEvent[],
+    ): number[] {
+      const committed = writes.filter(
+        (write): write is XtermWriteEvent & { committedAt: number } =>
+          typeof write.committedAt === "number",
       );
+      return pairInPageLatencies(
+        from,
+        committed.map((write) => ({ at: write.committedAt })),
+      );
+    }
+
+    // A stage latency is only a verdict when both stages saw the same work.
+    // Mismatched counts mean the run dropped or duplicated events mid-stream;
+    // summarizing the overlap would silently grade survivors.
+    function summarizeStagePair(
+      label: string,
+      from: AppProbeEvent[],
+      to: AppProbeEvent[],
+    ): LatencyStats | null {
+      if (from.length !== to.length) {
+        throw new Error(
+          `Terminal probe stage count mismatch for ${label}: ${from.length} vs ${to.length} — refusing this run`,
+        );
+      }
+      return summarize(latencyByIndex(from, to));
     }
 
     function countByType(events: AppProbeEvent[]): Record<string, number> {
@@ -455,31 +528,13 @@ export async function installTerminalKeystrokeStressProbe(page: Page): Promise<v
         const runtimeOperationStart = appEventsOf("runtime-operation-start", this.appEvents);
         const runtimeXtermWrite = appEventsOf("runtime-xterm-write", this.appEvents);
         const runtimeXtermCommitted = appEventsOf("runtime-xterm-committed", this.appEvents);
-        const keydownToInputFrame = this.keydowns
-          .map((keydown) => firstAtOrAfter(this.inputFrames, keydown.at)?.at ?? null)
-          .filter((at): at is number => at !== null)
-          .map((at, index) => at - this.keydowns[index].at);
-        const inputFrameToOutputFrame = this.inputFrames
-          .map((input) => {
-            const output = firstAtOrAfter(this.outputFrames, input.at);
-            return output ? output.at - input.at : null;
-          })
-          .filter((value): value is number => value !== null);
-        const outputFrameToXtermWrite = this.outputFrames
-          .map((output) => {
-            const write = firstAtOrAfter(this.xtermWrites, output.at);
-            return write ? write.at - output.at : null;
-          })
-          .filter((value): value is number => value !== null);
+        const keydownToInputFrame = pairInPageLatencies(this.keydowns, this.inputFrames);
+        const inputFrameToOutputFrame = pairInPageLatencies(this.inputFrames, this.outputFrames);
+        const outputFrameToXtermWrite = pairInPageLatencies(this.outputFrames, this.xtermWrites);
         const xtermWriteDurations = this.xtermWrites
           .map((write) => (write.committedAt === null ? null : write.committedAt - write.at))
           .filter((value): value is number => value !== null);
-        const keydownToXtermCommit = this.keydowns
-          .map((keydown) => {
-            const write = firstCommitAtOrAfter(this.xtermWrites, keydown.at);
-            return write?.committedAt ? write.committedAt - keydown.at : null;
-          })
-          .filter((value): value is number => value !== null);
+        const keydownToXtermCommit = pairInPageCommitLatencies(this.keydowns, this.xtermWrites);
 
         return {
           inputTextLength: inputText.length,
@@ -525,42 +580,70 @@ export async function installTerminalKeystrokeStressProbe(page: Page): Promise<v
           outputFramePayloadBytes: this.outputFrames.reduce((sum, frame) => sum + frame.bytes, 0),
           keydownToInputFrameMs: summarize(keydownToInputFrame),
           inputFrameToOutputFrameMs: summarize(inputFrameToOutputFrame),
-          appBinaryReceivedToFrameDecodedMs: summarize(
-            latencyByIndex(binaryReceived, frameDecoded),
+          appBinaryReceivedToFrameDecodedMs: summarizeStagePair(
+            "appBinaryReceivedToFrameDecodedMs",
+            binaryReceived,
+            frameDecoded,
           ),
-          appFrameDecodedToTerminalEmitMs: summarize(latencyByIndex(frameDecoded, terminalEmit)),
-          appTerminalEmitListenerDurationMs: summarize(
-            latencyByIndex(terminalEmit, terminalEmitted),
+          appFrameDecodedToTerminalEmitMs: summarizeStagePair(
+            "appFrameDecodedToTerminalEmitMs",
+            frameDecoded,
+            terminalEmit,
           ),
-          appTerminalEmitToStreamControllerOutputMs: summarize(
-            latencyByIndex(terminalEmit, streamControllerOutput),
+          appTerminalEmitListenerDurationMs: summarizeStagePair(
+            "appTerminalEmitListenerDurationMs",
+            terminalEmit,
+            terminalEmitted,
           ),
-          appStreamControllerDecodeToOnOutputMs: summarize(
-            latencyByIndex(streamControllerOutput, streamControllerOnOutput),
+          appTerminalEmitToStreamControllerOutputMs: summarizeStagePair(
+            "appTerminalEmitToStreamControllerOutputMs",
+            terminalEmit,
+            streamControllerOutput,
           ),
-          appStreamControllerToEmulatorWriteMs: summarize(
-            latencyByIndex(streamControllerOnOutput, emulatorWriteOutput),
+          appStreamControllerDecodeToOnOutputMs: summarizeStagePair(
+            "appStreamControllerDecodeToOnOutputMs",
+            streamControllerOutput,
+            streamControllerOnOutput,
           ),
-          appEmulatorWriteToRuntimeEnqueuedMs: summarize(
-            latencyByIndex(emulatorWriteOutput, runtimeWriteEnqueued),
+          appStreamControllerToEmulatorWriteMs: summarizeStagePair(
+            "appStreamControllerToEmulatorWriteMs",
+            streamControllerOnOutput,
+            emulatorWriteOutput,
           ),
-          appRuntimeEnqueuedToOperationStartMs: summarize(
-            latencyByIndex(runtimeWriteEnqueued, runtimeOperationStart),
+          appEmulatorWriteToRuntimeEnqueuedMs: summarizeStagePair(
+            "appEmulatorWriteToRuntimeEnqueuedMs",
+            emulatorWriteOutput,
+            runtimeWriteEnqueued,
           ),
-          appRuntimeOperationStartToXtermWriteMs: summarize(
-            latencyByIndex(runtimeOperationStart, runtimeXtermWrite),
+          appRuntimeEnqueuedToOperationStartMs: summarizeStagePair(
+            "appRuntimeEnqueuedToOperationStartMs",
+            runtimeWriteEnqueued,
+            runtimeOperationStart,
           ),
-          appRuntimeXtermWriteToCommitMs: summarize(
-            latencyByIndex(runtimeXtermWrite, runtimeXtermCommitted),
+          appRuntimeOperationStartToXtermWriteMs: summarizeStagePair(
+            "appRuntimeOperationStartToXtermWriteMs",
+            runtimeOperationStart,
+            runtimeXtermWrite,
           ),
-          appBinaryReceivedToRuntimeEnqueuedMs: summarize(
-            latencyByIndex(binaryReceived, runtimeWriteEnqueued),
+          appRuntimeXtermWriteToCommitMs: summarizeStagePair(
+            "appRuntimeXtermWriteToCommitMs",
+            runtimeXtermWrite,
+            runtimeXtermCommitted,
           ),
-          appBinaryReceivedToRuntimeOperationStartMs: summarize(
-            latencyByIndex(binaryReceived, runtimeOperationStart),
+          appBinaryReceivedToRuntimeEnqueuedMs: summarizeStagePair(
+            "appBinaryReceivedToRuntimeEnqueuedMs",
+            binaryReceived,
+            runtimeWriteEnqueued,
           ),
-          appBinaryReceivedToXtermCommitMs: summarize(
-            latencyByIndex(binaryReceived, runtimeXtermCommitted),
+          appBinaryReceivedToRuntimeOperationStartMs: summarizeStagePair(
+            "appBinaryReceivedToRuntimeOperationStartMs",
+            binaryReceived,
+            runtimeOperationStart,
+          ),
+          appBinaryReceivedToXtermCommitMs: summarizeStagePair(
+            "appBinaryReceivedToXtermCommitMs",
+            binaryReceived,
+            runtimeXtermCommitted,
           ),
           outputFrameToXtermWriteMs: summarize(outputFrameToXtermWrite),
           xtermWriteDurationMs: summarize(xtermWriteDurations),
@@ -577,6 +660,16 @@ export async function installTerminalKeystrokeStressProbe(page: Page): Promise<v
     Object.defineProperty(window, "__terminalKeystrokeStressProbe", {
       configurable: true,
       value: probe,
+    });
+
+    // App/client producers publish stage timestamps here (see
+    // packages/client/src/terminal-probe.ts). Without this sink every stage
+    // latency summarized to null while the run still passed.
+    Object.defineProperty(window, "__paseoTerminalProbeSink", {
+      configurable: true,
+      value: (event: { type: string; at: number; queueDepth?: number }) => {
+        probe.appEvents.push(event);
+      },
     });
 
     document.addEventListener(

@@ -11,7 +11,7 @@ OpenAI 通过 ChatGPT 桌面应用在 macOS、Windows 和 Linux 上提供 Codex�
 
 Paseo 是一个开源的 Agent 式开发环境。你可以在各自独立的 worktree 中并行运行多个 Agent，编辑文件，审查 diff 和拉取请求，并用终端和内置的桌面浏览器测试你的应用。它以 Apache-2.0 许可提供桌面端、移动端、Web 和 CLI。
 
-![Paseo 桌面端和移动端应用](/hero-mockup.png)
+![Paseo 桌面端和移动端应用](/hero-mockup.webp)
 
 ## 主要区别 {#the-main-difference}
 

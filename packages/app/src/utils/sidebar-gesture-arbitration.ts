@@ -33,7 +33,6 @@ export function decideLongPressMove(input: {
   const dy = input.currentPoint.y - input.startPoint.y;
   const absDx = Math.abs(dx);
   const absDy = Math.abs(dy);
-  const distance = Math.sqrt(dx * dx + dy * dy);
   const clearlyVertical = absDy >= absDx * directionalDominanceRatio;
   const clearlyHorizontal = absDx >= absDy * directionalDominanceRatio;
 
@@ -44,9 +43,9 @@ export function decideLongPressMove(input: {
     if (clearlyHorizontal && absDx > swipeSlopPx) {
       return "horizontal_swipe";
     }
-    return distance > cancelSlopPx ? "cancel_long_press" : "none";
+    return dx * dx + dy * dy > cancelSlopPx * cancelSlopPx ? "cancel_long_press" : "none";
   }
-  return distance > dragSlopPx ? "start_drag" : "none";
+  return dx * dx + dy * dy > dragSlopPx * dragSlopPx ? "start_drag" : "none";
 }
 
 export function shouldOpenContextMenuOnPressOut(input: {

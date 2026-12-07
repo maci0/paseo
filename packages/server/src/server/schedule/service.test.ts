@@ -3149,6 +3149,41 @@ describe("ScheduleService", () => {
     await expect(service.runOnce(created.id)).rejects.toThrow("already completed");
   });
 
+  test("concurrent runOnce calls run the schedule only once", async () => {
+    const runner = new OverlappingTickRunner();
+    const service = createScheduleService({
+      paseoHome: tempDir,
+      logger: createTestLogger(),
+      agentManager: new AgentManager({ logger: createTestLogger() }),
+      agentStorage,
+      providerSnapshotManager: NO_UNATTENDED_SCHEDULE_POLICY,
+      now: () => now,
+      runner: (schedule) => runner.run(schedule),
+    });
+
+    const created = await service.create({
+      prompt: "block the first tick",
+      cadence: { type: "every", everyMs: 60_000 },
+      target: {
+        type: "new-agent",
+        config: { provider: "claude", cwd: tempDir },
+      },
+    });
+
+    const first = service.runOnce(created.id);
+    const second = expect(service.runOnce(created.id)).rejects.toThrow("already running");
+    await runner.firstRunStarted;
+    try {
+      await second;
+    } finally {
+      runner.unblockFirstRun();
+      await first;
+    }
+    const inspected = await service.inspect(created.id);
+    expect(inspected.runs).toHaveLength(1);
+    expect(inspected.runs[0]?.status).toBe("succeeded");
+  });
+
   test("completeForAgent completes only schedules targeting that agent", async () => {
     const service = createScheduleService({
       paseoHome: tempDir,

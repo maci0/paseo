@@ -23,19 +23,17 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-function makeVoicePromptBlockRegex(): RegExp {
-  return new RegExp(
-    `${escapeRegExp(VOICE_PROMPT_BLOCK_START)}[\\s\\S]*?${escapeRegExp(VOICE_PROMPT_BLOCK_END)}`,
-    "g",
-  );
-}
+const VOICE_PROMPT_BLOCK_REGEX = new RegExp(
+  `${escapeRegExp(VOICE_PROMPT_BLOCK_START)}[\\s\\S]*?${escapeRegExp(VOICE_PROMPT_BLOCK_END)}`,
+  "g",
+);
 
 export function stripVoiceModeSystemPrompt(existing?: string): string | undefined {
   const trimmed = existing?.trim();
   if (!trimmed) {
     return undefined;
   }
-  const stripped = trimmed.replace(makeVoicePromptBlockRegex(), "").trim();
+  const stripped = trimmed.replace(VOICE_PROMPT_BLOCK_REGEX, "").trim();
   return stripped.length > 0 ? stripped : undefined;
 }
 

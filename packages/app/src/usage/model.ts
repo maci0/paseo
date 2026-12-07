@@ -11,16 +11,24 @@ import type {
   UsageWindow,
 } from "./types";
 
+/** A percent is a share of a window: saturate out-of-range reports, drop non-finite ones. */
+function clampShare(value: number): number | null {
+  return Number.isFinite(value) ? Math.max(0, Math.min(100, value)) : null;
+}
+
 export function usedPercent(window: UsageWindow): number | null {
-  if (window.usedPct != null) return window.usedPct;
-  if (window.remainingPct != null) return 100 - window.remainingPct;
+  if (window.usedPct != null) return clampShare(window.usedPct);
+  if (window.remainingPct != null) {
+    const remaining = clampShare(window.remainingPct);
+    return remaining == null ? null : 100 - remaining;
+  }
   return null;
 }
 
 /** The percent a window shows under the user's used/remaining preference. */
 export function displayPercent(window: UsageWindow, displayAs: UsageDisplayAs): number | null {
   if (displayAs === "used") return usedPercent(window);
-  if (window.remainingPct != null) return window.remainingPct;
+  if (window.remainingPct != null) return clampShare(window.remainingPct);
   const used = usedPercent(window);
   return used == null ? null : 100 - used;
 }

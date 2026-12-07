@@ -25,6 +25,8 @@ export interface Sponsor {
   url: string;
   /** Paths under `public/`, one per ground. Use the sponsor's official lockup. */
   logo: { onDark: string; onLight: string };
+  /** Intrinsic SVG size, so the browser reserves the logo's ratio before it loads. */
+  logoSize: { width: number; height: number };
   /** What the product is, in the sponsor's own words. Shown under the logo, wrapped to its width. */
   description: string;
 }
@@ -37,6 +39,7 @@ export const SPONSORS: ReadonlyArray<Sponsor> = [
       onDark: "/sponsors/hoplite-on-dark.svg",
       onLight: "/sponsors/hoplite-on-light.svg",
     },
+    logoSize: { width: 543, height: 132 },
     description: "Hoplite runs swarms of coding agents in the cloud.",
   },
   {
@@ -46,6 +49,7 @@ export const SPONSORS: ReadonlyArray<Sponsor> = [
       onDark: "/sponsors/encore-on-dark.svg",
       onLight: "/sponsors/encore-on-light.svg",
     },
+    logoSize: { width: 437, height: 129 },
     description: "Encore lets AI agents ship to production safely, at scale, in your own cloud.",
   },
   {
@@ -55,6 +59,7 @@ export const SPONSORS: ReadonlyArray<Sponsor> = [
       onDark: "/sponsors/logits-on-dark.svg",
       onLight: "/sponsors/logits-on-light.svg",
     },
+    logoSize: { width: 586, height: 132 },
     description: "Optimized intelligence per token, second, dollar.",
   },
 ];

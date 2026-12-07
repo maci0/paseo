@@ -14,15 +14,27 @@ const RUN_DIFF_PERF = process.env.PASEO_DIFF_PERF_E2E === "1";
 const RUN_HEADER_COMPARISON = process.env.PASEO_DIFF_HEADER_COMPARISON === "1";
 const diffPerfDescribe = RUN_DIFF_PERF ? test.describe : test.describe.skip;
 const LINE_COUNT_PER_FILE = 1_200;
-const MANY_FILE_COUNT = Number(process.env.PASEO_DIFF_MANY_FILE_COUNT ?? 2_000);
+// A typo'd env value must refuse the run, not widen its budgets: NaN made
+// every `<= budget` comparison false (a false failure), Infinity made them
+// all true, and 0 a vacuous corpus — none measured the intended gate.
+function positiveFiniteEnv(name: string, fallback: number): number {
+  const value = Number(process.env[name] ?? fallback);
+  if (!Number.isFinite(value) || value <= 0) {
+    throw new Error(`${name} must be a positive finite number, got ${process.env[name]}`);
+  }
+  return value;
+}
+const MANY_FILE_COUNT = Math.floor(positiveFiniteEnv("PASEO_DIFF_MANY_FILE_COUNT", 2_000));
 const FILE_PATHS = ["src/large-a.ts", "src/large-b.ts"] as const;
-const CPU_SLOWDOWN = Number(process.env.PASEO_DIFF_PERF_CPU_SLOWDOWN ?? 6);
+const CPU_SLOWDOWN = positiveFiniteEnv("PASEO_DIFF_PERF_CPU_SLOWDOWN", 6);
 const CHANGES_PREFERENCES_KEY = "@paseo:changes-preferences";
-const POC_MEDIAN_FRAME_MS = Number(
-  process.env.PASEO_DIFF_POC_MEDIAN_FRAME_MS ?? DIFF_POC_BASELINE.medianFrameMs,
+const POC_MEDIAN_FRAME_MS = positiveFiniteEnv(
+  "PASEO_DIFF_POC_MEDIAN_FRAME_MS",
+  DIFF_POC_BASELINE.medianFrameMs,
 );
-const POC_P95_FRAME_MS = Number(
-  process.env.PASEO_DIFF_POC_P95_FRAME_MS ?? DIFF_POC_BASELINE.p95FrameMs,
+const POC_P95_FRAME_MS = positiveFiniteEnv(
+  "PASEO_DIFF_POC_P95_FRAME_MS",
+  DIFF_POC_BASELINE.p95FrameMs,
 );
 const MAX_MEDIAN_FRAME_MS = POC_MEDIAN_FRAME_MS * 2.6;
 const MAX_P95_FRAME_MS = POC_P95_FRAME_MS * 2.4;
@@ -246,6 +258,12 @@ diffPerfDescribe("Diff canvas performance", () => {
       console.log(
         `[perf] Large-file canvas: ${JSON.stringify({ scrollReports, heapUsage, renderer })}`,
       );
+      // Math.max(...[]) is -Infinity, which passes every <= budget: a cycle
+      // list that drained to empty would read as the fastest run ever.
+      expect(
+        measuredCycles.length,
+        "large-file canvas needs measured cycles before a frame budget means anything",
+      ).toBeGreaterThan(0);
       expect(Math.max(...measuredCycles.map((cycle) => cycle.medianFrameMs))).toBeLessThanOrEqual(
         MAX_MEDIAN_FRAME_MS,
       );
@@ -459,7 +477,9 @@ async function measureWrapToggle(page: Page, name: string): Promise<WrapToggleMe
     const doneAt = performance.now();
     // Long task entries are delivered after the task ends; give the observer a turn.
     await new Promise((resolve) => setTimeout(resolve, 50));
-    const startedAt = scope.__PASEO_WRAP_TOGGLE_AT__ ?? doneAt;
+    // No pointerdown seen: the toggle was never timed, so latency is unknown,
+    // not 0ms. NaN keeps that from reading as the fastest toggle ever.
+    const startedAt = scope.__PASEO_WRAP_TOGGLE_AT__ ?? Number.NaN;
     const longTasks = (scope.__PASEO_LONG_TASKS__ ?? []).filter(
       (task) => task.startTime + task.duration >= startedAt && task.startTime <= doneAt,
     );
@@ -506,6 +526,12 @@ async function measureAdditionalPerformanceScenario(
     expect(frame.image.byteLength).toBeGreaterThan(4_000);
   }
   const measuredCycles = scrollReports.slice(1);
+  // Math.max(...[]) is -Infinity, which passes every <= budget: a cycle
+  // list that drained to empty would read as the fastest run ever.
+  expect(
+    measuredCycles.length,
+    `${name} scenario needs measured cycles before a frame budget means anything`,
+  ).toBeGreaterThan(0);
   expect(Math.max(...measuredCycles.map((cycle) => cycle.medianFrameMs))).toBeLessThanOrEqual(
     MAX_MEDIAN_FRAME_MS,
   );
@@ -667,12 +693,13 @@ async function continuouslyScrollCanvas(page: Page): Promise<{
     await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
 
     const ordered = [...frameDurations].sort((left, right) => left - right);
+    // No frames is a broken run, not a 0ms run: 0 passed every frame budget.
     const percentile = (fraction: number) =>
-      ordered[Math.min(ordered.length - 1, Math.floor(ordered.length * fraction))] ?? 0;
+      ordered[Math.min(ordered.length - 1, Math.floor(ordered.length * fraction))] ?? NaN;
     return {
       medianFrameMs: percentile(0.5),
       p95FrameMs: percentile(0.95),
-      maximumFrameMs: Math.max(...frameDurations),
+      maximumFrameMs: frameDurations.length > 0 ? Math.max(...frameDurations) : NaN,
       slowFrames: frameDurations.filter((duration) => duration > 50).length,
       endScrollTop: scroll.scrollTop,
       maximumScrollTop,
@@ -796,12 +823,13 @@ async function benchmarkManyFileHeaderScrolling(page: Page): Promise<{
     sampleHeader();
 
     const ordered = [...frameDurations].sort((left, right) => left - right);
+    // No frames is a broken run, not a 0ms run: 0 passed every frame budget.
     const percentile = (fraction: number) =>
-      ordered[Math.min(ordered.length - 1, Math.floor(ordered.length * fraction))] ?? 0;
+      ordered[Math.min(ordered.length - 1, Math.floor(ordered.length * fraction))] ?? NaN;
     return {
       medianFrameMs: percentile(0.5),
       p95FrameMs: percentile(0.95),
-      maximumFrameMs: Math.max(...frameDurations),
+      maximumFrameMs: frameDurations.length > 0 ? Math.max(...frameDurations) : NaN,
       maximumShells,
       maximumStickyCanvases,
       blankHeaderFrames,

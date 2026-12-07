@@ -6,11 +6,18 @@ export function formatContextPercentage(value: number, locale?: string): string 
 }
 
 export function formatTokenCount(value: number): string {
-  if (value >= 1_000_000) {
-    return `${Math.round(value / 1_000_000)}m`;
+  // Token counts arrive as plain numbers over the wire; a non-finite or negative
+  // value is missing data, not a count, and must not render as "NaN"/"Infinitym".
+  if (!Number.isFinite(value) || value < 0) {
+    return "0";
   }
-  if (value >= 1_000) {
-    return `${Math.round(value / 1_000)}k`;
+  const count = Math.round(value);
+  if (count >= 999_500) {
+    // 999,500 rounds to 1000k; roll over to the next unit instead.
+    return `${Math.round(count / 1_000_000)}m`;
   }
-  return Math.round(value).toString();
+  if (count >= 1_000) {
+    return `${Math.round(count / 1_000)}k`;
+  }
+  return count.toString();
 }

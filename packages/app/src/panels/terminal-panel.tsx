@@ -7,6 +7,7 @@ import invariant from "tiny-invariant";
 import type { ListTerminalsResponse } from "@getpaseo/protocol/messages";
 import { deriveTerminalActivityStatusBucket } from "@getpaseo/protocol/terminal-activity";
 import { openUrlInWorkspaceBrowser } from "@/desktop/browser/open-url-in-workspace";
+import { TerminalPane } from "./terminal-pane-content";
 import { usePaneContext, usePaneFocus } from "@/panels/pane-context";
 import { createLazyPanel } from "@/panels/lazy-panel";
 import { PanelLoading } from "@/panels/panel-loading";
