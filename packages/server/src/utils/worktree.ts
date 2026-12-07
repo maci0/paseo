@@ -3115,29 +3115,38 @@ async function localBranchExists(cwd: string, branchName: string): Promise<boole
   }
 }
 
-async function resolveUniqueLocalBranchName(cwd: string, candidateBranch: string): Promise<string> {
-  const { stdout } = await runGitCommand(
-    ["for-each-ref", "--format=%(refname:strip=2)", "refs/heads/"],
-    { cwd, envOverlay: READ_ONLY_GIT_ENV },
-  );
-  const existingBranches = new Set(stdout.trim().split("\n").filter(Boolean));
+export async function resolveUniqueLocalBranchName(
+  cwd: string,
+  candidateBranch: string,
+): Promise<string> {
   const candidateSegments = candidateBranch.split("/");
   const segments = [...candidateSegments];
   let suffix = 1;
   while (true) {
     const branchName = segments.join("/");
-    const parentConflict = segments.findIndex((_, index) =>
-      existingBranches.has(segments.slice(0, index + 1).join("/")),
+    // A literal for-each-ref pattern matches the name itself or its descendants.
+    const { stdout } = await runGitCommand(
+      ["for-each-ref", "--count=1", "--format=%(refname)", `refs/heads/${branchName}`],
+      { cwd, envOverlay: READ_ONLY_GIT_ENV },
     );
-    const childConflict = [...existingBranches].some((branch) =>
-      branch.startsWith(`${branchName}/`),
-    );
-    if (parentConflict === -1 && !childConflict) {
-      return branchName;
+    let conflictIndex = stdout ? segments.length - 1 : -1;
+    if (conflictIndex === -1) {
+      for (let index = 0; index < segments.length - 1; index++) {
+        const ref = `refs/heads/${segments.slice(0, index + 1).join("/")}`;
+        const { exitCode } = await runGitCommand(["show-ref", "--verify", "--quiet", ref], {
+          cwd,
+          envOverlay: READ_ONLY_GIT_ENV,
+          acceptExitCodes: [0, 1],
+        });
+        if (exitCode === 0) {
+          conflictIndex = index;
+          break;
+        }
+      }
     }
+    if (conflictIndex === -1) return branchName;
     // Git refs form a namespace: a branch cannot also be another branch's
     // parent directory. Rename the conflicting segment, preserving the rest.
-    const conflictIndex = parentConflict === -1 ? segments.length - 1 : parentConflict;
     segments[conflictIndex] = `${candidateSegments[conflictIndex]}-${suffix++}`;
   }
 }
