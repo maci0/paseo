@@ -708,6 +708,17 @@ describe("highlightDiffFromHunks", () => {
 });
 
 describe("highlightDiffWithFileContent", () => {
+  it("does not load Git source context for unsupported filenames", async () => {
+    const file = parseDiff(ASTRO_DIFF)[0];
+    const unsupported = { ...file, path: "notes.txt" };
+    const result = await highlightDiffWithFileContent(unsupported, ".", {
+      loadSource: async () => {
+        throw new Error("Unsupported files do not need source context");
+      },
+    });
+    expect(result).toBe(unsupported);
+  });
+
   it("renders an Astro diff with an empty expression and keeps surrounding highlighting", async () => {
     const diff = ASTRO_DIFF.replace("{title}", "{title} {}");
     const file = parseDiff(diff)[0];

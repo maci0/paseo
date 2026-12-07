@@ -738,8 +738,9 @@ async function readComparisonList(
       let highlighted = parsed;
       if (compare.highlight !== false) {
         metrics.highlightCalls++;
-        const context = await sources.read(file);
-        highlighted = await highlightDiffWithFileContent(parsed, cwd, context);
+        highlighted = await highlightDiffWithFileContent(parsed, cwd, {
+          loadSource: () => sources.read(file),
+        });
       }
       const hunks = highlighted.hunks.map((hunk) => ({
         oldStart: hunk.oldStart,
