@@ -83,15 +83,23 @@ export function createNativeTerminalScreenModel(
   }
 
   function scrollBy(input: TerminalScreenScrollInput & { direction: -1 | 1 }): TerminalScreenState {
-    const screen = render(input);
+    const bounds = options.terminal.getBufferBounds();
+    const visibleRows = resolveVisibleRows({ requestedRows: input.visibleRows, bounds });
+    const bottomViewport = resolveBottomViewport({ bounds, visibleRows });
+    const hasScrollableHistory = bounds.oldestRow < bottomViewport.firstRow;
+    const mode = hasScrollableHistory ? scrollState.mode : "following";
+    const currentFirstRow =
+      mode === "following"
+        ? bottomViewport.firstRow
+        : clamp(scrollState.firstRow, bounds.oldestRow, bottomViewport.firstRow);
     const rowDelta = Math.max(0, Math.floor(input.rows)) * input.direction;
     const nextFirstRow = clamp(
-      screen.scroll.firstRow + rowDelta,
-      screen.scroll.oldestRow,
-      screen.scroll.bottomViewport.firstRow,
+      currentFirstRow + rowDelta,
+      bounds.oldestRow,
+      bottomViewport.firstRow,
     );
-    const mode = nextFirstRow >= screen.scroll.bottomViewport.firstRow ? "following" : "scrolled";
-    scrollState = { mode, firstRow: nextFirstRow };
+    const nextMode = nextFirstRow >= bottomViewport.firstRow ? "following" : "scrolled";
+    scrollState = { mode: nextMode, firstRow: nextFirstRow };
     return render(input);
   }
 
