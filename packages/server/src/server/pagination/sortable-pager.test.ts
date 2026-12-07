@@ -24,6 +24,23 @@ const rowA: Row = { id: "a", created_at: 1, title: "alpha", updated_at: 30 };
 const rowB: Row = { id: "b", created_at: 2, title: "bravo", updated_at: 20 };
 const rowC: Row = { id: "c", created_at: 3, title: null, updated_at: 30 };
 
+test("large ordered pages yield during ranking and preserve cursor order", async () => {
+  const rows = Array.from({ length: 20_000 }, (_, index) => ({
+    ...rowA,
+    id: String(index),
+    updated_at: index % 43,
+  }));
+  const sort = pager.normalizeSort(undefined);
+  const cursor = pager.decode(pager.encode(rows[123]!, sort), sort);
+  let ranOtherWork = false;
+  setImmediate(() => {
+    ranOtherWork = true;
+  });
+  const ordered = await pager.prepareOrdered(rows, sort, 25, cursor);
+  expect(ranOtherWork).toBe(true);
+  expect([...ordered]).toEqual(pager.sorted(rows, sort, cursor));
+});
+
 describe("SortablePager.normalizeSort", () => {
   it("falls back to default when sort is undefined", () => {
     expect(pager.normalizeSort(undefined)).toEqual([{ key: "updated_at", direction: "desc" }]);
