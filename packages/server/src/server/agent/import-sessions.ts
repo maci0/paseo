@@ -65,7 +65,7 @@ export class ImportSessionsRequestError extends Error {
 export interface ListImportableProviderSessionsInput {
   request: FetchRecentProviderSessionsRequestMessage;
   agentManager: Pick<AgentManager, "listAgents" | "listImportableSessions">;
-  agentStorage: Pick<AgentStorage, "listActive" | "get">;
+  agentStorage: Pick<AgentStorage, "visitActivePersistence" | "get">;
   providerSnapshotManager: Pick<ProviderSnapshotManager, "getProviderLabel">;
 }
 
@@ -354,14 +354,11 @@ function parseRecentProviderSessionsSince(since: string | undefined): number | n
 
 async function collectImportedProviderSessions(
   agentManager: Pick<AgentManager, "listAgents">,
-  agentStorage: Pick<AgentStorage, "listActive" | "get">,
+  agentStorage: Pick<AgentStorage, "visitActivePersistence" | "get">,
   providerFilter: Set<string> | undefined,
 ): Promise<{ handles: Set<string>; count: number }> {
   const handles = new Set<string>();
   const sessions = new Set<string>();
-  // Archived sessions can be imported again. Read the active catalog without loading the archive.
-  const records = await agentStorage.listActive();
-
   const collect = (
     provider: AgentProvider | StoredAgentRecord["provider"] | string,
     persistence: AgentPersistenceHandle | null | undefined,
@@ -371,17 +368,18 @@ async function collectImportedProviderSessions(
     collectProviderSessionHandleKeys(handles, provider, persistence);
   };
 
-  for (const agent of agentManager.listAgents()) {
-    if (!agent.persistence || (providerFilter && !providerFilter.has(agent.provider))) continue;
-    if ((await agentStorage.get(agent.id))?.archivedAt) continue;
-    collect(agent.provider, agent.persistence);
-  }
-
-  for (const record of records) {
+  // Archived sessions can be imported again. Keep only the handles from active rows.
+  await agentStorage.visitActivePersistence((record) => {
     collect(record.provider, record.persistence);
     for (const previous of record.previousSessions ?? []) {
       collect(previous.provider, previous);
     }
+  });
+
+  for (const agent of agentManager.listAgents()) {
+    if (!agent.persistence || (providerFilter && !providerFilter.has(agent.provider))) continue;
+    if ((await agentStorage.get(agent.id))?.archivedAt) continue;
+    collect(agent.provider, agent.persistence);
   }
 
   return { handles, count: sessions.size };

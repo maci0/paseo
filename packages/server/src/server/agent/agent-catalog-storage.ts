@@ -168,6 +168,20 @@ export class SqliteAgentCatalog {
     this.readWhere(visit, ACTIVE);
   }
 
+  readActivePersistence(visit: (value: unknown) => void): void {
+    this.database.read((sql) => {
+      for (const row of sql.iterate<{ persistence: string }>(
+        `SELECT json_object(
+          'provider', json_extract(record, '$.provider'),
+          'persistence', json_extract(record, '$.persistence'),
+          'previousSessions', coalesce(json_extract(record, '$.previousSessions'), json('[]'))
+        ) AS persistence FROM agent_catalog_records WHERE ${ACTIVE}`,
+      )) {
+        visit(JSON.parse(row.persistence));
+      }
+    });
+  }
+
   hasAtMostActive(limit: number): boolean {
     return this.database.read(
       (sql) =>

@@ -137,9 +137,13 @@ function createImportWorkspace(
 
 function importListingStorage(
   records: StoredAgentRecord[],
-): Pick<AgentStorage, "listActive" | "get"> {
+): Pick<AgentStorage, "visitActivePersistence" | "get"> {
   return {
-    listActive: async () => records.filter((record) => !record.archivedAt),
+    visitActivePersistence: async (visit) => {
+      for (const record of records) {
+        if (!record.archivedAt) visit(record);
+      }
+    },
     get: async (id) => records.find((record) => record.id === id) ?? null,
   };
 }

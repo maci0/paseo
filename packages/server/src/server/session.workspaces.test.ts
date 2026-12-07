@@ -3531,8 +3531,8 @@ test("fetch_recent_provider_sessions_request lists importable provider sessions 
       providerErrors: [],
     };
   };
-  session.agentStorage.listAll = async () => [
-    {
+  session.agentStorage.visitActivePersistence = async (visit) => {
+    visit({
       id: "stored-agent",
       provider: "codex",
       cwd: "/tmp/recent",
@@ -3546,8 +3546,9 @@ test("fetch_recent_provider_sessions_request lists importable provider sessions 
         sessionId: "stored-session",
         nativeHandle: "stored-handle",
       },
-    },
-  ];
+    });
+  };
+  session.agentStorage.get = async () => null;
 
   await session.handleMessage({
     type: "fetch_recent_provider_sessions_request",
@@ -3598,7 +3599,7 @@ test("fetch_recent_provider_sessions_request forwards providerFilter to agent ma
 
   session.emit = (message) => emitted.push(message as { type: string; payload: unknown });
   session.agentManager.listAgents = () => [];
-  session.agentStorage.listAll = async () => [];
+  session.agentStorage.visitActivePersistence = async () => {};
   session.agentManager.listImportableSessions = async (options?: unknown) => {
     capturedOptions = options as { providerFilter?: Set<string>; limit?: number };
     return {
@@ -3643,7 +3644,8 @@ test("fetch_recent_provider_sessions_request reports filteredAlreadyImportedCoun
       },
     },
   ];
-  session.agentStorage.listAll = async () => [];
+  session.agentStorage.visitActivePersistence = async () => {};
+  session.agentStorage.get = async () => null;
   session.agentManager.listImportableSessions = async () => ({
     sessions: [
       {

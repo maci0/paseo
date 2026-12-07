@@ -124,6 +124,11 @@ function foldLegacyRecordFields(record: RawStoredAgentRecord): StoredAgentRecord
 }
 
 const STORED_AGENT_SCHEMA = RAW_STORED_AGENT_SCHEMA.transform(foldLegacyRecordFields);
+const STORED_AGENT_PERSISTENCE_SCHEMA = RAW_STORED_AGENT_SCHEMA.pick({
+  provider: true,
+  persistence: true,
+  previousSessions: true,
+});
 
 export function parseStoredAgentRecord(value: unknown): StoredAgentRecord {
   return STORED_AGENT_SCHEMA.parse(value);
@@ -295,6 +300,19 @@ export class AgentStorage {
       options?.includeArchived ? this.cache.keys() : this.activeIds,
       (id) => this.cache.get(id)!,
     );
+  }
+
+  async visitActivePersistence(
+    visit: (record: z.infer<typeof STORED_AGENT_PERSISTENCE_SCHEMA>) => void,
+  ): Promise<void> {
+    await this.initialize();
+    const catalog = this.unloadedCatalog;
+    if (catalog) {
+      catalog.readActivePersistence((value) => visit(STORED_AGENT_PERSISTENCE_SCHEMA.parse(value)));
+      return;
+    }
+    await this.load();
+    for (const id of this.activeIds) visit(this.cache.get(id)!);
   }
 
   async listByWorkspaces(
