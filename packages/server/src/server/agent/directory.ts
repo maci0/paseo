@@ -122,6 +122,9 @@ export class AgentDirectory {
     agent: DiscoverableAgent,
     visibility: BackgroundVisibility = false,
   ): Promise<boolean> {
+    if (visibility !== false || agent.internal || agent.background) {
+      return admits(agent, false, visibility);
+    }
     const workspace = agent.workspaceId ? await this.deps.workspaces.get(agent.workspaceId) : null;
     return admits(agent, workspace?.background === true, visibility);
   }
@@ -161,7 +164,9 @@ export class AgentDirectory {
     const workspaceIds = new Set<string>();
     for (const agents of agentGroups) {
       for (const agent of agents) {
-        if (agent.workspaceId) workspaceIds.add(agent.workspaceId);
+        if (agent.workspaceId && !agent.internal && !agent.background) {
+          workspaceIds.add(agent.workspaceId);
+        }
       }
     }
     const batch: string[] = [];
@@ -197,16 +202,14 @@ export class AgentDirectory {
     }
 
     const backgroundWorkspaceIds =
-      visibility === true
-        ? new Set<string>()
-        : await this.readBackgroundWorkspaces([selectedLive, records]);
+      visibility === false ? await this.readBackgroundWorkspaces([selectedLive, records]) : null;
     const matches = (
       agent: DiscoverableAgent & { archivedAt?: string | null; labels?: Record<string, string> },
     ) =>
       (filter?.includeArchived || !agent.archivedAt) &&
       admits(
         agent,
-        agent.workspaceId !== undefined && backgroundWorkspaceIds.has(agent.workspaceId),
+        agent.workspaceId !== undefined && backgroundWorkspaceIds?.has(agent.workspaceId) === true,
         visibility,
       ) &&
       labels.every(([key, value]) => agent.labels?.[key] === value);
