@@ -1,3 +1,4 @@
+import { SharedTimelineSearches } from "./chat-search/shared-searches.js";
 import { compileSearchPageFilter } from "./chat-search/page-filter.js";
 import { readSearchBatches, searchTimeline } from "./chat-search/index.js";
 import type {
@@ -1231,6 +1232,9 @@ function extractSwitchSourceFromStored(storedRecord: StoredAgentRecord) {
 }
 
 export class AgentManager {
+  private readonly searches = new SharedTimelineSearches<
+    Awaited<ReturnType<typeof searchTimeline>> & { epoch: string; retirementCount: number }
+  >();
   private readonly pluginLifecycle: PluginLifecycle | undefined;
   private readonly retiredInternalAgents = new Map<
     string,
@@ -2010,20 +2014,31 @@ export class AgentManager {
     const scope = { agentId: id };
     const before = await this.timeline.describe(scope);
     if (!before) throw new Error("History changed; search again");
-    const filter = compileSearchPageFilter(query);
-    const batches = readSearchBatches(
-      (afterSeq, throughSeq) => this.timeline.searchRows(scope, afterSeq, throughSeq, filter),
+    const key = JSON.stringify([
+      id,
+      before.epoch,
       before.seq,
+      before.retirementCount,
+      query,
       cursor,
-      signal,
-    );
-    const result = await searchTimeline({ batches, query, pageSize });
-    signal?.throwIfAborted();
-    const after = await this.timeline.describe(scope);
-    if (after?.epoch !== before.epoch || after.retirementCount !== before.retirementCount) {
-      throw new Error("History changed; search again");
-    }
-    return { ...result, epoch: before.epoch, retirementCount: before.retirementCount };
+      pageSize,
+    ]);
+    return this.searches.run(key, signal, async (sharedSignal) => {
+      const filter = compileSearchPageFilter(query);
+      const batches = readSearchBatches(
+        (afterSeq, throughSeq) => this.timeline.searchRows(scope, afterSeq, throughSeq, filter),
+        before.seq,
+        cursor,
+        sharedSignal,
+      );
+      const result = await searchTimeline({ batches, query, pageSize });
+      sharedSignal.throwIfAborted();
+      const after = await this.timeline.describe(scope);
+      if (after?.epoch !== before.epoch || after.retirementCount !== before.retirementCount) {
+        throw new Error("History changed; search again");
+      }
+      return { ...result, epoch: before.epoch, retirementCount: before.retirementCount };
+    });
   }
 
   async getTimelineRows(id: string): Promise<AgentTimelineRow[]> {
