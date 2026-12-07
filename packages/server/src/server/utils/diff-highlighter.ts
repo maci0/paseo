@@ -41,6 +41,10 @@ interface HighlightDiffWithFileContentOptions {
   signal?: AbortSignal;
   oldFileContent?: string | null;
   newFileContent?: string | null;
+  loadSource?: () => Promise<{
+    oldFileContent: string | null;
+    newFileContent: string | null | undefined;
+  }>;
 }
 
 interface ParseAndHighlightDiffOptions {
@@ -397,14 +401,15 @@ export async function highlightDiffWithFileContent(
 ): Promise<ParsedDiffFile> {
   if (!isDiffHighlightEligible(file, options)) return file;
 
+  const source = options.loadSource ? await options.loadSource() : options;
   const newContent =
-    typeof options.newFileContent === "string"
-      ? options.newFileContent
+    typeof source.newFileContent === "string"
+      ? source.newFileContent
       : await readHighlightSource(resolve(cwd, file.path));
   if (options.signal?.aborted) return file;
 
   const oldTokens = await highlightAvailableSource(
-    options.oldFileContent,
+    source.oldFileContent,
     file.path,
     options.signal,
   );
