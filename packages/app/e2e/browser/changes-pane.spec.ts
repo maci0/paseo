@@ -826,10 +826,17 @@ test("changes file actions open below the right-click without a reserved kebab",
   expect(fileRowBounds).not.toBeNull();
   await fileRow.click({ button: "right", position: { x: 80, y: 10 } });
   await expect(page.getByTestId("diff-file-0-open-file")).toBeVisible();
-  const menuBounds = await page.getByTestId("diff-file-0-context-menu").boundingBox();
-  expect(menuBounds).not.toBeNull();
-  expect(Math.abs(menuBounds!.x - (fileRowBounds!.x + 80))).toBeLessThanOrEqual(1);
-  expect(menuBounds!.y).toBeGreaterThan(fileRowBounds!.y + 10);
+  const menu = page.getByTestId("diff-file-0-context-menu");
+  await expect
+    .poll(async () => {
+      const bounds = await menu.boundingBox();
+      return (
+        bounds !== null &&
+        Math.abs(bounds.x - (fileRowBounds!.x + 80)) <= 1 &&
+        bounds.y > fileRowBounds!.y + 10
+      );
+    })
+    .toBe(true);
   await page.getByTestId("diff-file-0-open-file").click();
 
   await expect(page.getByTestId("workspace-file-pane")).toBeVisible();
