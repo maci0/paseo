@@ -129,7 +129,9 @@ export async function fetchAgentHistoryPage(input: {
 }
 
 function compareLatestActivity(a: AggregatedAgent, b: AggregatedAgent): number {
-  return b.lastActivityAt.getTime() - a.lastActivityAt.getTime();
+  const left = a.lastActivityAt.getTime();
+  const right = b.lastActivityAt.getTime();
+  return (Number.isNaN(right) ? -Infinity : right) - (Number.isNaN(left) ? -Infinity : left);
 }
 
 /**

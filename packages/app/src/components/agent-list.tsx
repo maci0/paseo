@@ -4,7 +4,7 @@ import {
   Text,
   Pressable,
   RefreshControl,
-  FlatList,
+  VirtualizedList,
   type ListRenderItem,
   type PressableStateCallbackType,
 } from "react-native";
@@ -28,8 +28,8 @@ import { StatusBadge, type StatusBadgeVariant } from "@/components/ui/status-bad
 import { findHighlightRanges } from "@/components/ui/highlighted-text-segments";
 
 import {
-  createDateSectionClassifier,
-  DATE_SECTION_ORDER,
+  getHistoryDateRow,
+  indexHistoryDateRows,
   type DateSectionKey,
 } from "./agent-list-date-sections";
 
@@ -48,9 +48,9 @@ interface AgentListProps {
 
 const HISTORY_MATCH_OPTIONS = { typoTolerant: true } as const;
 
-type FlatListItem =
-  | { type: "header"; key: string; section: DateSectionKey }
-  | { type: "agent"; key: string; agent: AggregatedAgent };
+type HistoryRow = ReturnType<typeof getHistoryDateRow<AggregatedAgent>>;
+const getHistoryRowCount = (data: ReturnType<typeof indexHistoryDateRows<AggregatedAgent>>) =>
+  data.length;
 
 function formatDateSectionLabel(t: TFunction, section: DateSectionKey): string {
   switch (section) {
@@ -382,33 +382,11 @@ export function AgentList({
     setActionAgent(null);
   }, [actionAgent, actionClient, archiveAgent]);
 
-  const flatItems = useMemo((): FlatListItem[] => {
-    const dateSection = createDateSectionClassifier();
-    const buckets = new Map<DateSectionKey, AggregatedAgent[]>();
-    for (const agent of agents) {
-      const section = dateSection(agent.lastActivityAt);
-      const existing = buckets.get(section) ?? [];
-      existing.push(agent);
-      buckets.set(section, existing);
-    }
+  const historyRows = useMemo(() => indexHistoryDateRows(agents), [agents]);
 
-    const result: FlatListItem[] = [];
-    for (const section of DATE_SECTION_ORDER) {
-      const data = buckets.get(section);
-      if (!data || data.length === 0) {
-        continue;
-      }
-      result.push({ type: "header", key: `header:${section}`, section });
-      for (const agent of data) {
-        result.push({ type: "agent", key: `${agent.serverId}:${agent.id}`, agent });
-      }
-    }
-    return result;
-  }, [agents]);
-
-  const renderItem: ListRenderItem<FlatListItem> = useCallback(
+  const renderItem: ListRenderItem<HistoryRow> = useCallback(
     ({ item }) => {
-      if (item.type === "header") {
+      if ("section" in item) {
         return (
           <View style={styles.sectionHeading}>
             <Text style={styles.sectionTitle}>{formatDateSectionLabel(t, item.section)}</Text>
@@ -417,7 +395,7 @@ export function AgentList({
       }
       return (
         <SessionRow
-          agent={item.agent}
+          agent={item}
           search={search}
           isMobile={isMobile}
           selectedAgentId={selectedAgentId}
@@ -440,7 +418,11 @@ export function AgentList({
     ],
   );
 
-  const keyExtractor = useCallback((item: FlatListItem) => item.key, []);
+  const keyExtractor = useCallback(
+    (item: HistoryRow) =>
+      "section" in item ? `header:${item.section}` : `${item.serverId}:${item.id}`,
+    [],
+  );
 
   const refreshColors = useMemo(
     () => [theme.colors.foregroundMuted],
@@ -470,8 +452,10 @@ export function AgentList({
 
   return (
     <>
-      <FlatList
-        data={flatItems}
+      <VirtualizedList<HistoryRow>
+        data={historyRows}
+        getItem={getHistoryDateRow}
+        getItemCount={getHistoryRowCount}
         style={styles.list}
         contentContainerStyle={styles.listContent}
         keyExtractor={keyExtractor}

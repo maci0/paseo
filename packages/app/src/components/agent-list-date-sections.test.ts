@@ -1,0 +1,30 @@
+import { describe, expect, it } from "vitest";
+import { getHistoryDateRow, indexHistoryDateRows } from "./agent-list-date-sections";
+
+describe("indexed History rows", () => {
+  it("inserts headers only for populated sections and keeps row references and order", () => {
+    const now = new Date(2026, 6, 20, 15);
+    const agents = [
+      { lastActivityAt: now, id: "first" },
+      { lastActivityAt: now, id: "tie" },
+      { lastActivityAt: new Date(2026, 6, 16), id: "week" },
+      { lastActivityAt: new Date(2026, 3, 1), id: "old" },
+      { lastActivityAt: new Date(NaN), id: "unknown" },
+    ];
+    const indexed = indexHistoryDateRows(agents, now);
+    expect(
+      Array.from({ length: indexed.length }, (_, index) => getHistoryDateRow(indexed, index)),
+    ).toEqual([
+      { section: "today" },
+      agents[0],
+      agents[1],
+      { section: "thisWeek" },
+      agents[2],
+      { section: "older" },
+      agents[3],
+      agents[4],
+    ]);
+    expect(getHistoryDateRow(indexed, 2)).toBe(agents[1]);
+    expect(indexHistoryDateRows([], now).length).toBe(0);
+  });
+});

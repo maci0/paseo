@@ -30,3 +30,61 @@ export function createDateSectionClassifier(now = new Date()) {
     return "older";
   };
 }
+
+interface HistoryDateHeader {
+  section: DateSectionKey;
+}
+
+interface HistoryDateSection {
+  start: number;
+  end: number;
+  header: HistoryDateHeader;
+}
+
+interface DatedHistoryRow {
+  lastActivityAt: Date;
+}
+
+interface HistoryDateRows<Row extends DatedHistoryRow> {
+  rows: ArrayLike<Row>;
+  sections: HistoryDateSection[];
+  length: number;
+}
+
+/** History already ranks rows newest first. Find section boundaries without walking those rows. */
+export function indexHistoryDateRows<Row extends DatedHistoryRow>(
+  rows: ArrayLike<Row>,
+  now?: Date,
+): HistoryDateRows<Row> {
+  const classify = createDateSectionClassifier(now);
+  const sections: HistoryDateSection[] = [];
+  let start = 0;
+  for (const section of DATE_SECTION_ORDER) {
+    let end = rows.length;
+    if (section !== "older") {
+      let low = start;
+      while (low < end) {
+        const middle = low + Math.floor((end - low) / 2);
+        if (classify(rows[middle].lastActivityAt) === section) low = middle + 1;
+        else end = middle;
+      }
+    }
+    if (end > start) sections.push({ start, end, header: { section } });
+    start = end;
+  }
+  return { rows, sections, length: rows.length + sections.length };
+}
+
+export function getHistoryDateRow<Row extends DatedHistoryRow>(
+  data: HistoryDateRows<Row>,
+  index: number,
+): Row | HistoryDateHeader {
+  let offset = index;
+  for (const { start, end, header } of data.sections) {
+    if (offset === 0) return header;
+    const count = end - start;
+    if (offset <= count) return data.rows[start + offset - 1];
+    offset -= count + 1;
+  }
+  throw new RangeError(`History row index out of range: ${index}`);
+}
