@@ -41,12 +41,11 @@ import {
   buildProviderLabelMap,
   collectProviderErrorRows,
   computeEmptyState,
-  type DirectoryProject,
   formatDirectoryLabel,
   getPromptPreview,
   getSessionTitle,
   hasMoreSessions,
-  resolveDirectoryLabel,
+  prepareDirectoryLabel,
   nextPageLimit,
   PER_PROVIDER_LIMIT,
   previousPageLimit,
@@ -613,25 +612,21 @@ export function ImportSessionSheet({
     return aggregatedEntries.filter((entry) => entry.providerId === selectedProvider);
   }, [aggregatedEntries, selectedProvider]);
 
-  const projectServerIds = useMemo(() => (serverId ? [serverId] : []), [serverId]);
-  const hostProjects = useHostProjects(projectServerIds);
-  const directoryProjects = useMemo<DirectoryProject[]>(
-    () =>
-      hostProjects.map((project) => ({
-        rootPath: project.iconWorkingDir,
-        name: project.projectName,
-      })),
-    [hostProjects],
-  );
-
   // A scoped sheet only lists one directory, so naming it on every row is noise.
-  const showRowFolders = scopeCwd === null;
+  const showRowFolders = visible && scopeCwd === null;
+  const projectServerIds = useMemo(
+    () => (showRowFolders && serverId ? [serverId] : []),
+    [serverId, showRowFolders],
+  );
+  const hostProjects = useHostProjects(projectServerIds);
+  const directoryLabel = useMemo(
+    () => (showRowFolders ? prepareDirectoryLabel(hostProjects) : null),
+    [hostProjects, showRowFolders],
+  );
   const resolveFolder = useCallback(
     (entry: FetchRecentProviderSessionEntry) =>
-      showRowFolders
-        ? formatDirectoryLabel(resolveDirectoryLabel(entry.cwd, directoryProjects))
-        : null,
-    [showRowFolders, directoryProjects],
+      directoryLabel ? formatDirectoryLabel(directoryLabel(entry.cwd)) : null,
+    [directoryLabel],
   );
 
   const filterComboboxOptions = useMemo<ComboboxOption[]>(

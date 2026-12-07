@@ -12,7 +12,7 @@ import {
   hasMoreSessions,
   nextPageLimit,
   PER_PROVIDER_LIMIT,
-  resolveDirectoryLabel,
+  prepareDirectoryLabel,
   resolveImportTarget,
   resolveProvidersToFetch,
   requiresImportSessionsHostUpgrade,
@@ -275,25 +275,25 @@ describe("hasMoreSessions", () => {
   });
 });
 
-describe("resolveDirectoryLabel", () => {
+describe("prepareDirectoryLabel", () => {
   const projects = [
-    { rootPath: "/home/me/paseo", name: "paseo" },
-    { rootPath: "/home/me/paseo/packages/app", name: "paseo app" },
+    { iconWorkingDir: "/home/me/paseo", projectName: "paseo" },
+    { iconWorkingDir: "/home/me/paseo/packages/app", projectName: "paseo app" },
   ];
 
   it("names the project root after the project alone", () => {
-    expect(resolveDirectoryLabel("/home/me/paseo", projects)).toEqual({ name: "paseo" });
+    expect(prepareDirectoryLabel(projects)("/home/me/paseo")).toEqual({ name: "paseo" });
   });
 
   it("qualifies a worktree under the project with its path below the root", () => {
     expect(
-      resolveDirectoryLabel("/home/me/paseo/.dev/worktrees/abc/zebra", [projects[0]!]),
+      prepareDirectoryLabel([projects[0]!])("/home/me/paseo/.dev/worktrees/abc/zebra"),
     ).toEqual({ name: "paseo", detail: ".dev/worktrees/abc/zebra" });
   });
 
   it("tells two worktrees of the same project apart", () => {
-    const zebra = resolveDirectoryLabel("/home/me/paseo/.dev/worktrees/abc/zebra", [projects[0]!]);
-    const otter = resolveDirectoryLabel("/home/me/paseo/.dev/worktrees/def/otter", [projects[0]!]);
+    const zebra = prepareDirectoryLabel([projects[0]!])("/home/me/paseo/.dev/worktrees/abc/zebra");
+    const otter = prepareDirectoryLabel([projects[0]!])("/home/me/paseo/.dev/worktrees/def/otter");
     expect(zebra).not.toEqual(otter);
     expect([zebra.detail, otter.detail]).toEqual([
       ".dev/worktrees/abc/zebra",
@@ -302,7 +302,7 @@ describe("resolveDirectoryLabel", () => {
   });
 
   it("picks the most specific project root containing the directory", () => {
-    expect(resolveDirectoryLabel("/home/me/paseo/packages/app/src", projects)).toEqual({
+    expect(prepareDirectoryLabel(projects)("/home/me/paseo/packages/app/src")).toEqual({
       name: "paseo app",
       detail: "src",
     });
@@ -310,18 +310,28 @@ describe("resolveDirectoryLabel", () => {
 
   it("ignores trailing slashes on both sides", () => {
     expect(
-      resolveDirectoryLabel("/home/me/paseo/", [{ rootPath: "/home/me/paseo/", name: "p" }]),
+      prepareDirectoryLabel([{ iconWorkingDir: "/home/me/paseo/", projectName: "p" }])(
+        "/home/me/paseo/",
+      ),
     ).toEqual({ name: "p" });
   });
 
   it("does not match a project root that is only a string prefix", () => {
-    expect(resolveDirectoryLabel("/home/me/paseo-fork", projects)).toEqual({
+    expect(prepareDirectoryLabel(projects)("/home/me/paseo-fork")).toEqual({
       name: "/home/me/paseo-fork",
     });
   });
 
+  it("keeps the first project when normalized roots are duplicated", () => {
+    const resolve = prepareDirectoryLabel([
+      { iconWorkingDir: "/work/a/", projectName: "first" },
+      { iconWorkingDir: "/work/a", projectName: "second" },
+    ]);
+    expect(resolve("/work/a/tree")).toEqual({ name: "first", detail: "tree" });
+  });
+
   it("falls back to the path when no project owns the directory", () => {
-    expect(resolveDirectoryLabel("/tmp/scratch", projects)).toEqual({ name: "/tmp/scratch" });
+    expect(prepareDirectoryLabel(projects)("/tmp/scratch")).toEqual({ name: "/tmp/scratch" });
   });
 });
 
