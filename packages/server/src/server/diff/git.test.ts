@@ -909,6 +909,22 @@ test("scopes modified commit files while preserving cross-directory renames", as
     const oldName = await listCommitPathComparison(cwd, head, base, "original.txt");
     expect(oldName.files).toEqual([]);
     await oldName.close();
+
+    // Two destination paths make the single-pair shortcut unsafe. Preserve
+    // Git's global match and report the other file as an ordinary addition.
+    await writeFile(join(cwd, "moved", "extra.txt"), "unrelated addition\n");
+    git("add", ".");
+    git("-c", "commit.gpgsign=false", "commit", "-m", "also add a file");
+    const ambiguous = await listCommitPathComparison(
+      cwd,
+      git("rev-parse", "HEAD"),
+      base,
+      "moved/renamed.txt",
+    );
+    expect(ambiguous.files.map((file) => [file.entry.path, file.entry.oldPath])).toEqual([
+      ["moved/renamed.txt", "original.txt"],
+    ]);
+    await ambiguous.close();
   } finally {
     await rm(cwd, { recursive: true, force: true });
   }
