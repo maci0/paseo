@@ -54,12 +54,21 @@ function longestRun(values, predicate) {
 }
 
 function summarize(values) {
+  // A missing paint/input timestamp makes that entry NaN; sorting it in
+  // ranked whole NaN at the extremes and Math.max read it as -Infinity
+  // (round → -Inf), i.e. a fast run for keys that never painted. The
+  // dispatch/value checks above already refuse lost input, so refuse here
+  // too instead of summarizing a censored sample set.
+  if (values.some((value) => !Number.isFinite(value))) {
+    throw new Error("Typing benchmark has non-finite latency samples — refusing this run");
+  }
   return {
     p50Ms: round(percentile(values, 0.5)),
     p95Ms: round(percentile(values, 0.95)),
     p99Ms: round(percentile(values, 0.99)),
-    maxMs: round(Math.max(...values)),
-    stdevMs: round(standardDeviation(values)),
+    // Math.max(...[]) is -Infinity, which read as the fastest typing run.
+    maxMs: values.length > 0 ? round(Math.max(...values)) : NaN,
+    stdevMs: values.length > 0 ? round(standardDeviation(values)) : NaN,
     over16Ms: values.filter((value) => value > 16.67).length,
     over24Ms: values.filter((value) => value > 24).length,
     over32Ms: values.filter((value) => value > 32).length,
@@ -558,7 +567,9 @@ async function measureTarget(page, input, target, originalText) {
     ...summarize(latencies),
     inputProcessing: summarize(processing),
     p95DispatchLatenessMs: round(percentile(dispatchLateness, 0.95)),
-    maxDispatchLatenessMs: round(Math.max(...dispatchLateness)),
+    // NaN when nothing was dispatched; Math.max(...[]) was -Infinity.
+    maxDispatchLatenessMs:
+      dispatchLateness.length > 0 ? round(Math.max(...dispatchLateness)) : NaN,
     coalescedFrames: measuredText.length - state.paintedFrames,
     reactCommitCount: rootCommits.length,
     rootReactDurationMs: round(rootCommits.reduce((sum, commit) => sum + commit.rootDurationMs, 0)),

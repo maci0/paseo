@@ -472,6 +472,8 @@ async function measurePing(client: DaemonClientLike, durationMs: number): Promis
 interface LoadController {
   agentIds: string[];
   noisyTerminalId: string | null;
+  /** First background-load failure, if any; the level refuses its verdict on it. */
+  readonly failure: string | null;
   stop(): Promise<void>;
 }
 
@@ -524,6 +526,7 @@ async function startLoad(
   spec: LevelSpec,
 ): Promise<LoadController> {
   const agentIds: string[] = [];
+  let loadFailure: string | null = null;
   for (let i = 0; i < spec.mockAgents; i += 1) {
     const agent = await client.createAgent({
       provider: "mock",
@@ -534,16 +537,22 @@ async function startLoad(
     });
     agentIds.push(agent.id);
     // Kick off the sustained stream.
-    await client.sendAgentMessage(agent.id, "start streaming").catch(() => undefined);
+    // No catch: a load agent that never starts streaming makes this level
+    // idle while its label says otherwise, and its numbers still print.
+    await client.sendAgentMessage(agent.id, "start streaming");
   }
 
   let bigDiffTimer: ReturnType<typeof setInterval> | null = null;
   if (spec.bigDiffEvery2s && agentIds.length > 0) {
     bigDiffTimer = setInterval(() => {
       const target = agentIds[0];
-      void client
+      // Fire-and-forget stays: a diff burst failing mid-level must not crash
+    // the harness, but the failure decides nothing silently (see below).
+    void client
         .sendAgentMessage(target, "emit 200000 byte large diff agent stream update")
-        .catch(() => undefined);
+        .catch((error: unknown) => {
+          loadFailure = error instanceof Error ? error.message : String(error);
+        });
     }, 2_000);
     bigDiffTimer.unref?.();
   }
@@ -553,15 +562,20 @@ async function startLoad(
     const created = await client.createTerminal(cwd, `${spec.id}-noisy`, undefined, {
       workspaceId,
     });
-    if (created.terminal) {
-      noisyTerminalId = created.terminal.id;
-      await client.subscribeTerminal(noisyTerminalId);
-      // Continuous infinite emit loop in the shell.
-      client.sendTerminalInput(noisyTerminalId, {
-        type: "input",
-        data: `node -e "setInterval(()=>process.stdout.write('y'.repeat(4096)),20)"\r`,
-      });
+    if (!created.terminal) {
+      // L3's label promises a second noisy terminal; without one the level
+      // silently measures L2 again under a different name.
+      throw new Error(
+        `${spec.id}: second noisy terminal was not created (${created.error ?? "no error"}) — refusing this level's verdict`,
+      );
     }
+    noisyTerminalId = created.terminal.id;
+    await client.subscribeTerminal(noisyTerminalId);
+    // Continuous infinite emit loop in the shell.
+    client.sendTerminalInput(noisyTerminalId, {
+      type: "input",
+      data: `node -e "setInterval(()=>process.stdout.write('y'.repeat(4096)),20)"\r`,
+    });
   }
 
   // Let the streams warm up before we start measuring.
@@ -570,6 +584,9 @@ async function startLoad(
   return {
     agentIds,
     noisyTerminalId,
+    get failure() {
+      return loadFailure;
+    },
     async stop() {
       if (bigDiffTimer) {
         clearInterval(bigDiffTimer);
@@ -624,12 +641,19 @@ async function runLevel(
       `    echo p50=${echo.latencyMs.p50}ms p95=${echo.latencyMs.p95}ms max=${echo.latencyMs.max}ms (${echo.hits}/${echo.samples} hits)`,
     );
 
-    // Refuse a level whose echo never arrived: its percentiles summarize
-    // fewer (or zero) samples than the rest, so levels stop comparing the
-    // same work. Zero hits is a refusal, not a 0ms level.
-    if (echo.hits === 0) {
+    // Refuse a level whose echo stopped short, not only at zero hits: a
+    // percentile over the survivors drops the slowest samples (every miss
+    // waited out the 2s frame timeout), so a level that lost its worst
+    // echoes reads faster than the levels it still answered. Partial hits
+    // compare different work; refuse rather than rank them.
+    if (echo.hits !== echo.samples) {
       throw new Error(
-        `${spec.id}: echo produced 0/${echo.samples} hits — refusing this level's verdict`,
+        `${spec.id}: echo produced ${echo.hits}/${echo.samples} hits — refusing this level's verdict`,
+      );
+    }
+    if (load.failure !== null) {
+      throw new Error(
+        `${spec.id}: background load failed (${load.failure}) — refusing this level's verdict`,
       );
     }
 
@@ -643,8 +667,18 @@ async function runLevel(
     console.log(
       `    burst drain=${burst.drainMs}ms frames=${burst.outputFrames} gap_p95=${burst.interFrameGapMs.p95}ms snap=${burst.snapshotFrames} restore=${burst.restoreFrames}`,
     );
+    if (load.failure !== null) {
+      throw new Error(
+        `${spec.id}: background load failed during burst (${load.failure}) — refusing this level's verdict`,
+      );
+    }
 
     await pingDone;
+    if (pingMs.count === 0) {
+      throw new Error(
+        `${spec.id}: ping produced no samples — refusing this level's verdict`,
+      );
+    }
     console.log(`    ping p50=${pingMs.p50}ms p95=${pingMs.p95}ms max=${pingMs.max}ms`);
 
     return { id: spec.id, description: spec.description, echo, burst, pingMs };

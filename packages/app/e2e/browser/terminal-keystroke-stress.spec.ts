@@ -279,15 +279,20 @@ async function measureDaemonBurstEcho(
       timeoutMs: STRESS_TIMEOUT_MS,
     });
 
-    const latencies = sendTimes.map((sentAt, index) => outputTimesByByte[index] - sentAt);
+    // A byte the echo never reached stays undefined here; subtracting it
+    // yields NaN, which summarizeLatency refuses instead of averaging to 0ms.
+    const latencies: number[] = sendTimes.map((sentAt, index) => {
+      const echoedAt = outputTimesByByte[index] as number | undefined;
+      return (echoedAt as number) - sentAt;
+    });
     return {
       inputTextLength: inputText.length,
       inputFrameCount: sendTimes.length,
       outputEventCount,
       echoedBytes,
       sendToOutputMs: summarizeLatency(latencies),
-      firstSendAt: sendTimes[0] ?? 0,
-      lastOutputAt: outputTimesByByte[inputText.length - 1] ?? 0,
+      firstSendAt: sendTimes[0] as number,
+      lastOutputAt: outputTimesByByte[inputText.length - 1] as number,
     };
   } finally {
     unsubscribe();
@@ -380,18 +385,32 @@ function buildStressText(length: number): string {
 }
 
 function summarizeLatency(values: number[]): LatencyStats {
+  // NaN members are censored samples (sent, never echoed): averaging or
+  // ranking them in would report them as 0ms, the fastest latency recorded.
+  // Refuse the report instead; the probe's LatencyStats | null already
+  // models "no samples", so keep every field NaN with count 0 here.
+  if (values.length === 0 || values.some((value) => !Number.isFinite(value))) {
+    return {
+      count: 0,
+      minMs: NaN,
+      p50Ms: NaN,
+      p95Ms: NaN,
+      maxMs: NaN,
+      avgMs: NaN,
+    };
+  }
   const sorted = [...values].sort((a, b) => a - b);
   const percentile = (p: number) => {
     const index = Math.ceil((p / 100) * sorted.length) - 1;
-    return sorted[Math.max(0, Math.min(sorted.length - 1, index))] ?? 0;
+    return sorted[Math.max(0, Math.min(sorted.length - 1, index))] as number;
   };
   const total = values.reduce((sum, value) => sum + value, 0);
   return {
     count: values.length,
-    minMs: round2(sorted[0] ?? 0),
+    minMs: round2(sorted[0] as number),
     p50Ms: round2(percentile(50)),
     p95Ms: round2(percentile(95)),
-    maxMs: round2(sorted[sorted.length - 1] ?? 0),
+    maxMs: round2(sorted[sorted.length - 1] as number),
     avgMs: round2(total / values.length),
   };
 }
