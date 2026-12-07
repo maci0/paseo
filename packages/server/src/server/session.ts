@@ -220,7 +220,7 @@ import {
   checkoutFromPersistedWorkspacePlacement,
   deriveWorkspaceDisplayName,
 } from "./workspace-registry-model.js";
-import { resolveWorkspaceIdForPath } from "./resolve-workspace-id-for-path.js";
+import { resolveRegisteredWorkspaceIdForPath } from "./resolve-workspace-id-for-path.js";
 import {
   resolveProjectDisplayName,
   resolveWorkspaceDisplayName,
@@ -315,7 +315,7 @@ import type { ForgeService } from "../services/forge-service.js";
 import {
   resolveWorkspaceRootAgent,
   summarizeFetchWorkspacesEntries,
-  workspaceIdsOnCheckout,
+  registeredWorkspaceIdsOnCheckout,
   WorkspaceDirectory,
   type WorkspaceUpdatesFilter,
 } from "./workspace-directory.js";
@@ -1510,6 +1510,7 @@ export class Session {
       resolveWorkspaceName: (workspace, nameOptions) =>
         this.resolveWorkspaceDescriptorName(workspace, nameOptions),
       buildWorkspaceDescriptor: (input) => this.buildWorkspaceDescriptor(input),
+      workspaceScriptsSnapshot: (workspace) => this.workspaceScripts.buildSnapshot(workspace),
     });
 
     this.voiceSessions = new VoiceSessions(
@@ -6642,6 +6643,7 @@ export class Session {
   private async describeWorkspaceRecord(
     workspace: PersistedWorkspaceRecord,
     projectRecord?: PersistedProjectRecord | null,
+    includeScripts = true,
   ): Promise<WorkspaceDescriptorPayload> {
     const resolvedProjectRecord =
       projectRecord ?? (await this.projectRegistry.get(workspace.projectId));
@@ -6684,7 +6686,11 @@ export class Session {
       activityAt: null,
       createdAt: workspace.createdAt,
       diffStat,
-      scripts: await this.buildWorkspaceScriptPayloadSnapshot(workspace, resolvedProjectRecord),
+      scripts: await this.buildWorkspaceScriptPayloadSnapshot(
+        workspace,
+        resolvedProjectRecord,
+        includeScripts,
+      ),
       ...(resolvedProjectRecord
         ? {
             project: await this.buildProjectPlacementForWorkspace(workspace, resolvedProjectRecord),
@@ -6724,8 +6730,9 @@ export class Session {
   private async describeWorkspaceRecordWithGitData(
     workspace: PersistedWorkspaceRecord,
     projectRecord?: PersistedProjectRecord | null,
+    includeScripts = true,
   ): Promise<WorkspaceDescriptorPayload> {
-    const base = await this.describeWorkspaceRecord(workspace, projectRecord);
+    const base = await this.describeWorkspaceRecord(workspace, projectRecord, includeScripts);
     const snapshot = this.workspaceRuntimeStore.get(workspace.cwd);
     if (!snapshot) {
       return base;
@@ -6821,11 +6828,16 @@ export class Session {
     workspace: PersistedWorkspaceRecord;
     projectRecord?: PersistedProjectRecord | null;
     includeGitData: boolean;
+    includeScripts?: boolean;
   }): Promise<WorkspaceDescriptorPayload> {
     if (input.includeGitData && input.workspace.kind !== "directory") {
-      return this.describeWorkspaceRecordWithGitData(input.workspace, input.projectRecord);
+      return this.describeWorkspaceRecordWithGitData(
+        input.workspace,
+        input.projectRecord,
+        input.includeScripts,
+      );
     }
-    return this.describeWorkspaceRecord(input.workspace, input.projectRecord);
+    return this.describeWorkspaceRecord(input.workspace, input.projectRecord, input.includeScripts);
   }
 
   markWorkspaceArchiving(workspaceIds: Iterable<string>, archivingAt: string): void {
@@ -6849,8 +6861,7 @@ export class Session {
   // status/ownership attribution.
   private async findWorkspaceIdForCwd(cwd: string): Promise<string | null> {
     // Explicit archive administration must prefer an archived exact match to an active ancestor.
-    const workspaces = await this.workspaceRegistry.listAll();
-    return resolveWorkspaceIdForPath(cwd, workspaces);
+    return resolveRegisteredWorkspaceIdForPath(this.workspaceRegistry, cwd);
   }
 
   private matchesWorkspaceFilter(input: {
@@ -7474,10 +7485,10 @@ export class Session {
   // OWN cwd is this folder re-derives its git facts from that folder (id → cwd)
   // and emits its own per-id descriptor. This is a deliberate same-folder fan,
   // not a cwd → id ownership lookup: git never resolves which workspace owns a
-  // path. See `workspaceIdsOnCheckout`.
+  // path.
   private async emitWorkspaceUpdateForCwd(cwd: string, options?: {}): Promise<void> {
     if (this.workspaceUpdatesSubscriptions.size === 0) return;
-    const workspaceIds = workspaceIdsOnCheckout(await this.workspaceRegistry.listActive(), cwd);
+    const workspaceIds = await registeredWorkspaceIdsOnCheckout(this.workspaceRegistry, cwd);
     if (workspaceIds.length === 0) {
       return;
     }
@@ -8612,8 +8623,11 @@ export class Session {
   private buildWorkspaceScriptPayloadSnapshot(
     workspace: PersistedWorkspaceRecord,
     project: PersistedProjectRecord | null,
+    includeScripts = true,
   ): Promise<WorkspaceDescriptorPayload["scripts"]> {
-    return this.workspaceScripts.buildSnapshot(workspace, project);
+    return includeScripts
+      ? this.workspaceScripts.buildSnapshot(workspace, project)
+      : Promise.resolve([]);
   }
 
   private handleStartWorkspaceScriptRequest(request: StartWorkspaceScriptRequest): Promise<void> {

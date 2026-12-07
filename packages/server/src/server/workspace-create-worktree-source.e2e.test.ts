@@ -630,13 +630,7 @@ async function expectRestoredComparison(
     head,
   ]);
   expect((await client.getCommitFileDiff(cwd, head, "feature.txt")).file?.path).toBe("feature.txt");
-  const records = JSON.parse(
-    readFileSync(path.join(daemon.paseoHome, "projects/workspaces.json"), "utf8"),
-  );
-  expect(
-    records.find((record: { workspaceId: string }) => record.workspaceId === workspace.id)
-      .baseBranch,
-  ).toBe(baseRef);
+  expect((await daemon.daemon.workspaceRegistry.get(workspace.id))?.baseBranch).toBe(baseRef);
   expect(
     (await client.getCheckoutDiff(cwd, { mode: "base", baseRef: conflictingRef })).error?.message,
   ).toContain("Base ref mismatch");

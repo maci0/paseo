@@ -1,11 +1,18 @@
 import os from "node:os";
 import path from "node:path";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync, readFileSync } from "node:fs";
 
 import { beforeEach, afterEach, describe, expect, test } from "vitest";
 
 import { createTestLogger } from "../test-utils/test-logger.js";
 import { writeJsonFileAtomic } from "./atomic-file.js";
+import { openDaemonDatabase, DatabaseSchemaTooNewError } from "./database/index.js";
+import { timelineSchema } from "./agent/timeline/index.js";
+import {
+  workspaceRegistrySchema,
+  WORKSPACE_REGISTRY_READER_VERSION,
+} from "./workspace-registry-storage.js";
+import { readJsonRecordArray } from "./json-record-array.js";
 import {
   createPersistedProjectRecord,
   createPersistedWorkspaceRecord,
@@ -58,6 +65,106 @@ describe("resolveWorkspaceName", () => {
     expect(resolveWorkspaceDisplayName(record)).toBe("Renamed");
     expect(resolveWorkspaceDisplayName({ ...record, title: null })).toBe("main");
   });
+});
+
+test("round-trips a large workspace record and rejects malformed snapshots", async () => {
+  const directory = mkdtempSync(path.join(os.tmpdir(), "workspace-stream-"));
+  const file = path.join(directory, "workspaces.json");
+  try {
+    const record = createPersistedWorkspaceRecord({
+      workspaceId: "large",
+      projectId: "project",
+      cwd: "/workspace",
+      kind: "directory",
+      displayName: "Workspace",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    });
+    const title = '新"}],' + "a".repeat(100_000);
+    const registry = new FileBackedWorkspaceRegistry(file, createTestLogger());
+    await registry.upsert({ ...record, title });
+    const reopened = new FileBackedWorkspaceRegistry(file, createTestLogger());
+    expect(await reopened.get("large")).toMatchObject({ title });
+
+    writeFileSync(file, `[${JSON.stringify(record)},]`);
+    const corrupt = new FileBackedWorkspaceRegistry(file, createTestLogger());
+    expect(await corrupt.listAll()).toEqual([]);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("decodes workspace JSON records across chunk and escaped string boundaries", async () => {
+  async function* shards(output: string) {
+    for (const piece of output) yield piece;
+  }
+  const records = [{ title: '新"}],', nested: [{ path: "repo\\folder" }] }, {}];
+  const restored: unknown[] = [];
+  await readJsonRecordArray(shards(JSON.stringify(records)), (record) => restored.push(record));
+  expect(restored).toEqual(records);
+  await expect(readJsonRecordArray(shards("[{},]"), () => undefined)).rejects.toThrow(SyntaxError);
+});
+
+test("migrates a legacy workspace snapshot and persists only changed SQLite rows", async () => {
+  const directory = mkdtempSync(path.join(os.tmpdir(), "workspace-sqlite-"));
+  const file = path.join(directory, "workspaces.json");
+  const databasePath = path.join(directory, "paseo.db");
+  const logger = createTestLogger();
+  const modules = [timelineSchema, workspaceRegistrySchema];
+  const first = createPersistedWorkspaceRecord({
+    workspaceId: "first",
+    projectId: "project",
+    cwd: "/workspace",
+    kind: "directory",
+    displayName: "First",
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const snapshot = JSON.stringify([first, { ...first, workspaceId: "second" }]);
+  try {
+    writeFileSync(file, snapshot);
+    const database = openDaemonDatabase({ path: databasePath, modules, logger });
+    try {
+      const registry = new FileBackedWorkspaceRegistry(file, logger, { database });
+      expect((await registry.listActive()).map(({ workspaceId }) => workspaceId)).toEqual([
+        "first",
+        "second",
+      ]);
+      await registry.update("second", (record) => ({ ...record, title: "Updated" }));
+      expect(
+        (await registry.listAtPath("/workspace/./")).map(({ workspaceId }) => workspaceId),
+      ).toEqual(["first", "second"]);
+      expect(await registry.archive("second", first.updatedAt)).toBe(true);
+      await registry.update("second", (record) => ({ ...record, cwd: "/moved" }));
+      await registry.remove("first");
+      expect(readFileSync(file, "utf8")).toBe(snapshot);
+    } finally {
+      database.close();
+    }
+
+    const reopened = openDaemonDatabase({ path: databasePath, modules, logger });
+    try {
+      const registry = new FileBackedWorkspaceRegistry(file, logger, { database: reopened });
+      expect(await registry.listAll()).toMatchObject([
+        { workspaceId: "second", title: "Updated", archivedAt: first.updatedAt, cwd: "/moved" },
+      ]);
+      expect(await registry.listAtPath("/workspace")).toEqual([]);
+      expect((await registry.listAtPath("/moved"))[0]?.workspaceId).toBe("second");
+    } finally {
+      reopened.close();
+    }
+
+    expect(timelineSchema.migrations).toHaveLength(WORKSPACE_REGISTRY_READER_VERSION);
+    const previousTimeline = {
+      ...timelineSchema,
+      migrations: timelineSchema.migrations.slice(0, -1),
+    };
+    expect(() =>
+      openDaemonDatabase({ path: databasePath, modules: [previousTimeline], logger }),
+    ).toThrow(DatabaseSchemaTooNewError);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
 });
 
 describe("workspace registries", () => {

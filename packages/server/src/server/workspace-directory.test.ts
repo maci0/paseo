@@ -79,6 +79,7 @@ class WorkspaceStatus {
     workspaceId?: string;
     activity: TerminalActivity | null;
   }> = [];
+  readonly scriptReads: string[] = [];
   private readonly directory = new WorkspaceDirectory({
     getArchivingAt: () => null,
     logger: createTestLogger(),
@@ -102,6 +103,10 @@ class WorkspaceStatus {
     listTerminalActivityContributions: async () => this.terminals,
     isProviderVisibleToClient: () => true,
     resolveWorkspaceName: (workspace) => resolveWorkspaceDisplayName(workspace),
+    workspaceScriptsSnapshot: async (workspace) => {
+      this.scriptReads.push(workspace.workspaceId);
+      return [];
+    },
     buildWorkspaceDescriptor: async ({ workspace }) => ({
       id: workspace.workspaceId,
       projectId: workspace.projectId,
@@ -255,6 +260,15 @@ class WorkspaceStatus {
     });
   }
 
+  workspacePage(cursor?: string) {
+    return this.directory.listFetchEntries({
+      type: "fetch_workspaces_request",
+      requestId: "workspace-page",
+      sort: [{ key: "name", direction: "asc" }],
+      page: { limit: 1, cursor },
+    });
+  }
+
   async workspaceDescriptor(): Promise<WorkspaceDescriptorPayload> {
     const entries = await this.directory.listFetchEntries({
       type: "fetch_workspaces_request",
@@ -267,6 +281,19 @@ class WorkspaceStatus {
     return entry;
   }
 }
+
+test("reads workspace scripts only for the selected page", async () => {
+  const scenario = new WorkspaceStatus();
+  scenario.hasWorktreeWorkspace();
+  const first = await scenario.workspacePage();
+  expect(first.entries).toHaveLength(1);
+  expect(scenario.scriptReads).toEqual([first.entries[0].id]);
+  expect(first.pageInfo.nextCursor).toBeTruthy();
+
+  const second = await scenario.workspacePage(first.pageInfo.nextCursor!);
+  expect(second.entries).toHaveLength(1);
+  expect(scenario.scriptReads).toEqual([first.entries[0].id, second.entries[0].id]);
+});
 
 interface AgentState {
   id: string;
