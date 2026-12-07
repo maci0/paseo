@@ -8,7 +8,7 @@
 // directory at the time it was written. It runs once at startup and writes the
 // id back to storage, after which all runtime code can assume the field exists.
 import { homedir } from "node:os";
-import { resolve, sep } from "node:path";
+import { dirname, resolve, sep } from "node:path";
 
 import type { Logger } from "pino";
 
@@ -21,46 +21,27 @@ import type { PersistedWorkspaceRecord, WorkspaceRegistry } from "../workspace-r
 // descendants. Live records only consider live workspaces; archived records can
 // resolve to archived workspaces so History/restore retains legacy ownership.
 // Used only by the one-time backfill below.
-function resolveLegacyWorkspaceOwner(
+async function resolveLegacyWorkspaceOwner(
   cwd: string,
-  workspaces: Iterable<PersistedWorkspaceRecord>,
-  options?: { includeArchived?: boolean },
-): string | null {
-  const normalizedCwd = resolve(cwd);
+  listAtPath: (path: string) => Promise<readonly PersistedWorkspaceRecord[]>,
+  includeArchived: boolean,
+): Promise<string | null> {
+  const exact = resolve(cwd);
   const userHome = resolve(homedir());
-  const candidateWorkspaces = Array.from(workspaces).filter(
-    (workspace) => options?.includeArchived === true || !workspace.archivedAt,
-  );
-  const exactMatches = candidateWorkspaces.filter(
-    (workspace) => resolve(workspace.cwd) === normalizedCwd,
-  );
-  if (exactMatches.length > 0) {
-    return oldestWorkspace(exactMatches).workspaceId;
-  }
-
-  const prefixMatches = candidateWorkspaces.filter((workspace) => {
-    const workspaceCwd = resolve(workspace.cwd);
-    if (workspaceCwd === userHome) {
-      return false;
+  let path = exact;
+  while (true) {
+    if (path === exact || (path !== userHome && !path.endsWith(sep))) {
+      let oldest: PersistedWorkspaceRecord | undefined;
+      for (const candidate of await listAtPath(path)) {
+        if (!includeArchived && candidate.archivedAt) continue;
+        if (!oldest || candidate.createdAt < oldest.createdAt) oldest = candidate;
+      }
+      if (oldest) return oldest.workspaceId;
     }
-    return normalizedCwd === workspaceCwd || normalizedCwd.startsWith(`${workspaceCwd}${sep}`);
-  });
-  if (prefixMatches.length === 0) {
-    return null;
+    const parent = dirname(path);
+    if (parent === path) return null;
+    path = parent;
   }
-
-  const deepestPrefixLength = Math.max(
-    ...prefixMatches.map((workspace) => resolve(workspace.cwd).length),
-  );
-  return oldestWorkspace(
-    prefixMatches.filter((workspace) => resolve(workspace.cwd).length === deepestPrefixLength),
-  ).workspaceId;
-}
-
-function oldestWorkspace(workspaces: PersistedWorkspaceRecord[]): PersistedWorkspaceRecord {
-  return workspaces.reduce((oldest, candidate) =>
-    candidate.createdAt < oldest.createdAt ? candidate : oldest,
-  );
 }
 
 export async function backfillWorkspaceIdForLegacyAgents(options: {
@@ -68,20 +49,29 @@ export async function backfillWorkspaceIdForLegacyAgents(options: {
   workspaceRegistry: WorkspaceRegistry;
   logger: Logger;
 }): Promise<number> {
-  // One-time migration resolves ownership against archived workspace history.
-  const workspaceRecords = await options.workspaceRegistry.listAll();
-  // One-time migration updates archived agents as well as active agents.
-  const records = await options.agentStorage.listAll();
+  const records = await options.agentStorage.listWithoutWorkspace();
+  if (records.length === 0) return 0;
+
+  const { workspaceRegistry } = options;
+  const byPath = new Map<string, PersistedWorkspaceRecord[]>();
+  if (!workspaceRegistry.listAtPath) {
+    for (const workspace of await workspaceRegistry.listAll()) {
+      const path = resolve(workspace.cwd);
+      const matches = byPath.get(path);
+      if (matches) matches.push(workspace);
+      else byPath.set(path, [workspace]);
+    }
+  }
+  const listAtPath = (path: string) =>
+    workspaceRegistry.listAtPath?.(path) ?? Promise.resolve(byPath.get(path) ?? []);
   let migrated = 0;
 
   for (const record of records) {
-    if (record.workspaceId) {
-      continue;
-    }
-
-    const workspaceId = resolveLegacyWorkspaceOwner(record.cwd, workspaceRecords, {
-      includeArchived: record.archivedAt != null,
-    });
+    const workspaceId = await resolveLegacyWorkspaceOwner(
+      record.cwd,
+      listAtPath,
+      record.archivedAt != null,
+    );
     if (!workspaceId) {
       continue;
     }

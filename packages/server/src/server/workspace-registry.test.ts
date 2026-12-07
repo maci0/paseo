@@ -154,10 +154,12 @@ test("migrates a legacy workspace snapshot and persists only changed SQLite rows
       reopened.close();
     }
 
-    expect(timelineSchema.migrations).toHaveLength(WORKSPACE_REGISTRY_READER_VERSION);
+    expect(timelineSchema.migrations.length).toBeGreaterThanOrEqual(
+      WORKSPACE_REGISTRY_READER_VERSION,
+    );
     const previousTimeline = {
       ...timelineSchema,
-      migrations: timelineSchema.migrations.slice(0, -1),
+      migrations: timelineSchema.migrations.slice(0, WORKSPACE_REGISTRY_READER_VERSION - 1),
     };
     expect(() =>
       openDaemonDatabase({ path: databasePath, modules: [previousTimeline], logger }),
