@@ -954,13 +954,7 @@ export class WorkspaceDirectory {
       );
     }
 
-    const pagedEntries: typeof entries = [];
-    if (limit > 0) {
-      for (const workspace of this.pager.ordered(entries, sort)) {
-        pagedEntries.push(workspace);
-        if (pagedEntries.length === limit) break;
-      }
-    }
+    const pagedEntries = this.pager.take(entries, sort, limit);
     const hasMore = entries.length > limit;
     const nextCursor =
       hasMore && pagedEntries.length > 0

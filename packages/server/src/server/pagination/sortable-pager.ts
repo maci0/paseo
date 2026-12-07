@@ -47,6 +47,53 @@ export class SortablePager<TItem, K extends string> {
     yield* this.rank(items, sort, true);
   }
 
+  take(items: readonly TItem[], sort: readonly SortSpec<K>[], limit: number): TItem[] {
+    if (limit <= 0) return [];
+    if (sort.length === 1 && items.length > limit * 2) {
+      const page = this.takeSingleKey(items, sort[0]!, limit);
+      if (page) return page;
+    }
+    const page: TItem[] = [];
+    for (const item of this.ordered(items, sort)) {
+      page.push(item);
+      if (page.length === limit) break;
+    }
+    return page;
+  }
+
+  private takeSingleKey(items: readonly TItem[], { key, direction }: SortSpec<K>, limit: number) {
+    const sign = direction === "asc" ? 1 : -1;
+    interface Row {
+      value: CursorSortValue;
+      id: string;
+      item: TItem;
+    }
+    const rows: Row[] = [];
+    const compare = (left: Row, right: Row) =>
+      sign * compareValues(left.value, right.value) || left.id.localeCompare(right.id);
+    let boundary: Row | undefined;
+    for (const item of items) {
+      const value = this.config.getSortValue(item, key);
+      // Invalid numeric keys preserve the existing full-sort behavior.
+      if (Number.isNaN(value)) return null;
+      const id = this.config.getId(item);
+      if (boundary) {
+        const order = sign * compareValues(value, boundary.value);
+        if (order > 0 || (order === 0 && id.localeCompare(boundary.id) >= 0)) continue;
+      }
+      rows.push({ value, id, item });
+      if (rows.length === 2 * limit) {
+        rows.sort(compare);
+        rows.length = limit;
+        boundary = rows[limit - 1];
+      }
+    }
+    return rows
+      .sort(compare)
+      .slice(0, limit)
+      .map(({ item }) => item);
+  }
+
   private rank(items: readonly TItem[], sort: readonly SortSpec<K>[], incremental: false): TItem[];
   private rank(
     items: readonly TItem[],

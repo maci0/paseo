@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, test } from "vitest";
 import { CursorError } from "./cursor.js";
 import { SortablePager, type SortSpec } from "./sortable-pager.js";
 
@@ -122,6 +122,18 @@ describe("SortablePager.ordered", () => {
     const invalid = [...duplicates, { ...rowA, updated_at: NaN }];
     expect([...pager.ordered(invalid, sort)]).toEqual(pager.sorted(invalid, sort));
   });
+});
+
+test("takes a bounded single-key page with stable ties and legacy invalid-key ordering", () => {
+  const sort = pager.normalizeSort(undefined);
+  const duplicates = Array.from({ length: 16 }, () => ({ ...rowA }));
+  const rows = [rowB, ...duplicates, rowC];
+  const page = pager.take(rows, sort, 2);
+  expect(page[0]).toBe(duplicates[0]);
+  expect(page[1]).toBe(duplicates[1]);
+
+  const invalid = [...rows, { ...rowC, updated_at: NaN }];
+  expect(pager.take(invalid, sort, 3)).toEqual(pager.sorted(invalid, sort).slice(0, 3));
 });
 
 describe("SortablePager cursor roundtrip", () => {
