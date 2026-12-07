@@ -111,6 +111,14 @@ describe("Agent update cost", () => {
         await work.stop();
         await page.waitForTimeout(3_000);
       }
+      // Refuse before summarizing: a zero-update window's per-update cost is
+      // NaN, the median of NaNs is NaN, and JSON.stringify writes NaN as null
+      // — a null median reads as "no cost measured" instead of a broken run.
+      // The check after OUT below stays as a second guard, not the only one.
+      expect(
+        loads.every((load) => load.agentUpdates > 0),
+        "a load window received no agent updates; per-update cost is undefined, not 0",
+      ).toBe(true);
       const result = {
         config: {
           workspaces: WORKSPACES,

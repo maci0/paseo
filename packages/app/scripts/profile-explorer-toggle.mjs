@@ -313,6 +313,15 @@ async function readScenario(page, name) {
     reasons: globalThis.__PASEO_RENDER_PROFILE_REASONS__ ?? {},
   }));
   const events = result.measurements.events;
+  // A measured scenario with no toggle events timed no work: summarizeDurations
+  // would report count 0 with null min/median/p95/max, reading as an idle page
+  // instead of a broken press. The idle-baseline scenario legitimately has
+  // none; every other scenario must have pressed the shortcut.
+  if (name !== "idle-baseline" && events.length === 0) {
+    throw new Error(
+      `Explorer-toggle scenario "${name}" recorded no toggle events — refusing this run`,
+    );
+  }
   const inputToMutation = events.map((event) => event.mutationTime - event.inputTime);
   const inputToPaint = events.map((event) => event.paintTime - event.inputTime);
   const commits = groupCommits(result.samples);

@@ -264,6 +264,11 @@ function groupCommits(samples) {
 
 function buildScenarioReport(name, scenarioDigits, targets, measurements, samples) {
   const allCommits = groupCommits(samples);
+  // A burst with no recorded keydowns switched nothing: burstDuration and
+  // commitCount below would read null/0 as an idle burst, not a broken press.
+  if (measurements.keydowns.length === 0) {
+    throw new Error(`Workspace-switch scenario "${name}" recorded no keydowns — refusing this run`);
+  }
   const firstKeydownTime = measurements.keydowns[0]?.time ?? null;
   const lastActivationTime = Math.max(
     firstKeydownTime ?? 0,

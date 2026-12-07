@@ -92,6 +92,11 @@ function summarizeTrace(input: {
       paintedArea += quadArea(event.args?.data?.clip);
     }
   }
+  // An empty trace is a broken run, not a quiet page: every rate below would
+  // read 0, and 0 passes every `< budget` gate in running-indicators.spec.ts.
+  if (events.length === 0) {
+    throw new Error("Steady-state trace captured no events — refusing this run");
+  }
   const perSecond = (name: string) => (counts.get(name) ?? 0) / seconds;
   return {
     animationFrameCallbacksPerSecond: perSecond("FireAnimationFrame"),
