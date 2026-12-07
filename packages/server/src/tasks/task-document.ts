@@ -59,10 +59,15 @@ function parseTask(content: string): Task {
   const frontmatter = frontmatterMatch[1];
   const fileBody = content.slice(frontmatterMatch[0].length);
 
-  const getValue = (key: string): string => {
-    const match = frontmatter.match(new RegExp(`^${key}: (.*)$`, "m"));
-    return match ? match[1] : "";
-  };
+  // Keys are fixed literals below, not user input; parse the block once instead of
+  // compiling one RegExp per key on every task file read.
+  const fields = new Map<string, string>();
+  for (const line of frontmatter.split("\n")) {
+    const sep = line.indexOf(": ");
+    if (sep > 0 && !fields.has(line.slice(0, sep)))
+      fields.set(line.slice(0, sep), line.slice(sep + 2));
+  }
+  const getValue = (key: string): string => fields.get(key) ?? "";
 
   const depsStr = getValue("deps");
   const depsMatch = depsStr.match(/\[(.*)\]/);

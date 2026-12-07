@@ -3210,12 +3210,19 @@ async function runGhCommand(
 const GITHUB_COM_ISSUE_OR_PR_URL_PATTERN =
   /^https?:\/\/github\.com\/[^/\s]+\/[^/\s]+\/(?:pull|issues)\/(\d+)(?:[/?#].*)?$/i;
 
+// Host is a single workspace remote host, so the cache stays tiny.
+const enterpriseIssueOrPrUrlPatterns = new Map<string, RegExp>();
 function buildEnterpriseIssueOrPrUrlPattern(host: string): RegExp {
-  const escapedHost = host.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return new RegExp(
-    `^https?://${escapedHost}/[^/\\s]+/[^/\\s]+/(?:pull|issues)/(\\d+)(?:[/?#].*)?$`,
-    "i",
-  );
+  let pattern = enterpriseIssueOrPrUrlPatterns.get(host);
+  if (!pattern) {
+    const escapedHost = host.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    pattern = new RegExp(
+      `^https?://${escapedHost}/[^/\\s]+/[^/\\s]+/(?:pull|issues)/(\\d+)(?:[/?#].*)?$`,
+      "i",
+    );
+    enterpriseIssueOrPrUrlPatterns.set(host, pattern);
+  }
+  return pattern;
 }
 
 function normalizeGitHubSearchQuery(query: string, enterpriseHost: string | null): string {
