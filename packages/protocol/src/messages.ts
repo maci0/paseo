@@ -2251,6 +2251,12 @@ export const AgentTimelineListPromptsRequestMessageSchema = z.object({
   type: z.literal("agent.timeline.list_prompts.request"),
   agentId: z.string(),
   requestId: z.string(),
+  page: z
+    .object({
+      direction: z.enum(["before", "after"]),
+      cursorSeq: z.number().int().nonnegative().optional(),
+    })
+    .optional(),
 });
 
 export const ProviderSubagentListRequestMessageSchema = z.object({
@@ -4440,6 +4446,7 @@ export const ServerInfoStatusPayloadSchema = z
         // COMPAT(projectedSubagentTimeline): added after v0.8.0, remove gates after 2027-03-14; retain wire field.
         projectedSubagentTimeline: z.boolean().optional(),
         wholeTurnTimeline: z.boolean().optional(),
+        timelinePromptPages: z.boolean().optional(),
         // COMPAT(providerSubagentNesting): added in v0.7, remove gate after 2027-03-04.
         providerSubagentNesting: z.boolean().optional(),
         // COMPAT(workspacePinning): added in v0.1.107, remove gate after 2027-01-12.
@@ -5580,6 +5587,7 @@ export const AgentTimelineListPromptsResponseMessageSchema = z.object({
         preview: z.string(),
       }),
     ),
+    more: z.boolean().optional(),
     error: z.string().nullable(),
   }),
 });

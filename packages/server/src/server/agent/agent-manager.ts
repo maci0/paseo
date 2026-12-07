@@ -1,3 +1,4 @@
+import { readSearchBatches, searchTimeline } from "./chat-search/index.js";
 import type {
   AttachedAgentTool,
   PluginSessionsRuntime,
@@ -111,6 +112,7 @@ import type {
   AgentTimelineFetchOptions,
   AgentTimelineFetchResult,
   AgentTimelineRow,
+  TimelinePromptWindow,
 } from "./agent-timeline-store-types.js";
 import {
   AgentTimeline,
@@ -1948,15 +1950,36 @@ export class AgentManager {
     return rows.map((row) => row.item);
   }
 
+  async searchAgentTimeline(id: string, query: string, cursor?: number, signal?: AbortSignal) {
+    signal?.throwIfAborted();
+    await this.requireHistory(id);
+    const scope = { agentId: id };
+    const before = await this.timeline.describe(scope);
+    if (!before) throw new Error("History changed; search again");
+    const batches = readSearchBatches(
+      (afterSeq, throughSeq) => this.timeline.searchRows(scope, afterSeq, throughSeq),
+      before.seq,
+      cursor,
+      signal,
+    );
+    const result = await searchTimeline({ batches, query });
+    signal?.throwIfAborted();
+    const after = await this.timeline.describe(scope);
+    if (after?.epoch !== before.epoch || after.retirementCount !== before.retirementCount) {
+      throw new Error("History changed; search again");
+    }
+    return { ...result, epoch: before.epoch, retirementCount: before.retirementCount };
+  }
+
   async getTimelineRows(id: string): Promise<AgentTimelineRow[]> {
     await this.requireHistory(id);
     return await this.timeline.readRows({ agentId: id });
   }
 
   /** The agent's active prompt rows and timeline head, without its replies or tool output. */
-  async getTimelinePrompts(id: string): Promise<TimelinePrompts> {
+  async getTimelinePrompts(id: string, window?: TimelinePromptWindow): Promise<TimelinePrompts> {
     await this.requireHistory(id);
-    return await this.timeline.readPrompts({ agentId: id });
+    return await this.timeline.readPrompts({ agentId: id }, window);
   }
 
   /** The timeline head of a loaded agent, or null when this agent is not loaded. Never loads. */

@@ -10,8 +10,13 @@ import type {
   AgentTimelineFetchOptions,
   AgentTimelineFetchResult,
   AgentTimelineRow,
+  TimelinePromptWindow,
 } from "../../agent-timeline-store-types.js";
-import type { ProjectedTimelineRow, TimelineRetirement } from "../../timeline-projection.js";
+import type {
+  ProjectedTimelineRow,
+  TimelineRetirement,
+  TimelineSearchPage,
+} from "../../timeline-projection.js";
 import type { ProviderSubagentDescriptor } from "../../provider-subagents/store.js";
 import type {
   AgentTimelineBackend,
@@ -430,15 +435,23 @@ export class AgentTimeline {
     return this.run(scope, () => this.backendFor(scope).fetch(scope, options));
   }
 
+  searchRows(
+    scope: TimelineScope,
+    afterSeq: number,
+    throughSeq: number,
+  ): Promise<TimelineSearchPage> {
+    return this.run(scope, () => this.backendFor(scope).searchRows(scope, afterSeq, throughSeq));
+  }
+
   readRows(scope: TimelineScope): Promise<ProjectedTimelineRow[]> {
     return this.run(scope, () => this.backendFor(scope).readRows(scope));
   }
 
   /** The active user prompt rows and the head they belong to, without replies or tool output. */
-  readPrompts(scope: TimelineScope): Promise<TimelinePrompts> {
+  readPrompts(scope: TimelineScope, window?: TimelinePromptWindow): Promise<TimelinePrompts> {
     return this.run(scope, async () => ({
       head: await this.requireHead(scope),
-      rows: await this.backendFor(scope).promptRows(scope),
+      rows: await this.backendFor(scope).promptRows(scope, window),
     }));
   }
 

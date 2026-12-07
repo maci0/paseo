@@ -6,10 +6,14 @@ import type {
   AgentTimelineFetchOptions,
   AgentTimelineFetchResult,
   AgentTimelineRow,
+  TimelinePromptWindow,
 } from "../../agent-timeline-store-types.js";
 import { continuesAssistantMessage, readLastAssistantMessage } from "../../assistant-message.js";
 import {
+  SEARCH_SOURCE_PAGE_SIZE,
   TimelineProjection,
+  type TimelineSearchPage,
+  type TimelineSearchRow,
   coalesceTimelineRetirements,
   foldTimelineRow,
   mergeAssistantEntries,
@@ -252,17 +256,23 @@ export class SqliteTimelineBackend implements AgentTimelineBackend {
     });
   }
 
-  promptRows(scope: TimelineScope): ProjectedTimelineRow[] {
+  promptRows(scope: TimelineScope, window?: TimelinePromptWindow): ProjectedTimelineRow[] {
     return this.database.read((sql) => {
       const { id } = requireScope(sql, scope);
-      // A prompt's text is in its row; only streamed text rows keep chunks beside it.
-      return sql
-        .all<RowRecord>(
-          `SELECT seq_start, item_type, row FROM timeline_rows WHERE ${ACTIVE} ` +
-            "AND item_type = 'user_message' ORDER BY seq_start",
-          id,
-        )
-        .map(parseRow);
+      const prompts = `SELECT row FROM timeline_rows WHERE ${ACTIVE} AND item_type = 'user_message'`;
+      if (!window) return sql.all<RowRecord>(prompts + " ORDER BY seq_start", id).map(parseRow);
+      const before = window.direction === "before";
+      const rows = sql.all<RowRecord>(
+        prompts +
+          (before
+            ? " AND seq_start < ? ORDER BY seq_start DESC LIMIT ?"
+            : " AND seq_start > ? ORDER BY seq_start LIMIT ?"),
+        id,
+        window.cursorSeq ?? (before ? Number.MAX_SAFE_INTEGER : 0),
+        window.limit,
+      );
+      if (before) rows.reverse();
+      return rows.map(parseRow);
     });
   }
 
@@ -478,6 +488,58 @@ export class SqliteTimelineBackend implements AgentTimelineBackend {
         options,
         selectPage: (page) => new StoredPageSelection(sql, record).select(page),
       });
+    });
+  }
+
+  searchRows(scope: TimelineScope, afterSeq: number, throughSeq: number): TimelineSearchPage {
+    return this.database.read((sql) => {
+      const { id } = requireScope(sql, scope);
+      // Seek to the range that can straddle the cursor. Only the final source range
+      // owns a hit for a merged message, even when its chunks span multiple pages.
+      // Use the active sequence index to probe each source range once.
+      // Keep chunks JSON-encoded until JavaScript can join split surrogate pairs.
+      const ranges = sql.all<{
+        end_seq: number;
+        item_type: TimelineSearchRow["item"]["type"] | null;
+        text_json: string | null;
+      }>(
+        "SELECT ranges.end_seq, rows.item_type, CASE " +
+          "WHEN rows.item_type = 'assistant_message' THEN (" +
+          "SELECT '[' || coalesce(group_concat(text_json, ','), '') || ']' FROM (" +
+          "SELECT text_json FROM timeline_text WHERE scope_id = rows.scope_id " +
+          "AND seq_start = rows.seq_start ORDER BY seq)" +
+          ") ELSE rows.row -> '$.item.text' END AS text_json " +
+          "FROM timeline_source_ranges AS ranges " +
+          "LEFT JOIN timeline_rows AS rows INDEXED BY timeline_rows_active ON rows.scope_id = ranges.scope_id " +
+          "AND rows.seq_start = ranges.row_seq_start AND rows.seq_end = ranges.end_seq " +
+          "AND rows.retired_by IS NULL AND rows.item_type IN ('user_message', 'assistant_message') " +
+          "WHERE ranges.scope_id = ? AND ranges.start_seq >= COALESCE(" +
+          "(SELECT max(start_seq) FROM timeline_source_ranges WHERE scope_id = ? AND start_seq <= ?), ?) " +
+          "AND ranges.start_seq <= ? AND ranges.end_seq > ? ORDER BY ranges.start_seq LIMIT ?",
+        id,
+        id,
+        afterSeq,
+        afterSeq,
+        throughSeq,
+        afterSeq,
+        SEARCH_SOURCE_PAGE_SIZE,
+      );
+      const rows: TimelineSearchRow[] = [];
+      for (const { end_seq, item_type, text_json } of ranges) {
+        if (end_seq > throughSeq || item_type === null || text_json === null) continue;
+        const text =
+          item_type === "assistant_message"
+            ? (JSON.parse(text_json) as string[]).join("")
+            : (JSON.parse(text_json) as string);
+        rows.push({ seqEnd: end_seq, item: { type: item_type, text } });
+      }
+      return {
+        rows,
+        endSeq:
+          ranges.length === SEARCH_SOURCE_PAGE_SIZE
+            ? Math.min(throughSeq, ranges[ranges.length - 1].end_seq)
+            : throughSeq,
+      };
     });
   }
 
@@ -912,15 +974,85 @@ function readActiveRows(
   scopeId: number,
   range: { fromSeq?: number; beforeSeq?: number },
 ): ProjectedTimelineRow[] {
-  return sql
-    .all<RowRecord>(
-      `SELECT seq_start, item_type, row FROM timeline_rows WHERE ${ACTIVE} ` +
-        "AND seq_start >= ? AND seq_start < ? ORDER BY seq_start",
+  const fromSeq = range.fromSeq ?? Number.MIN_SAFE_INTEGER;
+  const beforeSeq = range.beforeSeq ?? Number.MAX_SAFE_INTEGER;
+  const records = sql.all<RowRecord>(
+    `SELECT seq_start, item_type, row FROM timeline_rows WHERE ${ACTIVE} ` +
+      "AND seq_start >= ? AND seq_start < ? ORDER BY seq_start",
+    scopeId,
+    fromSeq,
+    beforeSeq,
+  );
+  return hydrateTextRows(records, () =>
+    sql.iterate<TextChunk>(
+      "SELECT text.seq_start, text.text_json FROM timeline_text AS text " +
+        "JOIN timeline_rows AS rows ON rows.scope_id = text.scope_id AND rows.seq_start = text.seq_start " +
+        "WHERE text.scope_id = ? AND text.seq_start >= ? AND text.seq_start < ? " +
+        "AND rows.retired_by IS NULL ORDER BY text.seq_start, text.seq",
       scopeId,
-      range.fromSeq ?? Number.MIN_SAFE_INTEGER,
-      range.beforeSeq ?? Number.MAX_SAFE_INTEGER,
-    )
-    .map((record) => withText(sql, scopeId, parseRow(record)));
+      fromSeq,
+      beforeSeq,
+    ),
+  );
+}
+
+function readAnchoredRows(
+  sql: ReadSql,
+  scopeId: number,
+  anchors: Set<number>,
+): ProjectedTimelineRow[] {
+  if (anchors.size === 0) return [];
+  // Drive indexed lookups from the selected anchors, which may be far apart.
+  const keys = JSON.stringify([...anchors]);
+  const records = sql.all<RowRecord>(
+    "SELECT rows.seq_start, rows.item_type, rows.row FROM json_each(?) AS keys " +
+      "CROSS JOIN timeline_rows AS rows ON rows.scope_id = ? AND rows.seq_start = keys.value " +
+      "ORDER BY rows.seq_start",
+    keys,
+    scopeId,
+  );
+  return hydrateTextRows(records, () => readAnchoredTextChunks(sql, scopeId, keys));
+}
+
+function readAnchoredTextChunks(sql: ReadSql, scopeId: number, keys: string): Iterable<TextChunk> {
+  return sql.iterate<TextChunk>(
+    "SELECT text.seq_start, text.text_json FROM json_each(?) AS keys " +
+      "CROSS JOIN timeline_text AS text ON text.scope_id = ? AND text.seq_start = keys.value " +
+      "ORDER BY text.seq_start, text.seq",
+    keys,
+    scopeId,
+  );
+}
+
+interface TextChunk {
+  seq_start: number;
+  text_json: string;
+}
+
+function hydrateTextRows(
+  records: RowRecord[],
+  readChunks: () => Iterable<TextChunk>,
+): ProjectedTimelineRow[] {
+  if (!records.some(({ item_type }) => isTextItemType(item_type))) {
+    return records.map(parseRow);
+  }
+  const chunks = readChunks()[Symbol.iterator]();
+  try {
+    let chunk = chunks.next();
+    return records.map((record) => {
+      const row = parseRow(record);
+      if (row.item.type !== "assistant_message" && row.item.type !== "reasoning") return row;
+      const text: string[] = [];
+      while (!chunk.done && chunk.value.seq_start === row.seqStart) {
+        text.push(JSON.parse(chunk.value.text_json) as string);
+        chunk = chunks.next();
+      }
+      row.item.text = text.join("");
+      return row;
+    });
+  } finally {
+    chunks.return?.();
+  }
 }
 
 /** The last active row when it is a streamed text row, without its text. */
@@ -1185,9 +1317,7 @@ class StoredPageSelection {
       // Each retirement counts toward the limit, so a page stays bounded however many it crosses.
       if (limit > 0 && anchors.size + retirements.length >= limit) break;
     }
-    const entries = [...anchors]
-      .sort((left, right) => left - right)
-      .map((anchor) => readRow(this.sql, this.scopeId, anchor));
+    const entries = readAnchoredRows(this.sql, this.scopeId, anchors);
     const selected = selectProjectedEntriesAfter({
       entries,
       covered,

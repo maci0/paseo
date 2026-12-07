@@ -4,8 +4,13 @@ import type {
   AgentTimelineFetchOptions,
   AgentTimelineFetchResult,
   AgentTimelineRow,
+  TimelinePromptWindow,
 } from "../../agent-timeline-store-types.js";
-import { TimelineProjection, type ProjectedTimelineRow } from "../../timeline-projection.js";
+import {
+  TimelineProjection,
+  type ProjectedTimelineRow,
+  type TimelineSearchPage,
+} from "../../timeline-projection.js";
 import type { ProviderSubagentDescriptor } from "../../provider-subagents/store.js";
 import type {
   AgentTimelineBackend,
@@ -145,11 +150,8 @@ export class MemoryTimelineBackend implements AgentTimelineBackend {
     return this.requireState(scope).projection.isRetired(entry);
   }
 
-  promptRows(scope: TimelineScope): ProjectedTimelineRow[] {
-    return this.requireState(scope)
-      .projection.getRows()
-      .filter((row) => row.item.type === "user_message")
-      .map(cloneRow);
+  promptRows(scope: TimelineScope, window?: TimelinePromptWindow): ProjectedTimelineRow[] {
+    return this.requireState(scope).projection.getPromptRows(window).map(cloneRow);
   }
 
   setRewind(scope: TimelineScope, rewind: TimelineRewindIntent | null): TimelineHead {
@@ -262,6 +264,10 @@ export class MemoryTimelineBackend implements AgentTimelineBackend {
       options,
       selectPage: (page) => state.projection.selectPage(page),
     });
+  }
+
+  searchRows(scope: TimelineScope, afterSeq: number, throughSeq: number): TimelineSearchPage {
+    return this.requireState(scope).projection.searchRows(afterSeq, throughSeq);
   }
 
   readRows(scope: TimelineScope): ProjectedTimelineRow[] {
