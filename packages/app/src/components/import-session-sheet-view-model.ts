@@ -162,8 +162,8 @@ export function collectProviderErrorRows(
 }
 
 export interface DirectoryProject {
-  rootPath: string;
-  name: string;
+  iconWorkingDir: string;
+  projectName: string;
 }
 
 export interface DirectoryLabel {
@@ -182,26 +182,27 @@ function withoutTrailingSlash(path: string): string {
 }
 
 /** The project's name when the app knows the directory, else the directory itself. */
-export function resolveDirectoryLabel(
-  directory: string,
-  projects: ReadonlyArray<DirectoryProject>,
-): DirectoryLabel {
-  const normalized = withoutTrailingSlash(directory);
-  let bestRoot: string | null = null;
-  let bestName: string | null = null;
+export function prepareDirectoryLabel(projects: Iterable<DirectoryProject>) {
+  const nameByRoot = new Map<string, string>();
   for (const project of projects) {
-    const root = withoutTrailingSlash(project.rootPath);
-    if (!root) continue;
-    if (bestRoot !== null && root.length <= bestRoot.length) continue;
-    if (normalized !== root && !normalized.startsWith(`${root}/`)) continue;
-    bestRoot = root;
-    bestName = project.name;
+    const root = withoutTrailingSlash(project.iconWorkingDir);
+    if (root && !nameByRoot.has(root)) nameByRoot.set(root, project.projectName);
   }
-  if (bestRoot === null || bestName === null) {
+  return (directory: string): DirectoryLabel => {
+    const normalized = withoutTrailingSlash(directory);
+    let root = normalized;
+    while (root) {
+      const name = nameByRoot.get(root);
+      if (name !== undefined) {
+        const detail = normalized.slice(root.length + 1);
+        return detail ? { name, detail } : { name };
+      }
+      const separator = root.lastIndexOf("/");
+      if (separator <= 0) break;
+      root = root.slice(0, separator);
+    }
     return { name: normalized };
-  }
-  const relative = normalized.slice(bestRoot.length + 1);
-  return relative ? { name: bestName, detail: relative } : { name: bestName };
+  };
 }
 
 /** The one-line form a row shows under its prompt preview. */
