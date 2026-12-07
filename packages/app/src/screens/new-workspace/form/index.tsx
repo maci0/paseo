@@ -242,11 +242,24 @@ function useWorktreePicker(isolation: NewWorkspaceFormProps["isolation"], isPend
   const { existingWorktrees, existingWorktreePath, onChooseExistingWorktree } = isolation;
   const anchorRef = useRef<View>(null);
   const [openState, setOpenState] = useState(false);
-  const selected = existingWorktrees.find((worktree) => worktree.path === existingWorktreePath);
-  const options = useMemo<ComboboxOption[]>(
-    () => existingWorktrees.map((worktree) => ({ id: worktree.path, label: worktree.name })),
-    [existingWorktrees],
+  const selected = useMemo(
+    () =>
+      existingWorktreePath
+        ? existingWorktrees.find((worktree) => worktree.path === existingWorktreePath)
+        : undefined,
+    [existingWorktreePath, existingWorktrees],
   );
+  const { options, worktreeByPath } = useMemo(() => {
+    const worktreeOptions: ComboboxOption[] = [];
+    const lookup = new Map<string, ExistingWorktree>();
+    if (openState) {
+      for (const worktree of existingWorktrees) {
+        worktreeOptions.push({ id: worktree.path, label: worktree.name });
+        if (!lookup.has(worktree.path)) lookup.set(worktree.path, worktree);
+      }
+    }
+    return { options: worktreeOptions, worktreeByPath: lookup };
+  }, [existingWorktrees, openState]);
   const open = useCallback(() => setOpenState(true), []);
   const onSelect = useCallback(
     (path: string) => {
@@ -257,13 +270,9 @@ function useWorktreePicker(isolation: NewWorkspaceFormProps["isolation"], isPend
   );
   const renderOption = useCallback<RenderOption>(
     (row) => (
-      <WorktreeOption
-        {...row}
-        worktree={existingWorktrees.find((worktree) => worktree.path === row.option.id)}
-        disabled={isPending}
-      />
+      <WorktreeOption {...row} worktree={worktreeByPath.get(row.option.id)} disabled={isPending} />
     ),
-    [existingWorktrees, isPending],
+    [isPending, worktreeByPath],
   );
   return {
     anchorRef,
@@ -307,9 +316,17 @@ function useRefPicker(base: NewWorkspaceFormProps["base"], isPending: boolean) {
   const options = useMemo(() => {
     // Wait for the initial branch list instead of painting a lone base row at index 0 that
     // jumps down the moment newer branches arrive; the trigger already names the current base.
-    if (list === "branch" && base.isBranchesLoading) return [];
+    if (!base.openState || (list === "branch" && base.isBranchesLoading)) return [];
     return refListOptions({ options: allOptions, itemById, selectedOptionId, kind: list, action });
-  }, [action, allOptions, base.isBranchesLoading, itemById, list, selectedOptionId]);
+  }, [
+    action,
+    allOptions,
+    base.isBranchesLoading,
+    base.openState,
+    itemById,
+    list,
+    selectedOptionId,
+  ]);
   // Opens on the list the current pick is in.
   const open = useCallback(() => {
     setList(refListOf(selectedItem));
