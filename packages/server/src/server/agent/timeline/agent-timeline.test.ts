@@ -1052,10 +1052,15 @@ describe.each(TIMELINE_CONTRACT_BACKENDS)(
     });
 
     it("retires from the boundary the provider actually kept", async () => {
-      const { timeline } = await conversation();
+      const { timeline, backend } = await conversation();
       await timeline.append(scope, [prompt("c", "t3"), reply("C", "t3")]);
+      const readPrompts = vi.spyOn(backend, "promptRows");
 
       const completion = await rewind(timeline, "c", { kind: "after", retainedMessageId: "a" });
+
+      expect(readPrompts.mock.calls).toEqual([
+        [scope, { direction: "after", cursorSeq: 1, limit: 1 }],
+      ]);
 
       expect(completion).toMatchObject({ kind: "retired", retirement: { retireFromSeq: 3 } });
       expect(texts(await timeline.readRows(scope))).toEqual(["a", "A"]);

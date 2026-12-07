@@ -659,18 +659,30 @@ export class AgentTimeline {
       const intent = head.rewind;
       if (intent?.id !== intentId) return { kind: "absent" };
       if (!intent.cut) throw new Error("Cannot complete a rewind before its provider outcome");
-      const retireFromSeq =
-        intent.cut.kind === "at_target"
-          ? intent.targetSeq
-          : resolveRetireFromSeq(
-              intent.cut.retainedMessageId,
-              intent.targetSeq,
-              activeSegmentPrompts(await this.prompts(scope), head.activeSegmentStartSeq),
-            );
-      if (retireFromSeq === null || retireFromSeq <= head.activeSegmentStartSeq) {
+      const backend = this.backendFor(scope);
+      const segmentStart = head.activeSegmentStartSeq;
+      let retireFromSeq: number | undefined = intent.targetSeq;
+      if (intent.cut.kind === "after") {
+        const retainedId = intent.cut.retainedMessageId;
+        const anchor =
+          retainedId === null
+            ? segmentStart
+            : await backend.findRetainedPromptSeq(scope, retainedId, segmentStart);
+        retireFromSeq =
+          anchor === undefined
+            ? undefined
+            : (
+                await backend.promptRows(scope, { direction: "after", cursorSeq: anchor, limit: 1 })
+              )[0]?.seqStart;
+      }
+      if (
+        retireFromSeq === undefined ||
+        retireFromSeq > intent.targetSeq ||
+        retireFromSeq <= segmentStart
+      ) {
         throw new TimelineRewindBoundaryError(intent);
       }
-      const result = await this.backendFor(scope).retire(scope, {
+      const result = await backend.retire(scope, {
         retireFromSeq,
         selectChildren: childrenSpawnedBy,
       });
@@ -793,28 +805,6 @@ function publishCommitted<T>(
   } catch (error) {
     return { error };
   }
-}
-
-/**
- * For an `after` cut, finds the first active prompt after the retained one, if it is at or
- * before the rewind target.
- * Prompts without a provider id (never acknowledged) are retired with the turns around them.
- */
-function resolveRetireFromSeq(
-  retainedId: string | null,
-  targetSeq: number,
-  prompts: readonly TimelinePrompt[],
-): number | null {
-  let retireFromSeq: number | undefined;
-  if (retainedId === null) {
-    retireFromSeq = prompts[0]?.seqStart;
-  } else {
-    const retained = prompts.findIndex(
-      (prompt) => (prompt.providerMessageId ?? prompt.messageId) === retainedId,
-    );
-    retireFromSeq = retained < 0 ? undefined : prompts[retained + 1]?.seqStart;
-  }
-  return retireFromSeq !== undefined && retireFromSeq <= targetSeq ? retireFromSeq : null;
 }
 
 /**

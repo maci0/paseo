@@ -117,6 +117,13 @@ export class DeferredTimelineBackend implements AgentTimelineBackend {
   findPromptSeq(scope: TimelineScope, messageId: string): Promise<number | undefined> {
     return this.defer(() => this.inner.findPromptSeq(scope, messageId));
   }
+  findRetainedPromptSeq(
+    scope: TimelineScope,
+    retainedId: string,
+    segmentStartSeq: number,
+  ): Promise<number | undefined> {
+    return this.defer(() => this.inner.findRetainedPromptSeq(scope, retainedId, segmentStartSeq));
+  }
   setRewind(scope: TimelineScope, rewind: TimelineRewindIntent | null): Promise<TimelineHead> {
     return this.defer(() => this.inner.setRewind(scope, rewind));
   }

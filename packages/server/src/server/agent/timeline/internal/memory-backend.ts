@@ -161,6 +161,21 @@ export class MemoryTimelineBackend implements AgentTimelineBackend {
       .find(({ item }) => item.type === "user_message" && item.messageId === messageId)?.seqStart;
   }
 
+  findRetainedPromptSeq(
+    scope: TimelineScope,
+    retainedId: string,
+    segmentStartSeq: number,
+  ): number | undefined {
+    return this.requireState(scope)
+      .projection.getPromptRows()
+      .find(
+        ({ item, providerMessageId, seqStart }) =>
+          seqStart > segmentStartSeq &&
+          item.type === "user_message" &&
+          (providerMessageId ?? item.messageId) === retainedId,
+      )?.seqStart;
+  }
+
   setRewind(scope: TimelineScope, rewind: TimelineRewindIntent | null): TimelineHead {
     const state = this.requireState(scope);
     state.rewind = rewind ? { ...rewind } : null;

@@ -141,6 +141,7 @@ ALTER TABLE timeline_scopes ADD COLUMN active_segment_start_seq INTEGER NOT NULL
 `;
 
 const PROMPT_MESSAGE_ID = "json_extract(row, '$.item.messageId')";
+const RETAINED_PROMPT_ID = `coalesce(json_extract(row, '$.providerMessageId'), ${PROMPT_MESSAGE_ID})`;
 const ACTIVE_PROMPT = "retired_by IS NULL AND item_type = 'user_message'";
 
 /** The timeline store's schema in the daemon database. */
@@ -154,6 +155,13 @@ export const timelineSchema: SchemaModule = {
         sql.exec(
           `CREATE INDEX timeline_rows_prompt_message ON timeline_rows
            (scope_id, ${PROMPT_MESSAGE_ID}, seq_start) WHERE ${ACTIVE_PROMPT}`,
+        ),
+    },
+    {
+      up: (sql) =>
+        sql.exec(
+          `CREATE INDEX timeline_rows_retained_prompt ON timeline_rows
+           (scope_id, ${RETAINED_PROMPT_ID}, seq_start) WHERE ${ACTIVE_PROMPT}`,
         ),
     },
   ],
@@ -275,6 +283,23 @@ export class SqliteTimelineBackend implements AgentTimelineBackend {
          AND ${PROMPT_MESSAGE_ID} = ? ORDER BY seq_start LIMIT 1`,
         id,
         messageId,
+      )?.seq_start;
+    });
+  }
+
+  findRetainedPromptSeq(
+    scope: TimelineScope,
+    retainedId: string,
+    segmentStartSeq: number,
+  ): number | undefined {
+    return this.database.read((sql) => {
+      const { id } = requireScope(sql, scope);
+      return sql.get<{ seq_start: number }>(
+        `SELECT seq_start FROM timeline_rows WHERE scope_id = ? AND ${ACTIVE_PROMPT}
+         AND ${RETAINED_PROMPT_ID} = ? AND seq_start > ? ORDER BY seq_start LIMIT 1`,
+        id,
+        retainedId,
+        segmentStartSeq,
       )?.seq_start;
     });
   }
