@@ -51,7 +51,7 @@ interface Snapshot {
   failure: ChatFindFailure | null;
 }
 export interface ChatFindOperations {
-  search(query: string, cursor?: number): Promise<AgentTimelineSearchPayload>;
+  search(query: string, cursor?: number, pageSize?: number): Promise<AgentTimelineSearchPayload>;
   load(epoch: string, seq: number): Promise<unknown>;
   reveal(
     messageId: string,
@@ -166,9 +166,12 @@ export class ChatFindModel {
       failure: error instanceof ChatFindFailureError ? error.failure : "connection",
     });
   }
-  private async readPage(signal: AbortSignal) {
+  private async readPage(signal: AbortSignal, pageSize?: number) {
     const cursor = this.nextCursor;
-    const result = await tagged("connection", this.operations.search(this.state.query, cursor));
+    const result = await tagged(
+      "connection",
+      this.operations.search(this.state.query, cursor, pageSize),
+    );
     if (signal.aborted) return;
     const historyChanged = this.epoch !== null && result.epoch !== this.epoch;
     const searchChanged = this.resultEpoch !== null && result.epoch !== this.resultEpoch;
@@ -255,7 +258,7 @@ export class ChatFindModel {
       const needsPage = direction === 1 ? index >= this.locations.length : index < 0;
       if (needsPage && this.nextCursor !== undefined) {
         const previousLength = this.locations.length;
-        await this.readPage(signal);
+        await this.readPage(signal, direction === -1 ? 4096 : undefined);
         if (signal.aborted) return;
         remaining += this.locations.length - previousLength;
         continue;

@@ -490,3 +490,40 @@ it.each(["next", "previous"] as const)(
     }
   },
 );
+
+it("requests larger pages only when wrapping backward, including with a legacy host", async () => {
+  const sizes: Array<number | undefined> = [];
+  const model = new ChatFindModel({
+    async search(_query, cursor, pageSize) {
+      sizes.push(pageSize);
+      const seq = (cursor ?? 0) + 1;
+      return {
+        ...response([{ seq, role: "assistant" }]),
+        nextCursor: seq < 3 ? seq : null,
+      };
+    },
+    async load() {},
+    async reveal() {
+      return { count: 1, occurrence: 0 };
+    },
+    clear() {},
+  });
+  try {
+    model.updateHistory("epoch", [message(1), message(2), message(3)], null);
+    model.open();
+    model.setQuery("target");
+    await expect.poll(() => model.getSnapshot().selectedItemId).toBe("row-1");
+    await expect.poll(() => model.getSnapshot().phase).toBe("ready");
+    model.previous();
+    await expect.poll(() => model.getSnapshot().phase).toBe("ready");
+    expect(sizes).toEqual([undefined, 4096, 4096]);
+    expect(model.getSnapshot()).toMatchObject({
+      selectedItemId: "row-3",
+      occurrence: 2,
+      count: 3,
+      hasMore: false,
+    });
+  } finally {
+    model.close();
+  }
+});

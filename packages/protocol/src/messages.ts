@@ -2253,6 +2253,7 @@ export const AgentTimelineSearchRequestMessageSchema = z.object({
   requestId: z.string(),
   query: z.string(),
   cursor: z.number().int().nonnegative().optional(),
+  pageSize: z.number().int().positive().max(8192).optional(),
 });
 
 export const AgentTimelineListPromptsRequestMessageSchema = z.object({

@@ -11,7 +11,7 @@ export interface SearchLocation {
   role: "user" | "assistant";
   count: number;
 }
-type SearchInput = { query: string; cursor?: number } & (
+type SearchInput = { query: string; cursor?: number; pageSize?: number } & (
   | { rows: readonly AgentTimelineRow[] }
   | { batches: AsyncIterable<TimelineSearchPage["rows"]> }
 );
@@ -91,7 +91,7 @@ function countMatches(text: string, pattern: RegExp): number {
 }
 
 export async function searchTimeline(input: SearchInput) {
-  const { query, cursor = 0 } = input;
+  const { query, cursor = 0, pageSize = PAGE_SIZE } = input;
   const locations: SearchLocation[] = [];
   if (!query.trim()) return { locations, nextCursor: null };
   const pattern = searchPattern(query);
@@ -127,8 +127,8 @@ export async function searchTimeline(input: SearchInput) {
           ? searchableBlocks(raw).reduce((sum, block) => sum + countMatches(block, pattern), 0)
           : countMatches(raw, pattern);
       if (!count) continue;
-      if (locations.length === PAGE_SIZE) {
-        return { locations, nextCursor: locations[PAGE_SIZE - 1]!.seq };
+      if (locations.length === pageSize) {
+        return { locations, nextCursor: locations[pageSize - 1]!.seq };
       }
       locations.push({
         seq: entry.seqEnd,

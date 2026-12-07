@@ -1998,7 +1998,13 @@ export class AgentManager {
     return rows.map((row) => row.item);
   }
 
-  async searchAgentTimeline(id: string, query: string, cursor?: number, signal?: AbortSignal) {
+  async searchAgentTimeline(
+    id: string,
+    query: string,
+    cursor?: number,
+    signal?: AbortSignal,
+    pageSize?: number,
+  ) {
     signal?.throwIfAborted();
     await this.requireHistory(id);
     const scope = { agentId: id };
@@ -2011,7 +2017,7 @@ export class AgentManager {
       cursor,
       signal,
     );
-    const result = await searchTimeline({ batches, query });
+    const result = await searchTimeline({ batches, query, pageSize });
     signal?.throwIfAborted();
     const after = await this.timeline.describe(scope);
     if (after?.epoch !== before.epoch || after.retirementCount !== before.retirementCount) {

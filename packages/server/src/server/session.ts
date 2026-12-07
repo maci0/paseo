@@ -9454,6 +9454,7 @@ export class Session {
         msg.query,
         msg.cursor,
         signal,
+        msg.pageSize,
       );
       this.emitForSource(
         {
