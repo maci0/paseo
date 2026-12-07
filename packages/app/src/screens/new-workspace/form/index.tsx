@@ -77,6 +77,7 @@ export interface NewWorkspaceFormProps {
     options: ComboboxOption[];
     projectByOptionId: Map<string, HostProjectListItem>;
     iconDataByProjectViewKey: Map<string, string | null>;
+    loadIconsInRows: boolean;
     selectedProject: HostProjectListItem | null;
     selectedOptionId: string;
     triggerLabel: string;
@@ -151,7 +152,8 @@ function useProjectPicker(
   project: NewWorkspaceFormProps["project"],
   isPending: boolean,
 ): { renderOption: RenderOption; footer: ReactNode } {
-  const { projectByOptionId, iconDataByProjectViewKey, selectedServerId } = project;
+  const { projectByOptionId, iconDataByProjectViewKey, loadIconsInRows, selectedServerId } =
+    project;
   const { supportsWorkspaceMultiplicity, onAddProject } = project;
   const renderOption = useCallback<RenderOption>(
     (row) => {
@@ -160,6 +162,7 @@ function useProjectPicker(
         <ProjectOption
           {...row}
           project={item}
+          loadIconInRow={loadIconsInRows}
           iconDataUri={item ? (iconDataByProjectViewKey.get(item.viewKey) ?? null) : null}
           selectedServerId={selectedServerId}
           disabled={isPending || !item || !isProjectSelectable(item, supportsWorkspaceMultiplicity)}
@@ -168,6 +171,7 @@ function useProjectPicker(
     },
     [
       iconDataByProjectViewKey,
+      loadIconsInRows,
       isPending,
       projectByOptionId,
       selectedServerId,
@@ -553,6 +557,7 @@ export function useNewWorkspaceForm(props: NewWorkspaceFormProps): ReactElement 
         onOpenChange={project.onOpenChange}
         desktopPlacement="bottom-start"
         desktopMinWidth={360}
+        virtualizeDesktopOptions
         anchorRef={project.anchorRef}
         restoreFocusRef={restoreFocusRef}
         emptyText="No projects available."

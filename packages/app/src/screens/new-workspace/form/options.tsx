@@ -9,6 +9,8 @@ import { getForgePresentation } from "@/git/forge";
 import { PullRequestStateIcon } from "@/git/pull-request-state-icon";
 import { useCompactTimeAgo } from "@/hooks/use-time-ago";
 import { getHostProjectSourceDirectory, type HostProjectListItem } from "@/projects/host-projects";
+import { useProjectIcons } from "@/projects/icons";
+import { buildNewWorkspaceProjectIconTargets } from "../project-icon-targets";
 import { ICON_SIZE } from "@/styles/theme";
 import { pickerItemLabel, type PickerItem } from "../../new-workspace-picker-item";
 import type { ExistingWorktree } from "../existing-worktrees";
@@ -32,6 +34,27 @@ function IconBox({ children }: { children: ReactElement }): ReactElement {
   return <View style={styles.iconBox}>{children}</View>;
 }
 
+function LoadedProjectOptionIcon({
+  project,
+  serverId,
+}: {
+  project: HostProjectListItem;
+  serverId: string;
+}) {
+  const targets = useMemo(
+    () => buildNewWorkspaceProjectIconTargets([project], serverId),
+    [project, serverId],
+  );
+  const icons = useProjectIcons({ projects: targets });
+  return (
+    <ProjectIcon
+      projectViewKey={project.viewKey}
+      projectName={project.projectName}
+      iconDataUri={icons.get(project.viewKey) ?? null}
+    />
+  );
+}
+
 export function ProjectOption({
   option,
   selected,
@@ -39,27 +62,29 @@ export function ProjectOption({
   onPress,
   project,
   iconDataUri,
+  loadIconInRow,
   selectedServerId,
   disabled,
 }: OptionRowState & {
   project: HostProjectListItem | undefined;
   iconDataUri: string | null;
+  loadIconInRow: boolean;
   selectedServerId: string;
   disabled: boolean;
 }): ReactElement {
-  const leadingSlot = useMemo(
-    () =>
-      project ? (
-        <IconBox>
-          <ProjectIcon
-            projectViewKey={project.viewKey}
-            projectName={project.projectName}
-            iconDataUri={iconDataUri}
-          />
-        </IconBox>
-      ) : undefined,
-    [iconDataUri, project],
-  );
+  const leadingSlot = useMemo(() => {
+    if (!project) return undefined;
+    const icon = loadIconInRow ? (
+      <LoadedProjectOptionIcon project={project} serverId={selectedServerId} />
+    ) : (
+      <ProjectIcon
+        projectViewKey={project.viewKey}
+        projectName={project.projectName}
+        iconDataUri={iconDataUri}
+      />
+    );
+    return <IconBox>{icon}</IconBox>;
+  }, [iconDataUri, loadIconInRow, project, selectedServerId]);
   if (!project) return <View key={option.id} />;
   return (
     <ComboboxItem
