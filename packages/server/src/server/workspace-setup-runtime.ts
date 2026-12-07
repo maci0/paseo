@@ -9,14 +9,20 @@ export class WorkspaceSetupRuntime {
   private readonly runs = new Map<string, WorkspaceSetupRun>();
 
   start(workspaceId: string, operation: WorkspaceSetupOperation): void {
+    const previous = this.runs.get(workspaceId);
     const controller = new AbortController();
     const run: WorkspaceSetupRun = {
       controller,
       completion: Promise.resolve(),
     };
     this.runs.set(workspaceId, run);
+    // Supersede any in-flight run for this workspace: abort it and start the
+    // new operation only after it settles, so two setups never run concurrently
+    // on the same checkout and stop() always tracks the live run.
+    previous?.controller.abort();
     run.completion = Promise.resolve()
-      .then(() => operation(controller.signal))
+      .then(() => previous?.completion)
+      .then(() => (controller.signal.aborted ? undefined : operation(controller.signal)))
       .catch(() => undefined)
       .finally(() => {
         if (this.runs.get(workspaceId) === run) {

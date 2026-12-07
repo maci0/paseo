@@ -65,20 +65,45 @@ export interface ProjectIconSnapshot {
   revision: string;
 }
 
+interface CachedProjectIconSnapshot {
+  projectRevision: string | null;
+  rootPath: string;
+  snapshot: ProjectIconSnapshot;
+}
+
 /** Keeps the icon bytes served by a session aligned with its advertised revision. */
 export class ProjectIconReader {
-  private readonly snapshots = new Map<string, ProjectIconSnapshot>();
+  private readonly snapshots = new Map<string, CachedProjectIconSnapshot>();
+  private readonly generations = new Map<string, number>();
 
   constructor(private readonly paseoHome: string) {}
 
   async snapshot(project: PersistedProjectRecord): Promise<ProjectIconSnapshot> {
+    const generation = (this.generations.get(project.projectId) ?? 0) + 1;
+    this.generations.set(project.projectId, generation);
     const snapshot = await readProjectIconSnapshot({ paseoHome: this.paseoHome, project });
-    this.snapshots.set(project.projectId, snapshot);
+    // A read that started before a concurrent refresh must not overwrite the
+    // newer cached snapshot when it finishes last.
+    if (this.generations.get(project.projectId) === generation) {
+      this.snapshots.set(project.projectId, {
+        projectRevision: project.customIconRevision ?? null,
+        rootPath: project.rootPath,
+        snapshot,
+      });
+    }
     return snapshot;
   }
 
   async read(project: PersistedProjectRecord): Promise<ProjectIcon | null> {
-    return (this.snapshots.get(project.projectId) ?? (await this.snapshot(project))).icon;
+    const cached = this.snapshots.get(project.projectId);
+    if (
+      cached &&
+      cached.projectRevision === (project.customIconRevision ?? null) &&
+      cached.rootPath === project.rootPath
+    ) {
+      return cached.snapshot.icon;
+    }
+    return (await this.snapshot(project)).icon;
   }
 }
 
