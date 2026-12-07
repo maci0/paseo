@@ -870,9 +870,9 @@ function insertTabIntoPane(
       nextTabs = node.pane.tabs.map((tab, index) => (index === existingIndex ? input.tab : tab));
     } else {
       nextTabs = [...node.pane.tabs];
-      const afterIndex = nextTabs.findIndex(
-        (tab) => tab.tabId === input.insertionPosition?.afterTabId,
-      );
+      const afterTabId = input.insertionPosition?.afterTabId;
+      const afterIndex =
+        afterTabId === undefined ? -1 : nextTabs.findIndex((tab) => tab.tabId === afterTabId);
       nextTabs.splice(afterIndex >= 0 ? afterIndex + 1 : nextTabs.length, 0, input.tab);
     }
     return {
@@ -1560,9 +1560,13 @@ function insertNewTabIntoPane(
     return null;
   }
 
-  const occupiedIds = new Set(input.reservedTabIds);
-  for (const tab of collectAllTabs(layout.root)) occupiedIds.add(tab.tabId);
-  const tabId = allocateWorkspaceTabId(input.createTabId(), occupiedIds);
+  const preferredId = input.createTabId();
+  let tabId = preferredId;
+  if (input.reservedTabIds?.has(preferredId) || findPaneContainingTab(layout.root, preferredId)) {
+    const occupiedIds = new Set(input.reservedTabIds);
+    for (const tab of collectAllTabs(layout.root)) occupiedIds.add(tab.tabId);
+    tabId = allocateWorkspaceTabId(preferredId, occupiedIds);
+  }
   const nextTab: WorkspaceTab = {
     tabId,
     target: input.target,

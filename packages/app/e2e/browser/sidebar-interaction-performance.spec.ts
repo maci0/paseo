@@ -79,6 +79,22 @@ async function sampleSettingsNavigation(
   }
 }
 
+async function sampleNewChat(
+  page: Page,
+  sample: (action: string, operation: () => Promise<void>) => Promise<void>,
+) {
+  await page.getByTestId("workspace-new-tab-button").filter({ visible: true }).first().click();
+  const target = await point(page, "workspace-new-tab-menu-agent");
+  const selectedDraft = page.locator('[data-testid^="workspace-tab-draft_"][aria-selected="true"]');
+  await sample("new-chat-open", async () => {
+    await page.mouse.click(target.x, target.y);
+    await expect(selectedDraft).toBeVisible();
+    await expect(
+      page.getByTestId("message-input-root").filter({ visible: true }).first(),
+    ).toBeVisible();
+  });
+}
+
 test("profile populated sidebar interactions", async ({ page }, testInfo) => {
   test.skip(!enabled, "Run with PASEO_SIDEBAR_INTERACTION_PERF_E2E=1");
   test.setTimeout(180_000);
@@ -235,6 +251,7 @@ test("profile populated sidebar interactions", async ({ page }, testInfo) => {
 
     await sampleHistoryNavigation(page, agents[0]!.id, sample);
     await sampleSettingsNavigation(page, sample);
+    await sampleNewChat(page, sample);
 
     if (collectCpuProfile) {
       const { profile } = await cdp.send("Profiler.stop");
