@@ -576,12 +576,44 @@ function readRenamePairs(
   );
 }
 
+async function findCommitRenameSource(
+  compare: Compare,
+  parent: string,
+  head: string,
+  path: string,
+  hintedPairing?: BoundedRenamePairing | null,
+) {
+  const pairing =
+    hintedPairing === undefined
+      ? await readBoundedRenamePairing(compare, parent, head)
+      : hintedPairing;
+  if (pairing?.candidates.has(path)) return pairing.sources.get(path);
+  let source: string | null | undefined;
+  await readRenamePairs(compare, parent, head, [], (candidate, oldPath) => {
+    if (candidate === path) source = oldPath;
+  });
+  return source;
+}
+
+async function readPairedCommitFile(
+  compare: Compare,
+  resolved: ResolvedComparison,
+  source: string,
+  path: string,
+): Promise<Comparison> {
+  const paired = { ...compare, commitPaths: [source, path] };
+  const pathspec = ["--", `:(literal)${source}`, `:(literal)${path}`];
+  const bundled = await readCommitPatch(paired, resolved.baseSha, resolved.headSha, pathspec);
+  return readComparisonList(paired, resolved, null, bundled);
+}
+
 /** The caller has resolved the commit and parent OIDs with Git. */
 export async function listCommitPathComparison(
   cwd: string,
   head: string,
   parent: string | undefined,
   path: string,
+  renameHint = false,
 ): Promise<Comparison> {
   const baseSha = parent ?? EMPTY;
   const compare: Compare = {
@@ -591,25 +623,21 @@ export async function listCommitPathComparison(
     commitPaths: [path],
   };
   const resolved = { baseSha, headSha: head, mergeBaseSha: "", comparisonBaseSha: baseSha };
+  // A hint only changes the read order. Git still determines the pairing.
+  const hintedPairing =
+    parent && renameHint ? await readBoundedRenamePairing(compare, parent, head) : undefined;
+  const hinted = hintedPairing?.sources.get(path);
+  if (hinted) return readPairedCommitFile(compare, resolved, hinted, path);
   const scopedPatch = await readCommitPatch(compare, baseSha, head, ["--", `:(literal)${path}`]);
   const scoped = await readComparisonList(compare, resolved, null, scopedPatch);
   const file = scoped.files.find((candidate) => candidate.entry.path === path);
   // A path-only diff cannot see rename partners outside its pathspec.
   if (!parent || !file || file.identity.split(" ", 5)[4]?.startsWith("M")) return scoped;
-  const pairing = await readBoundedRenamePairing(compare, parent, head);
-  let target = pairing?.sources.get(path);
-  if (!pairing?.candidates.has(path)) {
-    await readRenamePairs(compare, parent, head, [], (candidate, oldPath) => {
-      if (candidate === path) target = oldPath;
-    });
-  }
+  const target = await findCommitRenameSource(compare, parent, head, path, hintedPairing);
   if (target === null) return scoped;
   await scoped.close();
   if (target === undefined) return { ...scoped, files: [] };
-  const paired = { ...compare, commitPaths: [target, path] };
-  const pathspec = ["--", `:(literal)${target}`, `:(literal)${path}`];
-  const bundled = await readCommitPatch(paired, parent, head, pathspec);
-  return readComparisonList(paired, resolved, null, bundled);
+  return readPairedCommitFile(compare, resolved, target, path);
 }
 
 async function readComparisonList(
