@@ -1303,12 +1303,13 @@ function ResolvedWorkspaceDesktopTabsRow({
     activeTabKey,
   );
 
-  // A scroll view keeps its offset when its content shrinks under the viewport, so a row that
-  // stops scrolling would leave the tabs it had panned past out of view with no way back.
+  // Reset an offset left behind when a tab strip that had overflowed fits again.
+  const hadHorizontalOverflow = useRef(false);
   useEffect(() => {
-    if (!layout.requiresHorizontalScrollFallback) {
+    if (hadHorizontalOverflow.current && !layout.requiresHorizontalScrollFallback) {
       tabsScrollRef.current?.scrollTo({ x: 0, animated: false });
     }
+    hadHorizontalOverflow.current = layout.requiresHorizontalScrollFallback;
   }, [layout.requiresHorizontalScrollFallback, tabsScrollRef]);
 
   const handleDragEnd = useCallback(

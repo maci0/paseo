@@ -247,6 +247,10 @@ export function SidebarStatusWorkspaceList({
       <StatusWorkspaceRow
         key={workspace.workspaceKey}
         workspace={workspace}
+        selected={
+          activeWorkspaceSelection?.serverId === workspace.serverId &&
+          activeWorkspaceSelection?.workspaceId === workspace.workspaceId
+        }
         {...buildStatusRowProjectPresentation({
           workspace,
           projectIconByProjectViewKey,
@@ -264,6 +268,7 @@ export function SidebarStatusWorkspaceList({
       />
     ),
     [
+      activeWorkspaceSelection,
       hostBadgeByServerId,
       onToggleWorkspacePin,
       onWorkspacePress,
@@ -468,6 +473,10 @@ function StatusGroupRows({
       <StatusWorkspaceRow
         key={workspace.workspaceKey}
         workspace={workspace}
+        selected={
+          activeWorkspaceSelection?.serverId === workspace.serverId &&
+          activeWorkspaceSelection?.workspaceId === workspace.workspaceId
+        }
         {...buildStatusRowProjectPresentation({
           workspace,
           projectIconByProjectViewKey,
@@ -616,6 +625,7 @@ function StatusGroupIcon({ bucket }: { bucket: StatusBucket }) {
 
 const StatusWorkspaceRow = memo(function StatusWorkspaceRow({
   workspace,
+  selected,
   hostBadge,
   projectName,
   projectIconDataUri,
@@ -630,6 +640,7 @@ const StatusWorkspaceRow = memo(function StatusWorkspaceRow({
   dragHandleProps,
 }: {
   workspace: SidebarWorkspaceEntry;
+  selected: boolean;
   hostBadge: HostBadgeModel | null;
   projectName: string;
   projectIconDataUri: string | null;
@@ -648,11 +659,6 @@ const StatusWorkspaceRow = memo(function StatusWorkspaceRow({
   isDragging?: boolean;
   dragHandleProps?: DraggableListDragHandleProps;
 }) {
-  const activeWorkspaceSelection = useActiveWorkspaceSelection();
-  const selected =
-    activeWorkspaceSelection?.serverId === workspace.serverId &&
-    activeWorkspaceSelection?.workspaceId === workspace.workspaceId;
-
   const handlePress = useCallback(() => {
     if (!workspace.serverId) return;
     navigateToWorkspace({ serverId: workspace.serverId, workspaceId: workspace.workspaceId });
