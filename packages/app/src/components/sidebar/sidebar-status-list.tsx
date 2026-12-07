@@ -982,6 +982,7 @@ function StatusWorkspaceRowInnerContent({
         const workspaceRowStyle = getStatusWorkspaceRowStyle({
           selected: rowSelected,
           isHovered,
+          hoverEnabled: !isTouchPlatform && !contextMenuOpen && !isEditingTitle && !isHighlighted,
           inStatusGroup,
           isDragging,
         });
@@ -1183,18 +1184,22 @@ function StatusWorkspaceActionSlot({
 function getStatusWorkspaceRowStyle({
   selected,
   isHovered,
+  hoverEnabled,
   inStatusGroup,
   isDragging,
 }: {
   selected: boolean;
   isHovered: boolean;
+  hoverEnabled: boolean;
   inStatusGroup: boolean;
   isDragging: boolean;
 }) {
   return [
     styles.workspaceRow,
     inStatusGroup && sidebarWorkspaceRowStyles.rowIndented,
-    isHovered && styles.workspaceRowHovered,
+    platformIsWeb && hoverEnabled && !selected && !isDragging
+      ? sidebarWorkspaceRowStyles.rowHoverWeb
+      : !platformIsWeb && isHovered && styles.workspaceRowHovered,
     selected && styles.sidebarRowSelected,
     isDragging && styles.workspaceRowDragging,
   ];
