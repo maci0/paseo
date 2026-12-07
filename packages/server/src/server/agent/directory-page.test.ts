@@ -1,6 +1,7 @@
 import { expect, test, vi } from "vitest";
 import type { AgentSnapshotPayload, ProjectPlacementPayload } from "../messages.js";
 import { SortablePager } from "../pagination/sortable-pager.js";
+import type { StoredAgentRecord } from "./agent-storage.js";
 import type { AgentDirectoryCandidate } from "./directory.js";
 import {
   cacheAgentPagePlacements,
@@ -111,4 +112,44 @@ test("selective search keeps exact cursor order when the ranked prefix has too f
     cursor,
   });
   expect(result).toEqual(expected);
+});
+
+test("search projects only the selected stored tail when filtering on stored fields", async () => {
+  const pager = new SortablePager<AgentDirectoryCandidate, "rank">({
+    validKeys: ["rank"],
+    defaultSort: [{ key: "rank", direction: "desc" }],
+    label: "test",
+    getId: (row) => ("stored" in row ? row.stored : row).id,
+    getSortValue: (row) => Number(("stored" in row ? row.stored : row).id),
+  });
+  const projected: string[] = [];
+  const candidates = Array.from({ length: 1000 }, (_, index) => {
+    const id = String(index);
+    const title = index < 900 ? "Invoice" : "Other";
+    const labels = { team: index % 2 ? "billing" : "ops" };
+    return {
+      stored: {
+        id,
+        workspaceId: "billing",
+        title,
+        labels,
+        lastStatus: "idle",
+      } as StoredAgentRecord,
+      snapshot: () => {
+        projected.push(id);
+        return { ...agent(id, "billing", title), labels };
+      },
+    };
+  });
+  const results = await collectAgentDirectorySearchPage({
+    candidates,
+    pager,
+    sort: pager.normalizeSort(undefined),
+    search: "stripe invoice",
+    getPlacement: () => placement,
+    filter: { labels: { team: "billing" }, statuses: ["idle"] },
+    limit: 2,
+  });
+  expect(results.map((entry) => entry.agent.id)).toEqual(["899", "897", "895"]);
+  expect(projected).toEqual(["899", "897", "895"]);
 });
