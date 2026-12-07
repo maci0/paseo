@@ -186,13 +186,14 @@ export function resolveEquivalentHostProjectCandidate(input: {
   serverId: string;
 }): HostProjectListItem | null {
   if (input.candidate.projectKey === null) return null;
-  const equivalents = input.projects.filter(
-    (project) => project.projectKey === input.candidate.projectKey,
-  );
-  if (equivalents.length === 0) return null;
-  return equivalents.sort((left, right) =>
-    compareHostProjectsForServer(left, right, input.serverId),
-  )[0]!;
+  let best: HostProjectListItem | null = null;
+  for (const project of input.projects) {
+    if (project.projectKey !== input.candidate.projectKey) continue;
+    if (!best || compareHostProjectsForServer(project, best, input.serverId) < 0) {
+      best = project;
+    }
+  }
+  return best;
 }
 
 export function resolveHostProjectCandidate(input: {
