@@ -18,7 +18,7 @@ describe("indexSortedHistoryPages", () => {
       },
     } as ArrayLike<number>;
     const indexed = indexSortedHistoryPages([page, [], [3, 2, 1]], compare);
-    expect(reads).toEqual([999_999]);
+    expect(reads).toEqual([0, 999_999]);
     expect(indexed.length).toBe(1_000_003);
     expect(indexed.getRow(0)).toBe(1_000_002);
     expect(indexed.getRow(999_999)).toBe(3);
@@ -45,5 +45,20 @@ describe("indexSortedHistoryPages", () => {
       older,
     ]);
     expect(indexSortedHistoryPages([[], []], compare).length).toBe(0);
+  });
+
+  it("combines transitive overlaps without reading ordered prefix or suffix rows", () => {
+    const prefix = { length: 3, 0: 20, 2: 18 } as ArrayLike<number>;
+    const suffix = { length: 3, 0: -1, 2: -3 } as ArrayLike<number>;
+    const indexed = indexSortedHistoryPages(
+      [prefix, [15, 12], [10, 9], [], [13, 8], suffix],
+      compare,
+    );
+    expect(indexed.length).toBe(12);
+    expect(Array.from({ length: 6 }, (_, i) => indexed.getRow(i + 3))).toEqual([
+      15, 13, 12, 10, 9, 8,
+    ]);
+    expect(indexed.getRow(2)).toBe(18);
+    expect(indexed.getRow(9)).toBe(-1);
   });
 });

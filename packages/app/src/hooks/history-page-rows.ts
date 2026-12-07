@@ -3,27 +3,48 @@ export interface IndexedRows<Row> {
   getRow: (index: number) => Row;
 }
 
-/** Concatenate sorted page ranges by index. Overlapping host pages still need a stable sort. */
+interface HistoryPageRange<Row> {
+  firstPage: number;
+  lastPage: number;
+  newest: Row;
+  oldest: Row;
+  end: number;
+}
+
+/** Index ordered pages directly and sort only contiguous runs with overlapping activity ranges. */
 export function indexSortedHistoryPages<Row>(
   pages: readonly ArrayLike<Row>[],
   compare: (a: Row, b: Row) => number,
 ): IndexedRows<Row> {
-  const segments: { page: ArrayLike<Row>; end: number }[] = [];
+  const ranges: HistoryPageRange<Row>[] = [];
   let length = 0;
-  for (const page of pages) {
-    if (!page.length) continue;
-    const previous = segments.at(-1)?.page;
-    if (previous && compare(previous[previous.length - 1], page[0]) > 0) {
-      const rows: Row[] = [];
-      for (const input of pages) {
-        for (let index = 0; index < input.length; index++) rows.push(input[index]);
-      }
-      rows.sort(compare);
-      return { length: rows.length, getRow: (index) => rows[index] };
-    }
+  for (let pageIndex = 0; pageIndex < pages.length; pageIndex++) {
+    const page = pages[pageIndex];
+    if (page.length === 0) continue;
     length += page.length;
-    segments.push({ page, end: length });
+    let firstPage = pageIndex;
+    let newest = page[0];
+    let oldest = page[page.length - 1];
+    let previous = ranges.at(-1);
+    while (previous && compare(previous.oldest, newest) > 0) {
+      firstPage = previous.firstPage;
+      if (compare(previous.newest, newest) < 0) newest = previous.newest;
+      if (compare(previous.oldest, oldest) > 0) oldest = previous.oldest;
+      ranges.pop();
+      previous = ranges.at(-1);
+    }
+    ranges.push({ firstPage, lastPage: pageIndex, newest, oldest, end: length });
   }
+
+  const segments = ranges.map(({ firstPage, lastPage, end }) => {
+    if (firstPage === lastPage) return { page: pages[firstPage], end };
+    const rows: Row[] = [];
+    for (let pageIndex = firstPage; pageIndex <= lastPage; pageIndex++) {
+      const page = pages[pageIndex];
+      for (let index = 0; index < page.length; index++) rows.push(page[index]);
+    }
+    return { page: rows.sort(compare), end };
+  });
 
   return {
     length,
