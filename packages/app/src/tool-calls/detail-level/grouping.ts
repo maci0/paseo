@@ -218,12 +218,13 @@ export function groupLiveToolCalls<TGroup>(input: {
       historyGroupUpdatesByHostId: EMPTY_GROUPS,
     };
   }
-  const groupsByHostId = new Map(input.history.groupsByHostId);
+  const historyGroups = input.history.groupsByHostId;
+  let groupCount = historyGroups.size;
   let historyGroupUpdatesByHostId: Map<string, TGroup> | null = null;
   for (const [id, group] of liveGroups) {
-    groupsByHostId.set(id, group);
-    const isHistoryHost =
-      input.history.groupsByHostId.has(id) || input.history.pendingCalls[0]?.id === id;
+    const replacesRetainedGroup = historyGroups.has(id);
+    if (!replacesRetainedGroup) groupCount++;
+    const isHistoryHost = replacesRetainedGroup || input.history.pendingCalls[0]?.id === id;
     if (isHistoryHost) {
       historyGroupUpdatesByHostId ??= new Map();
       historyGroupUpdatesByHostId.set(id, group);
@@ -232,7 +233,11 @@ export function groupLiveToolCalls<TGroup>(input: {
   return {
     tail: input.history.tail,
     head,
-    groupsByHostId,
+    groupsByHostId: {
+      size: groupCount,
+      get: (id) => (liveGroups.has(id) ? liveGroups.get(id) : historyGroups.get(id)),
+      has: (id) => liveGroups.has(id) || historyGroups.has(id),
+    },
     historyGroupUpdatesByHostId: historyGroupUpdatesByHostId ?? EMPTY_GROUPS,
   };
 }
