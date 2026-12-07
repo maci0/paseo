@@ -45,8 +45,15 @@ const statusFromLabel = (label: string): string => {
 };
 const unescapeXml = (value: string) =>
   value.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+const TAG_PATTERNS = new Map(
+  ["task-id", "status", "tool-use-id", "output-file"].map((name) => [
+    name,
+    new RegExp(`^<${name}>(.*)</${name}>$`, "m"),
+  ]),
+);
 const tag = (block: string, name: string) => {
-  const value = new RegExp(`^<${name}>(.*)</${name}>$`, "m").exec(block)?.[1];
+  const pattern = TAG_PATTERNS.get(name) ?? new RegExp(`^<${name}>(.*)</${name}>$`, "m");
+  const value = pattern.exec(block)?.[1];
   return value === undefined ? undefined : unescapeXml(value);
 };
 interface TaskNotification {

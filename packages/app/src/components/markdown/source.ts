@@ -45,6 +45,7 @@ const URL_GROUP = String.raw`\(${URL_CHARACTER}*\)`;
 const BARE_URL = String.raw`https?://(?:${URL_CHARACTER}|${URL_GROUP})*(?:[^\s<>()"'\x60.,;:!?${URL_BOUNDARY}]|${URL_GROUP})`;
 
 const TEXT_PATTERN = createTextPattern(PROSE_PATH);
+const FORGE_REFERENCE_PATTERN_CACHE_MAX = 128;
 // One entry per distinct workspace forge remote; reuse keeps the engine's regex identity stable.
 const textPatternsByForgeReference = new Map<string, RegExp>();
 function textPattern(forgeReferencePattern?: string): RegExp {
@@ -52,6 +53,9 @@ function textPattern(forgeReferencePattern?: string): RegExp {
   let pattern = textPatternsByForgeReference.get(forgeReferencePattern);
   if (!pattern) {
     pattern = createTextPattern(PROSE_PATH, forgeReferencePattern);
+    if (textPatternsByForgeReference.size >= FORGE_REFERENCE_PATTERN_CACHE_MAX) {
+      textPatternsByForgeReference.clear();
+    }
     textPatternsByForgeReference.set(forgeReferencePattern, pattern);
   }
   return pattern;
@@ -69,6 +73,9 @@ function httpsTextPattern(forgeReferencePattern?: string): RegExp {
   let pattern = httpsTextPatternsByForgeReference.get(forgeReferencePattern);
   if (!pattern) {
     pattern = new RegExp(String.raw`(?:${HTTPS_BARE_URL}|${forgeReferencePattern})`, "g");
+    if (httpsTextPatternsByForgeReference.size >= FORGE_REFERENCE_PATTERN_CACHE_MAX) {
+      httpsTextPatternsByForgeReference.clear();
+    }
     httpsTextPatternsByForgeReference.set(forgeReferencePattern, pattern);
   }
   return pattern;
