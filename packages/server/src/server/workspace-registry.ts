@@ -167,6 +167,27 @@ export interface ProjectRegistry {
   subscribeToMutations?(listener: (mutation: ProjectMutation) => void | Promise<void>): () => void;
 }
 
+export async function resolveActiveProjectWorkspaces(
+  workspaces: readonly PersistedWorkspaceRecord[],
+  projects: Pick<ProjectRegistry, "get">,
+) {
+  const projectsById = new Map<string, PersistedProjectRecord | null>();
+  const active = new Map<
+    string,
+    { workspace: PersistedWorkspaceRecord; project: PersistedProjectRecord }
+  >();
+  for (const workspace of workspaces) {
+    if (workspace.archivedAt) continue;
+    let project = projectsById.get(workspace.projectId);
+    if (project === undefined) {
+      project = await projects.get(workspace.projectId);
+      projectsById.set(workspace.projectId, project);
+    }
+    if (project && !project.archivedAt) active.set(workspace.workspaceId, { workspace, project });
+  }
+  return active;
+}
+
 export interface WorkspaceRegistry {
   initialize(): Promise<void>;
   existsOnDisk(): Promise<boolean>;
