@@ -22,7 +22,7 @@ import { parseDiff, highlightDiffWithFileContent } from "../utils/diff-highlight
 
 export type Compare = Omit<DiffSubscribeRequest, "type" | "requestId"> & {
   checkoutBase?: { compare: CheckoutDiffCompare; paseoHome: string };
-  rootCommitPath?: string;
+  commitPath?: string;
 };
 export interface ComparisonRevisions {
   refs: Map<string, string | null>;
@@ -344,6 +344,29 @@ export async function listComparison(
   }
 }
 
+/** The caller has resolved the commit and parent OIDs with Git. */
+export async function listCommitPathComparison(
+  cwd: string,
+  head: string,
+  parent: string | undefined,
+  path: string,
+): Promise<Comparison> {
+  const baseSha = parent ?? EMPTY;
+  const compare: Compare = {
+    cwd,
+    base: parent ? { kind: "rev", rev: parent } : { kind: "empty" },
+    head: { kind: "rev", rev: head },
+    commitPath: path,
+  };
+  const resolved = { baseSha, headSha: head, mergeBaseSha: "", comparisonBaseSha: baseSha };
+  const scoped = await readComparisonList(compare, resolved, null);
+  const file = scoped.files.find((candidate) => candidate.entry.path === path);
+  // A path-only diff cannot see rename partners outside its pathspec.
+  if (!parent || !file || file.identity.split(" ", 5)[4]?.startsWith("M")) return scoped;
+  await scoped.close();
+  return readComparisonList({ ...compare, commitPath: undefined }, resolved, null);
+}
+
 async function readComparisonList(
   compare: Compare,
   resolved: ResolvedComparison,
@@ -496,10 +519,7 @@ async function readTrackedFiles(
   worktreeInputs: Map<string, WorktreeInput>;
   interpretationPaths: Set<string>;
 }> {
-  const pathspec =
-    compare.base.kind === "empty" && compare.head.kind === "rev" && compare.rootCommitPath
-      ? ["--", `:(literal)${compare.rootCommitPath}`]
-      : [];
+  const pathspec = compare.commitPath ? ["--", `:(literal)${compare.commitPath}`] : [];
   if (compare.head.kind === "rev" && !compare.ignoreWhitespace) {
     const revision = await readRevisionFiles(args, options, pathspec);
     if (revision) return revision;

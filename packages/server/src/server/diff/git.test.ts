@@ -3,7 +3,7 @@ import { mkdtemp, writeFile, rm, readFile, lstat, utimes } from "node:fs/promise
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { expect, test } from "vitest";
-import { listComparison, type Comparison } from "./git.js";
+import { listCommitPathComparison, listComparison, type Comparison } from "./git.js";
 
 test("working tree comparisons preserve staged deletions whose file remains on disk", async () => {
   const cwd = await mkdtemp(join(tmpdir(), "diff-comparison-"));
@@ -864,6 +864,47 @@ test("an uninitialized submodule below a bare repository layout does not fail th
     } finally {
       await comparison.close();
     }
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("scopes modified commit files while preserving cross-directory renames", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "diff-commit-path-"));
+  const git = (...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+  const { mkdir } = await import("node:fs/promises");
+  try {
+    git("init", "-b", "main");
+    git("config", "user.email", "test@example.com");
+    git("config", "user.name", "Test");
+    await writeFile(join(cwd, "edited.txt"), "before\n");
+    await writeFile(join(cwd, "original.txt"), "renamed contents\n");
+    await writeFile(join(cwd, "unrelated.txt"), "old\n");
+    git("add", ".");
+    git("-c", "commit.gpgsign=false", "commit", "-m", "base");
+    const base = git("rev-parse", "HEAD");
+    await writeFile(join(cwd, "edited.txt"), "after\n");
+    await writeFile(join(cwd, "unrelated.txt"), "new\n");
+    await mkdir(join(cwd, "moved"));
+    git("mv", "original.txt", "moved/renamed.txt");
+    git("add", ".");
+    git("-c", "commit.gpgsign=false", "commit", "-m", "edit and rename");
+    const head = git("rev-parse", "HEAD");
+    const edited = await listCommitPathComparison(cwd, head, base, "edited.txt");
+    expect(edited.files.map((file) => file.entry.path)).toEqual(["edited.txt"]);
+    expect((await readBody(edited)).body.hunks[0].lines).toContainEqual({
+      type: "add",
+      content: "after",
+    });
+    await edited.close();
+    const renamed = await listCommitPathComparison(cwd, head, base, "moved/renamed.txt");
+    expect(
+      renamed.files.find((file) => file.entry.path === "moved/renamed.txt")?.entry,
+    ).toMatchObject({
+      change: "renamed",
+      oldPath: "original.txt",
+    });
+    await renamed.close();
   } finally {
     await rm(cwd, { recursive: true, force: true });
   }
