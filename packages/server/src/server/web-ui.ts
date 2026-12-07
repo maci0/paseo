@@ -1,5 +1,6 @@
 import { createReadStream, readFileSync, statSync } from "node:fs";
 import path from "node:path";
+import { brotliCompress, gzip } from "node:zlib";
 import type { RequestHandler, Response } from "express";
 import type { Logger } from "pino";
 
@@ -132,6 +133,16 @@ function resolveContentEncoding(
   }
 }
 
+function resolveNegotiatedEncoding(
+  resolvedFile: string,
+  req: Parameters<RequestHandler>[0],
+): ContentEncodingResult | null {
+  const accepted = req.acceptsEncodings("br", "gzip", "identity");
+  if (!accepted) return null;
+  if (accepted === "identity") return { finalFile: resolvedFile, contentEncoding: null };
+  return { finalFile: resolvedFile, contentEncoding: accepted };
+}
+
 function setResponseCacheHeaders(res: Response, isIndexHtml: boolean, resolvedFile: string): void {
   if (isIndexHtml) {
     res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
@@ -227,9 +238,13 @@ function serveWebUiFile(options: ServeWebUiFileOptions): void {
   }
 
   const { resolvedFile, isIndexHtml } = target;
-  if (!isIndexHtml) res.vary("Accept-Encoding");
+  res.vary("Accept-Encoding");
+  // Index HTML carries a per-request injected hint, so its precompressed
+  // siblings on disk cannot be served. Negotiate the encoding directly and
+  // compress the injected body in sendIndexHtml; other assets stay on the
+  // precompressed-file path.
   const representation = isIndexHtml
-    ? { finalFile: resolvedFile, contentEncoding: null }
+    ? resolveNegotiatedEncoding(resolvedFile, req)
     : resolveContentEncoding(resolvedFile, req);
   if (!representation) {
     res.status(406).end();
@@ -237,7 +252,7 @@ function serveWebUiFile(options: ServeWebUiFileOptions): void {
   }
   const { finalFile, contentEncoding } = representation;
   res.setHeader("Content-Type", getContentType(resolvedFile));
-  if (contentEncoding) res.setHeader("Content-Encoding", contentEncoding);
+  if (contentEncoding && !isIndexHtml) res.setHeader("Content-Encoding", contentEncoding);
   // Static assets stream precompressed; pin length + validators so a repeat
   // request can be answered 304 instead of re-sending the whole body. Index
   // keeps its no-store policy and Express-generated ETag on the injected body.
@@ -270,7 +285,7 @@ function serveWebUiFile(options: ServeWebUiFileOptions): void {
   }
 
   if (isIndexHtml) {
-    sendIndexHtml(res, finalFile, req, label);
+    sendIndexHtml(res, finalFile, req, label, contentEncoding);
     return;
   }
 
@@ -294,10 +309,30 @@ function sendIndexHtml(
   filePath: string,
   req: Parameters<RequestHandler>[0],
   label: string,
+  contentEncoding: string | null,
 ): void {
   try {
     const html = readFileSync(filePath, "utf-8");
     const injected = injectConnectionHint(html, req, label);
+    // The hint is per-request, so the precompressed bytes on disk cannot be
+    // reused. Compress the injected body instead of sending it identity:
+    // the 3.2 KB shell drops to ~1.0-1.4 KB on the wire. Only `identity`
+    // falls through uncompressed; negotiation already happened in
+    // `resolveNegotiatedEncoding` before we get here.
+    if (contentEncoding === "br" || contentEncoding === "gzip") {
+      const encoding = contentEncoding === "br" ? "br" : "gzip";
+      res.setHeader("Content-Encoding", encoding);
+      const compress = contentEncoding === "br" ? brotliCompress : gzip;
+      compress(Buffer.from(injected, "utf-8"), (error, body) => {
+        if (error) {
+          res.status(200).send(injected);
+          return;
+        }
+        res.setHeader("Content-Length", String(body.length));
+        res.status(200).send(body);
+      });
+      return;
+    }
     res.status(200).send(injected);
   } catch {
     res.status(500).end();

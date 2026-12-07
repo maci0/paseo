@@ -20,7 +20,9 @@ interface ResponseSnapshot {
 async function readResponseBody(res: http.IncomingMessage): Promise<string> {
   let body = "";
   res.on("data", (chunk: Buffer) => {
-    body += chunk.toString("utf-8");
+    // Byte-preserving decode so compressed bodies survive the round trip;
+    // ASCII fixtures are unaffected.
+    body += chunk.toString("binary");
   });
   await once(res, "end");
   return body;
@@ -299,6 +301,26 @@ describe("daemon web UI route module", () => {
     expect(res.status).toBe(200);
     expect(res.headers["content-encoding"]).toBeUndefined();
     expect(res.body).toBe("console.log('uncompressed');");
+  });
+
+  test("serves index.html compressed when brotli is accepted", async () => {
+    const { brotliDecompressSync } = await import("node:zlib");
+    const app = createApp({ enabled: true, distDir, publicDir });
+    const res = await request(app, "GET", "/", { "accept-encoding": "br, gzip" });
+    expect(res.status).toBe(200);
+    expect(res.headers["content-encoding"]).toBe("br");
+    expect(res.headers["vary"]).toBe("Accept-Encoding");
+    expect(brotliDecompressSync(Buffer.from(res.body, "binary")).toString("utf-8")).toContain(
+      "window.__PASEO_INITIAL_DAEMON_CONNECTION__",
+    );
+  });
+
+  test("serves index.html uncompressed when no encoding accepted", async () => {
+    const app = createApp({ enabled: true, distDir, publicDir });
+    const res = await request(app, "GET", "/");
+    expect(res.status).toBe(200);
+    expect(res.headers["content-encoding"]).toBeUndefined();
+    expect(res.body).toContain("window.__PASEO_INITIAL_DAEMON_CONNECTION__");
   });
 
   test("does not catch /api/* paths", async () => {

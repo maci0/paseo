@@ -75,7 +75,14 @@ function BlogPost() {
             rel="nofollow noopener noreferrer"
             className="flex items-center gap-3 text-foreground hover:text-primary transition-colors"
           >
-            <img src="/9viSwGkz_400x400.jpg" alt="Mo Boudra" className="size-6 rounded-full" />
+            <img
+              src="/9viSwGkz_400x400.jpg"
+              alt="Mo Boudra"
+              width={24}
+              height={24}
+              decoding="async"
+              className="size-6 rounded-full"
+            />
             <span className="font-medium">Mo Boudra</span>
           </a>
           <span>·</span>

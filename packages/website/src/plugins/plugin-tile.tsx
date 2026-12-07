@@ -17,7 +17,13 @@ export function PluginTile({ plugin, size }: { plugin: Plugin; size: keyof typeo
       className={`flex flex-shrink-0 items-center justify-center border border-white/10 bg-white/[0.06] font-medium text-white/80 ${SIZE_CLASS[size]}`}
     >
       {pluginOverviewUrl(plugin.icon) ? (
-        <img src={plugin.icon} alt="" className="h-full w-full rounded-[inherit] object-cover" />
+        <img
+          src={plugin.icon}
+          alt=""
+          loading="lazy"
+          decoding="async"
+          className="h-full w-full rounded-[inherit] object-cover"
+        />
       ) : (
         pluginListing(plugin, locale).name.charAt(0).toUpperCase()
       )}
