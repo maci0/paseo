@@ -86,6 +86,15 @@ describe("matchesAgentHistoryQuery", () => {
     expect(matchesAgentHistoryQuery("stripe rosetta", entry)).toBe(false);
   });
 
+  it("reuses placement matches while still checking each conversation title", () => {
+    const first = candidate({ workspaceName: "Stripe billing", title: "Retry invoice" });
+    const matches = prepareAgentHistoryQuery("stripe invoice");
+    expect(matches(first)).toBe(true);
+    expect(matches({ project: first.project, agent: { title: "Fix checkout" } })).toBe(false);
+    expect(matches({ project: first.project, agent: { title: "New invoice" } })).toBe(true);
+    expect(matches(candidate({ workspaceName: "Billing", title: "New invoice" }))).toBe(false);
+  });
+
   it("tolerates a typo", () => {
     expect(
       matchesAgentHistoryQuery("bulling", candidate({ workspaceName: "Add Stripe billing" })),
