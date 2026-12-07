@@ -214,6 +214,7 @@ export class AgentStorage {
   private readonly idsByWorkspace = new Map<string, Set<string>>();
   private readonly activeIds = new Set<string>();
   private readonly unassignedIds = new Set<string>();
+  private readonly restartCandidateIds = new Set<string>();
   private readonly promptTimes = new Map<string, { at: string; count: number }>();
   private loaded = false;
   private baseDir: string;
@@ -242,6 +243,11 @@ export class AgentStorage {
   async listWithoutWorkspace(): Promise<StoredAgentRecord[]> {
     await this.load();
     return Array.from(this.unassignedIds, (id) => this.cache.get(id)!);
+  }
+
+  async listRestartCandidates(): Promise<StoredAgentRecord[]> {
+    await this.load();
+    return Array.from(this.restartCandidateIds, (id) => this.cache.get(id)!);
   }
 
   async listActive(options?: { includeArchived?: boolean }): Promise<StoredAgentRecord[]> {
@@ -494,6 +500,7 @@ export class AgentStorage {
     const workspaceId = record?.workspaceId;
     this.activeIds.delete(agentId);
     this.unassignedIds.delete(agentId);
+    this.restartCandidateIds.delete(agentId);
     if (workspaceId) {
       this.idsByWorkspace.get(workspaceId)?.delete(agentId);
       const time = workspacePromptTime(record);
@@ -653,6 +660,15 @@ export class AgentStorage {
   private cacheRecord(record: StoredAgentRecord): void {
     const prior = this.cache.get(record.id);
     this.cache.set(record.id, record);
+    if (
+      record.resumeOnStartup ||
+      record.lastStatus === "running" ||
+      record.lastStatus === "initializing"
+    ) {
+      this.restartCandidateIds.add(record.id);
+    } else {
+      this.restartCandidateIds.delete(record.id);
+    }
     this.indexWorkspace(record, prior);
     this.removeOwnerIndex(record.id);
     if (record.owner?.kind === "daemon") {

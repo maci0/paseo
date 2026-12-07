@@ -1655,7 +1655,9 @@ test("disabled recovery closes stale active records without resuming sessions", 
   try {
     const expected = records.map((record) => ({
       ...record,
-      resumeOnStartup: false,
+      ...(record.lastStatus === "running" || record.lastStatus === "initializing"
+        ? { resumeOnStartup: false }
+        : {}),
       lastStatus:
         record.lastStatus === "running" || record.lastStatus === "initializing"
           ? "closed"
