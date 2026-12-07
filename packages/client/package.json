@@ -14,6 +14,9 @@
     "README.md"
   ],
   "type": "module",
+  "browser": {
+    "./dist/daemon-outbound-validator.js": "./dist/daemon-outbound-validator.browser.js"
+  },
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",

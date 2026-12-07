@@ -2,8 +2,7 @@ import rehypeAutolinkHeadings from "rehype-autolink-headings";
 import rehypeSlug from "rehype-slug";
 import remarkDirective from "remark-directive";
 import remarkGfm from "remark-gfm";
-import { createHighlighterCore, type HighlighterCore } from "shiki/core";
-import { createJavaScriptRegexEngine } from "shiki/engine/javascript";
+import type { HighlighterCore } from "shiki/core";
 import type { PluggableList } from "unified";
 import { remarkHeadingIds } from "./docs-anchor-ids.js";
 import { remarkDocsExample } from "./docs-example-directive.js";
@@ -19,6 +18,8 @@ let docsHighlighter: Promise<HighlighterCore> | undefined;
 
 export function getDocsHighlighter(): Promise<HighlighterCore> {
   docsHighlighter ??= Promise.all([
+    import("shiki/core"),
+    import("shiki/engine/javascript"),
     import("shiki/themes/catppuccin-mocha.mjs"),
     import("shiki/langs/bash.mjs"),
     import("shiki/langs/json.mjs"),
@@ -27,20 +28,32 @@ export function getDocsHighlighter(): Promise<HighlighterCore> {
     import("shiki/langs/tsx.mjs"),
     import("shiki/langs/yaml.mjs"),
     import("shiki/langs/markdown.mjs"),
-  ]).then(([theme, bash, json, javascript, typescript, tsx, yaml, markdown]) =>
-    createHighlighterCore({
-      themes: [theme.default],
-      langs: [
-        bash.default,
-        json.default,
-        javascript.default,
-        typescript.default,
-        tsx.default,
-        yaml.default,
-        markdown.default,
-      ],
-      engine: createJavaScriptRegexEngine(),
-    }),
+  ]).then(
+    ([
+      { createHighlighterCore },
+      { createJavaScriptRegexEngine },
+      theme,
+      bash,
+      json,
+      javascript,
+      typescript,
+      tsx,
+      yaml,
+      markdown,
+    ]) =>
+      createHighlighterCore({
+        themes: [theme.default],
+        langs: [
+          bash.default,
+          json.default,
+          javascript.default,
+          typescript.default,
+          tsx.default,
+          yaml.default,
+          markdown.default,
+        ],
+        engine: createJavaScriptRegexEngine(),
+      }),
   );
   return docsHighlighter;
 }

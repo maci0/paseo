@@ -148,7 +148,19 @@ try {
   assert.match(html, /<html/i);
   const script = html.match(/<script[^>]+src="([^"]+)"/);
   assert.ok(script, "Web UI must reference a production JavaScript bundle");
-  assert.equal((await fetch(new URL(script[1], `http://${address}/`))).status, 200);
+  const assetUrl = new URL(script[1], `http://${address}/`);
+  const assetResponse = (encoding: string) =>
+    fetch(assetUrl, { headers: { "Accept-Encoding": encoding } });
+  const identity = await assetResponse("identity");
+  assert.equal(identity.status, 200);
+  assert.equal(identity.headers.get("content-encoding"), null);
+  const bytes = Buffer.from(await identity.arrayBuffer());
+  for (const encoding of ["br", "gzip"]) {
+    const compressed = await assetResponse(encoding);
+    assert.equal(compressed.status, 200);
+    assert.equal(compressed.headers.get("content-encoding"), encoding);
+    assert.deepEqual(Buffer.from(await compressed.arrayBuffer()), bytes);
+  }
 
   const logLines = readFileSync(path.join(home, "daemon.log"), "utf8").split("\n");
   for (const plugin of builtinPlugins) {

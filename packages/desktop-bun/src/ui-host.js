@@ -3,6 +3,15 @@ import { WebSocket } from "ws";
 import path from "node:path";
 import { MAX_WEBSOCKET_MESSAGE_BYTES } from "@getpaseo/protocol/websocket-message-limit";
 
+function assetCacheControl(pathname) {
+  if (pathname.endsWith(".html")) return "no-cache";
+  // Expo gives exported scripts and styles a new URL when their content changes.
+  if (pathname.startsWith("/_expo/static/") && /-[0-9a-f]{32}\.(?:js|css)$/.test(pathname)) {
+    return "public, max-age=31536000, immutable";
+  }
+  return "public, max-age=3600";
+}
+
 export function createUiHost({
   webRoot,
   daemonUrl,
@@ -95,7 +104,7 @@ export function createUiHost({
       if (filePath !== root && (await file.exists())) {
         return new Response(file, {
           headers: {
-            "Cache-Control": filePath.endsWith(".html") ? "no-cache" : "public, max-age=3600",
+            "Cache-Control": assetCacheControl(pathname),
           },
         });
       }

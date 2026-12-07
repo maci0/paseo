@@ -13,6 +13,7 @@ import {
 import path from "node:path";
 import { rebaseModuleUrl } from "./aot-module-path";
 import { createHash } from "node:crypto";
+import { precompressAssets } from "./precompress-assets.mjs";
 
 const root = path.resolve(import.meta.dir, "..");
 const output = path.join(root, "dist/paseo-bun");
@@ -30,7 +31,9 @@ function run(command: string, args: string[]) {
 }
 
 run("npm", ["run", "build:server"]);
-run("npm", ["run", "build:web", "--workspace=@getpaseo/app"]);
+// build:server already builds the client, highlight and plugin workspaces.
+run("npm", ["run", "build", "--workspace=@getpaseo/expo-two-way-audio"]);
+run("npm", ["exec", "--workspace=@getpaseo/app", "--", "expo", "export", "--platform", "web"]);
 const files = execFileSync("node", ["scripts/trace-daemon.mjs"], {
   env: { ...process.env, PASEO_TRACE_BUN: "1" },
   cwd: root,
@@ -73,11 +76,9 @@ for (const file of files) {
   }
 }
 cpSync(path.join(root, "LICENSE"), path.join(output, "LICENSE"));
-cpSync(
-  path.join(root, "packages/app/dist"),
-  path.join(output, "packages/server/dist/server/web-ui"),
-  { recursive: true },
-);
+const packagedWebUi = path.join(output, "packages/server/dist/server/web-ui");
+cpSync(path.join(root, "packages/app/dist"), packagedWebUi, { recursive: true });
+await precompressAssets(packagedWebUi, { brotliQuality: 5 });
 // The retained terminal worker is loaded by path, outside the module graph.
 cpSync(
   path.join(root, "packages/server/dist/server/terminal-worker"),

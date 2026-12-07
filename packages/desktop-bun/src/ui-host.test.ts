@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { createUiHost } from "./ui-host.js";
@@ -15,6 +15,12 @@ function fixture(localServerId: string | null = null, updater = null) {
     '<html><head></head><script src="/app.js"></script></html>',
   );
   writeFileSync(path.join(root, "app.js"), 'console.log("paseo")');
+  mkdirSync(path.join(root, "_expo/static/js/web"), { recursive: true });
+  writeFileSync(
+    path.join(root, "_expo/static/js/web/index-0123456789abcdef0123456789abcdef.js"),
+    'console.log("cacheable")',
+  );
+  writeFileSync(path.join(root, "_expo/static/js/web/index.js"), 'console.log("mutable")');
   cleanup.push(() => rmSync(root, { recursive: true, force: true }));
   const backend = Bun.serve({
     hostname: "127.0.0.1",
@@ -59,6 +65,18 @@ describe("Elysia desktop UI host", () => {
       framework: "elysia",
     });
   });
+  test("keeps content-addressed Expo assets fresh across relaunches", async () => {
+    const host = fixture();
+    const hashed = await fetch(
+      host.url + "/_expo/static/js/web/index-0123456789abcdef0123456789abcdef.js",
+    );
+    expect(hashed.headers.get("cache-control")).toBe("public, max-age=31536000, immutable");
+    const mutable = await fetch(host.url + "/_expo/static/js/web/index.js");
+    expect(mutable.headers.get("cache-control")).toBe("public, max-age=3600");
+    const html = await fetch(host.url + "/");
+    expect(html.headers.get("cache-control")).toBe("no-cache");
+  });
+
   test("exposes only the explicitly supplied local daemon identity", async () => {
     const host = fixture("srv_local");
     expect(await (await fetch(host.url)).text()).toContain(

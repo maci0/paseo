@@ -8,6 +8,15 @@ import { join, relative } from "node:path";
 // workspace root live in their workspace's own node_modules, and patch-package resolves
 // the patch's node_modules/... paths relative to its working directory.
 const patchedPackages = [
+  // OSC 8 hyperlink output usually revisits the newest line marker for each character.
+  {
+    nodeModulesPath: "node_modules/@xterm/headless",
+    patchPrefix: "@xterm+headless+",
+  },
+  {
+    nodeModulesPath: "node_modules/@xterm/xterm",
+    patchPrefix: "@xterm+xterm+",
+  },
   // Backport for expo-modules-core 57.0.23: https://github.com/expo/expo/pull/49634.
   // Also retain in-flight picker callbacks across same-process Activity recreation (#7557).
   // Remove when the installed Expo SDK includes both Activity recreation fixes.
@@ -126,6 +135,23 @@ const patchedPackages = [
     nodeModulesPath: "packages/server/node_modules/@opencode-ai/sdk",
     patchPrefix: "@opencode-ai+sdk+",
     cwd: "packages/server",
+  },
+  {
+    nodeModulesPath: "node_modules/@xterm/addon-serialize",
+    patchPrefix: "@xterm+addon-serialize+",
+  },
+  {
+    nodeModulesPath: "node_modules/@xterm/addon-webgl",
+    patchPrefix: "@xterm+addon-webgl+",
+  },
+  {
+    nodeModulesPath: "node_modules/markdown-it",
+    patchPrefix: "markdown-it+",
+  },
+  // Daemon packaging traces reuse filesystem reads across overlapping wildcard searches.
+  {
+    nodeModulesPath: "node_modules/@vercel/nft",
+    patchPrefix: "@vercel+nft+",
   },
   // Windows: wait 30 s instead of 5 s for the ConPTY output worker to report ready. A loaded
   // machine delays that message past 5 s, and the program then exits with code -1 before it
