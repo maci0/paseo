@@ -144,6 +144,26 @@ function setResponseCacheHeaders(res: Response, isIndexHtml: boolean, resolvedFi
   }
 }
 
+function fileETag(size: number, mtimeMs: number): string {
+  return `"${size.toString(16)}-${Math.floor(mtimeMs).toString(16)}"`;
+}
+
+function isNotModified(etag: string, mtime: Date, headers: Record<string, unknown>): boolean {
+  const ifNoneMatch = headers["if-none-match"];
+  if (typeof ifNoneMatch === "string") {
+    return ifNoneMatch
+      .split(",")
+      .map((value) => value.trim().replace(/^W\//, ""))
+      .some((value) => value === "*" || value === etag);
+  }
+  const ifModifiedSince = headers["if-modified-since"];
+  if (typeof ifModifiedSince === "string") {
+    const since = Date.parse(ifModifiedSince);
+    return !Number.isNaN(since) && Math.floor(mtime.getTime() / 1000) <= Math.floor(since / 1000);
+  }
+  return false;
+}
+
 export interface WebUiMiddlewareOptions {
   enabled: boolean;
   distDir: string | null;
@@ -218,6 +238,30 @@ function serveWebUiFile(options: ServeWebUiFileOptions): void {
   const { finalFile, contentEncoding } = representation;
   res.setHeader("Content-Type", getContentType(resolvedFile));
   if (contentEncoding) res.setHeader("Content-Encoding", contentEncoding);
+  // Static assets stream precompressed; pin length + validators so a repeat
+  // request can be answered 304 instead of re-sending the whole body. Index
+  // keeps its no-store policy and Express-generated ETag on the injected body.
+  if (!isIndexHtml) {
+    const stats = safeStat(finalFile);
+    if (stats) {
+      const etag = fileETag(Number(stats.size), Number(stats.mtimeMs));
+      res.setHeader("ETag", etag);
+      res.setHeader("Last-Modified", stats.mtime.toUTCString());
+      res.setHeader("Content-Length", String(stats.size));
+      setResponseCacheHeaders(res, isIndexHtml, resolvedFile);
+      if (isNotModified(etag, stats.mtime, req.headers)) {
+        res.removeHeader("Content-Length");
+        res.status(304).end();
+        return;
+      }
+      if (req.method === "HEAD") {
+        res.status(200).end();
+        return;
+      }
+      serveStaticFile(res, finalFile);
+      return;
+    }
+  }
   setResponseCacheHeaders(res, isIndexHtml, resolvedFile);
 
   if (req.method === "HEAD") {
@@ -230,7 +274,11 @@ function serveWebUiFile(options: ServeWebUiFileOptions): void {
     return;
   }
 
-  const stream = createReadStream(finalFile);
+  serveStaticFile(res, finalFile);
+}
+
+function serveStaticFile(res: Response, filePath: string): void {
+  const stream = createReadStream(filePath);
   stream.on("error", () => {
     if (!res.headersSent) {
       res.status(500).end();

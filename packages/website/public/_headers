@@ -1,5 +1,17 @@
 /assets/*
   Cache-Control: public, max-age=31536000, immutable
 
-/phone-*.webp
+/*.webp
+  Cache-Control: public, max-age=2592000
+
+/*.jpg
+  Cache-Control: public, max-age=2592000
+
+/*.png
+  Cache-Control: public, max-age=2592000
+
+/social-proof/*
+  Cache-Control: public, max-age=2592000
+
+/sponsors/*
   Cache-Control: public, max-age=2592000

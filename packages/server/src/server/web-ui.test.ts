@@ -65,6 +65,7 @@ async function request(
       body,
     };
   } finally {
+    server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 }
@@ -351,6 +352,53 @@ describe("daemon web UI route module", () => {
     const res = await request(app, "GET", "/styles.css");
 
     expect(res.headers["cache-control"]).toBe("no-cache");
+  });
+
+  test("answers 304 for If-None-Match on static assets", async () => {
+    const app = createApp({ enabled: true, distDir, publicDir });
+
+    const first = await request(app, "GET", "/styles.css");
+    expect(first.status).toBe(200);
+    expect(first.headers["content-length"]).toBe(String(first.body.length));
+    expect(first.headers["etag"]).toBeTruthy();
+    expect(first.headers["last-modified"]).toBeTruthy();
+
+    const res = await request(app, "GET", "/styles.css", {
+      "if-none-match": first.headers["etag"] as string,
+    });
+    expect(res.status).toBe(304);
+    expect(res.body).toBe("");
+  });
+
+  test("answers 304 for If-Modified-Since on static assets", async () => {
+    const app = createApp({ enabled: true, distDir, publicDir });
+    const first = await request(app, "GET", "/styles.css");
+
+    const res = await request(app, "GET", "/styles.css", {
+      "if-modified-since": first.headers["last-modified"] as string,
+    });
+    expect(res.status).toBe(304);
+    expect(res.body).toBe("");
+  });
+
+  test("re-sends the body for a stale ETag on static assets", async () => {
+    const app = createApp({ enabled: true, distDir, publicDir });
+
+    const res = await request(app, "GET", "/styles.css", {
+      "if-none-match": '"stale"',
+    });
+    expect(res.status).toBe(200);
+    expect(res.body).toBe("body { color: red; }");
+  });
+
+  test("sets Content-Length on HEAD for static assets", async () => {
+    const app = createApp({ enabled: true, distDir, publicDir });
+
+    const res = await request(app, "HEAD", "/styles.css");
+
+    expect(res.status).toBe(200);
+    expect(res.headers["content-length"]).toBe(String("body { color: red; }".length));
+    expect(res.headers["etag"]).toBeTruthy();
   });
 
   test("only handles GET and HEAD requests", async () => {

@@ -70,6 +70,7 @@ function DocsPre({
 /** Links to other site pages stay in the reader's language; files and external URLs are unchanged. */
 function markdownComponents(locale: Locale): Components {
   return {
+    img: ({ node: _node, ...props }) => <img decoding="async" loading="lazy" {...props} />,
     pre: DocsPre,
     a: ({ href, node: _node, ...props }) => (
       <a {...props} href={href === undefined ? undefined : localizePath(href, locale)} />
