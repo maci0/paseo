@@ -3,6 +3,16 @@ import type { StoredAgentRecord } from "./agent-storage.js";
 
 export const AGENT_CATALOG_READER_VERSION = 6;
 
+const WORKSPACE = "coalesce(json_extract(record, '$.workspaceId'), '')";
+const ACTIVE = "coalesce(json_extract(record, '$.archivedAt'), '') = ''";
+const RESTART = `json_extract(record, '$.resumeOnStartup') = 1
+  OR json_extract(record, '$.lastStatus') IN ('running', 'initializing')`;
+
+const PROMPT_TIME = "json_extract(record, '$.lastUserMessageAt')";
+const VISIBLE_PROMPT = `${PROMPT_TIME} > ''
+  AND coalesce(json_extract(record, '$.internal'), 0) = 0
+  AND coalesce(json_extract(record, '$.background'), 0) = 0`;
+
 export const agentCatalogSchema: SchemaModule = {
   name: "agent_catalog",
   migrations: [
@@ -16,6 +26,18 @@ export const agentCatalogSchema: SchemaModule = {
       );
       CREATE TABLE agent_catalog_state (id INTEGER PRIMARY KEY CHECK (id = 1));
     `),
+    },
+    {
+      up: (sql) =>
+        sql.exec(`
+          CREATE INDEX agent_catalog_workspace ON agent_catalog_records (${WORKSPACE});
+          CREATE INDEX agent_catalog_active_workspace ON agent_catalog_records (${WORKSPACE})
+            WHERE ${ACTIVE};
+          CREATE INDEX agent_catalog_active ON agent_catalog_records (position) WHERE ${ACTIVE};
+          CREATE INDEX agent_catalog_restart ON agent_catalog_records (position) WHERE ${RESTART};
+          CREATE INDEX agent_catalog_workspace_prompt ON agent_catalog_records
+            (${WORKSPACE}, ${PROMPT_TIME} DESC) WHERE ${VISIBLE_PROMPT};
+        `),
     },
   ],
 };
@@ -46,12 +68,76 @@ export class SqliteAgentCatalog {
     });
   }
 
+  count(): number {
+    return this.database.read(
+      (sql) =>
+        sql.get<{ count: number }>("SELECT count(*) AS count FROM agent_catalog_records")!.count,
+    );
+  }
+
+  find(id: string): string | undefined {
+    return this.database.read(
+      (sql) =>
+        sql.get<{ record: string }>("SELECT record FROM agent_catalog_records WHERE id = ?", id)
+          ?.record,
+    );
+  }
+
   read(visit: (value: unknown) => void): void {
+    this.readWhere(visit, "");
+  }
+
+  readActive(visit: (value: unknown) => void): void {
+    this.readWhere(visit, ACTIVE);
+  }
+
+  readRestartCandidates(visit: (value: unknown) => void): void {
+    this.readWhere(visit, RESTART);
+  }
+
+  readWorkspace(
+    visit: (value: unknown) => void,
+    workspaceId: string,
+    includeArchived: boolean,
+  ): void {
+    this.readWhere(
+      visit,
+      includeArchived ? `${WORKSPACE} = ?` : `${WORKSPACE} = ? AND ${ACTIVE}`,
+      workspaceId,
+    );
+  }
+
+  latestPromptTimes(
+    workspaceIds: Iterable<string>,
+    excluded: ReadonlySet<string>,
+  ): Map<string, string> {
+    return this.database.read((sql) => {
+      const times = new Map<string, string>();
+      for (const id of workspaceIds) {
+        if (!id || times.has(id)) continue;
+        for (const row of sql.iterate<{ id: string; at: string }>(
+          `SELECT id, ${PROMPT_TIME} AS at FROM agent_catalog_records
+            WHERE ${WORKSPACE} = ? AND ${VISIBLE_PROMPT} ORDER BY ${PROMPT_TIME} DESC`,
+          id,
+        )) {
+          if (excluded.has(row.id)) continue;
+          times.set(id, row.at);
+          break;
+        }
+      }
+      return times;
+    });
+  }
+
+  private readWhere(visit: (value: unknown) => void, predicate: string, ...params: string[]): void {
     this.database.read((sql) => {
+      const where = predicate ? ` WHERE ${predicate}` : "";
       for (const row of sql.iterate<{ record: string }>(
-        "SELECT record FROM agent_catalog_records ORDER BY position",
-      ))
+        `SELECT record FROM agent_catalog_records${where} ORDER BY position`,
+        ...params,
+      )) {
         visit(JSON.parse(row.record));
+      }
     });
   }
 

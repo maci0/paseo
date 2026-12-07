@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import { createTestLogger } from "../../test-utils/test-logger.js";
 import { DatabaseSchemaTooNewError, openDaemonDatabase } from "../database/index.js";
 import {
@@ -141,6 +141,70 @@ test("imports legacy files, then keeps catalog updates and deletions across rest
         ],
       }),
     ).toThrow(DatabaseSchemaTooNewError);
+  } finally {
+    db.close();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("upgrades an existing catalog and uses indexes for cold startup and workspace reads", async () => {
+  const home = mkdtempSync(join(tmpdir(), "agent-catalog-indexed-"));
+  const path = join(home, "paseo.db");
+  const logger = createTestLogger();
+  const stamp = "2026-01-01T00:00:00Z";
+  const base = parseStoredAgentRecord({
+    id: "active",
+    cwd: home,
+    workspaceId: "workspace",
+    provider: "codex",
+    createdAt: stamp,
+    updatedAt: stamp,
+    lastStatus: "running",
+    lastUserMessageAt: stamp,
+  });
+  const open = (schema = agentCatalogSchema) =>
+    openDaemonDatabase({ path, logger, modules: [timelineSchema, schema] });
+  let db = open({ ...agentCatalogSchema, migrations: agentCatalogSchema.migrations.slice(0, 1) });
+  try {
+    new SqliteAgentCatalog(db).importSnapshot([
+      base,
+      {
+        ...base,
+        id: "archived",
+        lastStatus: "closed",
+        archivedAt: stamp,
+        lastUserMessageAt: "2026-02-01T00:00:00Z",
+      },
+      { ...base, id: "unassigned", lastStatus: "closed", workspaceId: undefined },
+    ]);
+    db.close();
+    db = open();
+    const catalog = new SqliteAgentCatalog(db);
+    const scan = vi.spyOn(catalog, "read");
+    const storage = new AgentStorage(home, logger, catalog);
+    await storage.initialize();
+    expect((await storage.listRestartCandidates()).map((row) => row.id)).toEqual(["active"]);
+    expect((await storage.listWithoutWorkspace()).map((row) => row.id)).toEqual(["unassigned"]);
+    expect((await storage.listActive()).map((row) => row.id)).toEqual(["active", "unassigned"]);
+    expect((await storage.listByWorkspaces(["workspace"])).map((row) => row.id)).toEqual([
+      "active",
+    ]);
+    expect(await storage.lastUserMessageAtByWorkspace(["workspace"])).toEqual(
+      new Map([["workspace", "2026-02-01T00:00:00Z"]]),
+    );
+    expect(
+      await storage.lastUserMessageAtByWorkspace(["workspace"], { excludeAgentIds: ["archived"] }),
+    ).toEqual(new Map([["workspace", stamp]]));
+    await storage.upsert({ ...base, lastStatus: "closed" });
+    await storage.setTitle("active", "Updated");
+    await storage.remove("unassigned");
+    expect(await storage.listRestartCandidates()).toEqual([]);
+    expect(await storage.get("active")).toMatchObject({ title: "Updated" });
+    expect(await storage.count()).toBe(2);
+    expect(scan).toHaveBeenCalledTimes(0);
+    expect((await storage.listAll()).map((row) => row.id)).toEqual(["active", "archived"]);
+    expect(await storage.get("active")).toMatchObject({ title: "Updated" });
+    expect(scan).toHaveBeenCalledTimes(1);
   } finally {
     db.close();
     rmSync(home, { recursive: true, force: true });
