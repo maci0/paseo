@@ -112,6 +112,53 @@ describe("EncryptedChannel", () => {
     expect(completed).toBe(true);
   });
 
+  it("sends the handshake backlog before sends issued from the open callback", async () => {
+    const frames: string[] = [];
+    let releaseFirstSend: (() => void) | undefined;
+    const transport: Transport = {
+      send: (data: string | ArrayBuffer) => {
+        frames.push(data as string);
+        if (frames.length === 1) {
+          return new Promise<void>((resolve) => {
+            releaseFirstSend = resolve;
+          });
+        }
+        return Promise.resolve();
+      },
+      close: () => undefined,
+      onmessage: null,
+      onclose: null,
+      onerror: null,
+    };
+    const first = generateKeyPair();
+    const second = generateKeyPair();
+    const sharedKey = deriveSharedKey(first.secretKey, second.publicKey);
+    const channel = new EncryptedChannel(transport, sharedKey, {
+      onopen: () => {
+        void channel.send("from-open");
+      },
+    });
+
+    await channel.send("queued-during-handshake");
+    transport.onmessage?.({
+      data: JSON.stringify({ type: "e2ee_ready" }),
+      isBinary: false,
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(frames).toHaveLength(1);
+
+    releaseFirstSend?.();
+    await vi.waitFor(() => expect(frames).toHaveLength(2));
+
+    const { decrypt } = await import("./crypto.js");
+    const { base64ToArrayBuffer } = await import("./base64.js");
+    const decode = (frame: string) =>
+      new TextDecoder().decode(decrypt(sharedKey, base64ToArrayBuffer(frame)));
+    expect(decode(frames[0])).toBe("queued-during-handshake");
+    expect(decode(frames[1])).toBe("from-open");
+  });
+
   it("establishes encrypted channel between daemon and client", async () => {
     const [daemonTransport, clientTransport] = createMockTransportPair();
 

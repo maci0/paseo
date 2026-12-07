@@ -31,6 +31,11 @@ const INDEXED_COLOR_MODE = 2;
 const RGB_COLOR_MODE = 3;
 const OPAQUE_BLACK = 0xff000000;
 const DIM_ALPHA = 0.65;
+const HEX_COLOR_RE = /^#([0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})$/;
+const FUNCTIONAL_COLOR_RE = /^rgba?\(([^)]*)\)$/;
+const COLOR_PARTS_RE = /[\s,/]+/;
+const parseCache = new Map<string, number>();
+const PARSE_CACHE_LIMIT = 256;
 
 /** Colors are unsigned ARGB. A background of 0 is the terminal background. */
 export interface ResolvedCellStyle {
@@ -42,7 +47,7 @@ export interface ResolvedCellStyle {
 export interface TerminalCellStyleResolver {
   readonly backgroundColor: number;
   readonly cursorColor: number;
-  resolve(cell: TerminalCell): ResolvedCellStyle;
+  resolve(cell: TerminalCell, into?: ResolvedCellStyle): ResolvedCellStyle;
 }
 
 export const DEFAULT_TERMINAL_THEME = toXtermTheme(darkTheme.colors.terminal);
@@ -52,7 +57,8 @@ export const NATIVE_TERMINAL_SELECTION_COLORS = {
 } as const;
 
 function build256Palette(theme: ITheme): number[] {
-  const palette = Array.from({ length: 256 }, () => OPAQUE_BLACK);
+  const palette: number[] = [];
+  for (let index = 0; index < 256; index += 1) palette.push(OPAQUE_BLACK);
 
   for (let index = 0; index < ANSI_THEME_KEYS.length; index += 1) {
     const key = ANSI_THEME_KEYS[index];
@@ -97,7 +103,17 @@ function argb(input: { alpha: number; red: number; green: number; blue: number }
 export function parseTerminalColor(value: string | undefined, fallback: number): number {
   if (!value) return fallback;
   const color = value.trim().toLowerCase();
-  const hex = /^#([0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})$/.exec(color)?.[1];
+  const cacheKey = `${fallback}:${color}`;
+  const cached = parseCache.get(cacheKey);
+  if (cached !== undefined) return cached;
+  const parsed = parseTerminalColorUncached(color, fallback);
+  if (parseCache.size >= PARSE_CACHE_LIMIT) parseCache.clear();
+  parseCache.set(cacheKey, parsed);
+  return parsed;
+}
+
+function parseTerminalColorUncached(color: string, fallback: number): number {
+  const hex = HEX_COLOR_RE.exec(color)?.[1];
   if (hex) {
     const digits = hex.length === 3 ? [...hex].map((digit) => digit + digit).join("") : hex;
     const channel = (offset: number) => Number.parseInt(digits.slice(offset, offset + 2), 16);
@@ -108,12 +124,9 @@ export function parseTerminalColor(value: string | undefined, fallback: number):
       blue: channel(4),
     });
   }
-  const functional = /^rgba?\(([^)]*)\)$/.exec(color)?.[1];
+  const functional = FUNCTIONAL_COLOR_RE.exec(color)?.[1];
   if (functional) {
-    const parts = functional
-      .split(/[\s,/]+/)
-      .filter(Boolean)
-      .map(Number);
+    const parts = functional.split(COLOR_PARTS_RE).filter(Boolean).map(Number);
     if (parts.length >= 3 && parts.every((part) => Number.isFinite(part))) {
       return argb({
         alpha: parts.length >= 4 ? parts[3] * 255 : 255,
@@ -131,33 +144,25 @@ function withDimAlpha(color: number): number {
   return (((Math.round(alpha * DIM_ALPHA) & 0xff) << 24) | (color & 0xffffff)) >>> 0;
 }
 
-function resolveColor(input: {
-  value: number | undefined;
-  mode: number | undefined;
-  fallback: number;
-  palette: number[];
-}): number {
-  const mode = input.mode ?? DEFAULT_COLOR_MODE;
-  const value = input.value ?? 0;
+function resolveColor(
+  value: number | undefined,
+  mode: number | undefined,
+  fallback: number,
+  palette: number[],
+): number {
+  const resolvedMode = mode ?? DEFAULT_COLOR_MODE;
+  const resolvedValue = value ?? 0;
 
-  if (mode === ANSI_COLOR_MODE || mode === INDEXED_COLOR_MODE) {
-    return input.palette[value] ?? input.fallback;
+  if (resolvedMode === ANSI_COLOR_MODE || resolvedMode === INDEXED_COLOR_MODE) {
+    return palette[resolvedValue] ?? fallback;
   }
-  if (mode === RGB_COLOR_MODE) {
-    return rgbColor(value);
+  if (resolvedMode === RGB_COLOR_MODE) {
+    return rgbColor(resolvedValue);
   }
-  return input.fallback;
+  return fallback;
 }
 
-function cellFlags(cell: TerminalCell): number {
-  let flags = 0;
-  if (cell.bold) flags |= PASEO_TERMINAL_STYLE_FLAGS.bold;
-  if (cell.italic) flags |= PASEO_TERMINAL_STYLE_FLAGS.italic;
-  if (cell.underline) flags |= PASEO_TERMINAL_STYLE_FLAGS.underline;
-  if (cell.strikethrough) flags |= PASEO_TERMINAL_STYLE_FLAGS.strikethrough;
-  if (cell.dim) flags |= PASEO_TERMINAL_STYLE_FLAGS.dim;
-  return flags;
-}
+// cellFlags inlined into resolve(): the frame builder calls resolve once per cell.
 
 export function createTerminalCellStyleResolver(theme: ITheme): TerminalCellStyleResolver {
   const palette = build256Palette(theme);
@@ -174,27 +179,27 @@ export function createTerminalCellStyleResolver(theme: ITheme): TerminalCellStyl
   return {
     backgroundColor,
     cursorColor,
-    resolve(cell: TerminalCell): ResolvedCellStyle {
-      const foreground = resolveColor({
-        value: cell.fg,
-        mode: cell.fgMode,
-        fallback: foregroundColor,
-        palette,
-      });
-      const background = resolveColor({
-        value: cell.bg,
-        mode: cell.bgMode,
-        fallback: backgroundColor,
-        palette,
-      });
-      const resolvedForeground = cell.inverse ? background : foreground;
-      const resolvedBackground = cell.inverse ? foreground : background;
-      const flags = cellFlags(cell);
-      return {
-        foreground: cell.dim ? withDimAlpha(resolvedForeground) : resolvedForeground,
-        background: resolvedBackground === backgroundColor ? 0 : resolvedBackground,
-        flags,
-      };
+    resolve(cell: TerminalCell, into?: ResolvedCellStyle): ResolvedCellStyle {
+      const foreground = resolveColor(cell.fg, cell.fgMode, foregroundColor, palette);
+      const background = resolveColor(cell.bg, cell.bgMode, backgroundColor, palette);
+      const style = into ?? { foreground: 0, background: 0, flags: 0 };
+      // cellFlags reads only the attribute fields; inline it here so the per-cell
+      // path pays no extra call when the caller reuses one style record.
+      let flags = 0;
+      if (cell.bold) flags |= PASEO_TERMINAL_STYLE_FLAGS.bold;
+      if (cell.italic) flags |= PASEO_TERMINAL_STYLE_FLAGS.italic;
+      if (cell.underline) flags |= PASEO_TERMINAL_STYLE_FLAGS.underline;
+      if (cell.strikethrough) flags |= PASEO_TERMINAL_STYLE_FLAGS.strikethrough;
+      if (cell.dim) flags |= PASEO_TERMINAL_STYLE_FLAGS.dim;
+      if (cell.inverse) {
+        style.foreground = cell.dim ? withDimAlpha(background) : background;
+        style.background = foreground === backgroundColor ? 0 : foreground;
+      } else {
+        style.foreground = cell.dim ? withDimAlpha(foreground) : foreground;
+        style.background = background === backgroundColor ? 0 : background;
+      }
+      style.flags = flags;
+      return style;
     },
   };
 }

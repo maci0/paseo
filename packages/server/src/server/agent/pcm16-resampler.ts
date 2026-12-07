@@ -6,6 +6,12 @@ export class Pcm16MonoResampler {
   private carrySample: number | null;
 
   constructor(params: { inputRate: number; outputRate: number }) {
+    if (!Number.isFinite(params.inputRate) || params.inputRate <= 0) {
+      throw new Error(`PCM resampler inputRate must be positive finite, got ${params.inputRate}`);
+    }
+    if (!Number.isFinite(params.outputRate) || params.outputRate <= 0) {
+      throw new Error(`PCM resampler outputRate must be positive finite, got ${params.outputRate}`);
+    }
     this.inputRate = params.inputRate;
     this.outputRate = params.outputRate;
     this.step = this.inputRate / this.outputRate;

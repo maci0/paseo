@@ -1,4 +1,5 @@
 import { ClipboardAddon } from "@xterm/addon-clipboard";
+import { emitTerminalStage } from "@getpaseo/client/internal/terminal-probe";
 import { FitAddon } from "@xterm/addon-fit";
 import { ImageAddon } from "@xterm/addon-image";
 import { SearchAddon } from "@xterm/addon-search";
@@ -305,6 +306,10 @@ export class TerminalEmulatorRuntime {
   private lastSize: { rows: number; cols: number } | null = null;
   private cleanup: (() => void) | null = null;
   private outputOperations: TerminalOutputOperation[] = [];
+  // Head cursor into outputOperations: shifting out of the front re-copies every
+  // queued op per drain under burst. Ops before the cursor are already consumed;
+  // the array resets when the cursor catches the tail.
+  private outputOperationHead = 0;
   private inFlightOutputOperation: TerminalOutputOperation | null = null;
   private inFlightOutputOperationTimeout: ReturnType<typeof setTimeout> | null = null;
   // Plain writes are submitted to xterm without waiting, so their onCommitted callbacks are
@@ -923,6 +928,10 @@ export class TerminalEmulatorRuntime {
       suppressInput: input.suppressInput ?? false,
       ...(input.onCommitted ? { onCommitted: input.onCommitted } : {}),
     });
+    emitTerminalStage(
+      "runtime-write-enqueued",
+      this.outputOperations.length - this.outputOperationHead,
+    );
     this.processOutputQueue();
   }
 
@@ -1115,7 +1124,10 @@ export class TerminalEmulatorRuntime {
     if (inFlightOperation?.onCommitted) {
       inFlightOperation.onCommitted();
     }
-    const pendingOperations = this.outputOperations.splice(0, this.outputOperations.length);
+    // Consumed ops sit before outputOperationHead; only the queued tail is pending.
+    const pendingOperations = this.outputOperations.slice(this.outputOperationHead);
+    this.outputOperations = [];
+    this.outputOperationHead = 0;
     for (const operation of pendingOperations) {
       operation.onCommitted?.();
     }
@@ -1164,17 +1176,35 @@ export class TerminalEmulatorRuntime {
     // Fast path: drain contiguous plain writes back-to-back without waiting for each
     // write's completion callback. xterm buffers internally and parses in submission
     // order, so serializing one frame per parse tick only adds latency under burst.
-    while (this.outputOperations[0] && !this.isBarrierOperation(this.outputOperations[0])) {
-      const writeOperation = this.outputOperations.shift();
-      if (!writeOperation) {
-        break;
-      }
+    // The cursor is re-read every iteration: submitWrite can re-enter write(), which
+    // drains from the same cursor.
+    if (this.outputOperationHead >= 1024) {
+      this.outputOperations = this.outputOperations.slice(this.outputOperationHead);
+      this.outputOperationHead = 0;
+    }
+    while (
+      this.outputOperationHead < this.outputOperations.length &&
+      !this.isBarrierOperation(this.outputOperations[this.outputOperationHead])
+    ) {
+      const writeOperation = this.outputOperations[this.outputOperationHead];
+      this.outputOperations[this.outputOperationHead] =
+        undefined as unknown as TerminalOutputOperation;
+      this.outputOperationHead += 1;
       this.submitWrite(terminal, writeOperation);
     }
 
-    const operation = this.outputOperations.shift();
-    if (!operation) {
+    if (this.outputOperationHead >= this.outputOperations.length) {
+      this.outputOperations.length = 0;
+      this.outputOperationHead = 0;
       return;
+    }
+    const operation = this.outputOperations[this.outputOperationHead];
+    this.outputOperations[this.outputOperationHead] =
+      undefined as unknown as TerminalOutputOperation;
+    this.outputOperationHead += 1;
+    if (this.outputOperationHead >= this.outputOperations.length) {
+      this.outputOperations.length = 0;
+      this.outputOperationHead = 0;
     }
 
     // The next op is a barrier. Before clear()/reset()/resize() touches the terminal, any
@@ -1218,13 +1248,16 @@ export class TerminalEmulatorRuntime {
     }
     this.hasUngatedWrites = true;
     const onCommitted = operation.onCommitted;
+    emitTerminalStage("runtime-operation-start");
     const commit = () => {
       if (!this.pendingWriteCommits.delete(commit)) {
         return;
       }
+      emitTerminalStage("runtime-xterm-committed");
       onCommitted?.();
     };
     this.pendingWriteCommits.add(commit);
+    emitTerminalStage("runtime-xterm-write");
     try {
       terminal.write(operation.data, commit);
     } catch {
@@ -1317,7 +1350,9 @@ export class TerminalEmulatorRuntime {
     }, OUTPUT_OPERATION_TIMEOUT_MS);
 
     try {
+      emitTerminalStage("runtime-xterm-write");
       terminal.write(data, () => {
+        emitTerminalStage("runtime-xterm-committed");
         finalizeOperation(operation);
       });
     } catch {

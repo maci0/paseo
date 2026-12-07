@@ -588,6 +588,13 @@ async function waitForTerminalOutputQuiet(
       return;
     }
   }
+
+  // Output still arriving when the drain window closed: the captured frames
+  // are a truncated prefix, and judging cadence on them would pass a stream
+  // that had not finished. Refuse the measurement instead.
+  throw new Error(
+    `Terminal output did not go quiet within ${timeoutMs}ms (${capture.frames.length} frames captured); refusing to judge cadence on a partial stream`,
+  );
 }
 
 function summarizeTerminalOutputCadence(input: {

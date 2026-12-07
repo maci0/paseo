@@ -1,4 +1,5 @@
 import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
+import { emitTerminalStage } from "@getpaseo/client/internal/terminal-probe";
 import type { SubscribeTerminalRequest } from "@getpaseo/protocol/messages";
 import type { TerminalOutputData } from "./terminal-emulator-runtime";
 import { i18n } from "@/i18n/i18next";
@@ -50,7 +51,9 @@ export class TerminalStreamController {
       return;
     }
     if (event.type === "output" && event.data.length > 0) {
+      emitTerminalStage("stream-controller-output");
       this.options.onOutput({ terminalId: event.terminalId, data: event.data });
+      emitTerminalStage("stream-controller-on-output");
     }
   };
 
