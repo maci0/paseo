@@ -2,13 +2,14 @@ import React, { useCallback, useMemo, useRef, useState } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, render } from "@testing-library/react";
 import { View } from "react-native";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { userEvent } from "vitest/browser";
 import { CoreRegistriesProvider } from "@/core-actions/testing";
 import { HostPicker, type HostPickerHost } from "@/components/hosts/host-picker";
 import { Button } from "@/components/ui/button";
 import { Combobox, ComboboxItem } from "@/components/ui/combobox";
 import { SelectField } from "@/components/ui/select-field";
+import { getHostRuntimeStore } from "@/runtime/host-runtime";
 
 const SELECT_OPTIONS = [
   { id: "one", value: "one", label: "One", testID: "choice-opt-1" },
@@ -173,7 +174,7 @@ function LongOptionsComboboxSurface({
   );
 }
 
-function SearchableHostPickerSurface() {
+function SearchableHostPickerSurface({ hosts = PICKER_HOSTS }: { hosts?: HostPickerHost[] }) {
   const anchorRef = useRef<View | null>(null);
   const [open, setOpen] = useState(false);
   const [hostId, setHostId] = useState("srv-alpha");
@@ -181,7 +182,7 @@ function SearchableHostPickerSurface() {
   return (
     <View ref={anchorRef}>
       <HostPicker
-        hosts={PICKER_HOSTS}
+        hosts={hosts}
         value={hostId}
         onSelect={setHostId}
         open={open}
@@ -221,6 +222,37 @@ function findScrollableAncestor(element: HTMLElement | null): HTMLElement | null
 describe("Combobox WAI-ARIA and active-row scrolling", () => {
   afterEach(() => {
     cleanup();
+  });
+
+  it("mounts and probes only displayed rows in a large host picker", async () => {
+    const hosts = Array.from({ length: 2_000 }, (_, index) => ({
+      serverId: `srv-${index}`,
+      label: `Host ${index}`,
+    }));
+    const refresh = vi.spyOn(getHostRuntimeStore(), "refreshActiveLatencies");
+    try {
+      const { getByTestId } = render(
+        <QueryClientProvider client={new QueryClient()}>
+          <CoreRegistriesProvider>
+            <SearchableHostPickerSurface hosts={hosts} />
+          </CoreRegistriesProvider>
+        </QueryClientProvider>,
+      );
+      expect(refresh).not.toHaveBeenCalled();
+      await userEvent.click(getByTestId("picker-trigger"));
+      await expect.poll(() => refresh.mock.calls.length).toBeGreaterThan(0);
+      expect(refresh.mock.calls.length).toBeLessThan(32);
+      expect(refresh).not.toHaveBeenCalledWith(["srv-1999"]);
+      const search = document.querySelector<HTMLInputElement>(
+        '[data-testid="combobox-desktop-container"] input',
+      );
+      expect(search).toBeTruthy();
+      await userEvent.fill(search!, "Host 1999");
+      await expect.poll(() => getByTestId("picker-host-srv-1999")).toBeTruthy();
+      expect(refresh).toHaveBeenCalledWith(["srv-1999"]);
+    } finally {
+      refresh.mockRestore();
+    }
   });
 
   it("windows a large option list while keeping an offscreen selection keyboard reachable", async () => {
