@@ -1,8 +1,23 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FileTaskStore } from "./task-store.js";
+
+const cryptoState = vi.hoisted(() => ({ collideBudget: 0 }));
+vi.mock("node:crypto", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:crypto")>();
+  return {
+    ...actual,
+    randomBytes: (size: number) => {
+      if (cryptoState.collideBudget > 0) {
+        cryptoState.collideBudget -= 1;
+        return Buffer.alloc(size, 0xaa);
+      }
+      return actual.randomBytes(size);
+    },
+  };
+});
 
 let tempDir: string;
 let store: FileTaskStore;
@@ -13,6 +28,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  cryptoState.collideBudget = 0;
   await rm(tempDir, { recursive: true, force: true });
 });
 
@@ -444,6 +460,16 @@ describe("notes", () => {
       "Second note",
       "Third note",
     ]);
+  });
+
+  it("gives concurrent creates distinct ids when random ids collide", async () => {
+    cryptoState.collide = true;
+    const [first, second] = await Promise.all([store.create("First"), store.create("Second")]);
+    cryptoState.collideBudget = 0;
+
+    expect(first.id).not.toBe(second.id);
+    expect((await store.get(first.id))?.title).toBe("First");
+    expect((await store.get(second.id))?.title).toBe("Second");
   });
 
   it("does not lose concurrent notes or updates", async () => {
