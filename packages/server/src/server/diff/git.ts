@@ -22,6 +22,7 @@ import { parseDiff, highlightDiffWithFileContent } from "../utils/diff-highlight
 
 export type Compare = Omit<DiffSubscribeRequest, "type" | "requestId"> & {
   checkoutBase?: { compare: CheckoutDiffCompare; paseoHome: string };
+  rootCommitPath?: string;
 };
 export interface ComparisonRevisions {
   refs: Map<string, string | null>;
@@ -146,6 +147,7 @@ async function readFields(
 ): Promise<void> {
   const fields = createGitOutputFields("\0", onField);
   const result = await runGitCommand(args, {
+    timeout: 180_000,
     ...options,
     maxOutputBytes: Infinity,
     onStdout: fields.write,
@@ -154,12 +156,12 @@ async function readFields(
   fields.finish(result.stdout);
 }
 
-async function readStats(args: string[], options: GitCommandOptions) {
+async function readStats(args: string[], options: GitCommandOptions, pathspec: string[]) {
   const stats = new Map<string, { additions: number; deletions: number; binary: boolean }>();
   let rename:
     | { counts: { additions: number; deletions: number; binary: boolean }; old: boolean }
     | undefined;
-  await readFields([...args, "--numstat", "-z"], options, (field) => {
+  await readFields([...args, "--numstat", "-z", ...pathspec], options, (field) => {
     if (rename) {
       if (rename.old) rename.old = false;
       else {
@@ -256,11 +258,13 @@ async function readComparisonList(
   const worktreeInputs = tracked.worktreeInputs;
   if (compare.head.kind === "worktree") {
     const untracked = await listUntrackedFiles(options);
-    files.push(...untracked.files);
+    for (const file of untracked.files) {
+      files.push(file);
+      tracked.interpretationPaths.add(file.entry.path);
+    }
     for (const [path, input] of untracked.worktreeInputs) worktreeInputs.set(path, input);
   }
   files.sort((a, b) => a.entry.path.localeCompare(b.entry.path));
-  for (const file of files) tracked.interpretationPaths.add(file.entry.path);
   const hashedPaths = new Set(
     [...worktreeInputs].filter(([, input]) => input.hashed).map(([path]) => path),
   );
@@ -276,21 +280,16 @@ async function readComparisonList(
     literalContent,
   });
   for (const file of files) {
+    const identity = gitInputs.identityFor(file.entry.path);
+    const oldIdentity =
+      file.entry.oldPath === null ? identity : gitInputs.identityFor(file.entry.oldPath);
     if (compare.head.kind === "worktree") {
       const input = worktreeInputs.get(file.entry.path);
       if (!input) throw new Error(`Missing worktree identity for ${file.entry.path}`);
-      file.identity = JSON.stringify([
-        input.oldMode,
-        input.oldBlob,
-        gitInputs.identities.get(file.entry.path) ?? null,
-        gitInputs.identities.get(file.entry.oldPath ?? file.entry.path) ?? null,
-      ]);
+      file.identity = JSON.stringify([input.oldMode, input.oldBlob, identity, oldIdentity]);
       continue;
     }
-    file.identity += JSON.stringify([
-      gitInputs.identities.get(file.entry.path),
-      gitInputs.identities.get(file.entry.oldPath ?? file.entry.path),
-    ]);
+    file.identity += JSON.stringify([identity, oldIdentity]);
   }
   const metrics = { highlightCalls: 0 };
   const patches = new Patches(args, options, files);
@@ -392,8 +391,16 @@ async function readTrackedFiles(
   interpretationPaths: Set<string>;
 }> {
   let readyStats: Awaited<ReturnType<typeof readStats>> | undefined;
-  const pending: Array<{ path: string; header: string[]; oldPath: string | null }> = [];
-  const statsRead = readStats(args, options).then((result) => {
+  interface Header {
+    text: string;
+    fields: string[];
+  }
+  const pending: Array<{ path: string; header: Header; oldPath: string | null }> = [];
+  const pathspec =
+    compare.base.kind === "empty" && compare.head.kind === "rev" && compare.rootCommitPath
+      ? ["--", `:(literal)${compare.rootCommitPath}`]
+      : [];
+  const statsRead = readStats(args, options, pathspec).then((result) => {
     readyStats = result;
     for (const record of pending)
       addTrackedFile(record.path, record.header, record.oldPath, result);
@@ -404,17 +411,19 @@ async function readTrackedFiles(
   const worktreeInputs = new Map<string, WorktreeInput>();
   const interpretationPaths = new Set<string>();
   const metadata: Array<() => Promise<void>> = [];
-  let rawHeader: string[] | undefined;
+  let rawHeader: Header | undefined;
+  let previousHeader: Header | undefined;
   let renameFrom: string | null = null;
   const rawRead = readFields(
-    [...args.filter((arg) => arg !== "-w"), "--raw", "--no-abbrev", "-z"],
+    [...args.filter((arg) => arg !== "-w"), "--raw", "--no-abbrev", "-z", ...pathspec],
     options,
     (path) => {
       if (!rawHeader) {
-        rawHeader = path.split(" ");
+        if (previousHeader?.text !== path) previousHeader = { text: path, fields: path.split(" ") };
+        rawHeader = previousHeader;
         return;
       }
-      const code = rawHeader[4]?.[0];
+      const code = rawHeader.fields[4]?.[0];
       if ((code === "R" || code === "C") && renameFrom === null) {
         renameFrom = path;
         return;
@@ -428,11 +437,11 @@ async function readTrackedFiles(
 
   function addTrackedFile(
     path: string,
-    header: string[],
+    header: Header,
     oldPath: string | null,
     stats: Awaited<ReturnType<typeof readStats>>,
   ) {
-    const code = header[4]?.[0];
+    const code = header.fields[4]?.[0];
     interpretationPaths.add(path);
     if (oldPath !== null) interpretationPaths.add(oldPath);
     const counts = stats.get(path);
@@ -443,11 +452,11 @@ async function readTrackedFiles(
     if (code === "A") change = "added";
     else if (code === "D") change = "deleted";
     else if (oldPath !== null) change = "renamed";
-    let identity = header.join(" ");
+    let identity = header.text;
     if (compare.head.kind === "worktree") {
       const input: WorktreeInput = {
-        oldMode: code === "A" ? null : header[0],
-        oldBlob: code === "A" ? null : absentBlob(header[2]),
+        oldMode: code === "A" ? null : header.fields[0],
+        oldBlob: code === "A" ? null : absentBlob(header.fields[2]),
         hashed: false,
         literal: null,
       };
@@ -456,7 +465,7 @@ async function readTrackedFiles(
           diffMetadataIo(async () => {
             const worktree = await readWorktreeContent({
               path,
-              header,
+              header: header.fields,
               text: !counts.binary,
               options,
             });
@@ -483,9 +492,10 @@ async function readTrackedFiles(
       source: { kind: "tracked" },
     });
   }
-  for (const result of await Promise.allSettled([statsRead, rawRead])) {
-    if (result.status === "rejected") throw result.reason;
-  }
+  const [statsResult, rawResult] = await Promise.allSettled([statsRead, rawRead]);
+  if (statsResult.status === "rejected") throw statsResult.reason;
+  if (rawResult.status === "rejected") throw rawResult.reason;
+  statsResult.value.clear();
   await readDiffMetadata(metadata);
   return { files, worktreeInputs, interpretationPaths };
 }
