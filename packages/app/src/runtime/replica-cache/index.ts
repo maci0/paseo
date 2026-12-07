@@ -1508,10 +1508,22 @@ export class ReplicaCache {
     ) {
       return true;
     }
-    return (
-      [...this.pendingUpserts.values()].some((row) => matchesReplicaRead(read, row)) ||
-      [...this.pendingDeletes.values()].some((row) => matchesReplicaRead(read, row))
-    );
+    if (read.ids) {
+      for (const kind of read.kinds) {
+        for (const id of read.ids) {
+          const key = pendingRowKey({ serverId: read.serverId, kind, id });
+          if (this.pendingUpserts.has(key) || this.pendingDeletes.has(key)) return true;
+        }
+      }
+      return false;
+    }
+    for (const row of this.pendingUpserts.values()) {
+      if (matchesReplicaRead(read, row)) return true;
+    }
+    for (const row of this.pendingDeletes.values()) {
+      if (matchesReplicaRead(read, row)) return true;
+    }
+    return false;
   }
 
   private invalidateRowReads(row: ReplicaRowKey): void {
@@ -1679,37 +1691,32 @@ export class ReplicaCache {
   private async fitChangesToBudget(
     changes: ReplicaRowChanges,
   ): Promise<{ changes: ReplicaRowChanges; evicted: Set<string> }> {
-    const touchedServerIds = new Set<string>();
-    for (const key of changes.deletes) touchedServerIds.add(key.serverId);
-    for (const row of changes.upserts) touchedServerIds.add(row.serverId);
-
-    const projectedRows = new Map<string, Map<string, ReplicaRowSize>>();
-    const projectedBytes = new Map(this.hostBytes);
-    for (const serverId of touchedServerIds) {
-      projectedRows.set(serverId, new Map(this.storedRows.get(serverId)));
-    }
+    const projectedBytes = new Map<string, number>();
+    let projectedTotal = this.totalBytes;
+    // Pending changes have one operation per row. Charge only the changed rows.
+    const projectRow = (key: ReplicaRowKey, bytes: number) => {
+      const previousBytes = this.storedRows.get(key.serverId)?.get(rowKey(key))?.bytes ?? 0;
+      const delta = bytes - previousBytes;
+      const hostBytes = projectedBytes.get(key.serverId) ?? this.hostBytes.get(key.serverId) ?? 0;
+      projectedBytes.set(key.serverId, hostBytes + delta);
+      projectedTotal += delta;
+    };
     for (const key of changes.deletes) {
-      projectedRows.get(key.serverId)?.delete(rowKey(key));
+      projectRow(key, 0);
     }
     for (const row of changes.upserts) {
-      projectedRows.get(row.serverId)?.set(rowKey(row), rowSize(row));
+      projectRow(row, rowSize(row).bytes);
     }
-    for (const [serverId, rows] of projectedRows) {
-      projectedBytes.set(serverId, sumBytes(rows.values()));
-    }
-
-    const writeOrder = [...this.hostWriteOrder.keys()].filter(
-      (serverId) => !touchedServerIds.has(serverId),
-    );
-    writeOrder.push(...touchedServerIds);
-    let projectedTotal = [...projectedBytes.values()].reduce((sum, bytes) => sum + bytes, 0);
     const evicted = new Set<string>();
-    while (projectedTotal > this.maxBytes) {
-      const serverId = writeOrder.shift();
-      if (serverId === undefined) break;
-      const bytes = projectedBytes.get(serverId) ?? 0;
+    if (projectedTotal <= this.maxBytes) return { changes, evicted };
+    const writeOrder = [...this.hostWriteOrder.keys()].filter(
+      (serverId) => !projectedBytes.has(serverId),
+    );
+    for (const serverId of projectedBytes.keys()) writeOrder.push(serverId);
+    for (const serverId of writeOrder) {
+      if (projectedTotal <= this.maxBytes) break;
+      const bytes = projectedBytes.get(serverId) ?? this.hostBytes.get(serverId) ?? 0;
       projectedTotal -= bytes;
-      projectedBytes.delete(serverId);
       evicted.add(serverId);
       if (this.storedRows.has(serverId)) await this.rowStore.deleteHost(serverId);
       // Only after the delete commits: a failed eviction leaves the rows stored, and writers that
