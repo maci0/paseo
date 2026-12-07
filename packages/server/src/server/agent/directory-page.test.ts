@@ -1,0 +1,71 @@
+import { expect, test, vi } from "vitest";
+import type { AgentSnapshotPayload, ProjectPlacementPayload } from "../messages.js";
+import { cacheAgentPagePlacements, collectAgentDirectoryPage } from "./directory-page.js";
+
+function agent(id: string, workspaceId: string, title = "Invoice"): AgentSnapshotPayload {
+  return { id, workspaceId, title, labels: {}, status: "idle" } as AgentSnapshotPayload;
+}
+
+const placement = {
+  projectKey: "billing",
+  projectName: "Billing",
+  workspaceName: "Stripe",
+  checkout: { currentBranch: "main" },
+} as ProjectPlacementPayload;
+
+test("async placement batches keep ranked order and stop after the next-page probe", async () => {
+  let finish!: (value: ProjectPlacementPayload) => void;
+  const slow = new Promise<ProjectPlacementPayload>((resolve) => (finish = resolve));
+  const load = vi.fn((id) => (id === "slow" ? slow : Promise.resolve(placement)));
+  const lookup = cacheAgentPagePlacements(load);
+  const entries = collectAgentDirectoryPage({
+    candidates: [
+      agent("first", "slow"),
+      agent("wrong-title", "fast", "Other task"),
+      agent("second", "fast"),
+      agent("third", "fast"),
+    ],
+    getPlacement: lookup,
+    search: "stripe invoice",
+    limit: 1,
+  });
+  expect(load.mock.calls.map(([id]) => id)).toEqual(["slow", "fast"]);
+  finish(placement);
+  expect((await entries).map((entry) => entry.agent.id)).toEqual(["first", "second"]);
+  expect(lookup("fast")).toBe(placement);
+  expect(lookup("slow")).toBe(placement);
+});
+
+test("known missing placements stay synchronous and skipped on later rows", async () => {
+  const load = vi.fn(async () => null);
+  const lookup = cacheAgentPagePlacements(load);
+  await expect(
+    collectAgentDirectoryPage({
+      candidates: [agent("one", "missing"), agent("two", "missing")],
+      getPlacement: lookup,
+      limit: 1,
+    }),
+  ).resolves.toEqual([]);
+  expect(lookup("missing")).toBeNull();
+  expect(load).toHaveBeenCalledTimes(1);
+});
+
+test("a large synchronous search yields before reading every candidate", async () => {
+  let yielded = false;
+  setImmediate(() => {
+    yielded = true;
+  });
+  const unmatched = agent("other", "workspace", "Other task");
+  function* candidates() {
+    for (let index = 0; index < 20_000; index++) yield unmatched;
+    expect(yielded).toBe(true);
+  }
+  await expect(
+    collectAgentDirectoryPage({
+      candidates: candidates(),
+      getPlacement: () => placement,
+      limit: 20,
+      search: "invoice",
+    }),
+  ).resolves.toEqual([]);
+});
