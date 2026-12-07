@@ -682,15 +682,17 @@ function getOpenTabPlacement(
       ? requestedPlacement.paneId
       : layout.focusedPaneId;
   const requestedPane = findPaneById(layout.root, requestedPaneId);
-  const fallbackPane = collectAllPanes(layout.root).find(
-    (pane) => pane.hidden !== true && supportsPane(pane),
-  );
   let resolvedPlacement = requestedPlacement;
-  if ((!requestedPane || !supportsPane(requestedPane)) && fallbackPane) {
-    resolvedPlacement = {
-      mode: requestedPlacement.mode === "pane" ? "pane" : "prefer",
-      paneId: fallbackPane.id,
-    };
+  if (!requestedPane || !supportsPane(requestedPane)) {
+    const fallbackPane = collectAllPanes(layout.root).find(
+      (pane) => pane.hidden !== true && supportsPane(pane),
+    );
+    if (fallbackPane) {
+      resolvedPlacement = {
+        mode: requestedPlacement.mode === "pane" ? "pane" : "prefer",
+        paneId: fallbackPane.id,
+      };
+    }
   }
   return {
     layout,
