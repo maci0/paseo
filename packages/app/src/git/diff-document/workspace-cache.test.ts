@@ -183,6 +183,37 @@ describe("diff document workspace cache", () => {
     expect(stats.calls).toBe(0);
   });
 
+  it("matches collapsed paths by membership and skips reading an unchanged set", () => {
+    class CollapsePaths extends Set<string> {
+      override [Symbol.iterator](): SetIterator<string> {
+        throw new Error("Unexpected scan of unchanged collapse state");
+      }
+    }
+    const { measureText } = countingMeasurer();
+    const cache = createDiffDocumentWorkspaceCache();
+    const paths = new CollapsePaths(["src/a.ts", "src/b.ts"]);
+    const input = modelInput([diffFile()], measureText, { collapsedFilePaths: paths });
+    const first = cache.buildModel(input);
+    expect(cache.buildModel(input)).toBe(first);
+    expect(
+      cache.buildModel({ ...input, materializationWindow: { top: 100, height: 100 } }),
+    ).not.toBe(first);
+
+    const regularCache = createDiffDocumentWorkspaceCache();
+    const regular = regularCache.buildModel({
+      ...input,
+      collapsedFilePaths: new Set(["src/a.ts", "src/b.ts"]),
+    });
+    expect(
+      regularCache.buildModel({ ...input, collapsedFilePaths: new Set(["src/b.ts", "src/a.ts"]) }),
+    ).toBe(regular);
+    const swapped = regularCache.buildModel({
+      ...input,
+      collapsedFilePaths: new Set(["src/c.ts", "src/b.ts"]),
+    });
+    expect(swapped.files[0]?.isCollapsed).toBe(false);
+  });
+
   it("bounds retained geometry variants for one diff payload", () => {
     const cache = createDiffDocumentWorkspaceCache();
     const files = [diffFile()];
