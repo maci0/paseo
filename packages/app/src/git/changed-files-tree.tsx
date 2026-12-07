@@ -8,7 +8,7 @@ import { createChangedFileSelection } from "@/git/changed-file-selection";
 import { DiffFolderRow } from "@/git/diff-folder-row";
 import {
   buildDiffTree,
-  collectDirPaths,
+  indexDiffFolderPaths,
   computeDirStats,
   compressSingleChildChains,
   flattenDiffTree,
@@ -36,7 +36,7 @@ export const ChangedFilesTree = memo(function ChangedFilesTree({
   const [selection] = useState(createChangedFileSelection);
   const compressedTree = useMemo(() => compressSingleChildChains(buildDiffTree(files)), [files]);
   const statsByNode = useMemo(() => computeDirStats(compressedTree), [compressedTree]);
-  const allFolderPaths = useMemo(() => collectDirPaths(compressedTree), [compressedTree]);
+  const folderPaths = useMemo(() => indexDiffFolderPaths(compressedTree), [compressedTree]);
   const collapsedFolders = useMemo(() => new Set(collapsedFolderPaths), [collapsedFolderPaths]);
   const items = useMemo(
     () => flattenDiffTree(compressedTree, collapsedFolders, statsByNode),
@@ -60,17 +60,11 @@ export const ChangedFilesTree = memo(function ChangedFilesTree({
   );
   const handleCollapseFolder = useCallback(
     (dirPath: string) => {
-      const prefix = `${dirPath}/`;
-      onCollapsedFolderPathsChange([
-        ...new Set([
-          ...collapsedFolders,
-          ...allFolderPaths.filter(
-            (folderPath) => folderPath === dirPath || folderPath.startsWith(prefix),
-          ),
-        ]),
-      ]);
+      const descendants = folderPaths(dirPath);
+      if (descendants.every((path) => collapsedFolders.has(path))) return;
+      onCollapsedFolderPathsChange([...new Set([...collapsedFolders, ...descendants])]);
     },
-    [allFolderPaths, collapsedFolders, onCollapsedFolderPathsChange],
+    [collapsedFolders, folderPaths, onCollapsedFolderPathsChange],
   );
   const renderItem = useCallback(
     ({ item }: { item: DiffTreeRow }) => (
