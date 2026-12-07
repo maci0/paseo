@@ -11,7 +11,9 @@ export function normalizeProviderReplayTimestamp(value: unknown): string | null 
     return null;
   }
 
-  const timestampMs = value > 1_000_000_000_000 ? value : value * 1000;
+  // Seconds-since-epoch values reach 1e12 only in year 33658; treat >= as ms so an
+  // exact 1e12 ms timestamp (2001-09-09) is not multiplied into a far-future date.
+  const timestampMs = value >= 1_000_000_000_000 ? value : value * 1000;
   const date = new Date(timestampMs);
   return Number.isNaN(date.getTime()) ? null : date.toISOString();
 }

@@ -90,7 +90,7 @@ function shortenPath(path: string): string {
 
 /** Format cost in USD */
 function formatCost(costUsd: number): string {
-  if (costUsd === 0) return "$0.00";
+  if (!Number.isFinite(costUsd) || costUsd <= 0) return "$0.00";
   if (costUsd < 0.01) return `$${costUsd.toFixed(4)}`;
   return `$${costUsd.toFixed(2)}`;
 }
