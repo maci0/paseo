@@ -8,6 +8,8 @@ const appRoot = path.resolve(__dirname, "../../../../..");
 const repoRoot = path.resolve(appRoot, "../..");
 const entry = path.join(__dirname, "runtime/entry.ts");
 const output = path.join(__dirname, "runtime/html.gen.ts");
+// Web fetches mermaid-runtime.html on demand; native still imports html.gen (no server).
+const publicOutput = path.join(appRoot, "public", "mermaid-runtime.html");
 
 const result = await esbuild.build({
   entryPoints: [entry],
@@ -93,4 +95,6 @@ export const mermaidRuntimeHtml = ${JSON.stringify(html)};
 `;
 
 await fs.writeFile(output, contents);
+await fs.writeFile(publicOutput, html);
 console.log(`Wrote ${path.relative(repoRoot, output)} (${html.length} bytes)`);
+console.log(`Wrote ${path.relative(repoRoot, publicOutput)} (${html.length} bytes)`);

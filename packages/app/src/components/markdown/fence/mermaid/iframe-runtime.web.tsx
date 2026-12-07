@@ -49,8 +49,15 @@ export function MermaidIframeRuntime({
     let mounted = true;
     async function loadRuntime() {
       try {
-        const { mermaidRuntimeHtml } = await import("./runtime/html.gen");
-        if (mounted) setRuntimeHtml(mermaidRuntimeHtml);
+        // Served as a static file (see build-runtime.mjs): Metro's web export does not
+        // code-split dynamic imports, so importing html.gen here put the 3.4 MB
+        // runtime string in the entry bundle every visitor downloads.
+        const res = await fetch("/mermaid-runtime.html", {
+          credentials: "same-origin",
+        });
+        if (!res.ok) throw new Error(`mermaid runtime ${res.status}`);
+        const html = await res.text();
+        if (mounted) setRuntimeHtml(html);
       } catch {
         if (mounted) setRuntimeHtml(null);
       }
