@@ -1093,22 +1093,29 @@ function createPersistedStateProjection() {
     if (last && PERSISTED_SLICES.every((slice) => last.source[slice] === source[slice])) {
       return last.state;
     }
-    const layoutByWorkspace: Record<string, WorkspaceLayout> = {};
-    for (const key in source.layoutByWorkspace) {
-      // Strip ephemeral (commit diff) tabs before persisting so they are
-      // dropped on reload rather than restored pointing at a rebased SHA.
-      layoutByWorkspace[key] = stripEphemeralTabsFromLayout(
-        normalizeLayout(source.layoutByWorkspace[key]),
-      );
+    let layoutByWorkspace = last?.state.layoutByWorkspace;
+    if (!layoutByWorkspace || last?.source.layoutByWorkspace !== source.layoutByWorkspace) {
+      layoutByWorkspace = {};
+      for (const key in source.layoutByWorkspace) {
+        const layout = source.layoutByWorkspace[key];
+        const previousLayout =
+          last?.source.layoutByWorkspace[key] === layout ? last.state.layoutByWorkspace[key] : null;
+        // Drop ephemeral commit diff tabs before persisting so they cannot restore a rebased SHA.
+        layoutByWorkspace[key] =
+          previousLayout ?? stripEphemeralTabsFromLayout(normalizeLayout(layout));
+      }
     }
     const state: WorkspaceLayoutPersistedState = {
       layoutByWorkspace,
-      pinnedAgentIdsByWorkspace: Object.fromEntries(
-        Object.entries(source.pinnedAgentIdsByWorkspace).map(([key, agentIds]) => [
-          key,
-          Array.from(agentIds),
-        ]),
-      ),
+      pinnedAgentIdsByWorkspace:
+        last && last.source.pinnedAgentIdsByWorkspace === source.pinnedAgentIdsByWorkspace
+          ? last.state.pinnedAgentIdsByWorkspace
+          : Object.fromEntries(
+              Object.entries(source.pinnedAgentIdsByWorkspace).map(([key, agentIds]) => [
+                key,
+                Array.from(agentIds),
+              ]),
+            ),
       splitSizesByWorkspace: source.splitSizesByWorkspace,
       explorerSidebarWidthByWorkspace: source.explorerSidebarWidthByWorkspace,
       explorerPaneIdByWorkspace: source.explorerSidebarPaneIdByWorkspace,
