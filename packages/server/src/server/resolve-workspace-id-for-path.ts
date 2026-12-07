@@ -1,7 +1,28 @@
 import { homedir } from "node:os";
-import { resolve, sep } from "node:path";
+import { dirname, resolve, sep } from "node:path";
 
-import type { PersistedWorkspaceRecord } from "./workspace-registry.js";
+import type { PersistedWorkspaceRecord, WorkspaceRegistry } from "./workspace-registry.js";
+
+export async function resolveRegisteredWorkspaceIdForPath(
+  registry: WorkspaceRegistry,
+  cwd: string,
+): Promise<string | null> {
+  if (!registry.listAtPath) return resolveWorkspaceIdForPath(cwd, await registry.listAll());
+  const exactPath = resolve(cwd);
+  const exact = await registry.listAtPath(exactPath);
+  const match = exact.find((workspace) => !workspace.archivedAt) ?? exact[0];
+  if (match) return match.workspaceId;
+
+  const userHome = resolve(homedir());
+  let path = exactPath;
+  for (let parent = dirname(path); parent !== path; parent = dirname(path)) {
+    path = parent;
+    if (path === userHome) continue;
+    const ancestor = (await registry.listAtPath(path)).find((workspace) => !workspace.archivedAt);
+    if (ancestor) return ancestor.workspaceId;
+  }
+  return null;
+}
 
 // external path→workspace adapter, not ownership.
 //

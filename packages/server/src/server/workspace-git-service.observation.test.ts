@@ -2354,6 +2354,30 @@ describe("WorkspaceGitService checkout observation", () => {
     service.dispose();
   });
 
+  test("retires overlapping deleted subtrees without dropping sibling directories", () => {
+    const service = createService(createWatcherHarness());
+    const target = {
+      watchPath: "C:/repo",
+      knownDirectories: new Set(["C:/repo/A", "C:/repo/a/child", "C:/repo/B", "C:/repo/AB"]),
+      pendingKnownDirectories: new Set(["C:/repo/a/child", "C:/repo/B", "C:/repo/AB"]),
+    };
+    (
+      service as unknown as {
+        removeDeletedKnownDirectories: (
+          t: typeof target,
+          events: Array<{ type: "delete"; path: string }>,
+        ) => void;
+      }
+    ).removeDeletedKnownDirectories(target, [
+      { type: "delete", path: "C:/repo/A" },
+      { type: "delete", path: "C:/repo/a/child" },
+      { type: "delete", path: "C:/repo/B" },
+    ]);
+    expect(target.knownDirectories).toEqual(new Set(["C:/repo/AB"]));
+    expect(target.pendingKnownDirectories).toEqual(new Set(["C:/repo/AB"]));
+    service.dispose();
+  });
+
   test("a deleted known directory is dropped, so a later event under it re-runs git ls-files", async () => {
     // Regression for the finding that `knownDirectories` only ever grows:
     // nothing previously removed an entry once its directory was deleted

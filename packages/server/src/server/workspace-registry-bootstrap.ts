@@ -45,6 +45,61 @@ function resolveAgentUpdatedAt(record: StoredAgentRecord): string {
   return record.lastActivityAt || record.updatedAt || record.createdAt || new Date(0).toISOString();
 }
 
+async function collectLegacyWorkspacePlacements(
+  records: readonly StoredAgentRecord[],
+  workspaceGitService: WorkspaceGitService,
+  serverId: string | undefined,
+) {
+  const recordsByCwd = new Map<string, StoredAgentRecord[]>();
+  for (const record of records) {
+    if (record.archivedAt) continue;
+    const cwd = record.cwd;
+    const existing = recordsByCwd.get(cwd);
+    if (existing) existing.push(record);
+    else recordsByCwd.set(cwd, [record]);
+  }
+  const recordsByDirectoryKey = new Map<
+    string,
+    {
+      membership: ReturnType<typeof classifyDirectoryForProjectMembership>;
+      records: StoredAgentRecord[];
+    }
+  >();
+  const cwdGroups = [...recordsByCwd];
+  for (let start = 0; start < cwdGroups.length; start += 16) {
+    const placements = await Promise.all(
+      cwdGroups.slice(start, start + 16).map(async ([recordCwd, agents]) => {
+        try {
+          if (!statSync(recordCwd).isDirectory()) return null;
+        } catch {
+          return null;
+        }
+        const cwd = path.resolve(recordCwd);
+        const checkout = await workspaceGitService.getCheckout(cwd);
+        const membership = classifyDirectoryForProjectMembership({
+          cwd,
+          checkout,
+          serverId: serverId,
+        });
+        return { agents, membership };
+      }),
+    );
+    for (const placement of placements) {
+      if (!placement) continue;
+      const { agents, membership } = placement;
+      const key = membership.workspaceDirectoryKey;
+      const existing = recordsByDirectoryKey.get(key);
+      if (existing) {
+        for (const agent of agents) existing.records.push(agent);
+      } else {
+        recordsByDirectoryKey.set(key, { membership, records: agents });
+      }
+    }
+  }
+
+  return recordsByDirectoryKey;
+}
+
 export async function bootstrapWorkspaceRegistries(options: {
   serverId?: string;
   paseoHome: string;
@@ -100,38 +155,11 @@ export async function bootstrapWorkspaceRegistries(options: {
   // A legacy agent can outlive its working directory. Reconciliation treats a
   // missing directory as absent rather than asking Git about it; bootstrap must
   // do the same before materializing its first workspace record.
-  const activeRecords = records.filter((record) => {
-    if (record.archivedAt) return false;
-    try {
-      return statSync(record.cwd).isDirectory();
-    } catch {
-      return false;
-    }
-  });
-  const recordsByDirectoryKey = new Map<
-    string,
-    {
-      membership: ReturnType<typeof classifyDirectoryForProjectMembership>;
-      records: StoredAgentRecord[];
-    }
-  >();
-  const placements = await Promise.all(
-    activeRecords.map(async (record) => {
-      const normalizedCwd = path.resolve(record.cwd);
-      const checkout = await options.workspaceGitService.getCheckout(normalizedCwd);
-      const membership = classifyDirectoryForProjectMembership({
-        cwd: normalizedCwd,
-        checkout,
-        serverId: options.serverId,
-      });
-      return { record, membership, directoryKey: membership.workspaceDirectoryKey };
-    }),
+  const recordsByDirectoryKey = await collectLegacyWorkspacePlacements(
+    records,
+    options.workspaceGitService,
+    options.serverId,
   );
-  for (const { record, membership, directoryKey } of placements) {
-    const existing = recordsByDirectoryKey.get(directoryKey) ?? { membership, records: [] };
-    existing.records.push(record);
-    recordsByDirectoryKey.set(directoryKey, existing);
-  }
 
   const projectRanges = new Map<string, { createdAt: string | null; updatedAt: string | null }>();
   const workspaceUpsertInputs: {

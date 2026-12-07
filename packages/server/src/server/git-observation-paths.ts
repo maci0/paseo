@@ -60,6 +60,46 @@ export class GitObservationPaths {
     return new GitObservationPaths(root, identity ?? lexicalRoot, [...aliases], windows);
   }
 
+  static indexOwners(
+    entries: Iterable<readonly [GitObservationPaths, string]>,
+  ): (candidate: string) => Set<string> {
+    const indexes = new Map<
+      boolean,
+      {
+        paths: GitObservationPaths;
+        owners: Map<string, string[]>;
+      }
+    >();
+    for (const [paths, owner] of entries) {
+      let index = indexes.get(paths.windows);
+      if (!index) {
+        index = { paths, owners: new Map() };
+        indexes.set(paths.windows, index);
+      }
+      for (const alias of paths.aliases) {
+        const key = alias.endsWith("/") ? alias.slice(0, -1) : alias;
+        const owners = index.owners.get(key);
+        if (owners) owners.push(owner);
+        else index.owners.set(key, [owner]);
+      }
+    }
+    return (candidate) => {
+      const matches = new Set<string>();
+      for (const { paths, owners } of indexes.values()) {
+        const normalized = paths.normalizeEventPath(candidate);
+        let current = paths.windows ? normalized.toLowerCase() : normalized;
+        if (current.endsWith("/")) current = current.slice(0, -1);
+        for (;;) {
+          for (const owner of owners.get(current) ?? []) matches.add(owner);
+          const slash = current.lastIndexOf("/");
+          if (slash < 0) break;
+          current = current.slice(0, slash);
+        }
+      }
+      return matches;
+    };
+  }
+
   relative(candidate: string): string | null {
     const normalized = this.normalizeEventPath(candidate);
     const comparable = this.windows ? normalized.toLowerCase() : normalized;
