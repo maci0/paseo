@@ -99,6 +99,10 @@ function mapRenamedTabId(
 // Focus changes preserve the immutable tab ID array. Membership is rebuilt only when it changes.
 const tabMembership = new WeakMap<readonly string[], ReadonlySet<string>>();
 
+export function hasPaneTab(tabIds: readonly string[], tabId: string): boolean {
+  return tabMembership.get(tabIds)?.has(tabId) ?? tabIds.includes(tabId);
+}
+
 function getTabMembership(tabIds: readonly string[]): ReadonlySet<string> {
   let membership = tabMembership.get(tabIds);
   if (!membership) {
