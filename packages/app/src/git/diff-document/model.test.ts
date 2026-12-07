@@ -345,6 +345,20 @@ describe("diff document model", () => {
     expect(collapsed.height).toBeLessThan(expanded.height);
   });
 
+  it("builds collapsed headers without reading their hunks", () => {
+    const source = file("a.ts");
+    Object.defineProperty(source, "hunks", {
+      get: () => {
+        throw new Error("Collapsed file body was read");
+      },
+    });
+    const modelInput = input({ files: [source], collapsedFilePaths: new Set(["a.ts"]) });
+    const first = buildDiffDocumentModel(modelInput);
+    const next = buildDiffDocumentModel({ ...modelInput, reuseFrom: [first] });
+    expect(next.files[0]?.isCollapsed).toBe(true);
+    expect(next.rows).toHaveLength(0);
+  });
+
   it("reuses unchanged file measurements when collapse state changes", () => {
     const files = [file("a.ts"), file("b.ts")];
     let measurementCount = 0;
