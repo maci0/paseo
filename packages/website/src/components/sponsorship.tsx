@@ -279,6 +279,8 @@ export function HomepageSponsorsSection() {
               <img
                 src={sponsor.logo.onDark}
                 alt={sponsor.name}
+                width={sponsor.logoSize.width}
+                height={sponsor.logoSize.height}
                 loading="lazy"
                 decoding="async"
                 className="h-7 w-auto sm:h-12"
@@ -379,6 +381,8 @@ export function SponsorsSection({ placement }: SponsorsSectionProps) {
               <img
                 src={sponsor.logo.onDark}
                 alt={sponsor.name}
+                width={sponsor.logoSize.width}
+                height={sponsor.logoSize.height}
                 loading="lazy"
                 decoding="async"
                 className={`${style.logo} w-auto`}

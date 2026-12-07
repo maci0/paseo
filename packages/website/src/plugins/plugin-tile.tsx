@@ -8,6 +8,8 @@ const SIZE_CLASS = {
   lg: "h-14 w-14 rounded-xl text-xl",
 } as const;
 
+const SIZE_PX: Record<keyof typeof SIZE_CLASS, number> = { xs: 24, sm: 36, lg: 56 };
+
 /** PNG icon with a letter tile when no icon is published. */
 export function PluginTile({ plugin, size }: { plugin: Plugin; size: keyof typeof SIZE_CLASS }) {
   const locale = useLocale();
@@ -20,6 +22,8 @@ export function PluginTile({ plugin, size }: { plugin: Plugin; size: keyof typeo
         <img
           src={plugin.icon}
           alt=""
+          width={SIZE_PX[size]}
+          height={SIZE_PX[size]}
           loading="lazy"
           decoding="async"
           className="h-full w-full rounded-[inherit] object-cover"

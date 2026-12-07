@@ -34,6 +34,9 @@ export const Route = createFileRoute("/{-$locale}/blog/$")({
 
 function markdownComponents(locale: Locale) {
   return {
+    img: ({ node: _node, ...props }: React.ComponentPropsWithoutRef<"img">) => (
+      <img {...props} loading="lazy" decoding="async" />
+    ),
     a: ({ href, children, ...props }: React.ComponentPropsWithoutRef<"a">) => {
       const isExternal = typeof href === "string" && /^https?:\/\//i.test(href);
 

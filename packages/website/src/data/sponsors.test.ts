@@ -20,6 +20,7 @@ describe("sponsorHref", () => {
       name: "Acme",
       url: "https://acme.dev",
       logo: { onDark: "", onLight: "" },
+      logoSize: { width: 1, height: 1 },
       description: "",
     };
 

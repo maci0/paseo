@@ -103,7 +103,13 @@ export function MediaGallery({ name, media }: { name: string; media: string[] })
         className="m-auto overflow-visible bg-transparent p-0 outline-none backdrop:bg-black/80"
       >
         {item?.kind === "image" && (
-          <img key={viewing} src={item.url} alt={item.label} className={VIEW_CLASS} />
+          <img
+            key={viewing}
+            src={item.url}
+            alt={item.label}
+            decoding="async"
+            className={VIEW_CLASS}
+          />
         )}
         {item?.kind === "video" && <ViewerVideo key={viewing} url={item.url} label={item.label} />}
         {items.length > 1 && (
@@ -221,6 +227,7 @@ function MediaTile({
           src={url}
           alt={label}
           loading="lazy"
+          decoding="async"
           className="h-full w-full object-cover object-top"
         />
       ) : (
