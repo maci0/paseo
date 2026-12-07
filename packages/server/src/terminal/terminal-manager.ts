@@ -30,6 +30,7 @@ export interface TerminalListItem {
 
 export interface TerminalsChangedEvent {
   cwd: string;
+  workspaceId?: string;
   terminals: TerminalListItem[];
 }
 
@@ -222,7 +223,7 @@ export function createTerminalManager(
       });
     }
 
-    emitTerminalsChanged({ cwd: session.cwd });
+    emitTerminalsChanged({ cwd: session.cwd, workspaceId: session.workspaceId });
   }
 
   // Re-fetch the bucket at insert time: a concurrent create for this cwd may
@@ -258,11 +259,11 @@ export function createTerminalManager(
       removeSessionById(session.id, { kill: false });
     });
     const unsubscribeTitle = session.onTitleChange(() => {
-      emitTerminalsChanged({ cwd: session.cwd });
+      emitTerminalsChanged({ cwd: session.cwd, workspaceId: session.workspaceId });
     });
     const unsubscribeActivity = session.onActivityChange((transition) => {
       emitTerminalActivityTransition({ session, transition });
-      emitTerminalsChanged({ cwd: session.cwd });
+      emitTerminalsChanged({ cwd: session.cwd, workspaceId: session.workspaceId });
       const previousBucket = deriveTerminalActivityStatusBucket(transition.previous);
       const nextBucket = deriveTerminalActivityStatusBucket(transition.activity);
       if (previousBucket !== nextBucket) {
@@ -290,7 +291,7 @@ export function createTerminalManager(
     };
   }
 
-  function emitTerminalsChanged(input: { cwd: string }): void {
+  function emitTerminalsChanged(input: { cwd: string; workspaceId?: string }): void {
     if (terminalsChangedListeners.size === 0) {
       return;
     }
@@ -299,7 +300,7 @@ export function createTerminalManager(
       toTerminalListItem({ session }),
     );
     const event: TerminalsChangedEvent = {
-      cwd: input.cwd,
+      ...input,
       terminals,
     };
 
@@ -435,7 +436,7 @@ export function createTerminalManager(
       }
 
       addSessionToBucket(options.cwd, session);
-      emitTerminalsChanged({ cwd: options.cwd });
+      emitTerminalsChanged({ cwd: options.cwd, workspaceId: session.workspaceId });
 
       return session;
     },

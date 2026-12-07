@@ -153,6 +153,10 @@ export class TerminalSessionController {
   private readonly getClientBufferedAmount: (source: object) => number | null;
 
   private readonly subscribedDirectories = new Map<string, TerminalDirectorySubscription>();
+  private readonly directorySubscriptionsByWorkspace = new Map<
+    string | undefined,
+    Set<TerminalDirectorySubscription>
+  >();
   private unsubscribeTerminalsChanged: (() => void) | null = null;
   private readonly activeStreams = new Map<number, ActiveTerminalStream>();
   private nextSlot = 0;
@@ -312,6 +316,7 @@ export class TerminalSessionController {
       this.unsubscribeTerminalsChanged = null;
     }
     this.subscribedDirectories.clear();
+    this.directorySubscriptionsByWorkspace.clear();
 
     for (const stream of this.activeStreams.values()) {
       void stream.owner
@@ -342,15 +347,20 @@ export class TerminalSessionController {
     // or above the terminal's cwd, keyed by that root, carrying the full
     // aggregated list — so the client's cache replacement doesn't drop the
     // terminals that live directly at the root.
-    const matchingSubscriptions = Array.from(this.subscribedDirectories.values()).filter(
-      (subscription) =>
-        subscription.cwd === undefined || this.isPathWithinRoot(subscription.cwd, event.cwd),
-    );
-    await Promise.all(
-      matchingSubscriptions.map((subscription) =>
-        this.emitTerminalsSnapshotForSubscription(subscription),
-      ),
-    );
+    const candidates =
+      event.workspaceId === undefined
+        ? this.subscribedDirectories.values()
+        : [
+            ...(this.directorySubscriptionsByWorkspace.get(event.workspaceId) ?? []),
+            ...(this.directorySubscriptionsByWorkspace.get(undefined) ?? []),
+          ];
+    const refreshes = [];
+    for (const subscription of candidates) {
+      if (subscription.cwd === undefined || this.isPathWithinRoot(subscription.cwd, event.cwd)) {
+        refreshes.push(this.emitTerminalsSnapshotForSubscription(subscription));
+      }
+    }
+    await Promise.all(refreshes);
   }
 
   private async handleSubscribeTerminalsRequest(
@@ -364,6 +374,12 @@ export class TerminalSessionController {
       undefined,
       async (id) => {
         this.subscribedDirectories.delete(id);
+        if (subscription) {
+          const bucket = this.directorySubscriptionsByWorkspace.get(subscription.workspaceId);
+          bucket?.delete(subscription);
+          if (bucket?.size === 0)
+            this.directorySubscriptionsByWorkspace.delete(subscription.workspaceId);
+        }
         if (this.subscribedDirectories.size === 0) {
           this.unsubscribeTerminalsChanged?.();
           this.unsubscribeTerminalsChanged = null;
@@ -380,6 +396,9 @@ export class TerminalSessionController {
       pending: false,
     };
     this.subscribedDirectories.set(owner.id, subscription);
+    const bucket = this.directorySubscriptionsByWorkspace.get(msg.workspaceId);
+    if (bucket) bucket.add(subscription);
+    else this.directorySubscriptionsByWorkspace.set(msg.workspaceId, new Set([subscription]));
     this.start();
     try {
       await this.emitTerminalsSnapshotForSubscription(subscription, msg.requestId);
