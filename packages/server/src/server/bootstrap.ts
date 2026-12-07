@@ -1609,13 +1609,6 @@ async function assemblePaseoDaemon({
     }
   });
   logger.info({ elapsed: elapsed() }, "Schedule service initialized");
-  logger.info({ elapsed: elapsed() }, "Loading persisted agent registry");
-  // Startup loads persisted agent history once before restoring the registry.
-  const persistedRecordCount = await agentStorage.count();
-  logger.info(
-    { elapsed: elapsed() },
-    `Agent registry loaded (${persistedRecordCount} record${persistedRecordCount === 1 ? "" : "s"}); agents will initialize on demand`,
-  );
   logger.info(
     "Voice mode configured for agent-scoped resume flow (no dedicated voice assistant provider)",
   );

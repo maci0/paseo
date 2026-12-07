@@ -235,12 +235,21 @@ export class AgentStorage {
   }
 
   async initialize(): Promise<void> {
+    if (this.loaded || this.catalogReady) return;
+    if (this.catalog?.exists()) {
+      this.catalogReady = true;
+      return;
+    }
     await this.load();
   }
 
+  private get unloadedCatalog(): SqliteAgentCatalog | undefined {
+    return this.catalogReady && !this.loaded ? this.catalog : undefined;
+  }
+
   async count(): Promise<number> {
-    await this.load();
-    return this.cache.size;
+    await this.initialize();
+    return this.unloadedCatalog?.count() ?? this.cache.size;
   }
 
   async listAll(): Promise<StoredAgentRecord[]> {
@@ -249,16 +258,38 @@ export class AgentStorage {
   }
 
   async listWithoutWorkspace(): Promise<StoredAgentRecord[]> {
-    await this.load();
+    await this.initialize();
+    const catalog = this.unloadedCatalog;
+    if (catalog) {
+      const records: StoredAgentRecord[] = [];
+      const collect = (value: unknown) => records.push(parseStoredAgentRecord(value));
+      catalog.readWorkspace(collect, "", true);
+      return records;
+    }
     return Array.from(this.unassignedIds, (id) => this.cache.get(id)!);
   }
 
   async listRestartCandidates(): Promise<StoredAgentRecord[]> {
-    await this.load();
+    await this.initialize();
+    const catalog = this.unloadedCatalog;
+    if (catalog) {
+      const records: StoredAgentRecord[] = [];
+      const collect = (value: unknown) => records.push(parseStoredAgentRecord(value));
+      catalog.readRestartCandidates(collect);
+      return records;
+    }
     return Array.from(this.restartCandidateIds, (id) => this.cache.get(id)!);
   }
 
   async listActive(options?: { includeArchived?: boolean }): Promise<StoredAgentRecord[]> {
+    await this.initialize();
+    const catalog = this.unloadedCatalog;
+    if (catalog && !options?.includeArchived) {
+      const records: StoredAgentRecord[] = [];
+      const collect = (value: unknown) => records.push(parseStoredAgentRecord(value));
+      catalog.readActive(collect);
+      return records;
+    }
     await this.load();
     return Array.from(
       options?.includeArchived ? this.cache.keys() : this.activeIds,
@@ -270,7 +301,16 @@ export class AgentStorage {
     workspaceIds: Iterable<string>,
     options?: { includeArchived?: boolean },
   ): Promise<StoredAgentRecord[]> {
-    await this.load();
+    await this.initialize();
+    const catalog = this.unloadedCatalog;
+    if (catalog) {
+      const records: StoredAgentRecord[] = [];
+      const collect = (value: unknown) => records.push(parseStoredAgentRecord(value));
+      for (const id of new Set(workspaceIds)) {
+        if (id) catalog.readWorkspace(collect, id, options?.includeArchived === true);
+      }
+      return records;
+    }
     const records: StoredAgentRecord[] = [];
     const index = options?.includeArchived ? this.idsByWorkspace : this.activeIdsByWorkspace;
     for (const workspaceId of new Set(workspaceIds)) {
@@ -285,9 +325,13 @@ export class AgentStorage {
     workspaceIds?: Iterable<string>,
     options?: { excludeAgentIds?: Iterable<string> },
   ): Promise<ReadonlyMap<string, string>> {
+    const excluded = new Set(options?.excludeAgentIds);
+    await this.initialize();
+    if (workspaceIds && this.unloadedCatalog) {
+      return this.unloadedCatalog.latestPromptTimes(workspaceIds, excluded);
+    }
     await this.load();
     const times = new Map<string, string>();
-    const excluded = new Set(options?.excludeAgentIds);
     const excludedLatest = new Map<string, number>();
     for (const id of excluded) {
       const record = this.cache.get(id);
@@ -390,7 +434,12 @@ export class AgentStorage {
   }
 
   async get(agentId: string): Promise<StoredAgentRecord | null> {
-    await this.load();
+    await this.initialize();
+    const catalog = this.unloadedCatalog;
+    if (catalog) {
+      const record = catalog.find(agentId);
+      return record === undefined ? null : parseStoredAgentRecord(JSON.parse(record));
+    }
     return this.cache.get(agentId) ?? null;
   }
 
@@ -422,7 +471,7 @@ export class AgentStorage {
   }
 
   async upsert(record: StoredAgentRecord): Promise<void> {
-    await this.load();
+    await this.initialize();
     await this.queueRecordWrite(record);
   }
 
@@ -440,7 +489,7 @@ export class AgentStorage {
         return undefined;
       }
 
-      const record = mutate(this.cache.get(agentId) ?? null);
+      const record = mutate(await this.get(agentId));
       await this.writeRecord(record);
       return undefined;
     });
@@ -458,7 +507,7 @@ export class AgentStorage {
   private async writeRecord(record: StoredAgentRecord): Promise<void> {
     if (this.catalogReady) {
       this.catalog!.upsert(record);
-      this.cacheRecord(record);
+      if (this.loaded) this.cacheRecord(record);
       return;
     }
     const agentId = record.id;
@@ -499,7 +548,7 @@ export class AgentStorage {
   }
 
   async remove(agentId: string): Promise<void> {
-    await this.load();
+    await this.initialize();
     this.beginDelete(agentId);
     await (this.pendingWrites.get(agentId) ?? Promise.resolve());
     if (this.catalogReady) this.catalog!.remove(agentId);
@@ -550,7 +599,7 @@ export class AgentStorage {
       previousSessions?: StoredPersistenceHandle[];
     },
   ): Promise<void> {
-    await this.load();
+    await this.initialize();
     const hasTitleOverride =
       options !== undefined && Object.prototype.hasOwnProperty.call(options, "title");
     const hasInternalOverride =
@@ -568,7 +617,7 @@ export class AgentStorage {
   }
 
   async setTitle(agentId: string, title: string): Promise<void> {
-    await this.load();
+    await this.initialize();
     // Queue through the same per-agent mutation chain as snapshots: a snapshot
     // queued between read and write must not be overwritten by a stale record.
     await this.queueRecordMutation(agentId, (existing) => {
@@ -580,7 +629,7 @@ export class AgentStorage {
   }
 
   async flush(): Promise<void> {
-    await this.load().catch(() => undefined);
+    await this.initialize().catch(() => undefined);
     const writes = Array.from(this.pendingWrites.values());
     await Promise.allSettled(writes);
   }
@@ -598,7 +647,7 @@ export class AgentStorage {
   }
 
   private async doLoad(): Promise<void> {
-    if (this.catalog?.exists()) {
+    if (this.catalog && (this.catalogReady || this.catalog.exists())) {
       this.loadCatalog(this.catalog);
       return;
     }
