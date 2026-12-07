@@ -497,13 +497,19 @@ function formatDurationMs(ms: number): string {
 function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes < 0) return "unknown";
   const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+  if (Math.round(bytes) < 1024) {
+    return `${Math.round(bytes)} B`;
+  }
   let value = bytes;
   let unitIndex = 0;
-  while (value >= 1024 && unitIndex < units.length - 1) {
+  // Advance while the one-decimal display would reach 1024.0 of the current unit.
+  while (unitIndex < units.length - 1 && Math.round((value / 1024) * 10) / 10 >= 1024) {
     value /= 1024;
     unitIndex += 1;
   }
-  return `${value.toFixed(unitIndex === 0 ? 0 : 1)} ${units[unitIndex]}`;
+  value /= 1024;
+  unitIndex += 1;
+  return `${value.toFixed(1)} ${units[unitIndex]}`;
 }
 
 function truncateForDiagnostic(value: string, maxLength: number): string {
