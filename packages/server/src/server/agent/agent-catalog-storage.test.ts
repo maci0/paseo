@@ -372,3 +372,44 @@ test("active reads with many empty workspaces rank candidates in requested works
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+test("cold daemon execution lookup reads only its indexed owner and follows writes", async () => {
+  const home = mkdtempSync(join(tmpdir(), "agent-catalog-owner-"));
+  const logger = createTestLogger();
+  const db = openDaemonDatabase({
+    path: join(home, "paseo.db"),
+    logger,
+    modules: [timelineSchema, agentCatalogSchema],
+  });
+  try {
+    const owner = { kind: "daemon", daemonId: "daemon", executionId: "exec" } as const;
+    const stamp = "2026-01-01T00:00:00Z";
+    const base = parseStoredAgentRecord({
+      id: "first",
+      cwd: home,
+      provider: "codex",
+      createdAt: stamp,
+      updatedAt: stamp,
+      owner,
+    });
+    const catalog = new SqliteAgentCatalog(db);
+    catalog.importSnapshot([
+      base,
+      { ...base, id: "latest" },
+      { ...base, id: "other", owner: { ...owner, daemonId: "other" } },
+    ]);
+    const scan = vi.spyOn(catalog, "read");
+    const storage = new AgentStorage(home, logger, catalog);
+    expect(await storage.findByDaemonExecution(owner)).toMatchObject({ id: "latest" });
+    await storage.upsert({ ...base, owner: { ...owner, executionId: "next" } });
+    await storage.remove("latest");
+    expect(await storage.findByDaemonExecution(owner)).toBeNull();
+    expect(await storage.findByDaemonExecution({ ...owner, executionId: "next" })).toMatchObject({
+      id: "first",
+    });
+    expect(scan).not.toHaveBeenCalled();
+  } finally {
+    db.close();
+    rmSync(home, { recursive: true, force: true });
+  }
+});

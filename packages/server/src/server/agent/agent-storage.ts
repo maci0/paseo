@@ -503,7 +503,12 @@ export class AgentStorage {
   }
 
   async findByDaemonExecution(owner: DaemonAgentOwner): Promise<StoredAgentRecord | null> {
-    await this.load();
+    await this.initialize();
+    const catalog = this.unloadedCatalog;
+    if (catalog) {
+      const record = catalog.findDaemonExecution(owner.daemonId, owner.executionId);
+      return record === undefined ? null : parseStoredAgentRecord(JSON.parse(record));
+    }
     const agentId = this.daemonAgentIdsByExecution.get(daemonExecutionKey(owner));
     return agentId ? (this.cache.get(agentId) ?? null) : null;
   }
