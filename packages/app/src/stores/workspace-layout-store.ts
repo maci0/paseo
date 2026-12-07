@@ -2489,21 +2489,20 @@ export function observeOpenWorkspaceAgentIds(
   store = useWorkspaceLayoutStore,
 ): () => void {
   let previous: string[] | undefined;
+  const workspacePrefix = `${serverId}:`;
   const publish = (
     state: Pick<WorkspaceLayoutStore, "layoutByWorkspace" | "sheetsByWorkspace">,
   ) => {
     const ids = new Set<string>();
-    const tabsByWorkspace = [
-      ...Object.entries(state.layoutByWorkspace).map(
-        ([workspaceKey, layout]) => [workspaceKey, collectAllTabs(layout.root)] as const,
-      ),
-      ...Object.entries(state.sheetsByWorkspace).map(
-        ([workspaceKey, sheets]) => [workspaceKey, sheets.map((sheet) => sheet.tab)] as const,
-      ),
-    ];
-    for (const [workspaceKey, tabs] of tabsByWorkspace) {
-      if (!workspaceKey.startsWith(`${serverId}:`)) continue;
-      for (const tab of tabs) {
+    for (const workspaceKey in state.layoutByWorkspace) {
+      if (!workspaceKey.startsWith(workspacePrefix)) continue;
+      for (const tab of collectAllTabs(state.layoutByWorkspace[workspaceKey].root)) {
+        if (tab.target.kind === "agent") ids.add(tab.target.agentId);
+      }
+    }
+    for (const workspaceKey in state.sheetsByWorkspace) {
+      if (!workspaceKey.startsWith(workspacePrefix)) continue;
+      for (const { tab } of state.sheetsByWorkspace[workspaceKey]) {
         if (tab.target.kind === "agent") ids.add(tab.target.agentId);
       }
     }
