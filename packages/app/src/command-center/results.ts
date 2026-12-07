@@ -240,14 +240,16 @@ export function scoreSearchFields(
 
 /** Reuse the common visible fields when testing an optional agent title against this workspace. */
 export function prepareWorkspaceTextMatch(tokens: readonly string[], fields: readonly string[]) {
-  const baseRanks = tokens.map((token) => bestFieldRank(token, fields, null));
+  const tokenRanks = tokens.map((token) => ({ token, base: bestFieldRank(token, fields, null) }));
+  // Reject titles missing a required token before checking whether they improve an existing match.
+  tokenRanks.sort((left, right) => Number(left.base !== null) - Number(right.base !== null));
   return (title?: string): { matchClass: MatchClass; score: CommandCenterScore } | null => {
     let matchRank = 0;
     let weakest = FIELD_START_RANK;
-    for (let index = 0; index < tokens.length; index++) {
-      let rank = baseRanks[index] ?? null;
+    for (const { token, base } of tokenRanks) {
+      let rank = base;
       if (title !== undefined && rank !== FIELD_START_RANK) {
-        const titleRank = scoreTokenInField(tokens[index]!, title);
+        const titleRank = scoreTokenInField(token, title);
         if (titleRank !== null && (rank === null || titleRank < rank)) rank = titleRank;
       }
       if (rank === null) return null;
