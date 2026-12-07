@@ -297,3 +297,42 @@ test("legacy response aliases release owners in registration order and stay sour
   await delivery.close();
   expect(stopped).toEqual(["first", "second", "other"]);
 });
+
+test("demand tracks active owners across sources through release and detach", async () => {
+  const delivery = new SessionDelivery(() => {});
+  const source = {};
+  const otherSource = {};
+  let released = 0;
+  const demandOnAbort: Array<[string, boolean]> = [];
+  const begin = async (socket: object, family: string) => {
+    delivery.attach(socket, true);
+    return delivery.request(socket, { type: "ping", requestId: family }, async () => {
+      const owner = delivery.begin(family, undefined, () => {
+        released++;
+      });
+      owner.signal.addEventListener("abort", () => {
+        demandOnAbort.push([family, delivery.hasDemand(family)]);
+      });
+    });
+  };
+
+  await begin(source, "events");
+  await begin(source, "terminal");
+  await begin(otherSource, "events");
+  expect(delivery.hasDemand("events")).toBe(true);
+  expect(delivery.hasDemand("terminal")).toBe(true);
+  expect(delivery.hasDemand("agents")).toBe(false);
+
+  await Promise.all([delivery.detach(source), delivery.detach(source)]);
+  expect(delivery.hasDemand("events")).toBe(true);
+  expect(delivery.hasDemand("terminal")).toBe(false);
+  await delivery.releaseFamily("events");
+  expect(delivery.hasDemand("events")).toBe(false);
+  await delivery.close();
+  expect(released).toBe(3);
+  expect(demandOnAbort).toEqual([
+    ["events", true],
+    ["terminal", false],
+    ["events", false],
+  ]);
+});
