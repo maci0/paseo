@@ -82,9 +82,9 @@ export function buildDiffTree(files: DiffFileHeader[]): DiffTreeDirNode {
     if (existing) {
       return existing;
     }
-    const parts = dirPath.split("/");
-    const name = parts[parts.length - 1];
-    const parentPath = parts.slice(0, -1).join("/");
+    const separator = dirPath.lastIndexOf("/");
+    const name = dirPath.slice(separator + 1);
+    const parentPath = separator < 0 ? "" : dirPath.slice(0, separator);
     const parent = ensureDir(parentPath);
     const node: DiffTreeDirNode = { kind: "dir", dirPath, name, children: [] };
     parent.children.push(node);
@@ -92,10 +92,11 @@ export function buildDiffTree(files: DiffFileHeader[]): DiffTreeDirNode {
     return node;
   }
 
-  for (const [fileIndex, file] of files.entries()) {
-    const parts = file.path.split("/");
-    const name = parts[parts.length - 1];
-    const dirPath = parts.slice(0, -1).join("/");
+  for (let fileIndex = 0; fileIndex < files.length; fileIndex++) {
+    const file = files[fileIndex]!;
+    const separator = file.path.lastIndexOf("/");
+    const name = file.path.slice(separator + 1);
+    const dirPath = separator < 0 ? "" : file.path.slice(0, separator);
     ensureDir(dirPath).children.push({ kind: "file", file, fileIndex, name });
   }
 
