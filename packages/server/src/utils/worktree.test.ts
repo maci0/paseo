@@ -6,6 +6,7 @@ import {
   readWorktreeHead,
   readWorktreeRegistration,
   readGitWorktreeEntries,
+  isBranchCheckedOut,
   isPaseoOwnedWorktreeCwd,
   listPaseoWorktrees,
   mapWorkspaceCwdToWorktree,
@@ -111,6 +112,19 @@ it("falls back to buffered line porcelain only when Git rejects NUL mode", async
     };
   });
   expect(result).toEqual({ exact: false, entries: [{ path: "/repo/checkout ", head: "aabb" }] });
+});
+
+it("finds checked-out branches only in a successful worktree listing", async () => {
+  const run: NonNullable<Parameters<typeof isBranchCheckedOut>[2]> = async (args, options) => {
+    const exact = args.includes("-z");
+    const output = exact
+      ? "worktree /ignored\0branch refs/heads/ignored\0\0"
+      : "worktree /repo\r\nbranch refs/heads/main\r\n\r\nworktree /other\r\nbranch refs/heads/feature";
+    options.onStdout!(Buffer.from(output));
+    return { stdout: "", stderr: "", exitCode: exact ? 129 : 0, signal: null, truncated: false };
+  };
+  await expect(isBranchCheckedOut("/repo", "feature", run)).resolves.toBe(true);
+  await expect(isBranchCheckedOut("/repo", "ignored", run)).resolves.toBe(false);
 });
 
 describe("paseo worktree manager", () => {
