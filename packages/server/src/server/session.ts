@@ -21,7 +21,6 @@ import {
 } from "./session/workspace-base-branch/service.js";
 import type { WorkspaceBaseBranchSetRequest } from "@getpaseo/protocol/messages";
 
-import { searchTimeline } from "./agent/chat-search/index.js";
 import type { BrowserToolsBroker } from "./browser-tools/broker.js";
 import { BrowserAutomationHostCapabilitySchema } from "@getpaseo/protocol/browser-automation/capabilities";
 import type {
@@ -157,7 +156,10 @@ import {
   AgentProviderSwitchStartError,
   AgentRunCancellationError,
 } from "./agent/agent-manager.js";
-import { buildTimelinePromptIndex } from "./agent/timeline-prompt-index.js";
+import {
+  buildTimelinePromptIndex,
+  TIMELINE_PROMPT_PAGE_SIZE,
+} from "./agent/timeline-prompt-index.js";
 import { ProviderSnapshotManager } from "./agent/provider-snapshot-manager.js";
 import type {
   AgentManagerEvent,
@@ -9423,29 +9425,23 @@ export class Session {
     msg: Extract<SessionInboundMessage, { type: "agent.timeline.search.request" }>,
     source?: object,
   ): Promise<void> {
+    const signal = this.delivery.requestSignal;
     try {
+      signal.throwIfAborted();
       await this.loadAgentHistoryPayload(msg.agentId);
-      const rows = await this.agentManager.getTimelineRows(msg.agentId);
-      const before = await this.agentManager.fetchTimeline(msg.agentId, {
-        direction: "tail",
-        limit: 1,
-      });
-      const result = await searchTimeline({ rows, query: msg.query, cursor: msg.cursor });
-      const after = await this.agentManager.fetchTimeline(msg.agentId, {
-        direction: "tail",
-        limit: 1,
-      });
-      if (after.epoch !== before.epoch || after.retirementCount !== before.retirementCount) {
-        throw new Error("History changed; search again");
-      }
-      const epoch = this.wireEpoch(before.epoch, before.retirementCount, source);
+      const { epoch, retirementCount, ...result } = await this.agentManager.searchAgentTimeline(
+        msg.agentId,
+        msg.query,
+        msg.cursor,
+        signal,
+      );
       this.emitForSource(
         {
           type: "agent.timeline.search.response",
           payload: {
             requestId: msg.requestId,
             agentId: msg.agentId,
-            epoch,
+            epoch: this.wireEpoch(epoch, retirementCount, source),
             ...result,
             error: null,
           },
@@ -9453,6 +9449,7 @@ export class Session {
         source,
       );
     } catch (error) {
+      if (signal.aborted) return;
       this.emitForSource(
         {
           type: "agent.timeline.search.response",
@@ -9476,7 +9473,15 @@ export class Session {
   ): Promise<void> {
     try {
       await this.loadAgentHistoryPayload(msg.agentId);
-      const { head, rows } = await this.agentManager.getTimelinePrompts(msg.agentId);
+      const { head, rows } = await this.agentManager.getTimelinePrompts(
+        msg.agentId,
+        msg.page && { ...msg.page, limit: TIMELINE_PROMPT_PAGE_SIZE + 1 },
+      );
+      const more = msg.page && rows.length > TIMELINE_PROMPT_PAGE_SIZE;
+      if (more) {
+        if (msg.page?.direction === "before") rows.shift();
+        else rows.pop();
+      }
       const index = buildTimelinePromptIndex(
         this.wireEpoch(head.epoch, head.retirementCount, source),
         rows,
@@ -9488,6 +9493,7 @@ export class Session {
             requestId: msg.requestId,
             agentId: msg.agentId,
             ...index,
+            ...(more === undefined ? {} : { more }),
             error: null,
           },
         },

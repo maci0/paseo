@@ -47,6 +47,7 @@ interface Snapshot {
   /** Position across the whole chat: the search scope, not the selected message. */
   occurrence: number;
   count: number;
+  hasMore: boolean;
   failure: ChatFindFailure | null;
 }
 export interface ChatFindOperations {
@@ -69,6 +70,7 @@ export class ChatFindModel {
     selectedItemId: null,
     occurrence: 0,
     count: 0,
+    hasMore: false,
     failure: null,
   };
   private listeners = new Set<() => void>();
@@ -81,6 +83,7 @@ export class ChatFindModel {
   /** The latest rewind when the current result set's search started; undefined until a search starts. */
   private searchedRewindSeq: number | null | undefined = undefined;
   private locations: Location[] = [];
+  private nextCursor: number | undefined;
   private resolved = new Map<Location, Target>();
   private current = -1;
   private inMessage = { occurrence: 0, count: 0 };
@@ -111,11 +114,19 @@ export class ChatFindModel {
   };
   readonly close = () => {
     this.cancel();
-    this.publish({ open: false, phase: "idle", selectedItemId: null, count: 0, failure: null });
+    this.publish({
+      open: false,
+      phase: "idle",
+      selectedItemId: null,
+      count: 0,
+      hasMore: false,
+      failure: null,
+    });
   };
   readonly setQuery = (query: string) => {
     this.cancel();
     this.locations = [];
+    this.nextCursor = undefined;
     this.resultEpoch = null;
     this.searchedRewindSeq = undefined;
     this.resolved.clear();
@@ -127,6 +138,7 @@ export class ChatFindModel {
       selectedItemId: null,
       occurrence: 0,
       count: 0,
+      hasMore: false,
       failure: null,
     });
     if (!query.trim()) return;
@@ -148,28 +160,33 @@ export class ChatFindModel {
       failure: error instanceof ChatFindFailureError ? error.failure : "connection",
     });
   }
+  private async readPage(signal: AbortSignal) {
+    const cursor = this.nextCursor;
+    const result = await tagged("connection", this.operations.search(this.state.query, cursor));
+    if (signal.aborted) return;
+    const historyChanged = this.epoch !== null && result.epoch !== this.epoch;
+    const searchChanged = this.resultEpoch !== null && result.epoch !== this.resultEpoch;
+    if (historyChanged || searchChanged) throw new ChatFindFailureError("historyChanged");
+    if (result.nextCursor !== null && result.nextCursor <= (cursor ?? 0)) {
+      throw new ChatFindFailureError("connection");
+    }
+    this.resultEpoch = result.epoch;
+    this.locations.push(
+      ...result.locations.map((location) => ({
+        seq: location.seq,
+        role: location.role,
+        // COMPAT(timelineSearchCount): hosts before v0.9.0 send no count; remove after 2027-09-22.
+        count: location.count ?? 1,
+      })),
+    );
+    this.nextCursor = result.nextCursor ?? undefined;
+  }
+
   private async search(signal: AbortSignal) {
     this.searchedRewindSeq = this.rewindSeq;
     try {
-      let cursor: number | undefined;
-      do {
-        const result = await tagged("connection", this.operations.search(this.state.query, cursor));
-        if (signal.aborted) return;
-        const historyChanged = this.epoch !== null && result.epoch !== this.epoch;
-        const searchChanged = this.resultEpoch !== null && result.epoch !== this.resultEpoch;
-        if (historyChanged || searchChanged) throw new ChatFindFailureError("historyChanged");
-        this.resultEpoch = result.epoch;
-        this.locations.push(
-          ...result.locations.map((location) => ({
-            seq: location.seq,
-            role: location.role,
-            // COMPAT(timelineSearchCount): hosts before v0.9.0 send no count; remove after 2027-09-22.
-            count: location.count ?? 1,
-          })),
-        );
-        cursor = result.nextCursor ?? undefined;
-      } while (cursor !== undefined);
-      await this.navigate(0, 1, signal);
+      await this.readPage(signal);
+      if (!signal.aborted) await this.navigate(0, 1, signal);
     } catch (error) {
       this.fail(error, signal);
     }
@@ -228,7 +245,16 @@ export class ChatFindModel {
     if (epoch === null) return;
     this.publish({ phase: "loading", failure: null });
     let remaining = this.locations.length;
-    while (remaining-- > 0 && this.locations.length) {
+    while (remaining > 0 || this.nextCursor !== undefined) {
+      const needsPage = direction === 1 ? index >= this.locations.length : index < 0;
+      if (needsPage && this.nextCursor !== undefined) {
+        const previousLength = this.locations.length;
+        await this.readPage(signal);
+        if (signal.aborted) return;
+        remaining += this.locations.length - previousLength;
+        continue;
+      }
+      if (remaining-- <= 0 || !this.locations.length) break;
       index = (index + this.locations.length) % this.locations.length;
       const location = this.locations[index]!;
       const cached = this.resolved.get(location);
@@ -268,7 +294,7 @@ export class ChatFindModel {
       if (direction === -1) index--;
     }
     this.operations.clear();
-    this.publish({ phase: "ready", selectedItemId: null, count: 0, occurrence: 0 });
+    this.publish({ phase: "ready", selectedItemId: null, count: 0, occurrence: 0, hasMore: false });
   }
   private position(location: Location, revealed: { occurrence: number; count: number }) {
     this.inMessage = revealed;
@@ -279,7 +305,11 @@ export class ChatFindModel {
       if (candidate === location) before = total;
       total += candidate.count;
     }
-    return { occurrence: before + revealed.occurrence, count: total };
+    return {
+      occurrence: before + revealed.occurrence,
+      count: total,
+      hasMore: this.nextCursor !== undefined,
+    };
   }
   private async move(direction: 1 | -1) {
     if (this.state.phase !== "ready" || !this.state.count) return;

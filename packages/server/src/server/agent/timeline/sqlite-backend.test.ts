@@ -203,9 +203,18 @@ function expectSameHistory(
   expect(sqlite.readRows(target)).toEqual(memory.readRows(target));
   expect(sqlite.retiredRows(target)).toEqual(memory.retiredRows(target));
   expect(sqlite.promptRows(target)).toEqual(memory.promptRows(target));
+  for (const direction of ["before", "after"] as const) {
+    const window = { direction, cursorSeq: 5, limit: 3 };
+    expect(sqlite.promptRows(target, window)).toEqual(memory.promptRows(target, window));
+  }
   expect(sqlite.lastItem(target)).toEqual(memory.lastItem(target));
   expect(sqlite.lastAssistantMessage(target)).toEqual(memory.lastAssistantMessage(target));
   const maxSeq = memory.head(target)!.seq;
+  for (const afterSeq of [0, Math.floor(maxSeq / 2), maxSeq]) {
+    expect(sqlite.searchRows(target, afterSeq, maxSeq)).toEqual(
+      memory.searchRows(target, afterSeq, maxSeq),
+    );
+  }
   for (const direction of ["tail", "before", "after"] as const) {
     for (const wholeTurns of [false, true]) {
       for (const limit of [0, 1, 3, 10]) {
@@ -430,6 +439,18 @@ describe("SQLite timeline reads", () => {
     database.rowsRead = 0;
     expect(backend.promptRows(scope)).toHaveLength(500);
     expect(database.rowsRead).toBeLessThanOrEqual(501);
+    for (const [direction, first] of [
+      ["before", 230],
+      ["after", 250],
+    ] as const) {
+      database.rowsRead = 0;
+      const prompts = backend.promptRows(scope, { direction, cursorSeq: 1000, limit: 20 });
+      expect(prompts.map((row) => row.seq)).toEqual(
+        Array.from({ length: 20 }, (_, i) => (first + i) * 4 + 1),
+      );
+      expect(database.rowsRead).toBeLessThanOrEqual(21);
+    }
+
     for (const read of [
       () => backend.head(scope),
       () => backend.lastItem(scope),
