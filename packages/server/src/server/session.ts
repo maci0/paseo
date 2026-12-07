@@ -81,9 +81,10 @@ import {
   type WorkspaceSetupSnapshot,
   type WorkspaceDescriptorPayload,
 } from "./messages.js";
-import type {
-  TerminalManager,
-  TerminalWorkspaceContributionChangedEvent,
+import {
+  listAllTerminalSessions,
+  type TerminalManager,
+  type TerminalWorkspaceContributionChangedEvent,
 } from "../terminal/terminal-manager.js";
 import type { TerminalSession } from "../terminal/terminal.js";
 import { TerminalSessionController } from "../terminal/terminal-session-controller.js";
@@ -6244,39 +6245,36 @@ export class Session {
     );
   }
 
-  private async listAllTerminals(): Promise<TerminalSession[]> {
-    const terminalManager = this.terminalManager;
-    if (!terminalManager) {
-      return [];
+  private async listTerminalsByWorkspace(
+    manager: TerminalManager,
+  ): Promise<Map<string, TerminalSession[]>> {
+    const byWorkspace = new Map<string, TerminalSession[]>();
+    for (const terminal of await listAllTerminalSessions(manager)) {
+      if (terminal.workspaceId === undefined) continue;
+      const owned = byWorkspace.get(terminal.workspaceId);
+      if (owned) owned.push(terminal);
+      else byWorkspace.set(terminal.workspaceId, [terminal]);
     }
-    const directories = terminalManager.listDirectories();
-    const terminalsByDirectory = await Promise.all(
-      directories.map((cwd) => terminalManager.getTerminals(cwd)),
-    );
-    return terminalsByDirectory.flat();
+    return byWorkspace;
   }
 
-  // A terminal belongs to the workspace it carries, whatever its cwd. Needs-input stays: the
-  // terminal is still waiting on the user, like an agent's pending permission.
-  private async clearWorkspaceTerminalAttention(workspaceId: string): Promise<void> {
-    const terminalManager = this.terminalManager;
-    if (!terminalManager) {
-      return;
-    }
-    const finishedTerminals = (await this.listAllTerminals()).filter(
-      (terminal) =>
-        terminal.workspaceId === workspaceId &&
-        terminal.getActivity()?.attentionReason === "finished",
-    );
-    for (const terminal of finishedTerminals) {
-      await terminalManager.clearTerminalAttention(terminal.id);
+  private async clearFinishedTerminalAttention(
+    manager: TerminalManager,
+    terminals: readonly TerminalSession[] | undefined,
+  ): Promise<void> {
+    for (const terminal of terminals ?? []) {
+      // A terminal waiting on the user still needs attention.
+      if (terminal.getActivity()?.attentionReason === "finished") {
+        await manager.clearTerminalAttention(terminal.id);
+      }
     }
   }
 
   private async listTerminalActivityContributions(): Promise<
     Array<{ cwd: string; workspaceId?: string; activity: TerminalActivity | null }>
   > {
-    return (await this.listAllTerminals()).map((session) => {
+    if (!this.terminalManager) return [];
+    return (await listAllTerminalSessions(this.terminalManager)).map((session) => {
       const contribution: { cwd: string; workspaceId?: string; activity: TerminalActivity | null } =
         {
           cwd: session.cwd,
@@ -9092,6 +9090,8 @@ export class Session {
       return;
     }
     const clearableAgentIdsByWorkspace = groupClearableAgentIds(agents);
+    const terminalManager = this.terminalManager;
+    let terminalsByWorkspace: Map<string, TerminalSession[]> | undefined;
     const results: Array<{
       workspaceId: string;
       clearedAgentIds: string[];
@@ -9127,7 +9127,13 @@ export class Session {
           await this.agentManager.clearAgentAttention(agentId);
           clearedAgentIds.push(agentId);
         }
-        await this.clearWorkspaceTerminalAttention(workspace.workspaceId);
+        if (terminalManager) {
+          terminalsByWorkspace ??= await this.listTerminalsByWorkspace(terminalManager);
+          await this.clearFinishedTerminalAttention(
+            terminalManager,
+            terminalsByWorkspace.get(workspace.workspaceId),
+          );
+        }
 
         await this.emitWorkspaceUpdateForWorkspaceId(workspace.workspaceId);
         results.push({

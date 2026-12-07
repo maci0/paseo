@@ -35,7 +35,11 @@ import {
 } from "./terminal-restore.js";
 import type { TerminalReplayMetadata } from "./terminal-replay.js";
 import type { TerminalSession } from "./terminal.js";
-import type { TerminalManager, TerminalsChangedEvent } from "./terminal-manager.js";
+import {
+  listAllTerminalSessions,
+  type TerminalManager,
+  type TerminalsChangedEvent,
+} from "./terminal-manager.js";
 import { applyTerminalSize } from "./terminal-size-ownership.js";
 import {
   applyTerminalPalette,
@@ -514,14 +518,7 @@ export class TerminalSessionController {
     }
     const unavailable = this.terminalManager.getUnavailableError?.();
     if (unavailable) throw unavailable;
-    const directories = this.terminalManager.listDirectories();
-    const manager = this.terminalManager;
-    const terminalsByDirectory = await Promise.all(
-      directories.map((cwd) => manager.getTerminals(cwd)),
-    );
-    return [
-      ...new Map(terminalsByDirectory.flat().map((terminal) => [terminal.id, terminal])).values(),
-    ];
+    return listAllTerminalSessions(this.terminalManager);
   }
 
   private async getTerminalsForWorkspaceRoot(
