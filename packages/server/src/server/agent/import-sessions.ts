@@ -65,7 +65,7 @@ export class ImportSessionsRequestError extends Error {
 export interface ListImportableProviderSessionsInput {
   request: FetchRecentProviderSessionsRequestMessage;
   agentManager: Pick<AgentManager, "listAgents" | "listImportableSessions">;
-  agentStorage: Pick<AgentStorage, "listAll">;
+  agentStorage: Pick<AgentStorage, "listActive" | "get">;
   providerSnapshotManager: Pick<ProviderSnapshotManager, "getProviderLabel">;
 }
 
@@ -354,14 +354,13 @@ function parseRecentProviderSessionsSince(since: string | undefined): number | n
 
 async function collectImportedProviderSessions(
   agentManager: Pick<AgentManager, "listAgents">,
-  agentStorage: Pick<AgentStorage, "listAll">,
+  agentStorage: Pick<AgentStorage, "listActive" | "get">,
   providerFilter: Set<string> | undefined,
 ): Promise<{ handles: Set<string>; count: number }> {
   const handles = new Set<string>();
   const sessions = new Set<string>();
-  // Explicit provider-history import deduplicates against archived as well as active sessions.
-  const records = await agentStorage.listAll();
-  const storedRecordsById = new Map(records.map((record) => [record.id, record]));
+  // Archived sessions can be imported again. Read the active catalog without loading the archive.
+  const records = await agentStorage.listActive();
 
   const collect = (
     provider: AgentProvider | StoredAgentRecord["provider"] | string,
@@ -373,16 +372,12 @@ async function collectImportedProviderSessions(
   };
 
   for (const agent of agentManager.listAgents()) {
-    if (storedRecordsById.get(agent.id)?.archivedAt) {
-      continue;
-    }
+    if (!agent.persistence || (providerFilter && !providerFilter.has(agent.provider))) continue;
+    if ((await agentStorage.get(agent.id))?.archivedAt) continue;
     collect(agent.provider, agent.persistence);
   }
 
   for (const record of records) {
-    if (record.archivedAt) {
-      continue;
-    }
     collect(record.provider, record.persistence);
     for (const previous of record.previousSessions ?? []) {
       collect(previous.provider, previous);
