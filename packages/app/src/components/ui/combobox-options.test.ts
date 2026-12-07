@@ -13,6 +13,19 @@ describe("buildVisibleComboboxOptions", () => {
     { id: "/Users/me/project-b", label: "/Users/me/project-b", kind: "directory" as const },
   ];
 
+  it("reuses an unfiltered large list without spreading it into a call", () => {
+    const largeOptions = Array.from({ length: 250_000 }, () => options[0]!);
+    const visible = buildVisibleComboboxOptions({
+      options: largeOptions,
+      searchQuery: "",
+      searchable: true,
+      allowCustomValue: true,
+      customValuePrefix: "",
+    });
+
+    expect(visible).toBe(largeOptions);
+  });
+
   it("keeps a custom row visible while searching with no matches", () => {
     const visible = buildVisibleComboboxOptions({
       options,
