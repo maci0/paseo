@@ -71,6 +71,8 @@ describe("scoreMatch", () => {
     expect(scoreMatch("abc", "AgentBrowserConfig")?.tier).toBe(5);
     expect(scoreMatch("pasbab", "paseo-babysit")?.tier).toBe(5);
     expect(scoreMatch("confg", "check configuration")?.offset).toBe(6);
+    expect(scoreMatch("abc", "aa\u00a0a-b-c")).toEqual({ tier: 5, offset: 3, spread: 5 });
+    expect(scoreMatch(" a", " -a")).toBeNull();
   });
 
   it("returns null when query is not found", () => {
