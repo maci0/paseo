@@ -107,6 +107,15 @@ export function effectiveUsagePins(
   return [...pins.values()];
 }
 
+export function indexUsagePins(
+  preferences: UsagePreferences,
+  reports: readonly UsageReportEntry[],
+): Set<string> {
+  return new Set(
+    effectiveUsagePins(preferences, reports).map((pin) => usagePinKey(pin.sourceId, pin.windowId)),
+  );
+}
+
 export function isUsagePinned(
   preferences: UsagePreferences,
   pin: UsagePin,

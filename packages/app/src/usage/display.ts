@@ -4,10 +4,11 @@ import {
   arrangeUsageCards,
   arrangeUsageReports,
   isUsageCardOn,
-  isUsagePinned,
+  indexUsagePins,
   setUsageCardOn,
   setUsageDisplayAs,
   toggleUsagePin,
+  usagePinKey,
   type UsageCardDrop,
   type UsageDisplayAs,
   type UsagePin,
@@ -64,18 +65,25 @@ export function useUsageDisplay(reports: readonly UsageReportEntry[]): UsagePref
     },
     [updateSettings],
   );
+  const isPinned = useMemo(() => {
+    let pins: Set<string> | undefined;
+    return (pin: UsagePin) => {
+      pins ??= indexUsagePins(preferences, reports);
+      return pins.has(usagePinKey(pin.sourceId, pin.windowId));
+    };
+  }, [preferences, reports]);
   const display = useMemo<UsageDisplay>(
     () => ({
       displayAs: preferences.displayAs,
       setDisplayAs,
-      isPinned: (pin) => isUsagePinned(preferences, pin, reports),
+      isPinned,
       togglePin,
       arrange: (shown) => arrangeUsageReports(shown, preferences),
       arrangeCards,
       isCardOn: (entry) => isUsageCardOn(preferences, entry),
       setCardOn,
     }),
-    [arrangeCards, preferences, reports, setCardOn, setDisplayAs, togglePin],
+    [arrangeCards, isPinned, preferences, setCardOn, setDisplayAs, togglePin],
   );
   return { preferences, display };
 }
