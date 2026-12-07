@@ -45,6 +45,7 @@ const URL_GROUP = String.raw`\(${URL_CHARACTER}*\)`;
 const BARE_URL = String.raw`https?://(?:${URL_CHARACTER}|${URL_GROUP})*(?:[^\s<>()"'\x60.,;:!?${URL_BOUNDARY}]|${URL_GROUP})`;
 
 const TEXT_PATTERN = createTextPattern(PROSE_PATH);
+const FORGE_REFERENCE_PATTERN_CACHE_MAX = 128;
 // One entry per distinct workspace forge remote; reuse keeps the engine's regex identity stable.
 const textPatternsByForgeReference = new Map<string, RegExp>();
 function textPattern(forgeReferencePattern?: string): RegExp {
@@ -52,6 +53,9 @@ function textPattern(forgeReferencePattern?: string): RegExp {
   let pattern = textPatternsByForgeReference.get(forgeReferencePattern);
   if (!pattern) {
     pattern = createTextPattern(PROSE_PATH, forgeReferencePattern);
+    if (textPatternsByForgeReference.size >= FORGE_REFERENCE_PATTERN_CACHE_MAX) {
+      textPatternsByForgeReference.clear();
+    }
     textPatternsByForgeReference.set(forgeReferencePattern, pattern);
   }
   return pattern;
@@ -69,6 +73,9 @@ function httpsTextPattern(forgeReferencePattern?: string): RegExp {
   let pattern = httpsTextPatternsByForgeReference.get(forgeReferencePattern);
   if (!pattern) {
     pattern = new RegExp(String.raw`(?:${HTTPS_BARE_URL}|${forgeReferencePattern})`, "g");
+    if (httpsTextPatternsByForgeReference.size >= FORGE_REFERENCE_PATTERN_CACHE_MAX) {
+      httpsTextPatternsByForgeReference.clear();
+    }
     httpsTextPatternsByForgeReference.set(forgeReferencePattern, pattern);
   }
   return pattern;
@@ -76,18 +83,35 @@ function httpsTextPattern(forgeReferencePattern?: string): RegExp {
 
 export type MarkdownDestinations = "host" | "https";
 
+const INLINE_CODE_PATTERN_CACHE_MAX = 128;
+const inlineCodePatterns = new Map<string, RegExp>();
+const EMPTY_INLINE_CODE_PATTERN = /^(?:https?:\/\/[^\s<>]+)$/;
+
+function inlineCodePattern(inlineCodePaths: ReadonlySet<string>): RegExp {
+  if (inlineCodePaths.size === 0) return EMPTY_INLINE_CODE_PATTERN;
+  // Sorted join: same path set from a growing streaming source hits one entry.
+  const key = [...inlineCodePaths].sort().join("\u0000");
+  let pattern = inlineCodePatterns.get(key);
+  if (!pattern) {
+    const alternatives = key
+      .split("\u0000")
+      .map((path) => path.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+    pattern = new RegExp(String.raw`^(?:https?://[^\s<>]+|${alternatives.join("|")})$`);
+    if (inlineCodePatterns.size >= INLINE_CODE_PATTERN_CACHE_MAX) {
+      inlineCodePatterns.clear();
+    }
+    inlineCodePatterns.set(key, pattern);
+  }
+  return pattern;
+}
+
 function linkMetadata(inlineCodePaths: ReadonlySet<string>, forgeReferencePattern?: string) {
   // The engine accepts regexes on both platforms. Classify complete code spans
   // first, then pass literal matches rather than maintaining a second path grammar.
-  const alternatives = [...inlineCodePaths].map((path) =>
-    path.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"),
-  );
   return {
     linkRecognition: {
       text: textPattern(forgeReferencePattern),
-      inlineCode: new RegExp(
-        String.raw`^(?:https?://[^\s<>]+${alternatives.length ? `|${alternatives.join("|")}` : ""})$`,
-      ),
+      inlineCode: inlineCodePattern(inlineCodePaths),
     },
     linkSource: markdownLinkSource,
   };

@@ -95,13 +95,16 @@ describe("listing presentation", () => {
   });
 
   it("formats install counts compactly", () => {
-    expect([999, 1000, 1149, 9950, 12_400].map(formatInstallCount)).toEqual([
+    expect([999, 1000, 1149, 9950, 9999, 12_400].map(formatInstallCount)).toEqual([
       "999",
       "1k",
       "1.1k",
       "9.9k",
+      "10k",
       "12k",
     ]);
+    expect(formatInstallCount(Number.NaN)).toBe("0");
+    expect(formatInstallCount(-1)).toBe("0");
   });
 
   it("shows images and leaves videos out", () => {

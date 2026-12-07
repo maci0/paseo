@@ -53,9 +53,16 @@ export function listingImages(listing: PluginListing): string[] {
 
 /** "1.1k" style counts: one decimal below ten thousand, whole thousands above. */
 export function formatInstallCount(count: number): string {
-  if (count < 1000) return String(count);
-  if (count < 10_000) return `${(count / 1000).toFixed(1).replace(/\.0$/, "")}k`;
-  return `${Math.round(count / 1000)}k`;
+  if (!Number.isFinite(count) || count < 0) return "0";
+  const rounded = Math.round(count);
+  if (rounded < 1000) return String(rounded);
+  if (rounded < 10_000) {
+    const oneDecimal = (rounded / 1000).toFixed(1);
+    // 9999 rounds up to 10.0k at one decimal; show whole thousands instead.
+    if (oneDecimal === "10.0") return "10k";
+    return `${oneDecimal.replace(/\.0$/, "")}k`;
+  }
+  return `${Math.round(rounded / 1000)}k`;
 }
 
 /** Formats an ISO timestamp like "Sep 26, 2026" in UTC, falling back to YYYY-MM-DD. */

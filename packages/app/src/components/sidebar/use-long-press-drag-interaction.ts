@@ -79,8 +79,7 @@ export function useLongPressDragInteraction(input: {
       }
       const dx = current.x - start.x;
       const dy = current.y - start.y;
-      const distance = Math.sqrt(dx * dx + dy * dy);
-      if (distance > DRAG_ARM_STATIONARY_SLOP_PX) {
+      if (dx * dx + dy * dy > DRAG_ARM_STATIONARY_SLOP_PX * DRAG_ARM_STATIONARY_SLOP_PX) {
         return;
       }
       dragArmedRef.current = true;
@@ -105,8 +104,7 @@ export function useLongPressDragInteraction(input: {
       }
       const dx = current.x - start.x;
       const dy = current.y - start.y;
-      const distance = Math.sqrt(dx * dx + dy * dy);
-      if (distance > CONTEXT_MENU_STATIONARY_SLOP_PX) {
+      if (dx * dx + dy * dy > CONTEXT_MENU_STATIONARY_SLOP_PX * CONTEXT_MENU_STATIONARY_SLOP_PX) {
         return;
       }
       void Haptics.selectionAsync().catch(() => {});

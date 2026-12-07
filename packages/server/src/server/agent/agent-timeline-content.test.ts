@@ -39,7 +39,7 @@ describe("agent timeline content", () => {
         detail: { type: "shell", command: "echo large" },
       });
       if (item.type !== "tool_call" || item.detail.type !== "shell") throw new Error("shape");
-      expect(item.detail.output).toMatch(/^x+…\[truncated \d{3}\.\d KB\]$/);
+      expect(item.detail.output).toMatch(/^x+…\[truncated \d{3}\.\d KiB\]$/);
       expect(serializedBytes(item)).toBeLessThanOrEqual(64 * 1024);
     },
   );
@@ -67,7 +67,7 @@ describe("agent timeline content", () => {
       detail: {
         type: "unknown",
         input: { index: 1 },
-        output: { content: [{ type: "image", url: "…[truncated 14.0 MB]" }], note: "captured" },
+        output: { content: [{ type: "image", url: "…[truncated 14.0 MiB]" }], note: "captured" },
       },
     });
   });
@@ -76,7 +76,7 @@ describe("agent timeline content", () => {
     const text = "a".repeat(10 * 1024 * 1024);
     const item = limitAgentTimelineItemContent({ type: "assistant_message", text });
     if (item.type !== "assistant_message") throw new Error("shape");
-    expect(item.text).toMatch(/^a+…\[truncated 9\.\d MB\]$/);
+    expect(item.text).toMatch(/^a+…\[truncated 9\.\d MiB\]$/);
     expect(item.text.length).toBeGreaterThan(200 * 1024);
     expect(serializedBytes(item)).toBeLessThanOrEqual(256 * 1024);
   });

@@ -873,6 +873,32 @@ export function visibleRowRange(
   return { start, end: low };
 }
 
+export function visibleFileRange(
+  files: readonly DiffFileSection[],
+  viewportTop: number,
+  viewportHeight: number,
+): { start: number; end: number } {
+  const viewportBottom = viewportTop + viewportHeight;
+  let low = 0;
+  let high = files.length;
+  while (low < high) {
+    const middle = (low + high) >>> 1;
+    const file = files[middle];
+    if (file && file.bottom <= viewportTop) low = middle + 1;
+    else high = middle;
+  }
+  const start = low;
+  low = start;
+  high = files.length;
+  while (low < high) {
+    const middle = (low + high) >>> 1;
+    const file = files[middle];
+    if (file && file.top < viewportBottom) low = middle + 1;
+    else high = middle;
+  }
+  return { start, end: low };
+}
+
 export function fileAtDocumentOffset(
   files: readonly DiffFileSection[],
   documentY: number,
