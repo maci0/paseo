@@ -639,6 +639,7 @@ class WorkspaceGitWatcherSubscriptionTimeoutError extends Error {
 
 interface WorkspaceGitTarget {
   gitDirPaths: GitObservationPaths | null;
+  indexedPrivateGitDir?: GitObservationPaths;
   cwd: string;
   listeners: Set<WorkspaceGitListener>;
   releaseTimer: NodeJS.Timeout | null;
@@ -705,6 +706,8 @@ interface RepoGitTarget {
   repoGitRoot: string;
   cwd: string;
   workspaceKeys: Set<string>;
+  gitDirOwners: ReturnType<typeof GitObservationPaths.createOwnerIndex>;
+  mainGitDirOwners: Set<string>;
   subscription: FileObserverSubscription | null;
   fallbackPolling: boolean;
   fallbackPollTimer: NodeJS.Timeout | null;
@@ -1717,11 +1720,10 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
       ? target.gitDirPaths
       : await GitObservationPaths.create(gitDir);
     if (!this.isActiveObservedWorkspaceTarget(target)) return;
-    target.gitDirPaths = gitDirPaths;
     const repoGitRoot = facts.gitCommonDir ?? (await this.resolveWorkspaceGitRefsRoot(gitDir));
-    if (!this.isActiveObservedWorkspaceTarget(target)) {
-      return;
-    }
+    if (!this.isActiveObservedWorkspaceTarget(target)) return;
+    if (target.repoGitRoot !== repoGitRoot) this.detachWorkspaceFromRepoTarget(target);
+    target.gitDirPaths = gitDirPaths;
     target.repoGitRoot = repoGitRoot;
     await this.ensureRepoTarget(target);
     if (this.isActiveObservedWorkspaceTarget(target)) {
@@ -1768,7 +1770,7 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
     const promise = this.deps
       .getCheckoutSnapshotFacts(target.cwd, context)
       .then((facts) => {
-        if (!target.closed) target.latestFacts = facts;
+        if (!target.closed) this.setWorkspaceObservationFacts(target, facts);
         return facts;
       })
       .finally(() => {
@@ -2164,7 +2166,7 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
     if (!this.isSuspendedWorkspaceTarget(target)) {
       return;
     }
-    target.latestFacts = null;
+    this.setWorkspaceObservationFacts(target, null);
     target.folderMissing = false;
     await this.refreshWorkspaceTarget(target, {
       origin: "observation",
@@ -2766,6 +2768,7 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
     const existingTarget = this.repoTargets.get(repoGitRoot);
     if (existingTarget) {
       existingTarget.workspaceKeys.add(workspaceTarget.cwd);
+      this.updateRepoGitDirOwner(existingTarget, workspaceTarget);
       return;
     }
 
@@ -2774,6 +2777,7 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
     const establishedTarget = this.repoTargets.get(repoGitRoot);
     if (establishedTarget) {
       establishedTarget.workspaceKeys.add(workspaceTarget.cwd);
+      this.updateRepoGitDirOwner(establishedTarget, workspaceTarget);
       return;
     }
     const repoTarget: RepoGitTarget = {
@@ -2781,6 +2785,8 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
       repoGitRoot,
       cwd: workspaceTarget.cwd,
       workspaceKeys: new Set([workspaceTarget.cwd]),
+      gitDirOwners: GitObservationPaths.createOwnerIndex(),
+      mainGitDirOwners: new Set(),
       subscription: null,
       fallbackPolling: false,
       fallbackPollTimer: null,
@@ -2798,6 +2804,7 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
       closed: false,
     };
     this.repoTargets.set(repoGitRoot, repoTarget);
+    this.updateRepoGitDirOwner(repoTarget, workspaceTarget);
     const retryInMs = this.watchSetupRetryInMs(repoTarget.recovery);
     if (retryInMs > 0) {
       this.startRepoMetadataFallback(repoTarget);
@@ -3046,28 +3053,40 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
     events: FileChange[],
   ): Map<string, RepoMetadataWorkspaceRefresh> | null {
     const refreshes = new Map<string, RepoMetadataWorkspaceRefresh>();
-    const matchesRepoGitRoot = target.paths.matches;
-
-    const privateDirs: [GitObservationPaths, string][] = [];
-    for (const key of target.workspaceKeys) {
-      const workspace = this.workspaceTargets.get(key);
-      const facts = workspace?.latestFacts;
-      if (
-        workspace?.gitDirPaths &&
-        facts?.isGit &&
-        facts.absoluteGitDir &&
-        !matchesRepoGitRoot(facts.absoluteGitDir)
-      ) {
-        privateDirs.push([workspace.gitDirPaths, key]);
-      }
-    }
-    const privateOwners = GitObservationPaths.indexOwners(privateDirs);
+    const privateOwners = target.gitDirOwners.find;
     for (const event of events) {
-      if (!this.routeRepoMetadataEvent(target, event, matchesRepoGitRoot, privateOwners, refreshes))
-        return null;
+      if (!this.routeRepoMetadataEvent(target, event, privateOwners, refreshes)) return null;
     }
 
     return refreshes;
+  }
+
+  private setWorkspaceObservationFacts(
+    target: WorkspaceGitTarget,
+    facts: WorkspaceGitTarget["latestFacts"],
+  ): void {
+    const previous = target.latestFacts;
+    const previousGitDir = previous?.isGit ? previous.absoluteGitDir : undefined;
+    const nextGitDir = facts?.isGit ? facts.absoluteGitDir : undefined;
+    target.latestFacts = facts;
+    if (previousGitDir !== nextGitDir && target.repoGitRoot) {
+      const repoTarget = this.repoTargets.get(target.repoGitRoot);
+      if (repoTarget?.workspaceKeys.has(target.cwd)) this.updateRepoGitDirOwner(repoTarget, target);
+    }
+  }
+
+  private updateRepoGitDirOwner(repo: RepoGitTarget, workspace: WorkspaceGitTarget): void {
+    const facts = workspace.latestFacts;
+    const gitDir = facts?.isGit ? facts.absoluteGitDir : null;
+    const isMain = Boolean(gitDir && repo.paths.matches(gitDir));
+    if (isMain) repo.mainGitDirOwners.add(workspace.cwd);
+    else repo.mainGitDirOwners.delete(workspace.cwd);
+    const previous = workspace.indexedPrivateGitDir;
+    const next = gitDir && !isMain ? (workspace.gitDirPaths ?? undefined) : undefined;
+    if (previous === next) return;
+    if (previous) repo.gitDirOwners.remove(workspace.cwd, previous);
+    if (next) repo.gitDirOwners.add(workspace.cwd, next);
+    workspace.indexedPrivateGitDir = next;
   }
 
   private refreshWorkingTreeIgnoresFromRepoMetadataEvents(
@@ -3133,7 +3152,6 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
   private routeRepoMetadataEvent(
     target: RepoGitTarget,
     event: FileChange,
-    matchesRepoGitRoot: (candidate: string) => boolean,
     privateOwners: (candidate: string) => Set<string>,
     refreshes: Map<string, RepoMetadataWorkspaceRefresh>,
   ): boolean {
@@ -3145,7 +3163,9 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
       case "ignore":
         return true;
       case "owner":
-        this.routeMainCheckoutMetadata(target, matchesRepoGitRoot, effect.refreshBase, refreshes);
+        for (const workspaceKey of target.mainGitDirOwners) {
+          this.addWorkspaceMetadataRefresh(refreshes, workspaceKey, effect.refreshBase);
+        }
         return true;
       case "ref":
         if (effect.namespace === "local") {
@@ -3210,38 +3230,23 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
     return matched;
   }
 
-  private routeMainCheckoutMetadata(
-    target: RepoGitTarget,
-    matchesRepoGitRoot: (candidate: string) => boolean,
-    refreshBase: boolean,
-    refreshes: Map<string, RepoMetadataWorkspaceRefresh>,
-  ): void {
-    for (const workspaceKey of target.workspaceKeys) {
-      const facts = this.workspaceTargets.get(workspaceKey)?.latestFacts;
-      if (facts?.isGit && facts.absoluteGitDir && matchesRepoGitRoot(facts.absoluteGitDir)) {
-        this.addWorkspaceMetadataRefresh(refreshes, workspaceKey, refreshBase);
-      }
-    }
-  }
-
   private routeLocalBranchRef(
     target: RepoGitTarget,
     branch: string,
     refreshes: Map<string, RepoMetadataWorkspaceRefresh>,
   ): void {
+    const qualifiedRef = `refs/heads/${branch}`;
+    const matches = (ref: string | null | undefined) => ref === branch || ref === qualifiedRef;
     for (const workspaceKey of target.workspaceKeys) {
       const facts = this.workspaceTargets.get(workspaceKey)?.latestFacts;
       if (!facts?.isGit) continue;
-      const dependentRefs = [
-        facts.storedBaseRef,
-        facts.resolvedBaseRef,
-        facts.comparisonBaseRef,
-        configuredUpstreamRef(facts.upstreamStatus),
-      ];
-      const usesBranch = dependentRefs.some(
-        (ref) => ref === branch || ref === `refs/heads/${branch}`,
-      );
-      if (facts.currentBranch === branch || usesBranch) {
+      if (
+        facts.currentBranch === branch ||
+        matches(facts.storedBaseRef) ||
+        matches(facts.resolvedBaseRef) ||
+        matches(facts.comparisonBaseRef) ||
+        matches(configuredUpstreamRef(facts.upstreamStatus))
+      ) {
         this.addWorkspaceMetadataRefresh(refreshes, workspaceKey, true);
       }
     }
@@ -3254,6 +3259,8 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
     options?: { narrow?: boolean; queueIfBusy?: boolean },
   ): void {
     const qualifiedRemoteRef = `refs/remotes/${remoteRef}`;
+    const matches = (ref: string | null | undefined) =>
+      ref === remoteRef || ref === qualifiedRemoteRef;
     for (const workspaceKey of target.workspaceKeys) {
       const facts = this.workspaceTargets.get(workspaceKey)?.latestFacts;
       if (!facts?.isGit) continue;
@@ -3269,16 +3276,14 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
         (!facts.resolvedBaseRef || branchNameFromRef(facts.resolvedBaseRef) === facts.currentBranch)
           ? `origin/${facts.currentBranch}`
           : null;
-      const refs = [
-        facts.storedBaseRef,
-        facts.resolvedBaseRef,
-        facts.comparisonBaseRef,
-        configuredUpstreamRef(facts.upstreamStatus),
-        configuredRemoteRef,
-        shortstatRemoteRef,
-      ];
-      const usesRemoteRef = refs.some((ref) => ref === remoteRef || ref === qualifiedRemoteRef);
-      if (usesRemoteRef) {
+      if (
+        matches(facts.storedBaseRef) ||
+        matches(facts.resolvedBaseRef) ||
+        matches(facts.comparisonBaseRef) ||
+        matches(configuredUpstreamRef(facts.upstreamStatus)) ||
+        matches(configuredRemoteRef) ||
+        matches(shortstatRemoteRef)
+      ) {
         this.addWorkspaceMetadataRefresh(refreshes, workspaceKey, true, {
           structural: options?.narrow !== true,
           movedRemoteRef: options?.narrow === true ? remoteRef : undefined,
@@ -4097,7 +4102,7 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
         runGitCommand: runRefreshGitCommand,
       },
     );
-    target.latestFacts = { ...facts, upstreamStatus: derived.upstreamStatus };
+    this.setWorkspaceObservationFacts(target, { ...facts, upstreamStatus: derived.upstreamStatus });
     target.latestGit = {
       ...latestGit,
       aheadBehind: derived.aheadBehind,
@@ -4996,6 +5001,11 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
     }
     const repoTarget = this.repoTargets.get(target.repoGitRoot);
     repoTarget?.workspaceKeys.delete(target.cwd);
+    if (target.indexedPrivateGitDir) {
+      repoTarget?.gitDirOwners.remove(target.cwd, target.indexedPrivateGitDir);
+      target.indexedPrivateGitDir = undefined;
+    }
+    repoTarget?.mainGitDirOwners.delete(target.cwd);
     if (repoTarget && repoTarget.workspaceKeys.size === 0) {
       this.closeRepoTarget(repoTarget);
       this.repoTargets.delete(target.repoGitRoot);
