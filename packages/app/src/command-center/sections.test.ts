@@ -1,9 +1,13 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { CommandCenterContribution, CommandCenterSublist } from "./contributions";
 import type { CommandCenterFileResult, CommandCenterWorkspaceResult } from "./results";
 import { COMMAND_CENTER_LIST_METRICS } from "./list-metrics";
 import { projectCommandCenterRows } from "./results";
-import { buildCommandCenterSections, takeRecentWorkspaces } from "./sections";
+import {
+  buildCommandCenterSections,
+  recentWorkspacesForCatalog,
+  takeRecentWorkspaces,
+} from "./sections";
 import type { CommandCenterTab } from "./tabs";
 import { createWorkspaceRanker } from "./workspace-search";
 
@@ -53,6 +57,17 @@ it("keeps input order across recency ties and excludes the open and background r
     first,
     second,
   ]);
+});
+
+it("reuses a recent shortlist when the open workspace changes", () => {
+  const catalog = [0, 1, 2, 3, 4].map((daysAgo) => workspace(String(daysAgo), { daysAgo }));
+  const [first, second, third, fourth] = catalog;
+  expect(recentWorkspacesForCatalog(catalog, null)).toEqual([first, second, third]);
+  vi.spyOn(catalog, Symbol.iterator).mockImplementation(() => {
+    throw new Error("The same workspace catalog does not need another scan");
+  });
+  expect(recentWorkspacesForCatalog(catalog, first!.id)).toEqual([second, third, fourth]);
+  expect(recentWorkspacesForCatalog(catalog, third!.id)).toEqual([first, second, fourth]);
 });
 
 function action(id: string, group: string, visibility: "always" | "query" = "always") {
