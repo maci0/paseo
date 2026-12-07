@@ -81,6 +81,18 @@ interface AgentMatch extends Candidate {
   agent: CommandCenterWorkspaceAgent;
 }
 
+const MAX_RETAINED_AGENT_MATCHES = 256;
+type AgentMatches = WeakMap<
+  CommandCenterWorkspaceResult,
+  { tokens: readonly string[]; agents: CommandCenterWorkspaceAgent[] }
+>;
+
+function extendsQuery(previous: readonly string[], next: readonly string[]): boolean {
+  return previous.every((token, index) =>
+    index === previous.length - 1 ? next[index]?.startsWith(token) : next[index] === token,
+  );
+}
+
 /**
  * The workspace's best-matching agent. Each agent is scored together with the workspace's
  * text, so a query split across the two finds it. Agents arrive most recent first, so a tie
@@ -89,13 +101,28 @@ interface AgentMatch extends Candidate {
 function agentMatch(
   workspace: CommandCenterWorkspaceResult,
   score: ReturnType<typeof prepareWorkspaceTextMatch>,
+  tokens: readonly string[],
+  priorMatches: AgentMatches,
 ): AgentMatch | null {
+  const previous = priorMatches.get(workspace);
+  const catalog = workspace.agents;
+  const agents = previous && extendsQuery(previous.tokens, tokens) ? previous.agents : catalog;
+  // shortcut: broad matches fall back to a full scan, revisit with an indexed agent catalog.
+  const retained: CommandCenterWorkspaceAgent[] | null =
+    catalog.length > MAX_RETAINED_AGENT_MATCHES ? [] : null;
   let best: AgentMatch | null = null;
-  for (const agent of workspace.agents) {
+  for (const agent of agents) {
     const candidate = score(agent.title);
+    if (candidate && retained && retained.length <= MAX_RETAINED_AGENT_MATCHES)
+      retained.push(agent);
     if (candidate && (!best || compareCandidates(candidate, best) < 0)) {
       best = { agent, ...candidate };
     }
+  }
+  if (retained && retained.length <= MAX_RETAINED_AGENT_MATCHES) {
+    priorMatches.set(workspace, { tokens, agents: retained });
+  } else {
+    priorMatches.delete(workspace);
   }
   return best;
 }
@@ -121,6 +148,7 @@ export type WorkspaceRanker = (
  * the same agent is the same object on every keystroke and its list row does not re-render.
  */
 export function createWorkspaceRanker(): WorkspaceRanker {
+  const priorMatches: AgentMatches = new WeakMap();
   const viaAgent = new WeakMap<
     CommandCenterWorkspaceResult,
     Map<string, CommandCenterWorkspaceResult>
@@ -156,7 +184,9 @@ export function createWorkspaceRanker(): WorkspaceRanker {
       const own = score();
       // A change-request hit is the workspace's own answer to the query.
       const throughAgent =
-        changeRequestHit || own?.matchClass === "word" ? null : agentMatch(workspace, score);
+        changeRequestHit || own?.matchClass === "word"
+          ? null
+          : agentMatch(workspace, score, tokens, priorMatches);
       // An agent is named only when it matches in a closer class than the workspace's own text.
       if (
         throughAgent &&
