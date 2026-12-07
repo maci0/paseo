@@ -6482,7 +6482,12 @@ export class Session {
     const matchedEntries = await collectAgentDirectoryPage({
       candidates:
         !search && agents.length > (limit + 1) * 4
-          ? this.agentsPager.ordered(agents, sort, Math.max(25, (limit + 1) * 2), cursor)
+          ? await this.agentsPager.prepareOrdered(
+              agents,
+              sort,
+              Math.max(25, (limit + 1) * 2),
+              cursor,
+            )
           : this.agentsPager.sorted(agents, sort, cursor),
       limit,
       getPlacement,

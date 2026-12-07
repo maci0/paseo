@@ -1,3 +1,4 @@
+import { setImmediate } from "node:timers/promises";
 import {
   CursorError,
   type CursorSortValue,
@@ -18,6 +19,13 @@ export interface SortablePagerConfig<TItem, K extends string> {
   getId: (item: TItem) => string;
   getSortValue: (item: TItem, key: K) => CursorSortValue;
 }
+
+interface RankedPrefix<T> {
+  complete: boolean;
+  items: T[];
+}
+
+const RANK_BATCH_SIZE = 8192;
 
 export class SortablePager<TItem, K extends string> {
   constructor(private readonly config: SortablePagerConfig<TItem, K>) {}
@@ -61,10 +69,40 @@ export class SortablePager<TItem, K extends string> {
     prefixSize = 0,
     cursor?: DecodedCursor<K>,
   ): IterableIterator<TItem> {
-    const prefix =
-      prefixSize > 0 && sort.length === 1 && items.length > 2 * prefixSize
-        ? this.takeSingleKey(items, sort[0]!, prefixSize, cursor)
-        : null;
+    const prefix = this.canRankPrefix(items, sort, prefixSize)
+      ? this.takeSingleKey(items, sort[0]!, prefixSize, cursor)
+      : null;
+    yield* this.withRankedPrefix(items, sort, cursor, prefix);
+  }
+
+  /** Keep large bounded page scans from delaying other daemon requests. */
+  async prepareOrdered(
+    items: readonly TItem[],
+    sort: readonly SortSpec<K>[],
+    prefixSize: number,
+    cursor?: DecodedCursor<K>,
+  ): Promise<Iterable<TItem>> {
+    if (!this.canRankPrefix(items, sort, prefixSize))
+      return this.ordered(items, sort, prefixSize, cursor);
+    const scan = this.scanSingleKey(items, sort[0]!, prefixSize, cursor, RANK_BATCH_SIZE);
+    let step = scan.next();
+    while (!step.done) {
+      await setImmediate();
+      step = scan.next();
+    }
+    return this.withRankedPrefix(items, sort, cursor, step.value);
+  }
+
+  private canRankPrefix(items: readonly TItem[], sort: readonly SortSpec<K>[], prefixSize: number) {
+    return prefixSize > 0 && sort.length === 1 && items.length > 2 * prefixSize;
+  }
+
+  private *withRankedPrefix(
+    items: readonly TItem[],
+    sort: readonly SortSpec<K>[],
+    cursor: DecodedCursor<K> | undefined,
+    prefix: RankedPrefix<TItem> | null,
+  ): IterableIterator<TItem> {
     const rankEligible = () => this.rank(this.afterCursor(items, sort, cursor), sort, true);
     if (!prefix) {
       yield* rankEligible();
@@ -101,6 +139,17 @@ export class SortablePager<TItem, K extends string> {
     limit: number,
     cursor?: DecodedCursor<K>,
   ) {
+    const scan = this.scanSingleKey(items, { key, direction }, limit, cursor, Infinity).next();
+    return scan.done ? scan.value : null;
+  }
+
+  private *scanSingleKey(
+    items: readonly TItem[],
+    { key, direction }: SortSpec<K>,
+    limit: number,
+    cursor: DecodedCursor<K> | undefined,
+    batchSize: number,
+  ): Generator<void, RankedPrefix<TItem> | null> {
     const sign = direction === "asc" ? 1 : -1;
     interface Row {
       value: CursorSortValue;
@@ -112,22 +161,27 @@ export class SortablePager<TItem, K extends string> {
       sign * compareValues(left.value, right.value) || left.id.localeCompare(right.id);
     let boundary: Row | undefined;
     const cursorValue = cursor?.values[key] ?? null;
-    for (const item of items) {
-      const value = this.config.getSortValue(item, key);
-      // Invalid numeric keys preserve the existing full-sort behavior.
-      if (Number.isNaN(value)) return null;
-      const cursorOrder = cursor ? sign * compareValues(value, cursorValue) : 1;
-      if (cursorOrder < 0) continue;
-      const boundaryOrder = boundary ? sign * compareValues(value, boundary.value) : -1;
-      if (boundaryOrder > 0) continue;
-      const id = this.config.getId(item);
-      if (cursor && cursorOrder === 0 && id.localeCompare(cursor.id) <= 0) continue;
-      if (boundary && boundaryOrder === 0 && id.localeCompare(boundary.id) >= 0) continue;
-      rows.push({ value, id, item });
-      if (rows.length === 2 * limit) {
-        rows.sort(compare);
-        rows.length = limit;
-        boundary = rows[limit - 1];
+    for (let start = 0; start < items.length; start += batchSize) {
+      if (start > 0) yield;
+      const end = Math.min(start + batchSize, items.length);
+      for (let index = start; index < end; index++) {
+        const item = items[index]!;
+        const value = this.config.getSortValue(item, key);
+        // Invalid numeric keys preserve the existing full-sort behavior.
+        if (Number.isNaN(value)) return null;
+        const cursorOrder = cursor ? sign * compareValues(value, cursorValue) : 1;
+        if (cursorOrder < 0) continue;
+        const boundaryOrder = boundary ? sign * compareValues(value, boundary.value) : -1;
+        if (boundaryOrder > 0) continue;
+        const id = this.config.getId(item);
+        if (cursor && cursorOrder === 0 && id.localeCompare(cursor.id) <= 0) continue;
+        if (boundary && boundaryOrder === 0 && id.localeCompare(boundary.id) >= 0) continue;
+        rows.push({ value, id, item });
+        if (rows.length === 2 * limit) {
+          rows.sort(compare);
+          rows.length = limit;
+          boundary = rows[limit - 1];
+        }
       }
     }
     return {
