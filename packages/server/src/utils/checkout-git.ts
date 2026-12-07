@@ -820,11 +820,12 @@ async function getTrackedDiffTexts(input: {
   );
   const files = new Map<string, { path: string; text: string; truncated: boolean }>();
   if (!result.truncated) {
+    const requestedPaths = new Set(input.paths);
     for (const text of result.stdout.split(/(?=^diff --git )/m).filter(Boolean)) {
       // Only identify the file here. Oversized bodies must not reach the parser.
       const hunkStart = text.indexOf("\n@@ ");
       const file = parseDiff(hunkStart < 0 ? text : text.slice(0, hunkStart))[0];
-      if (!file || !input.paths.includes(file.path)) break;
+      if (!file || !requestedPaths.has(file.path)) break;
       files.set(file.path, {
         path: file.path,
         text,
