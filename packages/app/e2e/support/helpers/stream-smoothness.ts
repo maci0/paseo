@@ -136,7 +136,9 @@ export async function sampleStreamFrames(
 
 export function computePercentile(samples: readonly number[], percentile: number): number {
   if (samples.length === 0) {
-    return 0;
+    // No growth samples is a broken run, not a 0ms gap: 0 passed the p95
+    // budget for a stream that never updated.
+    return NaN;
   }
   const sorted = [...samples].sort((a, b) => a - b);
   return sorted[Math.max(0, Math.ceil((percentile / 100) * sorted.length) - 1)];

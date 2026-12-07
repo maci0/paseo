@@ -184,7 +184,8 @@ function round2(value: number): number {
 
 function percentile(sorted: readonly number[], percentileValue: number): number {
   if (sorted.length === 0) {
-    return 0;
+    // 0 passed the React-commit p95 budget for a run with no commits.
+    return NaN;
   }
   return sorted[
     Math.min(sorted.length - 1, Math.floor((sorted.length - 1) * (percentileValue / 100)))

@@ -325,6 +325,12 @@ async function waitForAppProbePayload(page: Page, expectedBytes: number): Promis
     }
     await page.waitForTimeout(25);
   }
+  // Falling through used to let later expects read a partial report as a
+  // verdict on work that never arrived; refuse instead, like the waits below.
+  const report = await readTerminalKeystrokeStressReport(page, INPUT_TEXT);
+  throw new Error(
+    `Timed out waiting for probe output payload: ${report.outputFramePayloadBytes}/${expectedBytes} bytes`,
+  );
 }
 
 async function waitForLargeAgentStreamMessage(page: Page, expectedBytes: number): Promise<void> {

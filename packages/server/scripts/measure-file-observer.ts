@@ -792,7 +792,8 @@ function evaluateStandaloneResult(result: Measurement, failures: string[]): void
 }
 
 function percentile(values: number[], quantile: number): number {
-  if (values.length === 0) return 0;
+  // No samples is a broken run, not 0ms: 0 read as the fastest edit latency.
+  if (values.length === 0) return NaN;
   const sorted = [...values].sort((left, right) => left - right);
   return sorted[Math.min(sorted.length - 1, Math.ceil(sorted.length * quantile) - 1)] ?? 0;
 }

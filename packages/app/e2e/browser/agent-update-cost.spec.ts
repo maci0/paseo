@@ -130,8 +130,10 @@ describe("Agent update cost", () => {
         },
       };
       console.log(`[agent-update-cost] ${JSON.stringify(result, null, 2)}`);
-      if (OUT) await writeFile(OUT, JSON.stringify(result, null, 2));
+      // Refuse before writing OUT: a load window with zero updates has no
+      // per-update cost, and its 0ms/update sample must not reach a reader.
       expect(loads.every((load) => load.agentUpdates > 0)).toBe(true);
+      if (OUT) await writeFile(OUT, JSON.stringify(result, null, 2));
     } finally {
       await meter.close();
     }
@@ -266,7 +268,7 @@ async function openMeter(page: Page, browser: Browser) {
       const reactCommits = await readReactCommits(page);
       const taskMs = (after.task - before.task) * 1000;
       const rendererCpuMs = (after.rendererCpu - before.rendererCpu) * 1000;
-      const perUpdate = (value: number) => (agentUpdates > 0 ? value / agentUpdates : 0);
+      const perUpdate = (value: number) => (agentUpdates > 0 ? value / agentUpdates : NaN);
       return {
         agentUpdates,
         rendererCpuMs: Math.round(rendererCpuMs),
@@ -291,7 +293,7 @@ async function openMeter(page: Page, browser: Browser) {
 
 function median(values: number[]): number {
   const sorted = [...values].sort((left, right) => left - right);
-  return sorted[Math.floor(sorted.length / 2)] ?? 0;
+  return sorted[Math.floor(sorted.length / 2)] ?? NaN;
 }
 
 function round(value: number): number {

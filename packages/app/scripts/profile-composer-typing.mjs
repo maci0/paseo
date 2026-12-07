@@ -32,8 +32,10 @@ function round(value) {
 }
 
 function percentile(values, ratio) {
+  // No samples is a broken run, not 0ms: 0 read as the fastest frame.
+  if (values.length === 0) return NaN;
   const sorted = values.slice().sort((left, right) => left - right);
-  return sorted[Math.max(0, Math.ceil(sorted.length * ratio) - 1)] ?? 0;
+  return sorted[Math.max(0, Math.ceil(sorted.length * ratio) - 1)] ?? NaN;
 }
 
 function standardDeviation(values) {
