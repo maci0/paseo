@@ -67,24 +67,23 @@ function scoreSubstringMatch(query: string, text: string): MatchScore | null {
 }
 
 function scoreSubsequenceMatch(query: string, text: string): MatchScore | null {
-  let queryIndex = 0;
-  let firstIndex = -1;
-  let lastIndex = -1;
-  for (let textIndex = 0; textIndex < text.length && queryIndex < query.length; textIndex += 1) {
-    if (/\s/u.test(text[textIndex])) {
-      queryIndex = 0;
-      firstIndex = -1;
-      lastIndex = -1;
-      continue;
+  const first = query[0];
+  if (/\s/u.test(first)) return null;
+  let start = text.indexOf(first);
+  while (start !== -1) {
+    let queryIndex = 1;
+    let index = start + 1;
+    while (queryIndex < query.length && index < text.length) {
+      const char = text[index++];
+      if (/\s/u.test(char)) break;
+      if (char === query[queryIndex]) queryIndex += 1;
     }
-    if (text[textIndex] !== query[queryIndex]) continue;
-    if (firstIndex === -1) firstIndex = textIndex;
-    lastIndex = textIndex;
-    queryIndex += 1;
+    if (queryIndex === query.length) {
+      return { tier: TIER_SUBSEQUENCE, offset: start, spread: index - start };
+    }
+    start = text.indexOf(first, index);
   }
-
-  if (queryIndex !== query.length || firstIndex === -1) return null;
-  return { tier: TIER_SUBSEQUENCE, offset: firstIndex, spread: lastIndex - firstIndex + 1 };
+  return null;
 }
 
 /**
