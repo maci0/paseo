@@ -278,6 +278,7 @@ function useWorkspaceRows(
   }, [agents, iconDataByProjectViewKey, open, projects, showHost]);
 
   const archived = useMemo(() => {
+    if (!open) return [];
     const activeIds = new Set(active.map((row) => row.id));
     const hostLabels = new Map(hosts.map((host) => [host.serverId, host.label]));
     return archivedWorkspaces.flatMap<CommandCenterWorkspaceResult>((workspace) => {
@@ -318,7 +319,7 @@ function useWorkspaceRows(
         },
       ];
     });
-  }, [active, archivedWorkspaces, hosts, iconDataByProjectViewKey, projects, showHost]);
+  }, [active, archivedWorkspaces, hosts, iconDataByProjectViewKey, open, projects, showHost]);
 
   return {
     active,
@@ -403,7 +404,7 @@ function useCommandCenterState(
   const archivedSearch = useArchivedWorkspaceSearch(query, {
     enabled: open && listsWorkspaces,
   });
-  const workspaceRows = useWorkspaceRows(open, archivedSearch.workspaces);
+  const workspaceRows = useWorkspaceRows(open && listsWorkspaces, archivedSearch.workspaces);
   const [rankWorkspaces] = useState(createWorkspaceRanker);
   const currentWorkspaceId = activeWorkspace
     ? `workspace:${activeWorkspace.serverId}:${activeWorkspace.workspaceId}`

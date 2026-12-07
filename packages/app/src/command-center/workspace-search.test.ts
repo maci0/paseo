@@ -74,6 +74,16 @@ describe("workspace ranking", () => {
     expect(ids([subject], "payments")).toEqual(["payments"]);
   });
 
+  it("does not visit agents when the workspace matches in the closest class", () => {
+    const row = workspace({ id: "payments", title: "Payments refactor" });
+    Object.defineProperty(row, "agents", {
+      get() {
+        throw new Error("The agent catalog cannot improve this match");
+      },
+    });
+    expect(createWorkspaceRanker()([row], "pay ref")).toEqual([row]);
+  });
+
   it("leaves a workspace without a change request unaffected", () => {
     const noPr = workspace({ id: "docs workspace" });
     expect(ids([noPr], "42")).toEqual([]);
