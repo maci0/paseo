@@ -80,53 +80,67 @@ class WorkspaceStatus {
     activity: TerminalActivity | null;
   }> = [];
   readonly scriptReads: string[] = [];
-  private readonly directory = new WorkspaceDirectory({
-    getArchivingAt: () => null,
-    logger: createTestLogger(),
-    projectRegistry: { list: async () => [this.project] },
-    workspaceRegistry: {
-      listActive: async () => this.workspaces.filter((w) => !w.archivedAt),
-      get: async (id) => this.workspaces.find((w) => w.workspaceId === id) ?? null,
-    },
-    listAgentPayloads: async () => this.agents,
-    workspaceLastUserMessageTimes: async () => {
-      const times = new Map<string, string>();
-      for (const agent of this.agents) {
-        if (!agent.workspaceId || !agent.lastUserMessageAt) continue;
-        const previous = times.get(agent.workspaceId);
-        if (!previous || agent.lastUserMessageAt > previous)
-          times.set(agent.workspaceId, agent.lastUserMessageAt);
-      }
-      return times;
-    },
-    listProviderSubagentActivity: async () => this.providerSubagents,
-    listTerminalActivityContributions: async () => this.terminals,
-    isProviderVisibleToClient: () => true,
-    resolveWorkspaceName: (workspace) => resolveWorkspaceDisplayName(workspace),
-    workspaceScriptsSnapshot: async (workspace) => {
-      this.scriptReads.push(workspace.workspaceId);
-      return [];
-    },
-    buildWorkspaceDescriptor: async ({ workspace }) => ({
-      id: workspace.workspaceId,
-      projectId: workspace.projectId,
-      projectDisplayName: "project",
-      projectCustomName: null,
-      projectRootPath: this.project.rootPath,
-      workspaceDirectory: workspace.cwd,
-      projectKind: "git",
-      workspaceKind: workspace.kind,
-      background: workspace.background,
-      name: workspace.displayName,
-      archivingAt: null,
-      status: "done",
-      activityAt: null,
-      diffStat: null,
-      scripts: [],
-      gitRuntime: null,
-      githubRuntime: null,
-    }),
-  });
+  readonly descriptorReads: string[] = [];
+  readonly nameReads: string[] = [];
+  private readonly directory: WorkspaceDirectory;
+
+  constructor(preview = false) {
+    this.directory = new WorkspaceDirectory({
+      workspacePagePreview: preview,
+      getArchivingAt: () => null,
+      logger: createTestLogger(),
+      projectRegistry: { list: async () => [this.project] },
+      workspaceRegistry: {
+        listActive: async () => this.workspaces.filter((w) => !w.archivedAt),
+        get: async (id) => this.workspaces.find((w) => w.workspaceId === id) ?? null,
+      },
+      listAgentPayloads: async () => this.agents,
+      workspaceLastUserMessageTimes: async () => {
+        const times = new Map<string, string>();
+        for (const agent of this.agents) {
+          if (!agent.workspaceId || !agent.lastUserMessageAt) continue;
+          const previous = times.get(agent.workspaceId);
+          if (!previous || agent.lastUserMessageAt > previous)
+            times.set(agent.workspaceId, agent.lastUserMessageAt);
+        }
+        return times;
+      },
+      listProviderSubagentActivity: async () => this.providerSubagents,
+      listTerminalActivityContributions: async () => this.terminals,
+      isProviderVisibleToClient: () => true,
+      resolveWorkspaceName: (workspace) => {
+        this.nameReads.push(workspace.workspaceId);
+        return resolveWorkspaceDisplayName(workspace);
+      },
+      workspaceScriptsSnapshot: async (workspace) => {
+        this.scriptReads.push(workspace.workspaceId);
+        return [];
+      },
+      buildWorkspaceDescriptor: async ({ workspace, includeScripts = true }) => {
+        this.descriptorReads.push(workspace.workspaceId);
+        if (preview && includeScripts) this.scriptReads.push(workspace.workspaceId);
+        return {
+          id: workspace.workspaceId,
+          projectId: workspace.projectId,
+          projectDisplayName: "project",
+          projectCustomName: null,
+          projectRootPath: this.project.rootPath,
+          workspaceDirectory: workspace.cwd,
+          projectKind: "git",
+          workspaceKind: workspace.kind,
+          background: workspace.background,
+          name: workspace.displayName,
+          archivingAt: null,
+          status: "done",
+          activityAt: null,
+          diffStat: null,
+          scripts: [],
+          gitRuntime: null,
+          githubRuntime: null,
+        };
+      },
+    });
+  }
 
   hasRootAgent(input: AgentState): void {
     this.agents.push(
@@ -272,11 +286,12 @@ class WorkspaceStatus {
     });
   }
 
-  workspacePage(cursor?: string) {
+  workspacePage(cursor?: string, key: "name" | "status_priority" = "name", query?: string) {
     return this.directory.listFetchEntries({
       type: "fetch_workspaces_request",
       requestId: "workspace-page",
-      sort: [{ key: "name", direction: "asc" }],
+      sort: [{ key, direction: "asc" }],
+      ...(query === undefined ? {} : { filter: { query } }),
       page: { limit: 1, cursor },
     });
   }
@@ -305,6 +320,47 @@ test("reads workspace scripts only for the selected page", async () => {
   const second = await scenario.workspacePage(first.pageInfo.nextCursor!);
   expect(second.entries).toHaveLength(1);
   expect(scenario.scriptReads).toEqual([first.entries[0].id, second.entries[0].id]);
+});
+
+test.each(["agent", "terminal", "provider subagent"] as const)(
+  "hydrates only the selected workspace and preserves its %s activity",
+  async (source) => {
+    const scenario = new WorkspaceStatus(true);
+    scenario.hasWorktreeWorkspace();
+    const updatedAt = "2026-03-01T12:01:00.000Z";
+    if (source === "agent") {
+      scenario.hasRootAgent({ id: "running-agent", status: "running" });
+    } else if (source === "terminal") {
+      scenario.hasWorkingTerminal(Date.parse(updatedAt));
+    } else {
+      scenario.hasRootAgent({ id: "parent", status: "idle" });
+      scenario.hasProviderSubagent({ parentAgentId: "parent", status: "running", updatedAt });
+    }
+    const first = await scenario.workspacePage(undefined, "status_priority");
+    expect(first.entries).toHaveLength(1);
+    expect(first.entries[0].status).toBe("running");
+    expect(first.entries[0].name).toBe("main");
+    expect(scenario.nameReads).toEqual([]);
+    if (source !== "agent") expect(first.entries[0].statusEnteredAt).toBe(updatedAt);
+    expect(first.entries[0].workspaceDirectory).toBeTruthy();
+    expect(scenario.descriptorReads).toEqual([first.entries[0].id]);
+    expect(scenario.scriptReads).toEqual(scenario.descriptorReads);
+
+    const second = await scenario.workspacePage(first.pageInfo.nextCursor!, "status_priority");
+    expect(second.entries[0].status).toBe("done");
+    expect(scenario.descriptorReads).toEqual([first.entries[0].id, second.entries[0].id]);
+  },
+);
+
+test("uses workspace names for ordering, cursors, and query matches", async () => {
+  const scenario = new WorkspaceStatus(true);
+  scenario.hasWorktreeWorkspace();
+  const first = await scenario.workspacePage();
+  expect(first.entries[0].name).toBe("feature");
+  const second = await scenario.workspacePage(first.pageInfo.nextCursor!);
+  expect(second.entries[0].name).toBe("main");
+  const filtered = await scenario.workspacePage(undefined, "status_priority", "feature");
+  expect(filtered.entries.map(({ name }) => name)).toEqual(["feature"]);
 });
 
 interface AgentState {
