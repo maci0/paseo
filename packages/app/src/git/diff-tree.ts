@@ -140,7 +140,7 @@ const EMPTY_DIR_STATS: DirStats = { additions: 0, deletions: 0 };
 
 // Single post-order pass computing every directory node's aggregate stats from
 // its already-summed children — O(n), vs. re-walking each subtree per folder row.
-function computeDirStats(root: DiffTreeDirNode): Map<DiffTreeDirNode, DirStats> {
+export function computeDirStats(root: DiffTreeDirNode): Map<DiffTreeDirNode, DirStats> {
   const statsByNode = new Map<DiffTreeDirNode, DirStats>();
   function visit(node: DiffTreeDirNode): DirStats {
     const stats: DirStats = { additions: 0, deletions: 0 };
@@ -169,8 +169,8 @@ function computeDirStats(root: DiffTreeDirNode): Map<DiffTreeDirNode, DirStats> 
 export function flattenDiffTree(
   root: DiffTreeDirNode,
   collapsed: ReadonlySet<string>,
+  statsByNode: ReadonlyMap<DiffTreeDirNode, DirStats> = computeDirStats(root),
 ): DiffTreeRow[] {
-  const statsByNode = computeDirStats(root);
   const rows: DiffTreeRow[] = [];
 
   function walk(node: DiffTreeDirNode, depth: number): void {
@@ -211,4 +211,12 @@ export function collectDirPaths(root: DiffTreeDirNode): string[] {
   }
   walk(root);
   return paths;
+}
+
+/** Stale collapse paths can outlive a diff refresh, so check current file paths. */
+export function areAllDiffFilesCollapsed(
+  files: readonly Pick<DiffFileHeader, "path">[],
+  collapsed: ReadonlySet<string>,
+): boolean {
+  return collapsed.size > 0 && files.length > 0 && files.every((file) => collapsed.has(file.path));
 }

@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
+  areAllDiffFilesCollapsed,
   buildDiffTree,
   collectDirPaths,
+  computeDirStats,
   compressSingleChildChains,
   flattenDiffTree,
   type DiffTreeRow,
@@ -156,4 +158,20 @@ describe("collectDirPaths", () => {
     const root = compressed(["packages/app/a.ts", "packages/server/b.ts"]);
     expect(collectDirPaths(root).sort()).toEqual(["packages", "packages/app", "packages/server"]);
   });
+});
+
+it("requires the current file paths to be collapsed even with stale entries", () => {
+  const files = [createFile("a"), createFile("b")];
+  expect(areAllDiffFilesCollapsed(files, new Set(["a", "old"]))).toBe(false);
+  expect(areAllDiffFilesCollapsed(files, new Set(["a", "b", "old"]))).toBe(true);
+  expect(areAllDiffFilesCollapsed([], new Set(["old"]))).toBe(false);
+});
+
+it("reuses full directory stats across collapse states", () => {
+  const root = compressed([createFile("src/a", 5), createFile("src/b", 2, 1)]);
+  const stats = computeDirStats(root);
+  expect(flattenDiffTree(root, new Set(["src"]), stats)).toMatchObject([
+    { kind: "folder", dirPath: "src", additions: 7, deletions: 1 },
+  ]);
+  expect(flattenDiffTree(root, new Set(), stats)).toHaveLength(3);
 });
