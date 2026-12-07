@@ -14,7 +14,8 @@ import {
   useHosts,
 } from "@/runtime/host-runtime";
 import { useSessionStore } from "@/stores/session-store";
-import { buildAgentDirectoryState } from "@/utils/agent-directory-sync";
+import { normalizeAgentSnapshot } from "@/utils/agent-snapshots";
+import { resolveProjectPlacement } from "@/utils/project-placement";
 import { agentHistoryQueryKey, allAgentHistoryQueryKey } from "./agent-history-query-key";
 
 const AGENT_HISTORY_PAGE_LIMIT = 200;
@@ -82,6 +83,7 @@ export async function fetchAgentHistoryPage(input: {
   client: AgentHistoryClient;
   serverId: string;
   cursor: string | null;
+  serverLabel?: string;
   search?: string;
 }): Promise<AgentHistoryPage> {
   const payload = await input.client.fetchAgentHistory({
@@ -92,17 +94,14 @@ export async function fetchAgentHistoryPage(input: {
       : { limit: AGENT_HISTORY_PAGE_LIMIT },
   });
 
-  const { agents } = buildAgentDirectoryState({
-    serverId: input.serverId,
-    entries: payload.entries,
-  });
-  return {
-    isSearchTruncated: payload.searchTruncated === true,
-    agents: Array.from(agents.values(), (agent) => ({
+  const agents = new Map<string, AggregatedAgent>();
+  for (const entry of payload.entries) {
+    const agent = normalizeAgentSnapshot(entry.agent, input.serverId);
+    agents.set(agent.id, {
       id: agent.id,
       serverId: input.serverId,
-      serverLabel: input.serverId,
-      title: agent.title ?? null,
+      serverLabel: input.serverLabel ?? input.serverId,
+      title: agent.title,
       status: agent.status,
       turn: agent.turn,
       lastActivityAt: agent.lastActivityAt,
@@ -112,18 +111,25 @@ export async function fetchAgentHistoryPage(input: {
       pendingPermissionCount: agent.pendingPermissions.length,
       requiresAttention: agent.requiresAttention,
       attentionReason: agent.attentionReason,
-      attentionTimestamp: agent.attentionTimestamp ?? null,
-      archivedAt: agent.archivedAt ?? null,
+      attentionTimestamp: agent.attentionTimestamp,
+      archivedAt: agent.archivedAt,
       createdAt: agent.createdAt,
       labels: agent.labels,
-      projectPlacement: agent.projectPlacement,
-    })),
+      projectPlacement: resolveProjectPlacement({
+        projectPlacement: entry.project,
+        cwd: agent.cwd,
+      }),
+    });
+  }
+  return {
+    isSearchTruncated: payload.searchTruncated === true,
+    agents: [...agents.values()],
     pageInfo: payload.pageInfo,
   };
 }
 
-function sortByLatestActivity(agents: AggregatedAgent[]): AggregatedAgent[] {
-  return [...agents].sort((a, b) => b.lastActivityAt.getTime() - a.lastActivityAt.getTime());
+function compareLatestActivity(a: AggregatedAgent, b: AggregatedAgent): number {
+  return b.lastActivityAt.getTime() - a.lastActivityAt.getTime();
 }
 
 /**
@@ -180,6 +186,7 @@ export async function fetchAgentHistoryBatch(input: {
       const page = await fetchAgentHistoryPage({
         client: host.client,
         serverId: host.serverId,
+        serverLabel: host.serverLabel,
         cursor: cursorByServerId[host.serverId] ?? null,
         ...(input.search ? { search: input.search } : {}),
       });
@@ -205,14 +212,12 @@ export async function fetchAgentHistoryBatch(input: {
       : [],
   );
 
-  const agents = pages.flatMap(({ host, page }) =>
-    page.agents.map((agent) => Object.assign({}, agent, { serverLabel: host.serverLabel })),
-  );
+  const agents = pages.flatMap(({ page }) => page.agents);
   const pageInfoByServerId = Object.fromEntries(
     pages.map(({ host, page }) => [host.serverId, page.pageInfo]),
   );
   return {
-    agents: sortByLatestActivity(agents),
+    agents: agents.sort(compareLatestActivity),
     pageInfoByServerId,
     hostErrors,
     ...(input.search
@@ -360,13 +365,13 @@ export function useAgentHistory(options: {
 
   const agents = useMemo(() => {
     const pages = data?.pages ?? [];
-    const historyAgents = pages.flatMap((page) => page.agents);
-    const labelledAgents = historyAgents.map((agent) =>
-      Object.assign({}, agent, {
-        serverLabel: serverLabelById.get(agent.serverId) ?? agent.serverLabel,
+    const rows = pages.flatMap((page) =>
+      page.agents.map((agent) => {
+        const serverLabel = serverLabelById.get(agent.serverId) ?? agent.serverLabel;
+        return agent.serverLabel === serverLabel ? agent : { ...agent, serverLabel };
       }),
     );
-    return sortByLatestActivity(labelledAgents);
+    return pages.length > 1 ? rows.sort(compareLatestActivity) : rows;
   }, [data?.pages, serverLabelById]);
   const isInitialLoad = isLoading && agents.length === 0;
   const isRevalidating = isFetching && !isFetchingNextPage && agents.length > 0;

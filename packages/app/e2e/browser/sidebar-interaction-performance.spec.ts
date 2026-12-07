@@ -44,6 +44,25 @@ async function point(page: Page, testId: string) {
   return { x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2 };
 }
 
+async function sampleHistoryNavigation(
+  page: Page,
+  agentId: string,
+  sample: (action: string, operation: () => Promise<void>) => Promise<void>,
+) {
+  const historyButton = page.getByTestId("sidebar-sessions");
+  const chatRow = page.getByTestId(`agent-row-${getServerId()}-${agentId}`);
+  for (let index = 0; index < 4; index++) {
+    const target = await point(page, "sidebar-sessions");
+    await sample(index === 0 ? "history-open-first" : "history-open-cached", async () => {
+      await page.mouse.click(target.x, target.y);
+      await expect(chatRow).toBeVisible();
+    });
+    await page.goBack({ waitUntil: "commit" });
+    await expect(historyButton).toBeVisible();
+    await expect(chatRow).toHaveCount(0);
+  }
+}
+
 test("profile populated sidebar interactions", async ({ page }, testInfo) => {
   test.skip(!enabled, "Run with PASEO_SIDEBAR_INTERACTION_PERF_E2E=1");
   test.setTimeout(180_000);
@@ -197,6 +216,8 @@ test("profile populated sidebar interactions", async ({ page }, testInfo) => {
         await expect(page).toHaveURL(new RegExp(workspaceId));
       });
     }
+
+    await sampleHistoryNavigation(page, agents[0]!.id, sample);
 
     if (collectCpuProfile) {
       const { profile } = await cdp.send("Profiler.stop");
