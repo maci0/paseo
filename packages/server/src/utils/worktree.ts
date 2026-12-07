@@ -4,7 +4,7 @@ import { copyFile, mkdir, readdir, rm, stat } from "fs/promises";
 import { join, basename, dirname, isAbsolute, resolve, sep } from "path";
 import net from "node:net";
 import { createHash } from "node:crypto";
-import { StringDecoder } from "node:string_decoder";
+import { createGitOutputFields } from "./git-output-fields.js";
 import stripAnsi from "strip-ansi";
 import pLimit from "p-limit";
 import { execCommand } from "@getpaseo/plugin/server";
@@ -1327,10 +1327,7 @@ export async function readGitWorktreeEntries(
 
 function createWorktreeEntryReader(lineDelimited: boolean) {
   const entries: ParsedWorktreeEntry[] = [];
-  const decoder = new StringDecoder("utf8");
-  const delimiter = lineDelimited ? "\n" : "\0";
   let current: ParsedWorktreeEntry | null = null;
-  let pending = "";
 
   function readToken(rawToken: string): void {
     const token = lineDelimited ? rawToken.replace(/\r$/, "") : rawToken;
@@ -1365,23 +1362,11 @@ function createWorktreeEntryReader(lineDelimited: boolean) {
     }
   }
 
-  function readChunk(chunk: string): void {
-    const text = pending + chunk;
-    let start = 0;
-    for (let end = text.indexOf(delimiter); end >= 0; end = text.indexOf(delimiter, start)) {
-      readToken(text.slice(start, end));
-      start = end + 1;
-    }
-    pending = text.slice(start);
-  }
-
+  const fields = createGitOutputFields(lineDelimited ? "\n" : "\0", readToken);
   return {
-    write(chunk: Buffer) {
-      readChunk(decoder.write(chunk));
-    },
+    write: fields.write,
     finish(buffered: string) {
-      readChunk(decoder.end() + buffered);
-      if (pending) readToken(pending);
+      fields.finish(buffered);
       if (current?.path) entries.push(current);
       return entries;
     },

@@ -1,3 +1,4 @@
+import { createGitOutputFields } from "../../utils/git-output-fields.js";
 import { parseGitRevParsePath } from "../../utils/git-rev-parse-path.js";
 import { readGitInputs } from "./inputs.js";
 import { Patches } from "./patches.js";
@@ -138,30 +139,51 @@ function parseDiffStatCount(value: string): number {
   return Number.isSafeInteger(parsed) ? parsed : 0;
 }
 
-function parseStats(
-  text: string,
-): Map<string, { additions: number; deletions: number; binary: boolean }> {
-  const fields = text.split("\0");
+async function readFields(
+  args: string[],
+  options: GitCommandOptions,
+  onField: (field: string) => void,
+): Promise<void> {
+  const fields = createGitOutputFields("\0", onField);
+  const result = await runGitCommand(args, {
+    ...options,
+    maxOutputBytes: Infinity,
+    onStdout: fields.write,
+  });
+  if (result.truncated) throw new Error("Diff entry list exceeded the git output budget");
+  fields.finish(result.stdout);
+}
+
+async function readStats(args: string[], options: GitCommandOptions) {
   const stats = new Map<string, { additions: number; deletions: number; binary: boolean }>();
-  for (let index = 0; index < fields.length - 1; index++) {
-    const line = fields[index];
-    const tab = line.indexOf("\t");
-    const second = line.indexOf("\t", tab + 1);
-    const add = line.slice(0, tab);
-    const del = line.slice(tab + 1, second);
-    let path = line.slice(second + 1);
-    if (!path) {
-      index++;
-      path = fields[++index];
+  let rename:
+    | { counts: { additions: number; deletions: number; binary: boolean }; old: boolean }
+    | undefined;
+  await readFields([...args, "--numstat", "-z"], options, (field) => {
+    if (rename) {
+      if (rename.old) rename.old = false;
+      else {
+        stats.set(field, rename.counts);
+        rename = undefined;
+      }
+      return;
     }
-    stats.set(path, {
+    const tab = field.indexOf("\t");
+    const second = field.indexOf("\t", tab + 1);
+    const add = field.slice(0, tab);
+    const del = field.slice(tab + 1, second);
+    const path = field.slice(second + 1);
+    const counts = {
       additions: parseDiffStatCount(add),
       deletions: parseDiffStatCount(del),
       binary: add === "-",
-    });
-  }
+    };
+    if (path) stats.set(path, counts);
+    else rename = { counts, old: true };
+  });
   return stats;
 }
+
 export async function listComparison(
   compare: Compare,
   revisions?: ComparisonRevisions,
@@ -369,32 +391,53 @@ async function readTrackedFiles(
   worktreeInputs: Map<string, WorktreeInput>;
   interpretationPaths: Set<string>;
 }> {
-  const [raw, stat] = await Promise.all([
-    runGitCommand([...args.filter((arg) => arg !== "-w"), "--raw", "--no-abbrev", "-z"], options),
-    runGitCommand([...args, "--numstat", "-z"], options),
-  ]);
-  if (raw.truncated || stat.truncated)
-    throw new Error("Diff entry list exceeded the git output budget");
-  const stats = parseStats(stat.stdout);
-  const fields = raw.stdout.split("\0");
+  let readyStats: Awaited<ReturnType<typeof readStats>> | undefined;
+  const pending: Array<{ path: string; header: string[]; oldPath: string | null }> = [];
+  const statsRead = readStats(args, options).then((result) => {
+    readyStats = result;
+    for (const record of pending)
+      addTrackedFile(record.path, record.header, record.oldPath, result);
+    pending.length = 0;
+    return result;
+  });
   const files: ListedFile[] = [];
   const worktreeInputs = new Map<string, WorktreeInput>();
   const interpretationPaths = new Set<string>();
-  const metadata = [];
-  for (let index = 0; index < fields.length - 1; index++) {
-    const header = fields[index].split(" ");
+  const metadata: Array<() => Promise<void>> = [];
+  let rawHeader: string[] | undefined;
+  let renameFrom: string | null = null;
+  const rawRead = readFields(
+    [...args.filter((arg) => arg !== "-w"), "--raw", "--no-abbrev", "-z"],
+    options,
+    (path) => {
+      if (!rawHeader) {
+        rawHeader = path.split(" ");
+        return;
+      }
+      const code = rawHeader[4]?.[0];
+      if ((code === "R" || code === "C") && renameFrom === null) {
+        renameFrom = path;
+        return;
+      }
+      if (readyStats) addTrackedFile(path, rawHeader, renameFrom, readyStats);
+      else pending.push({ path, header: rawHeader, oldPath: renameFrom });
+      rawHeader = undefined;
+      renameFrom = null;
+    },
+  );
+
+  function addTrackedFile(
+    path: string,
+    header: string[],
+    oldPath: string | null,
+    stats: Awaited<ReturnType<typeof readStats>>,
+  ) {
     const code = header[4]?.[0];
-    let path = fields[++index];
-    let oldPath: string | null = null;
-    if (code === "R" || code === "C") {
-      oldPath = path;
-      path = fields[++index];
-    }
     interpretationPaths.add(path);
     if (oldPath !== null) interpretationPaths.add(oldPath);
     const counts = stats.get(path);
     // With -w, a raw metadata entry need not have a numstat record.
-    if (!counts && compare.ignoreWhitespace) continue;
+    if (!counts && compare.ignoreWhitespace) return;
     if (!counts) throw new Error(`Missing diff statistics for ${path}`);
     let change: DiffEntry["change"] = "modified";
     if (code === "A") change = "added";
@@ -439,6 +482,9 @@ async function readTrackedFiles(
       identity,
       source: { kind: "tracked" },
     });
+  }
+  for (const result of await Promise.allSettled([statsRead, rawRead])) {
+    if (result.status === "rejected") throw result.reason;
   }
   await readDiffMetadata(metadata);
   return { files, worktreeInputs, interpretationPaths };
@@ -522,18 +568,12 @@ async function listUntrackedFiles(
   const cwd = options.cwd;
   const files: ListedFile[] = [];
   const worktreeInputs = new Map<string, WorktreeInput>();
-  const untracked = await runGitCommand(
-    ["ls-files", "--others", "--exclude-standard", "-z"],
-    options,
-  );
+  const paths: string[] = [];
+  await readFields(["ls-files", "--others", "--exclude-standard", "-z"], options, (path) => {
+    if (path) paths.push(path);
+  });
   function* readUntrackedMetadata() {
-    const output = untracked.stdout;
-    for (let start = 0; start < output.length; ) {
-      const delimiter = output.indexOf("\0", start);
-      const end = delimiter === -1 ? output.length : delimiter;
-      const path = output.slice(start, end);
-      start = end + 1;
-      if (!path) continue;
+    for (const path of paths) {
       yield () =>
         diffMetadataIo(async () => {
           const fullPath = resolve(cwd, path);

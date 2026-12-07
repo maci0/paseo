@@ -51,6 +51,7 @@ import {
   warmCheckoutShortstatInBackground,
   prepareAllChangesIndex,
   parseCheckoutFileChanges,
+  createTrackedCheckoutFields,
   addUntrackedCheckoutFiles,
   sortAndDeduplicateCheckoutChanges,
 } from "./checkout-git.js";
@@ -80,6 +81,18 @@ it("deduplicates Git change paths while keeping tracked status and exact path sp
     { path: "new", status: "A", isNew: true, isDeleted: false },
     { path: "removed", status: "D", isNew: false, isDeleted: true },
     { path: "untracked", status: "U", isNew: true, isDeleted: false, isUntracked: true },
+  ]);
+});
+
+it("keeps rename fields and UTF-8 paths across arbitrary Git chunks", () => {
+  const changes: ReturnType<typeof parseCheckoutFileChanges> = [];
+  const fields = createTrackedCheckoutFields(changes);
+  const output = Buffer.from("R100\0old\nname\0新name \0M\0modified");
+  for (const byte of output) fields.write(Buffer.from([byte]));
+  fields.finish();
+  expect(changes).toEqual([
+    { path: "新name ", oldPath: "old\nname", status: "R100", isNew: false, isDeleted: false },
+    { path: "modified", status: "M", isNew: false, isDeleted: false },
   ]);
 });
 

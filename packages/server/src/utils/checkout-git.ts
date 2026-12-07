@@ -42,6 +42,7 @@ import {
 import type { CheckoutReadSession } from "./checkout-read-session.js";
 import { areEquivalentPaths, normalizePathForComparison } from "./path.js";
 import { parseGitRevParsePath, resolveGitRevParsePath } from "./git-rev-parse-path.js";
+import { createGitOutputFields } from "./git-output-fields.js";
 import { runGitCommand, type RunGitCommand } from "./run-git-command.js";
 import { readGitFileContents, readGitFileContentAtRef } from "./git-file-contents.js";
 import { unquoteGitPath } from "./git-quoted-path.js";
@@ -550,66 +551,75 @@ async function listCheckoutFileChanges(
   refs: CheckoutDiffRefs,
   ignoreWhitespace = false,
 ): Promise<CheckoutFileChange[]> {
-  const { stdout: nameStatusOut } = await runGitCommand(
+  const changes: CheckoutFileChange[] = [];
+  const tracked = createTrackedCheckoutFields(changes);
+  const options = {
+    cwd,
+    envOverlay: { ...READ_ONLY_GIT_ENV, ...refs.indexEnv },
+    maxOutputBytes: Infinity,
+  };
+  const trackedResult = await runGitCommand(
     buildGitDiffArgs({
       ignoreWhitespace,
       extra: ["-z", "--name-status", ...getCheckoutDiffRefArgs(refs)],
     }),
-    { cwd, envOverlay: { ...READ_ONLY_GIT_ENV, ...refs.indexEnv } },
+    { ...options, onStdout: tracked.write },
   );
-  const changes = parseCheckoutFileChanges(nameStatusOut);
+  if (trackedResult.truncated) throw new Error("Tracked change listing was truncated");
+  tracked.finish(trackedResult.stdout);
   if (refs.includeUntracked) {
-    const { stdout: untrackedOut } = await runGitCommand(
-      ["ls-files", "-z", "--others", "--exclude-standard"],
-      {
-        cwd,
-        envOverlay: { ...READ_ONLY_GIT_ENV, ...refs.indexEnv },
-      },
-    );
-    addUntrackedCheckoutFiles(changes, untrackedOut);
+    const untracked = createUntrackedCheckoutFields(changes);
+    const result = await runGitCommand(["ls-files", "-z", "--others", "--exclude-standard"], {
+      ...options,
+      onStdout: untracked.write,
+    });
+    if (result.truncated) throw new Error("Untracked change listing was truncated");
+    untracked.finish(result.stdout);
   }
   return sortAndDeduplicateCheckoutChanges(changes);
 }
 
-/** Reads NUL-delimited Git output without allocating an array of path and status tokens. */
-function checkoutChangeFields(output: string): () => string | undefined {
-  let start = 0;
-  return () => {
-    if (start >= output.length) return undefined;
-    const delimiter = output.indexOf("\0", start);
-    const end = delimiter === -1 ? output.length : delimiter;
-    const field = output.slice(start, end);
-    start = end + 1;
-    return field;
-  };
+export function createTrackedCheckoutFields(changes: CheckoutFileChange[]) {
+  let status = "";
+  let oldPath: string | undefined;
+  return createGitOutputFields("\0", (field) => {
+    if (!status) {
+      status = field;
+      return;
+    }
+    const code = status[0];
+    if ((code === "R" || code === "C") && oldPath === undefined) {
+      oldPath = field;
+      return;
+    }
+    if (field) {
+      changes.push({
+        path: field,
+        ...(oldPath ? { oldPath } : {}),
+        status,
+        isNew: code === "A",
+        isDeleted: code === "D",
+      });
+    }
+    status = "";
+    oldPath = undefined;
+  });
+}
+
+export function createUntrackedCheckoutFields(changes: CheckoutFileChange[]) {
+  return createGitOutputFields("\0", (path) => {
+    if (path) changes.push({ path, status: "U", isNew: true, isDeleted: false, isUntracked: true });
+  });
 }
 
 export function parseCheckoutFileChanges(nameStatus: string): CheckoutFileChange[] {
   const changes: CheckoutFileChange[] = [];
-  const fields = checkoutChangeFields(nameStatus);
-  for (let status = fields(); status !== undefined; status = fields()) {
-    if (!status) continue;
-    const code = status[0];
-    const renamedOrCopied = code === "R" || code === "C";
-    const oldPath = renamedOrCopied ? fields() : undefined;
-    const path = fields();
-    if (!path) continue;
-    changes.push({
-      path,
-      ...(oldPath ? { oldPath } : {}),
-      status,
-      isNew: code === "A",
-      isDeleted: code === "D",
-    });
-  }
+  createTrackedCheckoutFields(changes).finish(nameStatus);
   return changes;
 }
 
 export function addUntrackedCheckoutFiles(changes: CheckoutFileChange[], output: string): void {
-  const fields = checkoutChangeFields(output);
-  for (let path = fields(); path !== undefined; path = fields()) {
-    if (path) changes.push({ path, status: "U", isNew: true, isDeleted: false, isUntracked: true });
-  }
+  createUntrackedCheckoutFields(changes).finish(output);
 }
 
 export function sortAndDeduplicateCheckoutChanges(
