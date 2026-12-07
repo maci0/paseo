@@ -3,10 +3,10 @@ import { writeFile } from "node:fs/promises";
 
 const baseUrl = process.env.PASEO_PROFILE_APP_URL ?? "http://localhost:19010";
 const digits = parseDigits(process.env.PASEO_PROFILE_WORKSPACE_DIGITS ?? "1234567");
-const lruSize = Number(process.env.PASEO_PROFILE_WORKSPACE_LRU_SIZE ?? 3);
-const retainedRepeatCount = Number(process.env.PASEO_PROFILE_RETAINED_REPEATS ?? 1);
-const warmQuietMs = Number(process.env.PASEO_PROFILE_WARM_QUIET_MS ?? 300);
-const finalWaitMs = Number(process.env.PASEO_PROFILE_FINAL_WAIT_MS ?? 1_000);
+const lruSize = positiveFiniteEnv("PASEO_PROFILE_WORKSPACE_LRU_SIZE", 3);
+const retainedRepeatCount = positiveFiniteEnv("PASEO_PROFILE_RETAINED_REPEATS", 1);
+const warmQuietMs = positiveFiniteEnv("PASEO_PROFILE_WARM_QUIET_MS", 300);
+const finalWaitMs = positiveFiniteEnv("PASEO_PROFILE_FINAL_WAIT_MS", 1_000);
 const headless = process.env.PASEO_PROFILE_HEADLESS !== "0";
 const dumpCommits = process.env.PASEO_PROFILE_DUMP_COMMITS === "1";
 const cpuProfilePath = process.env.PASEO_PROFILE_CPU_PATH;
@@ -20,6 +20,16 @@ function parseDigits(value) {
     throw new Error("PASEO_PROFILE_WORKSPACE_DIGITS must contain unique digits from 1 through 9");
   }
   return parsed;
+}
+
+// A typo'd env value must refuse the run: NaN counts measured nothing and
+// Infinity/0 counts looped forever or vacuously, none matching the intent.
+function positiveFiniteEnv(name, fallback) {
+  const value = Number(process.env[name] ?? fallback);
+  if (!Number.isFinite(value) || value <= 0) {
+    throw new Error(`${name} must be a positive finite number, got ${process.env[name]}`);
+  }
+  return value;
 }
 
 function round(value) {

@@ -9,6 +9,7 @@ const OFFER = {
 };
 
 const DIRECT_ENDPOINT = "localhost:6767";
+const daemonUrl = process.env.DAEMON_URL ?? "ws://localhost:6767/ws";
 const PING_COUNT = 20;
 const WARMUP_COUNT = 3;
 
@@ -85,6 +86,23 @@ async function measurePings(
 
 async function main() {
   console.log("=== Relay Latency Measurement ===\n");
+  console.log(`Daemon: ${daemonUrl}`);
+  console.log(
+    "Relay endpoint: relay.paseo.sh:443 (production exit; set RELAY_ENDPOINT is not wired - see OFFER)",
+  );
+
+  // Refuse before measuring: an unreachable daemon used to leave every ping
+  // loop empty and still print "Median: NaN" as if it were a latency.
+  const probe = new DaemonClient({ url: daemonUrl });
+  try {
+    await probe.ping({ timeoutMs: 5000 });
+  } catch (err) {
+    throw new Error(
+      `Daemon at ${daemonUrl} is not reachable (${err instanceof Error ? err.message : String(err)}); refusing to report relay latency`,
+    );
+  } finally {
+    probe.close().catch(() => undefined);
+  }
 
   // Measure direct connection
   console.log("Connecting direct...");

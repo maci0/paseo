@@ -3,17 +3,18 @@ import { performance } from "node:perf_hooks";
 import { chromium } from "playwright";
 
 const baseUrl = process.env.PASEO_PROFILE_APP_URL ?? "http://localhost:19010";
-const cadenceMs = Number(process.env.PASEO_PROFILE_TYPING_CADENCE_MS ?? 16);
+const cadenceMs = positiveFiniteEnv("PASEO_PROFILE_TYPING_CADENCE_MS", 16);
 const scenario = process.env.PASEO_PROFILE_TYPING_SCENARIO ?? "continuous-text";
 if (!["continuous-text", "height-growth"].includes(scenario)) {
   throw new Error(
     `Unknown PASEO_PROFILE_TYPING_SCENARIO: ${scenario}. Use continuous-text or height-growth.`,
   );
 }
-const sampleCount = Number(
-  process.env.PASEO_PROFILE_TYPING_KEYS ?? (scenario === "height-growth" ? 24 : 300),
+const sampleCount = positiveFiniteEnv(
+  "PASEO_PROFILE_TYPING_KEYS",
+  scenario === "height-growth" ? 24 : 300,
 );
-const repeatCount = Number(process.env.PASEO_PROFILE_TYPING_REPEATS ?? 3);
+const repeatCount = positiveFiniteEnv("PASEO_PROFILE_TYPING_REPEATS", 3);
 const workspaceDigit = process.env.PASEO_PROFILE_WORKSPACE_DIGIT ?? "1";
 const headless = process.env.PASEO_PROFILE_HEADLESS !== "0";
 const cpuProfilePath = process.env.PASEO_PROFILE_CPU_PATH;
@@ -26,6 +27,16 @@ const measuredInput = Array.from({ length: sampleCount }, (_, index) => {
   return { key: alphabet[index % alphabet.length], text: alphabet[index % alphabet.length] };
 });
 const measuredText = measuredInput.map((input) => input.text).join("");
+
+// A typo'd env value must refuse the run: NaN counts measured nothing and
+// Infinity/0 counts looped forever or vacuously, none matching the intent.
+function positiveFiniteEnv(name, fallback) {
+  const value = Number(process.env[name] ?? fallback);
+  if (!Number.isFinite(value) || value <= 0) {
+    throw new Error(`${name} must be a positive finite number, got ${process.env[name]}`);
+  }
+  return value;
+}
 
 function round(value) {
   return Math.round(value * 100) / 100;
@@ -568,8 +579,7 @@ async function measureTarget(page, input, target, originalText) {
     inputProcessing: summarize(processing),
     p95DispatchLatenessMs: round(percentile(dispatchLateness, 0.95)),
     // NaN when nothing was dispatched; Math.max(...[]) was -Infinity.
-    maxDispatchLatenessMs:
-      dispatchLateness.length > 0 ? round(Math.max(...dispatchLateness)) : NaN,
+    maxDispatchLatenessMs: dispatchLateness.length > 0 ? round(Math.max(...dispatchLateness)) : NaN,
     coalescedFrames: measuredText.length - state.paintedFrames,
     reactCommitCount: rootCommits.length,
     rootReactDurationMs: round(rootCommits.reduce((sum, commit) => sum + commit.rootDurationMs, 0)),

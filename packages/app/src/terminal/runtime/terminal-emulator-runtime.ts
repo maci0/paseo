@@ -1,4 +1,5 @@
 import { ClipboardAddon } from "@xterm/addon-clipboard";
+import { emitTerminalStage } from "@getpaseo/client/internal/terminal-probe";
 import { FitAddon } from "@xterm/addon-fit";
 import { ImageAddon } from "@xterm/addon-image";
 import { SearchAddon } from "@xterm/addon-search";
@@ -923,6 +924,7 @@ export class TerminalEmulatorRuntime {
       suppressInput: input.suppressInput ?? false,
       ...(input.onCommitted ? { onCommitted: input.onCommitted } : {}),
     });
+    emitTerminalStage("runtime-write-enqueued", this.outputOperations.length);
     this.processOutputQueue();
   }
 
@@ -1218,13 +1220,16 @@ export class TerminalEmulatorRuntime {
     }
     this.hasUngatedWrites = true;
     const onCommitted = operation.onCommitted;
+    emitTerminalStage("runtime-operation-start");
     const commit = () => {
       if (!this.pendingWriteCommits.delete(commit)) {
         return;
       }
+      emitTerminalStage("runtime-xterm-committed");
       onCommitted?.();
     };
     this.pendingWriteCommits.add(commit);
+    emitTerminalStage("runtime-xterm-write");
     try {
       terminal.write(operation.data, commit);
     } catch {
@@ -1317,7 +1322,9 @@ export class TerminalEmulatorRuntime {
     }, OUTPUT_OPERATION_TIMEOUT_MS);
 
     try {
+      emitTerminalStage("runtime-xterm-write");
       terminal.write(data, () => {
+        emitTerminalStage("runtime-xterm-committed");
         finalizeOperation(operation);
       });
     } catch {
