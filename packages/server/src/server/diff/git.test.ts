@@ -904,7 +904,11 @@ test("scopes modified commit files while preserving cross-directory renames", as
       change: "renamed",
       oldPath: "original.txt",
     });
+    expect(renamed.files).toHaveLength(1);
     await renamed.close();
+    const oldName = await listCommitPathComparison(cwd, head, base, "original.txt");
+    expect(oldName.files).toEqual([]);
+    await oldName.close();
   } finally {
     await rm(cwd, { recursive: true, force: true });
   }
