@@ -4,6 +4,7 @@ import {
   type TerminalReplayMetadata,
   type TerminalReplayOptions,
 } from "./terminal-replay.js";
+import { TerminalWorkspaceIndex } from "./terminal-workspace-index.js";
 import {
   createTerminal,
   type LocalTerminalSession,
@@ -112,7 +113,7 @@ export interface TerminalManager {
     options?: { start?: number; end?: number; stripAnsi?: boolean },
   ): Promise<CaptureTerminalLinesResult>;
   listDirectories(): string[];
-  listTerminalSessions?(): TerminalSession[];
+  listTerminalSessions?(workspaceId?: string): TerminalSession[];
   killAll(): void;
   subscribeTerminalsChanged(listener: TerminalsChangedListener): () => void;
   subscribeTerminalActivity(listener: TerminalActivityListener): () => void;
@@ -138,12 +139,16 @@ export interface LocalTerminalManager extends TerminalManager {
 /** Enumerate each terminal once, including terminals in nested directories. */
 export async function listAllTerminalSessions(
   manager: Pick<TerminalManager, "listTerminalSessions" | "listDirectories" | "getTerminals">,
+  workspaceId?: string,
 ): Promise<TerminalSession[]> {
-  if (manager.listTerminalSessions) return manager.listTerminalSessions();
+  if (manager.listTerminalSessions) return manager.listTerminalSessions(workspaceId);
   const lists = await Promise.all(
     manager.listDirectories().map((cwd) => manager.getTerminals(cwd)),
   );
-  return [...new Map(lists.flat().map((session) => [session.id, session])).values()];
+  const sessions = lists
+    .flat()
+    .filter((session) => workspaceId === undefined || session.workspaceId === workspaceId);
+  return [...new Map(sessions.map((session) => [session.id, session])).values()];
 }
 
 function createActivityToken(): string {
@@ -155,6 +160,7 @@ export function createTerminalManager(
 ): LocalTerminalManager {
   const terminalsByCwd = new Map<string, TerminalSession[]>();
   const terminalsById = new Map<string, LocalTerminalSession>();
+  const terminalsByWorkspace = new TerminalWorkspaceIndex();
   const terminalExitUnsubscribeById = new Map<string, () => void>();
   const terminalTitleUnsubscribeById = new Map<string, () => void>();
   const terminalActivityUnsubscribeById = new Map<string, () => void>();
@@ -188,6 +194,7 @@ export function createTerminalManager(
     }
 
     terminalsById.delete(id);
+    terminalsByWorkspace.delete(session);
     terminalActivityTokenById.delete(id);
 
     const terminals = terminalsByCwd.get(session.cwd);
@@ -246,6 +253,7 @@ export function createTerminalManager(
 
   function registerSession(session: LocalTerminalSession): LocalTerminalSession {
     terminalsById.set(session.id, session);
+    terminalsByWorkspace.add(session);
     const unsubscribeExit = session.onExit(() => {
       removeSessionById(session.id, { kill: false });
     });
@@ -528,8 +536,10 @@ export function createTerminalManager(
       return session.captureLines(options);
     },
 
-    listTerminalSessions(): TerminalSession[] {
-      return [...terminalsById.values()];
+    listTerminalSessions(workspaceId?: string): TerminalSession[] {
+      return workspaceId === undefined
+        ? [...terminalsById.values()]
+        : terminalsByWorkspace.list(workspaceId);
     },
 
     listDirectories(): string[] {

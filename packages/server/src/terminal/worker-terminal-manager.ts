@@ -61,6 +61,8 @@ import type {
   WorkerTerminalInfo,
 } from "./terminal-worker-protocol.js";
 
+import { TerminalWorkspaceIndex } from "./terminal-workspace-index.js";
+
 const REQUEST_TIMEOUT_MS = 10000;
 
 type RequiredWorkerTerminalInfo = WorkerTerminalInfo & { workspaceId: string };
@@ -124,7 +126,7 @@ interface WorkerTerminalManagerOptions {
 
 /** The daemon's terminal manager: its terminals live in a worker that can outlive it. */
 export interface DaemonTerminalManager extends TerminalManager {
-  listTerminalSessions(): TerminalSession[];
+  listTerminalSessions(workspaceId?: string): TerminalSession[];
   /** Registers every terminal the connected worker already runs. Resolves with their count. */
   adoptTerminals(): Promise<number>;
   /** Kills every terminal and verifies their programs ended. */
@@ -175,6 +177,7 @@ export function createWorkerTerminalManager(
   const pendingRequests = new Map<string, PendingRequest>();
   const inFlight = new Set<Promise<void>>();
   const recordsById = new Map<string, WorkerTerminalRecord>();
+  const terminalsByWorkspace = new TerminalWorkspaceIndex();
   const terminalIdsByCwd = new Map<string, Set<string>>();
   const terminalActivityTokenById = new Map<string, string>();
   // Creation owns a reference to the session independently of the live-terminal
@@ -251,7 +254,10 @@ export function createWorkerTerminalManager(
   }): TerminalSession {
     const existing = recordsById.get(input.info.id);
     if (existing) {
+      const movedOwner = existing.info.workspaceId !== input.info.workspaceId;
+      if (movedOwner) terminalsByWorkspace.delete(existing.session);
       existing.info = cloneTerminalInfo(input.info);
+      if (movedOwner) terminalsByWorkspace.add(existing.session);
       existing.state = input.state;
       return existing.session;
     }
@@ -416,6 +422,7 @@ export function createWorkerTerminalManager(
 
     record.session = session;
     recordsById.set(record.info.id, record);
+    terminalsByWorkspace.add(session);
     const terminalIds = terminalIdsByCwd.get(record.info.cwd) ?? new Set<string>();
     terminalIds.add(record.info.id);
     terminalIdsByCwd.set(record.info.cwd, terminalIds);
@@ -428,6 +435,7 @@ export function createWorkerTerminalManager(
       return undefined;
     }
     recordsById.delete(terminalId);
+    terminalsByWorkspace.delete(record.session);
     terminalActivityTokenById.delete(terminalId);
     const terminalIds = terminalIdsByCwd.get(record.info.cwd);
     if (terminalIds) {
@@ -977,8 +985,10 @@ export function createWorkerTerminalManager(
       })) as CaptureTerminalLinesResult;
     },
 
-    listTerminalSessions(): TerminalSession[] {
-      return Array.from(recordsById.values(), (record) => record.session);
+    listTerminalSessions(workspaceId?: string): TerminalSession[] {
+      return workspaceId === undefined
+        ? Array.from(recordsById.values(), (record) => record.session)
+        : terminalsByWorkspace.list(workspaceId);
     },
 
     listDirectories(): string[] {
