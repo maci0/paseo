@@ -1,9 +1,4 @@
-import {
-  type MatchClass,
-  scoreMatch,
-  textFieldsMatchClass,
-  tokenizeQuery,
-} from "@getpaseo/protocol/search/text-match";
+import { type MatchClass, scoreMatch, tokenizeQuery } from "@getpaseo/protocol/search/text-match";
 import type { CommandCenterContribution } from "./contributions";
 import type { CommandCenterListMetrics } from "./list-metrics";
 
@@ -242,12 +237,27 @@ export function scoreSearchFields(
   return matchRank !== null ? { fieldRank: KEYWORD_FIELD_RANK, matchRank } : null;
 }
 
-/** How closely the query matched the fields; see `MatchClass`. Null when it does not match. */
-export function searchFieldsMatchClass(
-  query: string,
-  fields: CommandCenterSearchFields,
-): MatchClass | null {
-  return textFieldsMatchClass(query, [...fields.visible, ...fields.hidden]);
+/** Reuse the common visible fields when testing an optional agent title against this workspace. */
+export function prepareWorkspaceTextMatch(tokens: readonly string[], fields: readonly string[]) {
+  const baseRanks = tokens.map((token) => bestFieldRank(token, fields, null));
+  return (title?: string): { matchClass: MatchClass; score: CommandCenterScore } | null => {
+    let matchRank = 0;
+    let weakest = FIELD_START_RANK;
+    for (let index = 0; index < tokens.length; index++) {
+      let rank = baseRanks[index] ?? null;
+      if (title !== undefined && rank !== FIELD_START_RANK) {
+        const titleRank = scoreTokenInField(tokens[index]!, title);
+        if (titleRank !== null && (rank === null || titleRank < rank)) rank = titleRank;
+      }
+      if (rank === null) return null;
+      matchRank += rank;
+      weakest = Math.max(weakest, rank);
+    }
+    let matchClass: MatchClass = "word";
+    if (weakest === INSIDE_WORD_RANK) matchClass = "inside-word";
+    if (weakest === SCATTERED_RANK) matchClass = "scattered";
+    return { matchClass, score: { fieldRank: VISIBLE_FIELD_RANK, matchRank } };
+  };
 }
 
 /** Join non-empty subtitle parts with " · ", dropping null/undefined/empty. */

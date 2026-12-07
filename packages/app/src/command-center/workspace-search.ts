@@ -1,11 +1,13 @@
-import { compareMatchClasses, type MatchClass } from "@getpaseo/protocol/search/text-match";
+import {
+  compareMatchClasses,
+  tokenizeQuery,
+  type MatchClass,
+} from "@getpaseo/protocol/search/text-match";
 import {
   compareByRecency,
   compareCommandCenterScores,
-  scoreSearchFields,
-  searchFieldsMatchClass,
+  prepareWorkspaceTextMatch,
   type CommandCenterScore,
-  type CommandCenterSearchFields,
   type CommandCenterWorkspaceAgent,
   type CommandCenterWorkspaceResult,
 } from "./results";
@@ -48,24 +50,6 @@ interface ScoredWorkspace {
   changeRequestHit: boolean;
 }
 
-function ownSearchFields(workspace: CommandCenterWorkspaceResult) {
-  return { visible: [workspace.title, workspace.subtitle], hidden: [] };
-}
-
-/** An agent is found through its own title and its workspace's text together. */
-function agentSearchFields(
-  workspace: CommandCenterWorkspaceResult,
-  agent: CommandCenterWorkspaceAgent,
-) {
-  return { visible: [workspace.title, workspace.subtitle, agent.title], hidden: [] };
-}
-
-function scoreCandidate(query: string, fields: CommandCenterSearchFields): Candidate | null {
-  const score = scoreSearchFields(query, fields);
-  const matchClass = searchFieldsMatchClass(query, fields);
-  return score && matchClass ? { matchClass, score } : null;
-}
-
 function compareCandidates(left: Candidate, right: Candidate): number {
   return (
     compareMatchClasses(left.matchClass, right.matchClass) ||
@@ -102,10 +86,13 @@ interface AgentMatch extends Candidate {
  * text, so a query split across the two finds it. Agents arrive most recent first, so a tie
  * keeps the newer one.
  */
-function agentMatch(workspace: CommandCenterWorkspaceResult, query: string): AgentMatch | null {
+function agentMatch(
+  workspace: CommandCenterWorkspaceResult,
+  score: ReturnType<typeof prepareWorkspaceTextMatch>,
+): AgentMatch | null {
   let best: AgentMatch | null = null;
   for (const agent of workspace.agents) {
-    const candidate = scoreCandidate(query, agentSearchFields(workspace, agent));
+    const candidate = score(agent.title);
     if (candidate && (!best || compareCandidates(candidate, best) < 0)) {
       best = { agent, ...candidate };
     }
@@ -160,14 +147,16 @@ export function createWorkspaceRanker(): WorkspaceRanker {
     if (!query.trim()) return [...workspaces].sort(compareByRecency);
 
     const changeRequestNumber = parseChangeRequestQuery(query);
+    const tokens = tokenizeQuery(query);
     const matches: ScoredWorkspace[] = [];
     for (const workspace of workspaces) {
       const changeRequestHit =
         changeRequestNumber !== null && workspace.changeRequestNumber === changeRequestNumber;
-      const own = scoreCandidate(query, ownSearchFields(workspace));
+      const score = prepareWorkspaceTextMatch(tokens, [workspace.title, workspace.subtitle]);
+      const own = score();
       // A change-request hit is the workspace's own answer to the query.
       const throughAgent =
-        changeRequestHit || own?.matchClass === "word" ? null : agentMatch(workspace, query);
+        changeRequestHit || own?.matchClass === "word" ? null : agentMatch(workspace, score);
       // An agent is named only when it matches in a closer class than the workspace's own text.
       if (
         throughAgent &&
