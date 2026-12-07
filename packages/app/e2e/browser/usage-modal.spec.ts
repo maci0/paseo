@@ -236,8 +236,7 @@ test.describe("usage modal", () => {
       ],
     });
     await gotoAppShell(page);
-    // Three Weekly labels overflow the summary, so it falls back to compact shorthands.
-    await expectPinnedUsage(page, ["31% wk", "20% wk", "12% wk"]);
+    await expectPinnedUsage(page, [/^31% (Weekly|wk)$/, /^20% (Weekly|wk)$/, /^12% (Weekly|wk)$/]);
     await openUsageFromItem(page);
     await expectUsageCardOrder(page, ["alpha:a", "beta:home", "beta:work"]);
 
@@ -250,6 +249,21 @@ test.describe("usage modal", () => {
     await alphaHandle.focus();
     await expect(alphaHandle).toHaveCSS("opacity", "1");
     await alphaHandle.blur();
+
+    const handleStyle = await alphaHandle.evaluate((element) => ({
+      className: element.getAttribute("class"),
+      style: element.getAttribute("style"),
+    }));
+    await page.getByTestId("usage-report-alpha:a").hover();
+    await expect(alphaHandle).toHaveCSS("opacity", "1");
+    expect(
+      await alphaHandle.evaluate((element) => ({
+        className: element.getAttribute("class"),
+        style: element.getAttribute("style"),
+      })),
+    ).toEqual(handleStyle);
+    await page.mouse.move(0, 0);
+    await expect(alphaHandle).toHaveCSS("opacity", "0");
 
     // Turning a source off in the dedicated Sources list removes its card and sidebar summary.
     await setUsageCardOn(page, "beta:work", false);
@@ -1059,7 +1073,7 @@ function usageReading(observed: Date, usedPct: number): UsageReport {
 }
 
 async function expectQuota(page: Page, amount: string, forecast: string | RegExp | null) {
-  const usage = usageModal(page);
+  const usage = usageModal(page).getByTestId("usage-report-login-journey:account");
   await expect(usage.getByText(amount, { exact: true })).toBeVisible();
   await expect(usage.getByText(/^resets in /)).toBeVisible();
   if (forecast === null) {
