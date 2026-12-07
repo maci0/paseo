@@ -153,7 +153,9 @@ function round2(value: number): number {
  * dropped: leading idle is time-to-first-token, and trailing idle means the turn
  * ended mid-sample. First-paint frames are structural handovers. Existing blocks
  * may also snap complete on those frames, so their growth is reported separately
- * from the paced-growth CV.
+ * from the paced-growth CV. A handover still updates the screen, so the stall
+ * clock restarts on it and the gap into it is recorded; excluding it let a
+ * stream that stalled through a handover read as never stalling.
  */
 export function summarizeStreamSmoothness(
   samples: readonly StreamFrameSample[],
@@ -172,6 +174,11 @@ export function summarizeStreamSmoothness(
     const growth = isHandover ? 0 : sample.growthChars;
     if (isHandover && sample.growthChars > 0) {
       handoverGrowths.push(sample.growthChars);
+    }
+    if (isHandover && lastUpdateAtMs !== null) {
+      gapsMs.push(sample.timestampMs - lastUpdateAtMs);
+    }
+    if (isHandover) {
       lastUpdateAtMs = sample.timestampMs;
     }
     deltas.push(growth);
@@ -203,7 +210,10 @@ export function summarizeStreamSmoothness(
     charsPainted,
     meanCharsPerFrame: round2(mean),
     maxCharsInOneFrame: active.length > 0 ? Math.max(...active) : 0,
-    charsPerFrameCv: mean === 0 ? Number.POSITIVE_INFINITY : round2(Math.sqrt(variance) / mean),
+    // One active frame has no spread to measure: CV 0 read as perfectly
+    // steady for a stream that painted once. NaN fails the CV budget.
+    charsPerFrameCv:
+      active.length < 2 || mean === 0 ? Number.NaN : round2(Math.sqrt(variance) / mean),
     firstPaintFrames: firstPaints.length,
     firstPaintChars: firstPaints.reduce((sum, chars) => sum + chars, 0),
     maxFirstPaintCharsInOneFrame: firstPaints.length > 0 ? Math.max(...firstPaints) : 0,

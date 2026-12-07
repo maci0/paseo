@@ -330,7 +330,6 @@ const BURST_QUIET_MS = 400;
 interface BurstResult {
   bytesSeen: number;
   outputFrames: number;
-  snapshotFrames: number;
   restoreFrames: number;
   doneSeen: boolean;
   drainMs: number;
@@ -339,13 +338,12 @@ interface BurstResult {
 
 /**
  * Runs a node one-liner in the terminal that prints ~2MB rapidly, then records
- * inter-output-frame gaps until the stream goes quiet. Snapshot/restore frames
+ * inter-output-frame gaps until the burst marker arrives. Replay-begin frames
  * during the burst indicate the snapshot-churn path firing.
  */
 async function measureBurst(client: DaemonClientLike, terminalId: string): Promise<BurstResult> {
   let bytesSeen = 0;
   let outputFrames = 0;
-  let snapshotFrames = 0;
   let restoreFrames = 0;
   let doneSeen = false;
   const decoder = new TextDecoder(undefined, { stream: true });
@@ -442,7 +440,6 @@ async function measureBurst(client: DaemonClientLike, terminalId: string): Promi
   return {
     bytesSeen,
     outputFrames,
-    snapshotFrames,
     restoreFrames,
     doneSeen,
     // No burst frame at all: drainMs was startedAt-startedAt = 0, the best
@@ -675,7 +672,7 @@ async function runLevel(
       );
     }
     console.log(
-      `    burst drain=${burst.drainMs}ms frames=${burst.outputFrames} gap_p95=${burst.interFrameGapMs.p95}ms snap=${burst.snapshotFrames} restore=${burst.restoreFrames}`,
+      `    burst drain=${burst.drainMs}ms frames=${burst.outputFrames} gap_p95=${burst.interFrameGapMs.p95}ms restore=${burst.restoreFrames}`,
     );
     if (load.failure !== null) {
       throw new Error(
@@ -714,7 +711,6 @@ function printTable(results: LevelResult[]): void {
     pad("gap_max", 8),
     pad("drain", 8),
     pad("frames", 7),
-    pad("snap", 5),
     pad("restore", 8),
   ].join(" ");
   console.log(header);
@@ -732,7 +728,6 @@ function printTable(results: LevelResult[]): void {
         pad(r.burst.interFrameGapMs.max, 8),
         pad(r.burst.drainMs, 8),
         pad(r.burst.outputFrames, 7),
-        pad(r.burst.snapshotFrames, 5),
         pad(r.burst.restoreFrames, 8),
       ].join(" "),
     );

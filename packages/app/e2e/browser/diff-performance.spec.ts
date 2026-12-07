@@ -246,6 +246,12 @@ diffPerfDescribe("Diff canvas performance", () => {
       console.log(
         `[perf] Large-file canvas: ${JSON.stringify({ scrollReports, heapUsage, renderer })}`,
       );
+      // Math.max(...[]) is -Infinity, which passes every <= budget: a cycle
+      // list that drained to empty would read as the fastest run ever.
+      expect(
+        measuredCycles.length,
+        "large-file canvas needs measured cycles before a frame budget means anything",
+      ).toBeGreaterThan(0);
       expect(Math.max(...measuredCycles.map((cycle) => cycle.medianFrameMs))).toBeLessThanOrEqual(
         MAX_MEDIAN_FRAME_MS,
       );
@@ -508,6 +514,12 @@ async function measureAdditionalPerformanceScenario(
     expect(frame.image.byteLength).toBeGreaterThan(4_000);
   }
   const measuredCycles = scrollReports.slice(1);
+  // Math.max(...[]) is -Infinity, which passes every <= budget: a cycle
+  // list that drained to empty would read as the fastest run ever.
+  expect(
+    measuredCycles.length,
+    `${name} scenario needs measured cycles before a frame budget means anything`,
+  ).toBeGreaterThan(0);
   expect(Math.max(...measuredCycles.map((cycle) => cycle.medianFrameMs))).toBeLessThanOrEqual(
     MAX_MEDIAN_FRAME_MS,
   );

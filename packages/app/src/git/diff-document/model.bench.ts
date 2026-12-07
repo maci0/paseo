@@ -306,6 +306,10 @@ console.table(report);
 for (const scenario of SCENARIOS) {
   describe(scenario.name, () => {
     for (const variant of VARIANTS) {
+      // Native goldens are printed by the console.table report above; the
+      // timed benches below always rebuilt a fresh web measurer per call, so
+      // a native variant named here measured the web backend under a native
+      // label while the real native path stayed untimed.
       if (variant.backend === nativeBackend) continue;
       bench(variant.name, () => {
         const model = buildDiffDocumentModel(
