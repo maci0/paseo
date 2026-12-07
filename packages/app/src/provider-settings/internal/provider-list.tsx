@@ -10,7 +10,6 @@ import { SkeletonPulse, useSkeletonPulse } from "@/components/ui/skeleton";
 import { useProvidersSnapshot } from "@/hooks/use-providers-snapshot";
 import { useHostRuntimeIsConnected } from "@/runtime/host-runtime";
 import { settingsStyles } from "@/styles/settings";
-import { buildProviderDefinitions } from "@/utils/provider-definitions";
 import { AddProviderSheet } from "./add-provider-sheet";
 import { useProviderConfigActions, type ProviderEntry } from "./provider-config";
 import { ProviderGlyph } from "./provider-glyph";
@@ -33,7 +32,6 @@ export function ProviderList({ serverId, onOpenProvider, sheetFrame }: ProviderL
   const isConnected = useHostRuntimeIsConnected(serverId) && serverId.length > 0;
   const { entries, isLoading } = useProvidersSnapshot(serverId);
   const { setEnabled, togglingProviderId } = useProviderConfigActions(serverId);
-  const definitions = useMemo(() => buildProviderDefinitions(entries), [entries]);
   const [adding, setAdding] = useState(false);
   const openAdd = useCallback(() => setAdding(true), []);
   const closeAdd = useCallback(() => setAdding(false), []);
@@ -69,21 +67,17 @@ export function ProviderList({ serverId, onOpenProvider, sheetFrame }: ProviderL
   } else {
     body = (
       <SettingsCard testID="provider-list">
-        {definitions.map((definition) => {
-          const entry = entries?.find((candidate) => candidate.provider === definition.id);
-          if (!entry) return null;
-          return (
-            <ListedProvider
-              key={definition.id}
-              serverId={serverId}
-              entry={entry}
-              label={definition.label}
-              toggling={togglingProviderId === definition.id}
-              onOpen={onOpenProvider}
-              onToggle={setEnabled}
-            />
-          );
-        })}
+        {entries?.map((entry) => (
+          <ListedProvider
+            key={entry.provider}
+            serverId={serverId}
+            entry={entry}
+            label={entry.label ?? entry.provider}
+            toggling={togglingProviderId === entry.provider}
+            onOpen={onOpenProvider}
+            onToggle={setEnabled}
+          />
+        ))}
         <SettingsAddRow
           label={t("settings.providers.addProvider")}
           onPress={openAdd}
