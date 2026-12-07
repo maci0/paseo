@@ -166,7 +166,8 @@ export function createWorkspaceRanker(): WorkspaceRanker {
         changeRequestNumber !== null && workspace.changeRequestNumber === changeRequestNumber;
       const own = scoreCandidate(query, ownSearchFields(workspace));
       // A change-request hit is the workspace's own answer to the query.
-      const throughAgent = changeRequestHit ? null : agentMatch(workspace, query);
+      const throughAgent =
+        changeRequestHit || own?.matchClass === "word" ? null : agentMatch(workspace, query);
       // An agent is named only when it matches in a closer class than the workspace's own text.
       if (
         throughAgent &&
