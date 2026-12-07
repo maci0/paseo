@@ -69,6 +69,9 @@ const SEARCH_ENTITY_DECODINGS: readonly (readonly [RegExp, string])[] = [
 ];
 
 function mayContainQuery(raw: string, terms: readonly string[]): boolean {
+  if (!raw.includes("&")) {
+    return terms.every((term) => raw.toLowerCase().includes(term));
+  }
   let haystack = raw;
   for (const [pattern, replacement] of SEARCH_ENTITY_DECODINGS) {
     if (pattern.test(haystack)) haystack = haystack.replace(pattern, replacement);
