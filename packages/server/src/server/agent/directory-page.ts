@@ -45,7 +45,7 @@ interface CollectOptions {
   filter?: AgentFilter;
   search?: string;
   acceptsCandidate?: (candidate: AgentDirectoryCandidate) => boolean;
-  onMatch?: (candidate: AgentDirectoryCandidate, entry: Entry) => void;
+  onMatch?: (candidate: AgentDirectoryCandidate, project: ProjectPlacementPayload) => void;
 }
 
 export async function collectAgentDirectorySearchPage<K extends string>({
@@ -81,7 +81,7 @@ export async function collectAgentDirectorySearchPage<K extends string>({
     prefixCounts.set(candidate, (prefixCounts.get(candidate) ?? 0) + 1);
   }
   let pending: AgentDirectoryCandidate[] = [];
-  let entries = new Map<AgentDirectoryCandidate, Entry>();
+  let placements = new Map<AgentDirectoryCandidate, ProjectPlacementPayload>();
   await collectAgentDirectoryPage({
     ...options,
     candidates,
@@ -93,17 +93,20 @@ export async function collectAgentDirectorySearchPage<K extends string>({
       }
       return !cursor || pager.compareWithCursor(candidate, cursor, sort) > 0;
     },
-    onMatch(candidate, entry) {
+    onMatch(candidate, project) {
       pending.push(candidate);
-      entries.set(candidate, entry);
+      placements.set(candidate, project);
       if (pending.length < remaining * 2) return;
       pending = pager.take(pending, sort, remaining);
-      entries = new Map(pending.map((item) => [item, entries.get(item)!]));
+      placements = new Map(pending.map((item) => [item, placements.get(item)!]));
     },
   });
   return [
     ...first,
-    ...pager.take(pending, sort, remaining).map((candidate) => entries.get(candidate)!),
+    ...pager.take(pending, sort, remaining).map((candidate) => ({
+      agent: candidateSnapshot(candidate),
+      project: placements.get(candidate)!,
+    })),
   ];
 }
 
@@ -128,11 +131,16 @@ export async function collectAgentDirectoryPage({
   function append(candidate: AgentDirectoryCandidate, project: Placement): void {
     if (!project || (matchesSearch && !matchesSearch({ agent: rowFor(candidate), project })))
       return;
+    if (onMatch && "stored" in candidate && filter?.thinkingOptionId === undefined) {
+      const { archivedAt, internal, labels, lastStatus, requiresAttention } = candidate.stored;
+      const agent = { archivedAt, internal, labels, status: lastStatus, requiresAttention };
+      if (matchesAgentUpdatesFilter({ agent, project, filter })) onMatch(candidate, project);
+      return;
+    }
     const agent = candidateSnapshot(candidate);
     if (!matchesAgentUpdatesFilter({ agent, project, filter })) return;
-    const entry = { agent, project };
-    if (onMatch) onMatch(candidate, entry);
-    else entries.push(entry);
+    if (onMatch) onMatch(candidate, project);
+    else entries.push({ agent, project });
   }
 
   function placementFor(candidate: AgentDirectoryCandidate) {
