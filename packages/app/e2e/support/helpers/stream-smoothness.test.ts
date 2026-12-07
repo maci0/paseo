@@ -32,6 +32,7 @@ describe("summarizeStreamSmoothness", () => {
   it("reports NaN gap percentiles when nothing grew, not a passing 0ms", () => {
     const report = summarizeStreamSmoothness([], 6_000);
     expect(Number.isNaN(report.updateGapP95Ms)).toBe(true);
+    expect(Number.isNaN(report.updateGapMaxMs)).toBe(true);
     expect(Number.isNaN(computePercentile([], 95))).toBe(true);
     expect(report.updateGapP95Ms < 250).toBe(false);
   });

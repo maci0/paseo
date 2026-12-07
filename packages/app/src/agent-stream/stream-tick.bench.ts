@@ -16,6 +16,10 @@ import { resolveStreamRenderStrategy } from "./strategy-resolver";
 const TIMELINE_ITEMS = 2_000;
 const TICKS = 200;
 
+// Exported so results stay observable: without a sink the optimizer may delete
+// the timed work.
+export const benchSink = { value: 0 };
+
 function timestamp(seed: number): Date {
   return new Date(1_700_000_000_000 + seed * 1000);
 }
@@ -105,13 +109,14 @@ function runTicks(input: { tail: StreamItem[]; historyStart: number; heads: Stre
       isMobileBreakpoint: false,
       historyStart: boundaryIndex >= 0 ? boundaryIndex : historyStart,
     });
-    layoutStream({
+    const layout = layoutStream({
       strategy,
       isTurnActive: true,
       history: model.history,
       liveHead: model.segments.liveHead,
       timingByItemId: model.turnTiming.byItemId,
     });
+    benchSink.value += layout.history.length + layout.liveHead.length;
   }
 }
 

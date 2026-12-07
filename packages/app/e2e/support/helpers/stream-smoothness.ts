@@ -212,6 +212,6 @@ export function summarizeStreamSmoothness(
     maxHandoverGrowthCharsInOneFrame: handoverGrowths.length > 0 ? Math.max(...handoverGrowths) : 0,
     updateGapP50Ms: round2(computePercentile(gapsMs, 50)),
     updateGapP95Ms: round2(computePercentile(gapsMs, 95)),
-    updateGapMaxMs: gapsMs.length > 0 ? round2(Math.max(...gapsMs)) : 0,
+    updateGapMaxMs: gapsMs.length > 0 ? round2(Math.max(...gapsMs)) : NaN,
   };
 }

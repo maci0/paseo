@@ -459,7 +459,9 @@ async function measureWrapToggle(page: Page, name: string): Promise<WrapToggleMe
     const doneAt = performance.now();
     // Long task entries are delivered after the task ends; give the observer a turn.
     await new Promise((resolve) => setTimeout(resolve, 50));
-    const startedAt = scope.__PASEO_WRAP_TOGGLE_AT__ ?? doneAt;
+    // No pointerdown seen: the toggle was never timed, so latency is unknown,
+    // not 0ms. NaN keeps that from reading as the fastest toggle ever.
+    const startedAt = scope.__PASEO_WRAP_TOGGLE_AT__ ?? Number.NaN;
     const longTasks = (scope.__PASEO_LONG_TASKS__ ?? []).filter(
       (task) => task.startTime + task.duration >= startedAt && task.startTime <= doneAt,
     );
@@ -667,12 +669,13 @@ async function continuouslyScrollCanvas(page: Page): Promise<{
     await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
 
     const ordered = [...frameDurations].sort((left, right) => left - right);
+    // No frames is a broken run, not a 0ms run: 0 passed every frame budget.
     const percentile = (fraction: number) =>
-      ordered[Math.min(ordered.length - 1, Math.floor(ordered.length * fraction))] ?? 0;
+      ordered[Math.min(ordered.length - 1, Math.floor(ordered.length * fraction))] ?? NaN;
     return {
       medianFrameMs: percentile(0.5),
       p95FrameMs: percentile(0.95),
-      maximumFrameMs: Math.max(...frameDurations),
+      maximumFrameMs: frameDurations.length > 0 ? Math.max(...frameDurations) : NaN,
       slowFrames: frameDurations.filter((duration) => duration > 50).length,
       endScrollTop: scroll.scrollTop,
       maximumScrollTop,
@@ -796,12 +799,13 @@ async function benchmarkManyFileHeaderScrolling(page: Page): Promise<{
     sampleHeader();
 
     const ordered = [...frameDurations].sort((left, right) => left - right);
+    // No frames is a broken run, not a 0ms run: 0 passed every frame budget.
     const percentile = (fraction: number) =>
-      ordered[Math.min(ordered.length - 1, Math.floor(ordered.length * fraction))] ?? 0;
+      ordered[Math.min(ordered.length - 1, Math.floor(ordered.length * fraction))] ?? NaN;
     return {
       medianFrameMs: percentile(0.5),
       p95FrameMs: percentile(0.95),
-      maximumFrameMs: Math.max(...frameDurations),
+      maximumFrameMs: frameDurations.length > 0 ? Math.max(...frameDurations) : NaN,
       maximumShells,
       maximumStickyCanvases,
       blankHeaderFrames,

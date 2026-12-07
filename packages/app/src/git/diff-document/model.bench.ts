@@ -28,6 +28,10 @@ const DESKTOP_VIEWPORT = { width: 1400, height: 900 };
 const PHONE_VIEWPORT = { width: 390, height: 800 };
 const CELL_WIDTH = 7.8;
 
+// Exported so results stay observable: without a sink the optimizer may delete
+// the timed work.
+export const benchSink = { value: 0 };
+
 interface MeasurementStats {
   /** Whole strings handed to the backend. */
   calls: number;
@@ -304,13 +308,14 @@ for (const scenario of SCENARIOS) {
     for (const variant of VARIANTS) {
       if (variant.backend === nativeBackend) continue;
       bench(variant.name, () => {
-        buildDiffDocumentModel(
+        const model = buildDiffDocumentModel(
           input(scenario, {
             wrapLines: variant.wrapLines,
             viewport: variant.viewport,
             measureText: variant.backend().measurer,
           }),
         );
+        benchSink.value += model.rows.length;
       });
     }
   });
