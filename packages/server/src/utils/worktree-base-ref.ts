@@ -129,6 +129,54 @@ function baseNotFound(requested: string): Error {
   return new Error(`Base branch not found: ${requested}`);
 }
 
+async function hasExactRef(cwd: string, ref: string, git: RunGitCommand): Promise<boolean> {
+  const result = await git(["show-ref", "--verify", "--quiet", "--", ref], {
+    cwd,
+    acceptExitCodes: [0, 1],
+  });
+  return result.exitCode === 0;
+}
+
+async function resolveNamedBranch(
+  cwd: string,
+  name: string,
+  git: RunGitCommand,
+): Promise<string | null> {
+  const local = `refs/heads/${name}`;
+  const [remotes, hasLocal] = await Promise.all([
+    readRemotes(cwd, git),
+    hasExactRef(cwd, local, git),
+  ]);
+  if (remotes.some((remote) => name.startsWith(`${remote}/`))) {
+    const ref = `refs/remotes/${name}`;
+    if (await hasExactRef(cwd, ref, git)) return ref;
+  }
+  if (hasLocal) {
+    const { stdout } = await git(
+      ["for-each-ref", "--count=1", "--format=%(upstream)%00%(upstream:remoteref)", local],
+      { cwd },
+    );
+    const [upstream, source] = stdout.trim().split("\0");
+    if (
+      source === local &&
+      upstream.startsWith("refs/remotes/") &&
+      (await hasExactRef(cwd, upstream, git))
+    )
+      return upstream;
+  }
+  const origin = `refs/remotes/origin/${name}`;
+  if (await hasExactRef(cwd, origin, git)) return origin;
+  let uniqueRemote: string | null = null;
+  for (const remote of remotes) {
+    if (remote === "origin") continue;
+    const ref = `refs/remotes/${remote}/${name}`;
+    if (!(await hasExactRef(cwd, ref, git))) continue;
+    if (uniqueRemote) return hasLocal ? local : null;
+    uniqueRemote = ref;
+  }
+  return uniqueRemote ?? (hasLocal ? local : null);
+}
+
 /**
  * Resolves a requested base to the exact ref a worktree is cut from and compared against. A bare
  * branch name resolves remote-first; `refs/heads/<name>` selects the local branch. Tags and commit
@@ -144,11 +192,7 @@ export async function resolveBaseRefInput(
   if (!requested) throw new Error("Base branch is required");
   if (isInvalidBaseInput(requested)) throw baseNotFound(requested);
   if (requested.startsWith("refs/heads/") || requested.startsWith("refs/remotes/")) {
-    const result = await git(["show-ref", "--verify", "--quiet", "--", requested], {
-      cwd,
-      acceptExitCodes: [0, 1],
-    });
-    if (result.exitCode === 0) return requested;
+    if (await hasExactRef(cwd, requested, git)) return requested;
     throw baseNotFound(requested);
   }
   if (requested.startsWith("refs/tags/")) {
@@ -157,15 +201,7 @@ export async function resolveBaseRefInput(
   }
   if (requested.startsWith("refs/")) throw baseNotFound(requested);
 
-  const s = await readRefs(cwd, git);
-  for (const remote of s.remotes) {
-    const ref = `refs/remotes/${requested}`;
-    if (requested.startsWith(`${remote}/`) && s.refs.has(ref)) return ref;
-  }
-  const ref =
-    tracked(s, requested) ??
-    remoteForBranch(s, requested) ??
-    (s.refs.has(`refs/heads/${requested}`) ? `refs/heads/${requested}` : undefined);
+  const ref = await resolveNamedBranch(cwd, requested, git);
   if (ref) return ref;
   const tag = `refs/tags/${requested}`;
   if (await isCommit(cwd, tag, git)) return tag;

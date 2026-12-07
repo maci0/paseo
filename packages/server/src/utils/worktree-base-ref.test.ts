@@ -77,6 +77,21 @@ describe("worktree base refs", () => {
     expect(commands).toEqual(["show-ref", "show-ref"]);
   });
 
+  it("reads upstream metadata only for the named local branch", async () => {
+    const listed: string[] = [];
+    expect(
+      await resolveBaseRefInput(repo, "main", (args, options) => {
+        if (args[0] === "for-each-ref") listed.push(...args.slice(1));
+        return runGitCommand(args, options);
+      }),
+    ).toBe("refs/heads/main");
+    expect(listed).toEqual([
+      "--count=1",
+      "--format=%(upstream)%00%(upstream:remoteref)",
+      "refs/heads/main",
+    ]);
+  });
+
   it("requires a base instead of choosing one", async () => {
     for (const input of ["", "  "]) {
       await expect(resolveBaseRefInput(repo, input)).rejects.toThrow("Base branch is required");
