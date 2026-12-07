@@ -1,6 +1,7 @@
-import { DaemonClient } from "../packages/server/src/client/daemon-client.js";
-import { buildRelayWebSocketUrl } from "../packages/server/src/shared/daemon-endpoints.js";
-import { buildDaemonWebSocketUrl } from "../packages/server/src/shared/daemon-endpoints.js";
+import { DaemonClient } from "@getpaseo/client/internal/daemon-client";
+import type { DaemonClientConfig } from "@getpaseo/client/internal/daemon-client";
+import { buildRelayWebSocketUrl } from "@getpaseo/protocol/daemon-endpoints";
+import { buildDaemonWebSocketUrl } from "@getpaseo/protocol/daemon-endpoints";
 
 const OFFER = {
   serverId: "srv_ETXtcjYRGrCI",
@@ -15,9 +16,12 @@ const WARMUP_COUNT = 3;
 
 async function connectClient(
   label: string,
-  config: ConstructorParameters<typeof DaemonClient>[0],
+  config: Omit<DaemonClientConfig, "clientId"> & { clientId?: string },
 ): Promise<DaemonClient> {
-  const client = new DaemonClient(config);
+  const client = new DaemonClient({
+    ...config,
+    clientId: config.clientId ?? `relay-bench-${label.toLowerCase()}-${Date.now()}`,
+  });
 
   await new Promise<void>((resolve, reject) => {
     const timeout = setTimeout(() => reject(new Error(`${label}: connect timeout`)), 15_000);
@@ -34,33 +38,31 @@ async function connectClient(
   return client;
 }
 
-async function measurePings(
-  label: string,
-  client: DaemonClient,
-  count: number,
-  warmup: number,
-): Promise<void> {
-  // Warmup
-  for (let i = 0; i < warmup; i++) {
-    await client.ping({ timeoutMs: 10_000 });
-  }
+interface PingSamples {
+  results: number[];
+  serverProcessing: number[];
+}
 
+async function collectPings(client: DaemonClient, count: number): Promise<PingSamples> {
   const results: number[] = [];
-  const serverTimings: { serverReceivedAt: number; serverSentAt: number; clientSentAt: number }[] =
-    [];
-
+  const serverProcessing: number[] = [];
   for (let i = 0; i < count; i++) {
     const result = await client.ping({ timeoutMs: 10_000 });
     results.push(result.rttMs);
-    serverTimings.push({
-      serverReceivedAt: result.serverReceivedAt,
-      serverSentAt: result.serverSentAt,
-      clientSentAt: result.clientSentAt,
-    });
+    serverProcessing.push(result.serverSentAt - result.serverReceivedAt);
     // Small delay between pings to avoid batching effects
     await new Promise((r) => setTimeout(r, 100));
   }
+  return { results, serverProcessing };
+}
 
+function printPings(label: string, samples: PingSamples, warmup: number): void {
+  const { results, serverProcessing } = samples;
+  if (results.length === 0) {
+    throw new Error(
+      `${label}: zero ping samples — refusing to report latency for work that never ran`,
+    );
+  }
   const sorted = [...results].sort((a, b) => a - b);
   const avg = results.reduce((a, b) => a + b, 0) / results.length;
   const min = sorted[0];
@@ -69,7 +71,7 @@ async function measurePings(
   const p95 = sorted[Math.floor(sorted.length * 0.95)];
 
   console.log(`\n${label}:`);
-  console.log(`  samples: ${count} (after ${warmup} warmup)`);
+  console.log(`  samples: ${results.length} (after ${warmup} warmup)`);
   console.log(`  min: ${min}ms`);
   console.log(`  max: ${max}ms`);
   console.log(`  avg: ${avg.toFixed(1)}ms`);
@@ -78,7 +80,6 @@ async function measurePings(
   console.log(`  all: [${results.join(", ")}]`);
 
   // Server-side processing time (serverSentAt - serverReceivedAt)
-  const serverProcessing = serverTimings.map((t) => t.serverSentAt - t.serverReceivedAt);
   const avgServerProcessing = serverProcessing.reduce((a, b) => a + b, 0) / serverProcessing.length;
   console.log(`  server processing avg: ${avgServerProcessing.toFixed(1)}ms`);
   console.log(`  server processing: [${serverProcessing.join(", ")}]`);
@@ -93,12 +94,14 @@ async function main() {
 
   // Refuse before measuring: an unreachable daemon used to leave every ping
   // loop empty and still print "Median: NaN" as if it were a latency.
-  const probe = new DaemonClient({ url: daemonUrl });
+  const probe = new DaemonClient({ url: daemonUrl, clientId: `relay-bench-probe-${Date.now()}` });
   try {
+    await probe.connect();
     await probe.ping({ timeoutMs: 5000 });
   } catch (err) {
     throw new Error(
       `Daemon at ${daemonUrl} is not reachable (${err instanceof Error ? err.message : String(err)}); refusing to report relay latency`,
+      { cause: err },
     );
   } finally {
     probe.close().catch(() => undefined);
@@ -107,15 +110,14 @@ async function main() {
   // Measure direct connection
   console.log("Connecting direct...");
   const directClient = await connectClient("Direct", {
-    url: buildDaemonWebSocketUrl(DIRECT_ENDPOINT),
+    url: buildDaemonWebSocketUrl(DIRECT_ENDPOINT, { useTls: false }),
   });
-
-  await measurePings("Direct (localhost:6767)", directClient, PING_COUNT, WARMUP_COUNT);
 
   // Measure relay connection
   console.log("\nConnecting via relay...");
   const relayUrl = buildRelayWebSocketUrl({
     endpoint: OFFER.relay.endpoint,
+    useTls: true,
     serverId: OFFER.serverId,
     role: "client",
   });
@@ -128,7 +130,26 @@ async function main() {
     },
   });
 
-  await measurePings("Relay (relay.paseo.sh:443)", relayClient, PING_COUNT, WARMUP_COUNT);
+  // Warm up both sides, then interleave rounds: measuring all direct pings,
+  // then all relay pings, attributes drift in relay/network/daemon load
+  // between the blocks to the transport instead of the machine.
+  for (let i = 0; i < WARMUP_COUNT; i++) {
+    await directClient.ping({ timeoutMs: 10_000 });
+    await relayClient.ping({ timeoutMs: 10_000 });
+  }
+  const directSamples: PingSamples = { results: [], serverProcessing: [] };
+  const relaySamples: PingSamples = { results: [], serverProcessing: [] };
+  for (let round = 0; round < PING_COUNT; round++) {
+    const directRound = await collectPings(directClient, 1);
+    directSamples.results.push(...directRound.results);
+    directSamples.serverProcessing.push(...directRound.serverProcessing);
+    const relayRound = await collectPings(relayClient, 1);
+    relaySamples.results.push(...relayRound.results);
+    relaySamples.serverProcessing.push(...relayRound.serverProcessing);
+  }
+
+  printPings("Direct (localhost:6767)", directSamples, WARMUP_COUNT);
+  printPings("Relay (relay.paseo.sh:443)", relaySamples, WARMUP_COUNT);
 
   // Measure raw WebSocket to relay (no E2EE, no daemon, just WS open+close timing)
   console.log("\nMeasuring raw WebSocket connect time to relay...");

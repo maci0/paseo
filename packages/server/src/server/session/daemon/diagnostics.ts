@@ -494,7 +494,8 @@ function formatDurationMs(ms: number): string {
   return `${remainingSeconds}s`;
 }
 
-function formatBytes(bytes: number): string {
+function formatBytes(bytes: number | null): string {
+  if (bytes === null) return "unavailable (no samples)";
   if (!Number.isFinite(bytes) || bytes < 0) return "unknown";
   const units = ["B", "KiB", "MiB", "GiB", "TiB"];
   if (Math.round(bytes) < 1024) {

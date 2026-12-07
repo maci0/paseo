@@ -32,8 +32,10 @@ export interface WebSocketRuntimeMetricsSnapshot {
   outboundAgentStreamAgentsTop: Array<[string, number]>;
   outboundBinaryFrameTypesTop: Array<[string, number]>;
   bufferedAmount: {
-    p95: number;
-    max: number;
+    // Null when no outbound sample was taken in the window: 0 would read
+    // as "nothing buffered" on a window where nothing was sent.
+    p95: number | null;
+    max: number | null;
   };
   latency: Array<{
     type: string;
@@ -189,7 +191,7 @@ export class WebSocketRuntimeMetricsWindow {
 
   private computeBufferedAmountStats(): WebSocketRuntimeMetricsSnapshot["bufferedAmount"] {
     if (this.bufferedAmountSamples.length === 0) {
-      return { p95: 0, max: 0 };
+      return { p95: null, max: null };
     }
 
     const samples = [...this.bufferedAmountSamples].sort((a, b) => a - b);
