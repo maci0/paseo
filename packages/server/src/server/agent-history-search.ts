@@ -6,7 +6,7 @@ import {
 } from "@getpaseo/protocol/search/text-match";
 
 export interface AgentHistorySearchCandidate {
-  agent: AgentSnapshotPayload;
+  agent: { title?: AgentSnapshotPayload["title"] };
   project: ProjectPlacementPayload;
 }
 
