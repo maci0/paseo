@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer, type Socket } from "node:net";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { runGitCommand } from "./run-git-command.js";
 import {
   refreshRemoteBaseRef,
   resolveBaseRefInput,
@@ -60,6 +61,20 @@ describe("worktree base refs", () => {
     expect(await resolveBaseRefInput(repo, commit.slice(0, 12))).toBe(commit);
     git(repo, "branch", "v1");
     expect(await resolveBaseRefInput(repo, "v1")).toBe("refs/heads/v1");
+  });
+
+  it("checks qualified branch refs without listing repository refs", async () => {
+    git(repo, "update-ref", "refs/remotes/team/upstream/main", "HEAD");
+    const commands: string[] = [];
+    for (const ref of ["refs/heads/main", "refs/remotes/team/upstream/main"]) {
+      expect(
+        await resolveBaseRefInput(repo, ref, (args, options) => {
+          commands.push(args[0]);
+          return runGitCommand(args, options);
+        }),
+      ).toBe(ref);
+    }
+    expect(commands).toEqual(["show-ref", "show-ref"]);
   });
 
   it("requires a base instead of choosing one", async () => {

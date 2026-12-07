@@ -143,9 +143,12 @@ export async function resolveBaseRefInput(
   const requested = input.trim();
   if (!requested) throw new Error("Base branch is required");
   if (isInvalidBaseInput(requested)) throw baseNotFound(requested);
-  const s = await readRefs(cwd, git);
   if (requested.startsWith("refs/heads/") || requested.startsWith("refs/remotes/")) {
-    if (s.refs.has(requested)) return requested;
+    const result = await git(["show-ref", "--verify", "--quiet", "--", requested], {
+      cwd,
+      acceptExitCodes: [0, 1],
+    });
+    if (result.exitCode === 0) return requested;
     throw baseNotFound(requested);
   }
   if (requested.startsWith("refs/tags/")) {
@@ -154,6 +157,7 @@ export async function resolveBaseRefInput(
   }
   if (requested.startsWith("refs/")) throw baseNotFound(requested);
 
+  const s = await readRefs(cwd, git);
   for (const remote of s.remotes) {
     const ref = `refs/remotes/${requested}`;
     if (requested.startsWith(`${remote}/`) && s.refs.has(ref)) return ref;
