@@ -22,7 +22,7 @@ import { parseDiff, highlightDiffWithFileContent } from "../utils/diff-highlight
 
 export type Compare = Omit<DiffSubscribeRequest, "type" | "requestId"> & {
   checkoutBase?: { compare: CheckoutDiffCompare; paseoHome: string };
-  commitPath?: string;
+  commitPaths?: readonly string[];
 };
 export interface ComparisonRevisions {
   refs: Map<string, string | null>;
@@ -356,15 +356,27 @@ export async function listCommitPathComparison(
     cwd,
     base: parent ? { kind: "rev", rev: parent } : { kind: "empty" },
     head: { kind: "rev", rev: head },
-    commitPath: path,
+    commitPaths: [path],
   };
   const resolved = { baseSha, headSha: head, mergeBaseSha: "", comparisonBaseSha: baseSha };
   const scoped = await readComparisonList(compare, resolved, null);
   const file = scoped.files.find((candidate) => candidate.entry.path === path);
   // A path-only diff cannot see rename partners outside its pathspec.
   if (!parent || !file || file.identity.split(" ", 5)[4]?.startsWith("M")) return scoped;
+  // Ask Git for the global pairing without generating line counts or loading
+  // attributes and highlight inputs for unrelated paths.
+  let target: string | null | undefined;
+  await readFields(
+    [...diffArguments(compare, parent, head), "--diff-filter=ACDRT", "--raw", "-z"],
+    { cwd, envOverlay: { GIT_OPTIONAL_LOCKS: "0" } },
+    rawReader((candidate, _header, oldPath) => {
+      if (candidate === path) target = oldPath;
+    }),
+  );
+  if (target === null) return scoped;
   await scoped.close();
-  return readComparisonList({ ...compare, commitPath: undefined }, resolved, null);
+  if (target === undefined) return { ...scoped, files: [] };
+  return readComparisonList({ ...compare, commitPaths: [target, path] }, resolved, null);
 }
 
 async function readComparisonList(
@@ -519,7 +531,9 @@ async function readTrackedFiles(
   worktreeInputs: Map<string, WorktreeInput>;
   interpretationPaths: Set<string>;
 }> {
-  const pathspec = compare.commitPath ? ["--", `:(literal)${compare.commitPath}`] : [];
+  const pathspec = compare.commitPaths
+    ? ["--", ...compare.commitPaths.map((path) => `:(literal)${path}`)]
+    : [];
   if (compare.head.kind === "rev" && !compare.ignoreWhitespace) {
     const revision = await readRevisionFiles(args, options, pathspec);
     if (revision) return revision;
