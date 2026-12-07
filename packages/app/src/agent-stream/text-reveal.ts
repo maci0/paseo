@@ -234,6 +234,22 @@ const fenceParser = createMarkdownParser({ linkify: false }).disable("inline");
  * either closes the block or turns out to be code.
  */
 export function withholdPartialClosingFence(text: string): string {
+  // One bounded memo for the reveal's steady state: while a frame holds the
+  // fence line, every frame re-asks with the same prefix and re-parsing the
+  // whole message each time made the check cost grow with the reply. The
+  // key is the whole text, so a hit returns exactly what a parse would; the
+  // next different text replaces the slot. The caller that needs the answer
+  // longer copies only the returned slice, never the memo.
+  if (text === fenceMemo.text) return fenceMemo.result;
+  const result = withholdPartialClosingFenceUncached(text);
+  fenceMemo.text = text;
+  fenceMemo.result = result;
+  return result;
+}
+
+let fenceMemo: { text: string; result: string } = { text: "", result: "" };
+
+function withholdPartialClosingFenceUncached(text: string): string {
   const lineStart = text.lastIndexOf("\n") + 1;
   if (lineStart === 0) return text;
   const run = UNFINISHED_FENCE_RUN.exec(text.slice(lineStart))?.[1];
