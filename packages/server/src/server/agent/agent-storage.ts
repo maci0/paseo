@@ -16,6 +16,7 @@ import type { ManagedAgent } from "./agent-manager.js";
 import type { AgentSessionConfig } from "./agent-sdk-types.js";
 import { AgentOwnerSchema, daemonExecutionKey, type DaemonAgentOwner } from "./agent-owner.js";
 import { controlsFromFeatures } from "@getpaseo/protocol/option-controls";
+import type { SqliteAgentCatalog } from "./agent-catalog-storage.js";
 import { foldFeatureValues } from "./option-controls.js";
 
 const SERIALIZABLE_CONFIG_SCHEMA = z
@@ -219,9 +220,15 @@ export class AgentStorage {
   private loaded = false;
   private baseDir: string;
   private loadPromise: Promise<void> | null = null;
+  private catalogReady = false;
+  private incompleteScan = false;
   private logger: Logger;
 
-  constructor(baseDir: string, logger: Logger) {
+  constructor(
+    baseDir: string,
+    logger: Logger,
+    private readonly catalog?: SqliteAgentCatalog,
+  ) {
     this.baseDir = baseDir;
     this.logger = logger.child({ module: "agent", component: "agent-storage" });
   }
@@ -436,6 +443,11 @@ export class AgentStorage {
   }
 
   private async writeRecord(record: StoredAgentRecord): Promise<void> {
+    if (this.catalogReady) {
+      this.catalog!.upsert(record);
+      this.cacheRecord(record);
+      return;
+    }
     const agentId = record.id;
     const nextPath = this.buildRecordPath(record);
     const previousPath = this.pathById.get(agentId);
@@ -477,6 +489,26 @@ export class AgentStorage {
     await this.load();
     this.beginDelete(agentId);
     await (this.pendingWrites.get(agentId) ?? Promise.resolve());
+    if (this.catalogReady) this.catalog!.remove(agentId);
+    else await this.removeRecordFiles(agentId);
+
+    const record = this.cache.get(agentId);
+    const workspaceId = record?.workspaceId;
+    this.activeIds.delete(agentId);
+    this.unassignedIds.delete(agentId);
+    this.restartCandidateIds.delete(agentId);
+    if (workspaceId) {
+      this.idsByWorkspace.get(workspaceId)?.delete(agentId);
+      const time = workspacePromptTime(record);
+      if (time) this.removePromptTime(workspaceId, time);
+    }
+    this.cache.delete(agentId);
+    this.removeOwnerIndex(agentId);
+    this.pathById.delete(agentId);
+    this.duplicatePathsById.delete(agentId);
+  }
+
+  private async removeRecordFiles(agentId: string): Promise<void> {
     const paths = Array.from(this.duplicatePathsById.get(agentId) ?? []);
     const primaryPath = this.pathById.get(agentId);
     if (primaryPath) paths.push(primaryPath);
@@ -495,21 +527,6 @@ export class AgentStorage {
         }
       }),
     );
-
-    const record = this.cache.get(agentId);
-    const workspaceId = record?.workspaceId;
-    this.activeIds.delete(agentId);
-    this.unassignedIds.delete(agentId);
-    this.restartCandidateIds.delete(agentId);
-    if (workspaceId) {
-      this.idsByWorkspace.get(workspaceId)?.delete(agentId);
-      const time = workspacePromptTime(record);
-      if (time) this.removePromptTime(workspaceId, time);
-    }
-    this.cache.delete(agentId);
-    this.removeOwnerIndex(agentId);
-    this.pathById.delete(agentId);
-    this.duplicatePathsById.delete(agentId);
   }
 
   async applySnapshot(
@@ -568,23 +585,42 @@ export class AgentStorage {
   }
 
   private async doLoad(): Promise<void> {
+    if (this.catalog?.exists()) {
+      this.loadCatalog(this.catalog);
+      return;
+    }
+    try {
+      await this.scanDisk();
+    } catch (error) {
+      this.incompleteScan = true;
+      this.logger.error({ err: error }, "Failed to load agents");
+    }
+    if (this.catalog && !this.incompleteScan) {
+      if (!this.catalog.importSnapshot(this.cache.values())) {
+        this.loadCatalog(this.catalog);
+        return;
+      }
+      this.catalogReady = true;
+      this.pathById.clear();
+      this.duplicatePathsById.clear();
+    }
+    this.loaded = true;
+  }
+
+  private loadCatalog(catalog: SqliteAgentCatalog): void {
     this.cache.clear();
     this.pathById.clear();
     this.duplicatePathsById.clear();
     this.daemonAgentIdsByExecution.clear();
     this.daemonExecutionKeysByAgentId.clear();
-
-    try {
-      await this.scanDisk();
-      this.loaded = true;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-        this.loaded = true;
-        return;
-      }
-      this.logger.error({ err: error }, "Failed to load agents");
-      this.loaded = true;
-    }
+    this.activeIds.clear();
+    this.unassignedIds.clear();
+    this.restartCandidateIds.clear();
+    this.idsByWorkspace.clear();
+    this.promptTimes.clear();
+    catalog.read((record) => this.cacheRecord(parseStoredAgentRecord(record)));
+    this.catalogReady = true;
+    this.loaded = true;
   }
 
   private async scanDisk(): Promise<void> {
@@ -602,7 +638,10 @@ export class AgentStorage {
     for (const entry of entries) {
       if (!entry.isDirectory()) continue;
       const projectDir = path.join(this.baseDir, entry.name);
-      const files = await fs.readdir(projectDir, { withFileTypes: true }).catch(() => []);
+      const files = await fs.readdir(projectDir, { withFileTypes: true }).catch(() => {
+        this.incompleteScan = true;
+        return [];
+      });
       await this.loadRecordFiles(projectDir, files);
     }
   }
@@ -636,6 +675,7 @@ export class AgentStorage {
       const parsed = JSON.parse(content);
       return parseStoredAgentRecord(parsed);
     } catch (error) {
+      this.incompleteScan = true;
       this.logger.error({ err: error, filePath }, "Skipping invalid agent record");
       return null;
     }

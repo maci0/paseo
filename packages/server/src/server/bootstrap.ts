@@ -123,6 +123,7 @@ import {
 } from "./agent/timeline/index.js";
 import { openDaemonDatabase, type DaemonDatabase } from "./database/index.js";
 import { AgentStorage } from "./agent/agent-storage.js";
+import { agentCatalogSchema, SqliteAgentCatalog } from "./agent/agent-catalog-storage.js";
 import { attachAgentStoragePersistence } from "./persistence-hooks.js";
 import { createAgentMcpServer } from "./agent/mcp-server.js";
 import {
@@ -626,7 +627,7 @@ export async function createPaseoDaemon(
   await mkdir(config.paseoHome, { recursive: true });
   const database = openDaemonDatabase({
     path: path.join(config.paseoHome, "paseo.db"),
-    modules: [timelineSchema, agentMessageQueueSchema, workspaceRegistrySchema],
+    modules: [timelineSchema, agentMessageQueueSchema, workspaceRegistrySchema, agentCatalogSchema],
     logger: rootLogger.child({ module: "database" }),
   });
   const timeline = createStoredAgentTimeline(database);
@@ -986,7 +987,11 @@ async function assemblePaseoDaemon({
   });
   daemonConfigStore.attachListeners(listeners);
 
-  const agentStorage = new AgentStorage(config.agentStoragePath, logger);
+  const agentStorage = new AgentStorage(
+    config.agentStoragePath,
+    logger,
+    new SqliteAgentCatalog(database),
+  );
   const projectRegistry = new FileBackedProjectRegistry(
     path.join(config.paseoHome, "projects", "projects.json"),
     logger,

@@ -23,6 +23,9 @@ import {
   createPersistedWorkspaceRecord,
 } from "./workspace-registry.js";
 import { AgentStorage, type StoredAgentRecord } from "./agent/agent-storage.js";
+import { agentCatalogSchema, SqliteAgentCatalog } from "./agent/agent-catalog-storage.js";
+import { timelineSchema } from "./agent/timeline/internal/sqlite-backend.js";
+import { openDaemonDatabase } from "./database/index.js";
 import { ensureAgentLoaded, loadAgentHistory } from "./agent/agent-loading.js";
 import { AgentManagerShuttingDownError } from "./agent/agent-manager.js";
 import { generateLocalPairingOffer } from "./pairing-offer.js";
@@ -1667,11 +1670,17 @@ test("disabled recovery closes stale active records without resuming sessions", 
       (await handle.daemon.agentStorage.listAll()).sort((a, b) => a.id.localeCompare(b.id)),
     ).toEqual(expected.sort((a, b) => a.id.localeCompare(b.id)));
     // A fresh reader proves the repaired states were written, rather than projected only in memory.
-    expect(
-      (await new AgentStorage(storagePath, logger).listAll()).sort((a, b) =>
-        a.id.localeCompare(b.id),
-      ),
-    ).toEqual(expected);
+    const database = openDaemonDatabase({
+      path: path.join(root, ".paseo", "paseo.db"),
+      logger,
+      modules: [timelineSchema, agentCatalogSchema],
+    });
+    try {
+      const reopened = new AgentStorage(storagePath, logger, new SqliteAgentCatalog(database));
+      expect((await reopened.listAll()).sort((a, b) => a.id.localeCompare(b.id))).toEqual(expected);
+    } finally {
+      database.close();
+    }
     expect(handle.daemon.agentManager.listAgents()).toEqual([]);
     expect(sessionsCreated).toBe(0);
     await client.connect();

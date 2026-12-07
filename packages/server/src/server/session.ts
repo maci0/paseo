@@ -4077,7 +4077,7 @@ export class Session {
     const knownAgent =
       this.agentManager.getAgent(agentId) ?? (await this.agentStorage.get(agentId));
 
-    // File-backed storage still needs an early delete fence before closeAgent().
+    // Fence persistence before closeAgent() queues its final state.
     beginAgentDeleteIfSupported(this.agentStorage, agentId);
 
     try {
@@ -4097,11 +4097,11 @@ export class Session {
     // stays, so the user still sees the agent, can keep using it, and can delete it again.
     try {
       await this.agentManager.deleteAgentState(agentId);
+      await this.agentStorage.remove(agentId);
     } catch (error) {
       abandonAgentDeleteIfSupported(this.agentStorage, agentId);
       throw error;
     }
-    await this.agentStorage.remove(agentId);
     // Directory removal is daemon-wide; agent_deleted below stays a source-scoped RPC reply.
     if (knownAgent) this.agentManager.notifyAgentRemoved(knownAgent);
 
