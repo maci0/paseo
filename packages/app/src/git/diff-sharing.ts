@@ -1,5 +1,5 @@
 import { replaceEqualDeep } from "@tanstack/react-query";
-import type { CheckoutDiffSnapshot } from "./diff-snapshot";
+import { diffEntryHeaders, type CheckoutDiffSnapshot, type DiffFileHeader } from "./diff-snapshot";
 import type { ParsedDiffFile } from "@getpaseo/protocol/messages";
 
 type DiffPayload = CheckoutDiffSnapshot;
@@ -35,21 +35,23 @@ export function retainDiffFiles(
 export function shareCheckoutDiff(previous: unknown, incoming: unknown): DiffPayload {
   const next = incoming as DiffPayload;
   const old = previous as DiffPayload | undefined;
-  if (!old || old === next) return next;
+  if (old === next) return next;
   // A new subscription announces its entries before the bodies arrive. That is
   // progress on the first load only: once a diff has settled it stays on screen
   // until the next revision commits, so an unchanged diff never repaints.
-  if (isLoadingSnapshot(next) && !isLoadingSnapshot(old)) return old;
-  const files = retainDiffFiles(old.files, next.files);
-  const error = replaceEqualDeep(old.error, next.error);
-  return files === old.files &&
+  if (old && isLoadingSnapshot(next) && !isLoadingSnapshot(old)) return old;
+  const files = old ? retainDiffFiles(old.files, next.files) : next.files;
+  const error = old ? replaceEqualDeep(old.error, next.error) : next.error;
+  return old &&
+    old.treeFiles &&
+    files === old.files &&
     error === old.error &&
     old.cwd === next.cwd &&
     old.requestId === next.requestId &&
     old.entries === next.entries &&
     old.diffTooLarge === next.diffTooLarge
     ? old
-    : { ...next, files, error };
+    : { ...next, files, treeFiles: shareTreeHeaders(old, next, files), error };
 }
 
 function isLoadingSnapshot(payload: DiffPayload): boolean {
@@ -68,19 +70,59 @@ export function shareCommitFileDiff(
     : next;
 }
 
+function shareTreeHeaders(
+  old: DiffPayload | undefined,
+  next: DiffPayload,
+  files: ParsedDiffFile[],
+) {
+  if (old?.treeFiles && files === old.files && next.entries === old.entries) return old.treeFiles;
+  return retainTreeHeaders(
+    old?.treeFiles ?? [],
+    next.entries ? diffEntryHeaders(next.entries) : files,
+  );
+}
+
+function retainTreeHeaders(
+  previous: DiffFileHeader[],
+  incoming: DiffFileHeader[],
+): DiffFileHeader[] {
+  let headers: DiffFileHeader[] | undefined;
+  for (let index = 0; index < incoming.length; index++) {
+    const file = incoming[index]!;
+    const old = previous[index];
+    if (old && equalHeader(old, file)) {
+      headers?.push(old);
+    } else {
+      headers ??= previous.slice(0, index);
+      // Keep the tree from retaining obsolete diff bodies.
+      if ("hunks" in file) {
+        const { hunks: _, ...header } = file;
+        headers.push(header);
+      } else {
+        headers.push(file);
+      }
+    }
+  }
+  return (
+    headers ?? (previous.length === incoming.length ? previous : previous.slice(0, incoming.length))
+  );
+}
+
+function equalHeader(left: DiffFileHeader, right: DiffFileHeader): boolean {
+  return (
+    left.path === right.path &&
+    left.oldPath === right.oldPath &&
+    left.status === right.status &&
+    left.isNew === right.isNew &&
+    left.isDeleted === right.isDeleted &&
+    left.additions === right.additions &&
+    left.deletions === right.deletions
+  );
+}
+
 function equalFile(left: ParsedDiffFile, right: ParsedDiffFile): boolean {
   if (left === right) return true;
-  if (
-    left.path !== right.path ||
-    left.oldPath !== right.oldPath ||
-    left.status !== right.status ||
-    left.isNew !== right.isNew ||
-    left.isDeleted !== right.isDeleted ||
-    left.additions !== right.additions ||
-    left.deletions !== right.deletions ||
-    left.hunks.length !== right.hunks.length
-  )
-    return false;
+  if (!equalHeader(left, right) || left.hunks.length !== right.hunks.length) return false;
   for (let h = 0; h < left.hunks.length; h++) {
     const a = left.hunks[h]!;
     const b = right.hunks[h]!;
