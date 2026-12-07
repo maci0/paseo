@@ -591,10 +591,8 @@ export async function listCommitPathComparison(
     commitPaths: [path],
   };
   const resolved = { baseSha, headSha: head, mergeBaseSha: "", comparisonBaseSha: baseSha };
-  const rootPatch = parent
-    ? null
-    : await readCommitPatch(compare, baseSha, head, ["--", `:(literal)${path}`]);
-  const scoped = await readComparisonList(compare, resolved, null, rootPatch);
+  const scopedPatch = await readCommitPatch(compare, baseSha, head, ["--", `:(literal)${path}`]);
+  const scoped = await readComparisonList(compare, resolved, null, scopedPatch);
   const file = scoped.files.find((candidate) => candidate.entry.path === path);
   // A path-only diff cannot see rename partners outside its pathspec.
   if (!parent || !file || file.identity.split(" ", 5)[4]?.startsWith("M")) return scoped;

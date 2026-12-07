@@ -968,7 +968,7 @@ test("scopes modified commit files while preserving cross-directory renames", as
   }
 });
 
-test("reads root patches and retains counts when the patch exceeds its output budget", async () => {
+test("retains counts for oversized root and modified commit patches", async () => {
   const cwd = await mkdtemp(join(tmpdir(), "diff-large-root-patch-"));
   const git = (...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
   try {
@@ -995,6 +995,18 @@ test("reads root patches and retains counts when the patch exceeds its output bu
     const absent = await listCommitPathComparison(cwd, head, undefined, "missing.txt");
     expect(absent.files).toEqual([]);
     await absent.close();
+    await writeFile(join(cwd, "oversized.txt"), line.repeat(lines * 2));
+    git("add", "oversized.txt");
+    git("-c", "commit.gpgsign=false", "commit", "-m", "append large patch");
+    const modified = await listCommitPathComparison(
+      cwd,
+      git("rev-parse", "HEAD"),
+      head,
+      "oversized.txt",
+    );
+    expect(modified.files[0]?.entry).toMatchObject({ change: "modified", additions: lines });
+    expect(await modified.read(modified.files[0]!)).toEqual({ kind: "too_large" });
+    await modified.close();
   } finally {
     await rm(cwd, { recursive: true, force: true });
   }
