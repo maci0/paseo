@@ -82,15 +82,24 @@ export class SortablePager<TItem, K extends string> {
     prefixSize: number,
     cursor?: DecodedCursor<K>,
   ): Promise<Iterable<TItem>> {
-    if (!this.canRankPrefix(items, sort, prefixSize))
-      return this.ordered(items, sort, prefixSize, cursor);
+    const prefix = await this.preparePrefix(items, sort, prefixSize, cursor);
+    return this.withRankedPrefix(items, sort, cursor, prefix);
+  }
+
+  async preparePrefix(
+    items: readonly TItem[],
+    sort: readonly SortSpec<K>[],
+    prefixSize: number,
+    cursor?: DecodedCursor<K>,
+  ): Promise<RankedPrefix<TItem> | null> {
+    if (!this.canRankPrefix(items, sort, prefixSize)) return null;
     const scan = this.scanSingleKey(items, sort[0]!, prefixSize, cursor, RANK_BATCH_SIZE);
     let step = scan.next();
     while (!step.done) {
       await setImmediate();
       step = scan.next();
     }
-    return this.withRankedPrefix(items, sort, cursor, step.value);
+    return step.value;
   }
 
   private canRankPrefix(items: readonly TItem[], sort: readonly SortSpec<K>[], prefixSize: number) {

@@ -94,7 +94,11 @@ import {
 } from "@getpaseo/protocol/binary-frames/index";
 import { CursorError } from "./pagination/cursor.js";
 import { SortablePager, type SortSpec } from "./pagination/sortable-pager.js";
-import { cacheAgentPagePlacements, collectAgentDirectoryPage } from "./agent/directory-page.js";
+import {
+  cacheAgentPagePlacements,
+  collectAgentDirectoryPage,
+  collectAgentDirectorySearchPage,
+} from "./agent/directory-page.js";
 import type { SpeechToTextProvider, TextToSpeechProvider } from "./speech/speech-provider.js";
 import type { TurnDetectionProvider } from "./speech/turn-detection-provider.js";
 import {
@@ -6479,21 +6483,27 @@ export class Session {
     const search = agentDirectorySearchQuery(request);
     const { cursor: cursorToken, limit = 200 } = request.page ?? {};
     const cursor = cursorToken ? this.decodeAgentCursor(cursorToken, sort) : undefined;
-    const matchedEntries = await collectAgentDirectoryPage({
-      candidates:
-        !search && agents.length > (limit + 1) * 4
-          ? await this.agentsPager.prepareOrdered(
-              agents,
-              sort,
-              Math.max(25, (limit + 1) * 2),
-              cursor,
-            )
-          : this.agentsPager.sorted(agents, sort, cursor),
-      limit,
-      getPlacement,
-      filter,
-      search,
-    });
+    const options = { getPlacement, limit, filter, search };
+    const matchedEntries = search
+      ? await collectAgentDirectorySearchPage({
+          ...options,
+          candidates: agents,
+          pager: this.agentsPager,
+          sort,
+          cursor,
+        })
+      : await collectAgentDirectoryPage({
+          ...options,
+          candidates:
+            agents.length > (limit + 1) * 4
+              ? await this.agentsPager.prepareOrdered(
+                  agents,
+                  sort,
+                  Math.max(25, (limit + 1) * 2),
+                  cursor,
+                )
+              : this.agentsPager.sorted(agents, sort, cursor),
+        });
 
     const pagedEntries = matchedEntries.slice(0, limit);
     const hasMore = matchedEntries.length > limit;

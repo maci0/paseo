@@ -5,6 +5,8 @@ import type {
   SessionInboundMessage,
   SessionOutboundMessage,
 } from "../messages.js";
+import type { DecodedCursor } from "../pagination/cursor.js";
+import type { SortablePager, SortSpec } from "../pagination/sortable-pager.js";
 import { matchesAgentUpdatesFilter } from "../session/agent-updates/agent-updates-service.js";
 import { candidateSnapshot, type AgentDirectoryCandidate } from "./directory.js";
 
@@ -36,19 +38,84 @@ export function cacheAgentPagePlacements(load: PlacementLookup): PlacementLookup
   };
 }
 
+interface CollectOptions {
+  candidates: Iterable<AgentDirectoryCandidate>;
+  limit: number;
+  getPlacement: PlacementLookup;
+  filter?: AgentFilter;
+  search?: string;
+  acceptsCandidate?: (candidate: AgentDirectoryCandidate) => boolean;
+  onMatch?: (candidate: AgentDirectoryCandidate, entry: Entry) => void;
+}
+
+export async function collectAgentDirectorySearchPage<K extends string>({
+  candidates,
+  pager,
+  sort,
+  cursor,
+  ...options
+}: Omit<CollectOptions, "candidates" | "acceptsCandidate" | "onMatch"> & {
+  candidates: readonly AgentDirectoryCandidate[];
+  pager: SortablePager<AgentDirectoryCandidate, K>;
+  sort: readonly SortSpec<K>[];
+  cursor?: DecodedCursor<K>;
+}): Promise<Entry[]> {
+  const prefix = await pager.preparePrefix(
+    candidates,
+    sort,
+    Math.max(25, (options.limit + 1) * 2),
+    cursor,
+  );
+  if (!prefix) {
+    return collectAgentDirectoryPage({
+      ...options,
+      candidates: pager.sorted(candidates, sort, cursor),
+    });
+  }
+  const first = await collectAgentDirectoryPage({ ...options, candidates: prefix.items });
+  const remaining = options.limit + 1 - first.length;
+  if (remaining === 0 || prefix.complete) return first;
+
+  const prefixCounts = new Map<AgentDirectoryCandidate, number>();
+  for (const candidate of prefix.items) {
+    prefixCounts.set(candidate, (prefixCounts.get(candidate) ?? 0) + 1);
+  }
+  let pending: AgentDirectoryCandidate[] = [];
+  let entries = new Map<AgentDirectoryCandidate, Entry>();
+  await collectAgentDirectoryPage({
+    ...options,
+    candidates,
+    acceptsCandidate(candidate) {
+      const seen = prefixCounts.get(candidate);
+      if (seen) {
+        prefixCounts.set(candidate, seen - 1);
+        return false;
+      }
+      return !cursor || pager.compareWithCursor(candidate, cursor, sort) > 0;
+    },
+    onMatch(candidate, entry) {
+      pending.push(candidate);
+      entries.set(candidate, entry);
+      if (pending.length < remaining * 2) return;
+      pending = pager.take(pending, sort, remaining);
+      entries = new Map(pending.map((item) => [item, entries.get(item)!]));
+    },
+  });
+  return [
+    ...first,
+    ...pager.take(pending, sort, remaining).map((candidate) => entries.get(candidate)!),
+  ];
+}
+
 export async function collectAgentDirectoryPage({
   candidates,
   limit,
   getPlacement,
   filter,
   search,
-}: {
-  candidates: Iterable<AgentDirectoryCandidate>;
-  limit: number;
-  getPlacement: PlacementLookup;
-  filter?: AgentFilter;
-  search?: string;
-}): Promise<Entry[]> {
+  acceptsCandidate,
+  onMatch,
+}: CollectOptions): Promise<Entry[]> {
   const matchesSearch = search ? prepareAgentHistoryQuery(search) : null;
   const entries: Entry[] = [];
   const iterator = candidates[Symbol.iterator]();
@@ -62,7 +129,15 @@ export async function collectAgentDirectoryPage({
     if (!project || (matchesSearch && !matchesSearch({ agent: rowFor(candidate), project })))
       return;
     const agent = candidateSnapshot(candidate);
-    if (matchesAgentUpdatesFilter({ agent, project, filter })) entries.push({ agent, project });
+    if (!matchesAgentUpdatesFilter({ agent, project, filter })) return;
+    const entry = { agent, project };
+    if (onMatch) onMatch(candidate, entry);
+    else entries.push(entry);
+  }
+
+  function placementFor(candidate: AgentDirectoryCandidate) {
+    if (acceptsCandidate && !acceptsCandidate(candidate)) return null;
+    return getPlacement(rowFor(candidate).workspaceId);
   }
 
   async function appendColdBatch(
@@ -75,7 +150,7 @@ export async function collectAgentDirectoryPage({
       const following = iterator.next();
       if (following.done) break;
       batch.push(following.value);
-      pending.push(getPlacement(rowFor(following.value).workspaceId));
+      pending.push(placementFor(following.value));
     }
     const resolved = await Promise.all(pending);
     for (let index = 0; index < batch.length && entries.length <= limit; index++) {
@@ -87,7 +162,7 @@ export async function collectAgentDirectoryPage({
   try {
     for (let next = iterator.next(); !next.done; next = iterator.next()) {
       const candidate = next.value;
-      const placement = getPlacement(rowFor(candidate).workspaceId);
+      const placement = placementFor(candidate);
       if (placement instanceof Promise) {
         candidatesThisTurn += (await appendColdBatch(candidate, placement)) - 1;
       } else {

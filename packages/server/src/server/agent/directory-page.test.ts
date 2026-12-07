@@ -1,6 +1,12 @@
 import { expect, test, vi } from "vitest";
 import type { AgentSnapshotPayload, ProjectPlacementPayload } from "../messages.js";
-import { cacheAgentPagePlacements, collectAgentDirectoryPage } from "./directory-page.js";
+import { SortablePager } from "../pagination/sortable-pager.js";
+import type { AgentDirectoryCandidate } from "./directory.js";
+import {
+  cacheAgentPagePlacements,
+  collectAgentDirectoryPage,
+  collectAgentDirectorySearchPage,
+} from "./directory-page.js";
 
 function agent(id: string, workspaceId: string, title = "Invoice"): AgentSnapshotPayload {
   return { id, workspaceId, title, labels: {}, status: "idle" } as AgentSnapshotPayload;
@@ -68,4 +74,41 @@ test("a large synchronous search yields before reading every candidate", async (
       search: "invoice",
     }),
   ).resolves.toEqual([]);
+});
+
+test("selective search keeps exact cursor order when the ranked prefix has too few matches", async () => {
+  const pager = new SortablePager<AgentDirectoryCandidate, "rank">({
+    validKeys: ["rank"],
+    defaultSort: [{ key: "rank", direction: "desc" }],
+    label: "test",
+    getId: (row) => ("stored" in row ? row.stored : row).id,
+    getSortValue: (row) => Number(("stored" in row ? row.stored : row).id) % 30,
+  });
+  const candidates = Array.from({ length: 2000 }, (_, index) =>
+    agent(String(index), index % 2 ? "billing" : "missing", index % 13 ? "Other" : "Invoice"),
+  );
+  const sort = pager.normalizeSort(undefined);
+  const ordered = pager.sorted(candidates, sort);
+  const cursor = pager.decode(pager.encode(ordered[917]!, sort), sort);
+  const options = {
+    limit: 10,
+    getPlacement: (id: string | undefined) => (id === "billing" ? placement : null),
+    filter: { statuses: ["idle"] } as const,
+    search: "stripe invoice",
+  };
+  const expected = await collectAgentDirectoryPage({
+    ...options,
+    filter: { statuses: [...options.filter.statuses] },
+    candidates: pager.sorted(candidates, sort, cursor),
+  });
+  expect(expected).toHaveLength(11);
+  const result = await collectAgentDirectorySearchPage({
+    ...options,
+    filter: { statuses: [...options.filter.statuses] },
+    candidates,
+    pager,
+    sort,
+    cursor,
+  });
+  expect(result).toEqual(expected);
 });
