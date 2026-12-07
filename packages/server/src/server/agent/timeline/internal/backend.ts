@@ -118,9 +118,14 @@ export interface TimelineChild {
   retired: boolean;
 }
 
-/** Picks the children a retirement takes with it, from the rows it retires. */
+export interface RetiredToolCall {
+  callId: string;
+  provider?: AgentProvider;
+}
+
+/** Picks the children spawned by the tools whose calls a retirement removed. */
 export type RetiredChildSelector = (
-  retiredRows: readonly ProjectedTimelineRow[],
+  retiredToolCalls: readonly RetiredToolCall[],
   children: readonly TimelineChild[],
 ) => readonly string[];
 
@@ -131,8 +136,6 @@ export interface TimelineBackendAppendResult {
 
 export interface TimelineBackendRetireResult {
   retirement: TimelineRetirement;
-  /** The rows that left the active conversation. They stay stored. */
-  retiredRows: ProjectedTimelineRow[];
   /** The children the retirement marked retired. */
   retiredChildIds: string[];
   head: TimelineHead;
@@ -168,6 +171,14 @@ export interface AgentTimelineBackend {
     scope: TimelineScope,
     window?: TimelinePromptWindow,
   ): MaybePromise<ProjectedTimelineRow[]>;
+  /** Sequence of the earliest active prompt with this message ID. */
+  findPromptSeq(scope: TimelineScope, messageId: string): MaybePromise<number | undefined>;
+  /** Earliest active prompt after the segment boundary matching the provider's rewind anchor. */
+  findRetainedPromptSeq(
+    scope: TimelineScope,
+    retainedId: string,
+    segmentStartSeq: number,
+  ): MaybePromise<number | undefined>;
   setRewind(scope: TimelineScope, rewind: TimelineRewindIntent | null): MaybePromise<TimelineHead>;
   setProviderSwitch(
     scope: TimelineScope,

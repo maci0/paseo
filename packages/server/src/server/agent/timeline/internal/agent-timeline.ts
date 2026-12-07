@@ -20,6 +20,7 @@ import type {
 import type { ProviderSubagentDescriptor } from "../../provider-subagents/store.js";
 import type {
   AgentTimelineBackend,
+  RetiredToolCall,
   TimelineChild,
   TimelineEntry,
   TimelineHead,
@@ -58,8 +59,6 @@ export interface TimelineCommit {
 
 export interface TimelineRetirementCommit {
   retirement: TimelineRetirement;
-  /** The rows that left the active conversation. They stay stored. */
-  retiredRows: ProjectedTimelineRow[];
   /** The provider children the retired rows spawned, and their descendants. They stay stored. */
   retiredChildIds: string[];
   epoch: string;
@@ -587,15 +586,15 @@ export class AgentTimeline {
       const head = await this.requireHead(scope);
       if (head.rewind) throw new TimelineRewindPendingError(head.rewind);
       if (head.providerSwitch) throw new TimelineProviderSwitchPendingError(head.providerSwitch);
-      const target = (await this.prompts(scope)).find((prompt) => prompt.messageId === messageId);
-      if (!target) throw new TimelineRewindTargetError(messageId);
-      if (target.seqStart <= head.activeSegmentStartSeq) {
+      const targetSeq = await this.backendFor(scope).findPromptSeq(scope, messageId);
+      if (targetSeq === undefined) throw new TimelineRewindTargetError(messageId);
+      if (targetSeq <= head.activeSegmentStartSeq) {
         throw new TimelineRewindSegmentBoundaryError(messageId);
       }
       const intent: TimelineRewindIntent = {
         id: randomUUID(),
         messageId,
-        targetSeq: target.seqStart,
+        targetSeq,
       };
       await this.backendFor(scope).setRewind(scope, intent);
       return intent;
@@ -660,22 +659,36 @@ export class AgentTimeline {
       const intent = head.rewind;
       if (intent?.id !== intentId) return { kind: "absent" };
       if (!intent.cut) throw new Error("Cannot complete a rewind before its provider outcome");
-      const segmentPrompts = activeSegmentPrompts(
-        await this.prompts(scope),
-        head.activeSegmentStartSeq,
-      );
-      const retireFromSeq = resolveRetireFromSeq(intent, segmentPrompts);
-      if (retireFromSeq === null || retireFromSeq <= head.activeSegmentStartSeq) {
+      const backend = this.backendFor(scope);
+      const segmentStart = head.activeSegmentStartSeq;
+      let retireFromSeq: number | undefined = intent.targetSeq;
+      if (intent.cut.kind === "after") {
+        const retainedId = intent.cut.retainedMessageId;
+        const anchor =
+          retainedId === null
+            ? segmentStart
+            : await backend.findRetainedPromptSeq(scope, retainedId, segmentStart);
+        retireFromSeq =
+          anchor === undefined
+            ? undefined
+            : (
+                await backend.promptRows(scope, { direction: "after", cursorSeq: anchor, limit: 1 })
+              )[0]?.seqStart;
+      }
+      if (
+        retireFromSeq === undefined ||
+        retireFromSeq > intent.targetSeq ||
+        retireFromSeq <= segmentStart
+      ) {
         throw new TimelineRewindBoundaryError(intent);
       }
-      const result = await this.backendFor(scope).retire(scope, {
+      const result = await backend.retire(scope, {
         retireFromSeq,
         selectChildren: childrenSpawnedBy,
       });
       this.track(scope, result.head);
       const commit: TimelineRetirementCommit = {
         retirement: result.retirement,
-        retiredRows: result.retiredRows,
         retiredChildIds: result.retiredChildIds,
         epoch: result.head.epoch,
         retirementCount: result.head.retirementCount,
@@ -795,32 +808,6 @@ function publishCommitted<T>(
 }
 
 /**
- * The anchor where retirement starts: the target for `at_target`; for `after`, the first active
- * prompt after the retained one. Null when the cut does not resolve at or before the target.
- * Prompts without a provider id (never acknowledged) are retired with the turns around them.
- */
-function resolveRetireFromSeq(
-  intent: TimelineRewindIntent,
-  prompts: readonly TimelinePrompt[],
-): number | null {
-  const cut = intent.cut;
-  if (!cut) return null;
-  let retireFromSeq: number | undefined;
-  if (cut.kind === "at_target") {
-    retireFromSeq = intent.targetSeq;
-  } else if (cut.retainedMessageId === null) {
-    retireFromSeq = prompts[0]?.seqStart;
-  } else {
-    const retainedId = cut.retainedMessageId;
-    const retained = prompts.findIndex(
-      (prompt) => (prompt.providerMessageId ?? prompt.messageId) === retainedId,
-    );
-    retireFromSeq = retained < 0 ? undefined : prompts[retained + 1]?.seqStart;
-  }
-  return retireFromSeq !== undefined && retireFromSeq <= intent.targetSeq ? retireFromSeq : null;
-}
-
-/**
  * The provider's prompts must be, in order, a prefix of the active prompts it has acknowledged.
  * All of them: the rewind did not happen. A prefix ending before the target: it happened, keeping
  * that prefix. Anything else, including an empty history that may mean "no replay", is unknown.
@@ -862,40 +849,33 @@ function activeSegmentPrompts(
 
 /** The listed children that retired tool calls spawned, and their descendants. */
 function childrenSpawnedBy(
-  retiredRows: readonly ProjectedTimelineRow[],
+  retiredToolCalls: readonly RetiredToolCall[],
   children: readonly TimelineChild[],
 ): string[] {
-  const retiredToolCalls: Array<{ callId: string; provider: string | undefined }> = [];
-  for (const row of retiredRows) {
-    if (row.item.type === "tool_call") {
-      retiredToolCalls.push({ callId: row.item.callId, provider: row.provider });
-    }
+  if (retiredToolCalls.length === 0 || children.length === 0) return [];
+  const providersByCall = new Map<string, Set<RetiredToolCall["provider"]>>();
+  for (const { callId, provider } of retiredToolCalls) {
+    const providers = providersByCall.get(callId);
+    if (providers) providers.add(provider);
+    else providersByCall.set(callId, new Set([provider]));
   }
-  const listed = children.flatMap((child) =>
-    !child.retired && child.descriptor ? [child.descriptor] : [],
-  );
-  const retired = new Set(
-    listed
-      .filter(
-        (child) =>
-          child.toolCallId !== null &&
-          retiredToolCalls.some(
-            (call) =>
-              call.callId === child.toolCallId &&
-              (call.provider === undefined || call.provider === child.provider),
-          ),
-      )
-      .map((child) => child.id),
-  );
-  let grew = retired.size > 0;
-  while (grew) {
-    grew = false;
-    for (const child of listed) {
-      if (retired.has(child.id) || child.parentSubagentId === null) continue;
-      if (!retired.has(child.parentSubagentId)) continue;
-      retired.add(child.id);
-      grew = true;
-    }
+
+  const childrenByParent = new Map<string, string[]>();
+  const retired = new Set<string>();
+  for (const { retired: alreadyRetired, descriptor } of children) {
+    if (alreadyRetired || !descriptor) continue;
+    const { id, toolCallId, parentSubagentId, provider } = descriptor;
+    const callProviders = toolCallId === null ? undefined : providersByCall.get(toolCallId);
+    if (callProviders?.has(provider) || callProviders?.has(undefined)) retired.add(id);
+    if (parentSubagentId === null) continue;
+    const siblings = childrenByParent.get(parentSubagentId);
+    if (siblings) siblings.push(id);
+    else childrenByParent.set(parentSubagentId, [id]);
+  }
+
+  // The set iterator visits descendants added during traversal and skips duplicates.
+  for (const id of retired) {
+    for (const child of childrenByParent.get(id) ?? []) retired.add(child);
   }
   return [...retired];
 }
