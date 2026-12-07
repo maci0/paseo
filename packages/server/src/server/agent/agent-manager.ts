@@ -2062,9 +2062,10 @@ export class AgentManager {
     const publicParents = Array.from(this.agents.values()).filter((agent) => !agent.internal);
     const children = await Promise.all(
       publicParents.map(async (agent) => {
-        const listed = await this.providerSubagents.list(agent.id);
         const running = this.runningProviderSubagents.get(agent.id);
-        return listed.filter((child) => running?.has(child.id));
+        if (!running?.size) return [];
+        const listed = await this.providerSubagents.list(agent.id);
+        return listed.filter((child) => this.runningProviderSubagents.get(agent.id)?.has(child.id));
       }),
     );
     return children.flat();

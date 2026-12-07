@@ -157,7 +157,8 @@ export class ProviderSubagentStore {
   }
 
   async get(parentAgentId: string, subagentId: string): Promise<ProviderSubagentDescriptor | null> {
-    return (await this.list(parentAgentId)).find((child) => child.id === subagentId) ?? null;
+    const child = await this.timeline.getChild(childScope(parentAgentId, subagentId));
+    return child && !child.retired ? child.descriptor : null;
   }
 
   fetchTimeline(
