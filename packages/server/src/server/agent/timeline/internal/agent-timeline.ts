@@ -862,31 +862,30 @@ function childrenSpawnedBy(
   retiredToolCalls: readonly RetiredToolCall[],
   children: readonly TimelineChild[],
 ): string[] {
-  const listed = children.flatMap((child) =>
-    !child.retired && child.descriptor ? [child.descriptor] : [],
-  );
-  const retired = new Set(
-    listed
-      .filter(
-        (child) =>
-          child.toolCallId !== null &&
-          retiredToolCalls.some(
-            (call) =>
-              call.callId === child.toolCallId &&
-              (call.provider === undefined || call.provider === child.provider),
-          ),
-      )
-      .map((child) => child.id),
-  );
-  let grew = retired.size > 0;
-  while (grew) {
-    grew = false;
-    for (const child of listed) {
-      if (retired.has(child.id) || child.parentSubagentId === null) continue;
-      if (!retired.has(child.parentSubagentId)) continue;
-      retired.add(child.id);
-      grew = true;
-    }
+  if (retiredToolCalls.length === 0 || children.length === 0) return [];
+  const providersByCall = new Map<string, Set<RetiredToolCall["provider"]>>();
+  for (const { callId, provider } of retiredToolCalls) {
+    const providers = providersByCall.get(callId);
+    if (providers) providers.add(provider);
+    else providersByCall.set(callId, new Set([provider]));
+  }
+
+  const childrenByParent = new Map<string, string[]>();
+  const retired = new Set<string>();
+  for (const { retired: alreadyRetired, descriptor } of children) {
+    if (alreadyRetired || !descriptor) continue;
+    const { id, toolCallId, parentSubagentId, provider } = descriptor;
+    const callProviders = toolCallId === null ? undefined : providersByCall.get(toolCallId);
+    if (callProviders?.has(provider) || callProviders?.has(undefined)) retired.add(id);
+    if (parentSubagentId === null) continue;
+    const siblings = childrenByParent.get(parentSubagentId);
+    if (siblings) siblings.push(id);
+    else childrenByParent.set(parentSubagentId, [id]);
+  }
+
+  // The set iterator visits descendants added during traversal and skips duplicates.
+  for (const id of retired) {
+    for (const child of childrenByParent.get(id) ?? []) retired.add(child);
   }
   return [...retired];
 }

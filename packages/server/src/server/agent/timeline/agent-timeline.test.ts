@@ -1240,6 +1240,32 @@ describe.each(TIMELINE_CONTRACT_BACKENDS)(
       return { backend, timeline };
     }
 
+    it("matches tool providers and follows children recorded before their parents", async () => {
+      const { timeline } = await conversation();
+      await timeline.append(scope, [
+        { ...tool("qualified", "t2", "completed"), provider: "claude" },
+      ]);
+      await timeline.recordChild(child("leaf"), () =>
+        descriptor("leaf", { parentSubagentId: "middle" }),
+      );
+      await timeline.recordChild(child("middle"), () =>
+        descriptor("middle", { parentSubagentId: "root" }),
+      );
+      await timeline.recordChild(child("root"), () =>
+        descriptor("root", { toolCallId: "qualified" }),
+      );
+      await timeline.recordChild(child("different-provider"), () => ({
+        ...descriptor("different-provider", { toolCallId: "qualified" }),
+        provider: "codex",
+      }));
+
+      expect(await rewind(timeline, "b")).toMatchObject({
+        kind: "retired",
+        retiredChildIds: ["root", "middle", "leaf"],
+      });
+      expect(await children(timeline)).toContainEqual(["different-provider", false]);
+    });
+
     async function children(timeline: AgentTimeline): Promise<[string, boolean][]> {
       return (await timeline.listChildren("agent"))
         .map((stored): [string, boolean] => [stored.subagentId, stored.retired])
