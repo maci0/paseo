@@ -331,26 +331,37 @@ export interface TextFieldsOptions {
   subsequence?: boolean;
 }
 
-/** Each token's best score across the fields, or null when some token matches none. */
-function scoreTokens(
-  query: string,
+function bestTokenScore(
+  token: string,
   fields: string[],
   options: TextFieldsOptions,
-): { token: string; score: MatchScore }[] | null {
-  const scores: { token: string; score: MatchScore }[] = [];
-  for (const token of tokenizeQuery(query)) {
-    const fuzzy = options.typoTolerant ? fuzzyPolicyForToken(token) : null;
-    let best: MatchScore | null = null;
-    for (const field of fields) {
-      const score = scoreMatch(token, field, { fuzzy, subsequence: options.subsequence });
-      if (score && (!best || compareMatchScores(score, best) < 0)) {
-        best = score;
-      }
-    }
-    if (!best) return null;
-    scores.push({ token, score: best });
+): MatchScore | null {
+  const fuzzy = options.typoTolerant ? fuzzyPolicyForToken(token) : null;
+  const matchOptions = { fuzzy, subsequence: options.subsequence };
+  let best: MatchScore | null = null;
+  for (const field of fields) {
+    const score = scoreMatch(token, field, matchOptions);
+    if (score && (!best || compareMatchScores(score, best) < 0)) best = score;
   }
-  return scores;
+  return best;
+}
+
+function scoreTextFieldsForTokens(
+  tokens: readonly string[],
+  fields: string[],
+  options: TextFieldsOptions = {},
+): MatchScore | null {
+  let tier = TIER_EXACT;
+  let offset = 0;
+  let spread = 0;
+  for (const token of tokens) {
+    const score = bestTokenScore(token, fields, options);
+    if (!score) return null;
+    tier += score.tier;
+    offset += score.offset;
+    spread += score.spread ?? token.length;
+  }
+  return { tier, offset, spread };
 }
 
 export function scoreTextFields(
@@ -358,15 +369,13 @@ export function scoreTextFields(
   fields: string[],
   options: TextFieldsOptions = {},
 ): MatchScore | null {
-  const scores = scoreTokens(query, fields, options);
-  if (!scores) return null;
-  const aggregate: MatchScore = { tier: TIER_EXACT, offset: 0, spread: 0 };
-  for (const { token, score } of scores) {
-    aggregate.tier += score.tier;
-    aggregate.offset += score.offset;
-    aggregate.spread = (aggregate.spread ?? 0) + (score.spread ?? token.length);
-  }
-  return aggregate;
+  return scoreTextFieldsForTokens(tokenizeQuery(query), fields, options);
+}
+
+/** Prepare the tokens once when scoring many rows against a single query. */
+export function prepareTextFieldsScorer(query: string): (fields: string[]) => MatchScore | null {
+  const tokens = tokenizeQuery(query);
+  return (fields) => scoreTextFieldsForTokens(tokens, fields);
 }
 
 /**
@@ -395,10 +404,10 @@ export function textFieldsMatchClass(
   fields: string[],
   options: TextFieldsOptions = {},
 ): MatchClass | null {
-  const scores = scoreTokens(query, fields, options);
-  if (!scores) return null;
   let loosest: MatchClass = "word";
-  for (const { score } of scores) {
+  for (const token of tokenizeQuery(query)) {
+    const score = bestTokenScore(token, fields, options);
+    if (!score) return null;
     const tokenClass = matchClassOfTier(score.tier);
     if (compareMatchClasses(tokenClass, loosest) > 0) loosest = tokenClass;
   }
