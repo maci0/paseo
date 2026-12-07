@@ -1,11 +1,12 @@
 import os from "node:os";
 import path from "node:path";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 
 import { beforeEach, afterEach, describe, expect, test } from "vitest";
 
 import { createTestLogger } from "../test-utils/test-logger.js";
 import { writeJsonFileAtomic } from "./atomic-file.js";
+import { readJsonRecordArray } from "./json-record-array.js";
 import {
   createPersistedProjectRecord,
   createPersistedWorkspaceRecord,
@@ -58,6 +59,44 @@ describe("resolveWorkspaceName", () => {
     expect(resolveWorkspaceDisplayName(record)).toBe("Renamed");
     expect(resolveWorkspaceDisplayName({ ...record, title: null })).toBe("main");
   });
+});
+
+test("round-trips a large workspace record and rejects malformed snapshots", async () => {
+  const directory = mkdtempSync(path.join(os.tmpdir(), "workspace-stream-"));
+  const file = path.join(directory, "workspaces.json");
+  try {
+    const record = createPersistedWorkspaceRecord({
+      workspaceId: "large",
+      projectId: "project",
+      cwd: "/workspace",
+      kind: "directory",
+      displayName: "Workspace",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    });
+    const title = '新"}],' + "a".repeat(100_000);
+    const registry = new FileBackedWorkspaceRegistry(file, createTestLogger());
+    await registry.upsert({ ...record, title });
+    const reopened = new FileBackedWorkspaceRegistry(file, createTestLogger());
+    expect(await reopened.get("large")).toMatchObject({ title });
+
+    writeFileSync(file, `[${JSON.stringify(record)},]`);
+    const corrupt = new FileBackedWorkspaceRegistry(file, createTestLogger());
+    expect(await corrupt.listAll()).toEqual([]);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("decodes workspace JSON records across chunk and escaped string boundaries", async () => {
+  async function* shards(output: string) {
+    for (const piece of output) yield piece;
+  }
+  const records = [{ title: '新"}],', nested: [{ path: "repo\\folder" }] }, {}];
+  const restored: unknown[] = [];
+  await readJsonRecordArray(shards(JSON.stringify(records)), (record) => restored.push(record));
+  expect(restored).toEqual(records);
+  await expect(readJsonRecordArray(shards("[{},]"), () => undefined)).rejects.toThrow(SyntaxError);
 });
 
 describe("workspace registries", () => {

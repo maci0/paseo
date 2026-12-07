@@ -4,7 +4,8 @@ import { promises as fs } from "node:fs";
 import type { Logger } from "pino";
 import { z } from "zod";
 
-import { writeJsonFileAtomic } from "./atomic-file.js";
+import { writeJsonArrayFileAtomic } from "./atomic-file.js";
+import { readJsonRecordArray } from "./json-record-array.js";
 import { applyRecordPatch } from "./record-patch.js";
 import { areEquivalentPaths } from "../utils/path.js";
 import {
@@ -237,7 +238,7 @@ class FileBackedRegistry<TRecord extends RegistryRecord> {
       module: "workspace-registry",
       component: options.component,
     });
-    this.writeRecords = options.writeRecords ?? writeJsonFileAtomic;
+    this.writeRecords = options.writeRecords ?? writeJsonArrayFileAtomic;
   }
 
   async initialize(): Promise<void> {
@@ -270,29 +271,22 @@ class FileBackedRegistry<TRecord extends RegistryRecord> {
 
   async upsert(record: TRecord): Promise<void> {
     const parsed = this.schema.parse(record);
-    await this.mutateCache((records) => {
-      records.set(this.getId(parsed), parsed);
-      return undefined;
-    });
+    await this.mutateRecord(this.getId(parsed), () => ({ next: parsed, result: undefined }));
   }
 
   async update(id: string, updater: (record: TRecord) => TRecord): Promise<TRecord | null> {
-    return this.mutateCache((records) => {
-      const existing = records.get(id);
-      if (!existing) return null;
+    return this.mutateRecord(id, (existing) => {
+      if (!existing) return { next: null, result: null };
       const next = this.schema.parse(updater(existing));
-      records.set(id, next);
-      return next;
+      return { next, result: next };
     });
   }
 
   protected async archiveIfActive(id: string, archivedAt: string): Promise<TRecord | null> {
-    return this.mutateCache((records) => {
-      const existing = records.get(id);
-      if (!existing || existing.archivedAt) return null;
+    return this.mutateRecord(id, (existing) => {
+      if (!existing || existing.archivedAt) return { next: existing, result: null };
       const next = this.schema.parse({ ...existing, updatedAt: archivedAt, archivedAt });
-      records.set(id, next);
-      return next;
+      return { next, result: next };
     });
   }
 
@@ -301,11 +295,33 @@ class FileBackedRegistry<TRecord extends RegistryRecord> {
   }
 
   protected async removeIfPresent(id: string): Promise<TRecord | null> {
-    return this.mutateCache((records) => {
-      const existing = records.get(id);
-      if (!existing) return null;
-      records.delete(id);
-      return existing;
+    return this.mutateRecord(id, (existing) => ({ next: null, result: existing }));
+  }
+
+  private async mutateRecord<TResult>(
+    id: string,
+    updater: (existing: TRecord | null) => { next: TRecord | null; result: TResult },
+  ): Promise<TResult> {
+    return this.withMutation(async () => {
+      const existing = this.cache.get(id) ?? null;
+      const { next, result } = updater(existing);
+      if (next === existing) return result;
+      const records: TRecord[] = [];
+      for (const [key, value] of this.cache) {
+        if (key !== id) records.push(value);
+        else if (next) records.push(next);
+      }
+      if (next && !existing) records.push(next);
+      await this.writeRecords(this.filePath, records);
+      if (next) this.cache.set(id, next);
+      else this.cache.delete(id);
+      if (next && !next.archivedAt) {
+        if (existing?.archivedAt) this.rebuildActiveIndex();
+        else this.activeIds.add(id);
+      } else {
+        this.activeIds.delete(id);
+      }
+      return result;
     });
   }
 
@@ -322,12 +338,26 @@ class FileBackedRegistry<TRecord extends RegistryRecord> {
   private async doLoad(): Promise<void> {
     this.cache.clear();
     try {
-      const raw = await fs.readFile(this.filePath, "utf8");
-      const parsed = z.array(this.schema).parse(JSON.parse(raw));
-      for (const record of parsed) {
-        this.cache.set(this.getId(record), record);
+      const file = await fs.open(this.filePath, "r");
+      try {
+        const { size } = await file.stat();
+        if (size <= 64 * 1024 * 1024) {
+          const records = z.array(this.schema).parse(JSON.parse(await file.readFile("utf8")));
+          for (const record of records) this.cache.set(this.getId(record), record);
+        } else {
+          await readJsonRecordArray(
+            file.createReadStream({ encoding: "utf8", autoClose: false }),
+            (raw) => {
+              const record = this.schema.parse(raw);
+              this.cache.set(this.getId(record), record);
+            },
+          );
+        }
+      } finally {
+        await file.close();
       }
     } catch (error) {
+      this.cache.clear();
       const code = (error as NodeJS.ErrnoException).code;
       if (code !== "ENOENT") {
         this.logger.error({ err: error, filePath: this.filePath }, "Failed to load registry file");
@@ -358,17 +388,7 @@ class FileBackedRegistry<TRecord extends RegistryRecord> {
       afterCommit?: () => void;
     },
   ): Promise<TResult> {
-    const previous = this.mutationQueue;
-    let release!: () => void;
-    this.mutationQueue = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    await previous;
-    try {
-      await this.load();
-      if (this.mutationsBlockedUntilRestart) {
-        throw new Error("Workspace registry mutations are blocked until daemon restart");
-      }
+    return this.withMutation(async () => {
       const staged = new Map(this.cache);
       const result = updater(staged);
       const recordsChanged = !mapsEqual(this.cache, staged);
@@ -384,6 +404,22 @@ class FileBackedRegistry<TRecord extends RegistryRecord> {
       this.rebuildActiveIndex();
       hooks?.afterCommit?.();
       return result;
+    });
+  }
+
+  private async withMutation<TResult>(mutate: () => Promise<TResult>): Promise<TResult> {
+    const previous = this.mutationQueue;
+    let release!: () => void;
+    this.mutationQueue = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await previous;
+    try {
+      await this.load();
+      if (this.mutationsBlockedUntilRestart) {
+        throw new Error("Workspace registry mutations are blocked until daemon restart");
+      }
+      return await mutate();
     } finally {
       release();
     }
