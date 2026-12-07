@@ -49,6 +49,7 @@ import {
   isPaseoWorktreePath,
   isDescendantPath,
   warmCheckoutShortstatInBackground,
+  prepareAllChangesIndex,
 } from "./checkout-git.js";
 import { startGitCommandMetrics, stopGitCommandMetrics } from "./run-git-command.js";
 import { createForgeResolver } from "../services/forge-resolver.js";
@@ -2068,6 +2069,30 @@ const x = 1;
       );
     },
   );
+
+  it("looks up restored base files across multiple pathspec batches", async () => {
+    const git = (args: string[], env = process.env) =>
+      execFileSync("git", args, { cwd: repoDir, env, encoding: "utf8" });
+    const restored = "zzz [literal].txt";
+    writeFileSync(join(repoDir, restored), "base\n");
+    git(["add", "--", restored]);
+    git(["-c", "commit.gpgsign=false", "commit", "-qm", "base"]);
+    git(["rm", "--", restored]);
+    writeFileSync(join(repoDir, restored), "restored\n");
+    for (let i = 0; i < 100; i++) {
+      writeFileSync(join(repoDir, `untracked-${i}-${"x".repeat(130)}`), "");
+    }
+    const snapshot = await prepareAllChangesIndex(repoDir, "HEAD");
+    expect(snapshot).not.toBeNull();
+    try {
+      expect(git(["ls-files", "--", restored])).toBe("");
+      expect(
+        git(["ls-files", "--", restored], { ...process.env, GIT_INDEX_FILE: snapshot!.indexFile }),
+      ).toBe(`${restored}\n`);
+    } finally {
+      await snapshot?.cleanup();
+    }
+  });
 
   it("compares all changes as one net patch including untracked files", async () => {
     execFileSync("git", ["checkout", "-b", "feature"], { cwd: repoDir });

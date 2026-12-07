@@ -3886,27 +3886,36 @@ export async function prepareAllChangesIndex(cwd: string, baseRef: string) {
   });
   const paths = untracked.stdout.split("\0").filter(Boolean);
   if (paths.length === 0) return null;
-  let entries = "";
-  for (let start = 0; start < paths.length; start += TRACKED_DIFF_BATCH_SIZE) {
-    const result = await runGitCommand(
-      [
-        "ls-tree",
-        "-r",
-        "-z",
-        baseRef,
-        "--",
-        ...paths.slice(start, start + TRACKED_DIFF_BATCH_SIZE).map((path) => `:(literal)${path}`),
-      ],
-      { cwd, envOverlay: READ_ONLY_GIT_ENV },
-    );
-    entries += result.stdout;
+  const entries: string[] = [];
+  let batch: string[] = [];
+  let argumentBytes = 0;
+  const readBatch = async () => {
+    const result = await runGitCommand(["ls-tree", "-r", "-z", baseRef, "--", ...batch], {
+      cwd,
+      envOverlay: READ_ONLY_GIT_ENV,
+    });
+    if (result.truncated) throw new Error("Git tree lookup exceeded the output budget");
+    entries.push(result.stdout);
+    batch = [];
+    argumentBytes = 0;
+  };
+  // Leave room for the executable, fixed arguments and Windows command-line quoting.
+  const maxArgumentBytes = 24 * 1024;
+  for (const path of paths) {
+    const pathspec = `:(literal)${path}`;
+    const bytes = 2 * Buffer.byteLength(pathspec) + 3;
+    if (batch.length && argumentBytes + bytes > maxArgumentBytes) await readBatch();
+    batch.push(pathspec);
+    argumentBytes += bytes;
   }
-  if (!entries) return null;
+  if (batch.length) await readBatch();
+  const indexEntries = entries.join("");
+  if (!indexEntries) return null;
   const snapshot = await snapshotComparisonIndex(cwd);
   try {
     await runGitCommand(["update-index", "-z", "--index-info"], {
       cwd,
-      input: entries,
+      input: indexEntries,
       envOverlay: { ...READ_ONLY_GIT_ENV, GIT_INDEX_FILE: snapshot.indexFile },
     });
     return snapshot;
