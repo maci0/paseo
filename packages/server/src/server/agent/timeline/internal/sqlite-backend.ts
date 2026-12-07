@@ -475,8 +475,8 @@ export class SqliteTimelineBackend implements AgentTimelineBackend {
     });
   }
 
-  children(agentId: string): TimelineChild[] {
-    return this.database.read((sql) => listChildren(sql, agentId));
+  children(agentId: string, ids?: ReadonlySet<string>): TimelineChild[] {
+    return this.database.read((sql) => listChildren(sql, agentId, ids));
   }
 
   child(scope: TimelineScope): TimelineChild | null {
@@ -721,12 +721,16 @@ function requireScope(sql: ReadSql, scope: TimelineScope): ScopeRecord {
   return record;
 }
 
-function listChildren(sql: ReadSql, agentId: string): TimelineChild[] {
+function listChildren(sql: ReadSql, agentId: string, ids?: ReadonlySet<string>): TimelineChild[] {
+  if (ids?.size === 0) return [];
+  const query =
+    "SELECT descriptor, child_retired, subagent_id FROM timeline_scopes " +
+    "WHERE agent_id = ? AND subagent_id IS NOT NULL";
   return sql
     .all<ChildScopeRecord & { subagent_id: string }>(
-      "SELECT descriptor, child_retired, subagent_id FROM timeline_scopes " +
-        "WHERE agent_id = ? AND subagent_id IS NOT NULL",
+      ids ? query + " AND subagent_id IN (SELECT value FROM json_each(?))" : query,
       agentId,
+      ...(ids ? [JSON.stringify([...ids])] : []),
     )
     .map((record) => toChild(record.subagent_id, record));
 }
