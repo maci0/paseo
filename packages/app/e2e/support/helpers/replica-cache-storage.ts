@@ -37,6 +37,7 @@ export interface ReplicaCacheRecord {
 
 interface ReplicaCacheWriteObserverState {
   lastValues: Record<string, string>;
+  byKind: Record<string, { writes: number; serializedChars: number }>;
   redundantWrites: number;
   serializedChars: number;
   storageDurationMs: number;
@@ -44,6 +45,7 @@ interface ReplicaCacheWriteObserverState {
 }
 
 interface ReplicaCacheWriteObserverReport {
+  byKind: ReplicaCacheWriteObserverState["byKind"];
   redundantWrites: number;
   serializedChars: number;
   storageDurationMs: number;
@@ -222,6 +224,7 @@ export async function observeReplicaCacheStorageWrites(page: Page): Promise<void
     ({ databaseName, storeName }) => {
       window.__replicaCacheWriteObserver = {
         lastValues: {},
+        byKind: {},
         redundantWrites: 0,
         serializedChars: 0,
         storageDurationMs: 0,
@@ -260,6 +263,9 @@ export async function observeReplicaCacheStorageWrites(page: Page): Promise<void
           state.lastValues[rowKey] = payload;
           state.writes += 1;
           state.serializedChars += payload.length;
+          const counts = (state.byKind[kind] ??= { writes: 0, serializedChars: 0 });
+          counts.writes += 1;
+          counts.serializedChars += payload.length;
           state.storageDurationMs += performance.now() - startedAt;
         });
         return request;
@@ -280,6 +286,7 @@ export async function resetReplicaCacheStorageWriteObserver(page: Page): Promise
   await page.evaluate((values) => {
     window.__replicaCacheWriteObserver = {
       lastValues: values,
+      byKind: {},
       redundantWrites: 0,
       serializedChars: 0,
       storageDurationMs: 0,
@@ -296,6 +303,7 @@ export async function readReplicaCacheStorageWriteObserver(
     if (!state) throw new Error("Replica cache write observer is not installed");
     return {
       redundantWrites: state.redundantWrites,
+      byKind: state.byKind,
       serializedChars: state.serializedChars,
       storageDurationMs: state.storageDurationMs,
       writes: state.writes,
