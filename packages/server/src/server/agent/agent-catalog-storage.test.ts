@@ -210,3 +210,57 @@ test("upgrades an existing catalog and uses indexes for cold startup and workspa
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+test("global prompt recency seeks by workspace and skips excluded, internal, and background rows", async () => {
+  const home = mkdtempSync(join(tmpdir(), "agent-catalog-prompts-"));
+  const logger = createTestLogger();
+  const db = openDaemonDatabase({
+    path: join(home, "paseo.db"),
+    logger,
+    modules: [timelineSchema, agentCatalogSchema],
+  });
+  try {
+    const catalog = new SqliteAgentCatalog(db);
+    const stamp = "2026-01-01T00:00:00Z";
+    const latest = "2026-03-01T00:00:00Z";
+    const base = parseStoredAgentRecord({
+      id: "first",
+      cwd: home,
+      workspaceId: "a",
+      provider: "codex",
+      createdAt: stamp,
+      updatedAt: stamp,
+      lastUserMessageAt: stamp,
+    });
+    catalog.importSnapshot([
+      base,
+      { ...base, id: "top", lastUserMessageAt: latest },
+      { ...base, id: "hidden", lastUserMessageAt: latest, internal: true },
+      { ...base, id: "background", lastUserMessageAt: latest, background: true },
+      { ...base, id: "archived", workspaceId: "b", archivedAt: stamp, lastUserMessageAt: latest },
+      { ...base, id: "no-workspace", workspaceId: undefined, lastUserMessageAt: latest },
+      { ...base, id: "excluded-workspace", workspaceId: "c", lastUserMessageAt: latest },
+    ]);
+
+    const storage = new AgentStorage(home, logger, catalog);
+    const scan = vi.spyOn(catalog, "read");
+    const excluded = ["top", "excluded-workspace"];
+    const cold = await storage.lastUserMessageAtByWorkspace(undefined, {
+      excludeAgentIds: excluded,
+    });
+    expect(cold).toEqual(
+      new Map([
+        ["a", stamp],
+        ["b", latest],
+      ]),
+    );
+    expect(scan).not.toHaveBeenCalled();
+    await storage.listAll();
+    expect(
+      await storage.lastUserMessageAtByWorkspace(undefined, { excludeAgentIds: excluded }),
+    ).toEqual(cold);
+  } finally {
+    db.close();
+    rmSync(home, { recursive: true, force: true });
+  }
+});

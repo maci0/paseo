@@ -327,10 +327,8 @@ export class AgentStorage {
   ): Promise<ReadonlyMap<string, string>> {
     const excluded = new Set(options?.excludeAgentIds);
     await this.initialize();
-    if (workspaceIds && this.unloadedCatalog) {
-      return this.unloadedCatalog.latestPromptTimes(workspaceIds, excluded);
-    }
-    await this.load();
+    const catalog = this.unloadedCatalog;
+    if (catalog) return catalog.latestPromptTimes(workspaceIds, excluded);
     const times = new Map<string, string>();
     const excludedLatest = new Map<string, number>();
     for (const id of excluded) {

@@ -1,4 +1,4 @@
-import type { DaemonDatabase, SchemaModule } from "../database/index.js";
+import type { DaemonDatabase, ReadSql, SchemaModule } from "../database/index.js";
 import type { StoredAgentRecord } from "./agent-storage.js";
 
 export const AGENT_CATALOG_READER_VERSION = 6;
@@ -108,25 +108,51 @@ export class SqliteAgentCatalog {
   }
 
   latestPromptTimes(
-    workspaceIds: Iterable<string>,
+    workspaceIds: Iterable<string> | undefined,
     excluded: ReadonlySet<string>,
   ): Map<string, string> {
     return this.database.read((sql) => {
       const times = new Map<string, string>();
-      for (const id of workspaceIds) {
-        if (!id || times.has(id)) continue;
-        for (const row of sql.iterate<{ id: string; at: string }>(
-          `SELECT id, ${PROMPT_TIME} AS at FROM agent_catalog_records
-            WHERE ${WORKSPACE} = ? AND ${VISIBLE_PROMPT} ORDER BY ${PROMPT_TIME} DESC`,
-          id,
-        )) {
-          if (excluded.has(row.id)) continue;
-          times.set(id, row.at);
-          break;
+      if (workspaceIds) {
+        for (const id of new Set(workspaceIds)) {
+          const at = this.findWorkspacePrompt(sql, id, excluded);
+          if (at) times.set(id, at);
         }
+        return times;
       }
-      return times;
+
+      // Seek past the entire previous workspace, even when it has many archived prompts.
+      let previous = "";
+      for (;;) {
+        const row = sql.get<{ workspaceId: string; id: string; at: string }>(
+          `SELECT ${WORKSPACE} AS workspaceId, id, ${PROMPT_TIME} AS at FROM agent_catalog_records
+            WHERE ${WORKSPACE} > ? AND ${VISIBLE_PROMPT}
+            ORDER BY ${WORKSPACE}, ${PROMPT_TIME} DESC LIMIT 1`,
+          previous,
+        );
+        if (!row) return times;
+        previous = row.workspaceId;
+        const at = excluded.has(row.id)
+          ? this.findWorkspacePrompt(sql, previous, excluded)
+          : row.at;
+        if (at) times.set(previous, at);
+      }
     });
+  }
+
+  private findWorkspacePrompt(
+    sql: ReadSql,
+    workspaceId: string,
+    excluded: ReadonlySet<string>,
+  ): string | undefined {
+    if (!workspaceId) return undefined;
+    for (const row of sql.iterate<{ id: string; at: string }>(
+      `SELECT id, ${PROMPT_TIME} AS at FROM agent_catalog_records
+        WHERE ${WORKSPACE} = ? AND ${VISIBLE_PROMPT} ORDER BY ${PROMPT_TIME} DESC`,
+      workspaceId,
+    )) {
+      if (!excluded.has(row.id)) return row.at;
+    }
   }
 
   private readWhere(visit: (value: unknown) => void, predicate: string, ...params: string[]): void {
