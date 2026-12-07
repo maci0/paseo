@@ -1,8 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
   type AgentHistorySearchCandidate,
-  matchesAgentHistoryQuery,
+  prepareAgentHistoryQuery,
 } from "./agent-history-search.js";
+
+function matchesAgentHistoryQuery(query: string, entry: AgentHistorySearchCandidate): boolean {
+  return prepareAgentHistoryQuery(query)(entry);
+}
 
 function candidate(input: {
   title?: string | null;
