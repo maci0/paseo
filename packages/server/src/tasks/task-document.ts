@@ -112,7 +112,8 @@ function parseTask(content: string): Task {
   const assignee = getValue("assignee");
   const parentId = getValue("parentId");
   const priorityStr = getValue("priority");
-  const priority = priorityStr ? parseInt(priorityStr, 10) : undefined;
+  const parsedPriority = priorityStr ? Number.parseInt(priorityStr, 10) : Number.NaN;
+  const priority = Number.isSafeInteger(parsedPriority) ? parsedPriority : undefined;
 
   return {
     id: getValue("id"),

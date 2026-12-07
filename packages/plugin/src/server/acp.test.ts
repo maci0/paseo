@@ -1606,6 +1606,73 @@ lines.on("line", (line) => {
   );
 
   it.each([
+    // The SDK schema rejects NaN/Infinity amounts, so the whole update is dropped.
+    { amount: Number.NaN, label: "NaN", expected: [] },
+    { amount: Number.POSITIVE_INFINITY, label: "Infinity", expected: [] },
+    {
+      amount: -1,
+      label: "negative",
+      expected: [
+        { contextWindowUsedTokens: 42, contextWindowMaxTokens: 100, totalCostUsd: undefined },
+      ],
+    },
+  ])(
+    "drops a $label ACP cost instead of forwarding it as totalCostUsd",
+    async ({ amount, expected }) => {
+      const harness = connectorHarness({
+        handleRequest(instance, message) {
+          if (message.method !== "session/prompt") return false;
+          instance.notify("session/update", {
+            sessionId: "connector-session",
+            update: {
+              sessionUpdate: "usage_update",
+              used: 42,
+              size: 100,
+              cost: { amount, currency: "USD" },
+            },
+          });
+          instance.respond(message, { stopReason: "end_turn" });
+          return true;
+        },
+      });
+      const registration = runAcpProvider({
+        id: "usage-acp",
+        label: "Usage ACP",
+        connector: harness.connector,
+      });
+      const connection = await registration.connect({
+        versions: [1],
+        capabilities: ["prompt.message"],
+      });
+      const events: ProviderEvent[] = [];
+      connection.onEvent((event) => events.push(event));
+      try {
+        await connection.send(openInput());
+        await waitForEvent(events, (event) => event.type === "session.ready");
+        await connection.send({
+          type: "session.prompt",
+          sessionId: "session-1",
+          prompt: {
+            clientMessageId: "first",
+            delivery: "auto",
+            input: { type: "message", content: [{ type: "text", text: "hello" }] },
+          },
+        });
+        await waitForEvent(
+          events,
+          (event) => event.type === "session.turn" && event.state === "completed",
+        );
+        const usage = events.flatMap((event) =>
+          event.type === "session.usage" ? [event.usage] : [],
+        );
+        expect(usage).toEqual(expected);
+      } finally {
+        await connection.close();
+      }
+    },
+  );
+
+  it.each([
     { status: "failed", output: undefined, error: { message: "Tool failed" } },
     { status: "failed", output: null, error: { message: "Tool failed" } },
     {

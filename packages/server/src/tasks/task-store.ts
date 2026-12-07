@@ -1,8 +1,10 @@
-import { readdir, mkdir, unlink } from "node:fs/promises";
+import { readdir, mkdir, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import type { Task, TaskStore, CreateTaskOptions } from "./types.js";
 import {
+  buildChildrenMap,
+  buildTaskMap,
   isBlockedTask,
   isReadyTask,
   loadScopedTaskGraph,
@@ -88,33 +90,25 @@ export class FileTaskStore implements TaskStore {
   }
 
   async getDepTree(id: string): Promise<Task[]> {
-    const root = await this.get(id);
+    const taskMap = buildTaskMap(await this.list());
+    const root = taskMap.get(id);
     if (!root) {
       throw new Error(`Task not found: ${id}`);
     }
 
-    const visited = new Set<string>();
+    const visited = new Set<string>([id]);
     const result: Task[] = [];
-
-    const traverse = async (taskId: string): Promise<void> => {
-      if (visited.has(taskId)) return;
-      visited.add(taskId);
-
-      const task = await this.get(taskId);
-      if (!task) return;
-
-      for (const depId of task.deps) {
-        if (!visited.has(depId)) {
-          const dep = await this.get(depId);
-          if (dep) {
-            result.push(dep);
-            await traverse(depId);
-          }
-        }
+    const traverse = (taskId: string): void => {
+      for (const depId of taskMap.get(taskId)?.deps ?? []) {
+        if (visited.has(depId)) continue;
+        visited.add(depId);
+        const dep = taskMap.get(depId);
+        if (!dep) continue;
+        result.push(dep);
+        traverse(depId);
       }
     };
-
-    await traverse(id);
+    traverse(id);
     return result;
   }
 
@@ -143,15 +137,19 @@ export class FileTaskStore implements TaskStore {
   }
 
   async getDescendants(id: string): Promise<Task[]> {
+    const childrenMap = buildChildrenMap(await this.list());
+    for (const children of childrenMap.values()) children.sort(sortByPriorityThenCreated);
     const result: Task[] = [];
-    const traverse = async (parentId: string): Promise<void> => {
-      const children = await this.getChildren(parentId);
-      for (const child of children) {
+    const visited = new Set<string>([id]);
+    const traverse = (parentId: string): void => {
+      for (const child of childrenMap.get(parentId) ?? []) {
+        if (visited.has(child.id)) continue;
+        visited.add(child.id);
         result.push(child);
-        await traverse(child.id);
+        traverse(child.id);
       }
     };
-    await traverse(id);
+    traverse(id);
     return result;
   }
 
@@ -184,25 +182,43 @@ export class FileTaskStore implements TaskStore {
       }
     }
 
-    const task: Task = {
-      id: await this.generateUniqueId(),
-      title,
-      status: opts?.status ?? "open",
-      deps: opts?.deps ?? [],
-      parentId: opts?.parentId,
-      body: opts?.body ?? "",
-      acceptanceCriteria: opts?.acceptanceCriteria ?? [],
-      notes: [],
-      created: new Date().toISOString(),
-      assignee: opts?.assignee,
-      priority: opts?.priority,
-      raw: "", // will be set after serialization
-    };
-
-    await this.writeTask(task);
-    // Re-read to get the raw content
-    const saved = await this.get(task.id);
-    return saved!;
+    // Claim the id with an exclusive create under its per-id lock, so concurrent
+    // creates that drew the same random id cannot both pass the existence check
+    // and overwrite each other (check-then-act across an await).
+    for (;;) {
+      const id = generateId();
+      const claimed = await this.withLock(id, async () => {
+        if (await this.get(id)) return false;
+        const task: Task = {
+          id,
+          title,
+          status: opts?.status ?? "open",
+          deps: opts?.deps ?? [],
+          parentId: opts?.parentId,
+          body: opts?.body ?? "",
+          acceptanceCriteria: opts?.acceptanceCriteria ?? [],
+          notes: [],
+          created: new Date().toISOString(),
+          assignee: opts?.assignee,
+          priority: opts?.priority,
+          raw: "",
+        };
+        await this.ensureDir();
+        try {
+          await writeFile(this.taskPath(id), "", { flag: "wx" });
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
+          throw error;
+        }
+        await this.writeTask(task);
+        return task;
+      });
+      if (claimed) {
+        // Re-read to get the raw content
+        const saved = await this.get(claimed.id);
+        return saved!;
+      }
+    }
   }
 
   async update(id: string, changes: Partial<Omit<Task, "id" | "created">>): Promise<Task> {
@@ -222,13 +238,6 @@ export class FileTaskStore implements TaskStore {
     return updated;
   }
 
-  private async generateUniqueId(): Promise<string> {
-    for (;;) {
-      const id = generateId();
-      if (!(await this.get(id))) return id;
-    }
-  }
-
   async delete(id: string): Promise<void> {
     await this.withLock(id, async () => {
       const task = await this.get(id);
@@ -240,11 +249,12 @@ export class FileTaskStore implements TaskStore {
   }
 
   async addDep(id: string, depId: string): Promise<void> {
-    const dep = await this.get(depId);
-    if (!dep) {
-      throw new Error(`Dependency not found: ${depId}`);
-    }
-    await this.withLock(id, async () => {
+    // Re-check under both locks: the pre-check alone races a concurrent delete
+    // of the dependency between the check and the write.
+    await this.withLocks([id, depId], async () => {
+      if (!(await this.get(depId))) {
+        throw new Error(`Dependency not found: ${depId}`);
+      }
       const task = await this.get(id);
       if (!task) {
         throw new Error(`Task not found: ${id}`);
