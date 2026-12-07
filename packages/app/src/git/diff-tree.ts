@@ -213,6 +213,66 @@ export function flattenDiffTree(
   return rows;
 }
 
+export interface DiffTreeRows {
+  length: number;
+  at(index: number): DiffTreeRow;
+}
+
+/** Rank visible rows using one span per directory and one span per run of files. */
+export function indexVisibleDiffRows(
+  root: DiffTreeDirNode,
+  collapsed: ReadonlySet<string>,
+  statsByNode: ReadonlyMap<DiffTreeDirNode, DirStats>,
+): DiffTreeRows {
+  const spans: Array<
+    | { start: number; depth: number; row: DiffTreeFolderRow }
+    | { start: number; depth: number; children: DiffTreeNode[]; firstFile: number }
+  > = [];
+  let length = 0;
+  function visit(node: DiffTreeDirNode, depth: number): void {
+    let index = 0;
+    for (; index < node.children.length; index++) {
+      const child = node.children[index]!;
+      if (child.kind === "file") break;
+      const stats = statsByNode.get(child) ?? EMPTY_DIR_STATS;
+      spans.push({
+        start: length++,
+        depth,
+        row: {
+          kind: "folder",
+          dirPath: child.dirPath,
+          displayName: child.name,
+          depth,
+          ...stats,
+        },
+      });
+      if (!collapsed.has(child.dirPath)) visit(child, depth + 1);
+    }
+    if (index < node.children.length) {
+      spans.push({ start: length, depth, children: node.children, firstFile: index });
+      length += node.children.length - index;
+    }
+  }
+  visit(root, 0);
+  return {
+    length,
+    at(index) {
+      let low = 0;
+      let high = spans.length;
+      while (low < high) {
+        const middle = (low + high) >>> 1;
+        if (spans[middle]!.start <= index) low = middle + 1;
+        else high = middle;
+      }
+      const span = spans[low - 1]!;
+      if ("row" in span) return span.row;
+      // buildDiffTree orders directories before files at every level.
+      const file = span.children[span.firstFile + index - span.start] as DiffTreeFileNode;
+      return { kind: "file", file: file.file, fileIndex: file.fileIndex, depth: span.depth };
+    },
+  };
+}
+
 /** Each compressed folder's descendants occupy a contiguous span in pre-order. */
 export function indexDiffFolderPaths(root: DiffTreeDirNode) {
   const paths: string[] = [];

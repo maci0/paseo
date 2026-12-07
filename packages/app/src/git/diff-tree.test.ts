@@ -6,6 +6,7 @@ import {
   computeDirStats,
   compressSingleChildChains,
   flattenDiffTree,
+  indexVisibleDiffRows,
   type DiffTreeRow,
 } from "./diff-tree";
 import type { ParsedDiffFile } from "@/git/use-diff-query";
@@ -187,4 +188,23 @@ it("reuses full directory stats across collapse states", () => {
     { kind: "folder", dirPath: "src", additions: 7, deletions: 1 },
   ]);
   expect(flattenDiffTree(root, new Set(), stats)).toHaveLength(3);
+});
+
+it("ranks the same rows as the flat list through nested collapse and expansion", () => {
+  const root = compressed([
+    "a.ts",
+    "z.ts",
+    "src/a.ts",
+    "src/sub/b.ts",
+    "src/sub/c.ts",
+    "lib/deep/a.ts",
+  ]);
+  const stats = computeDirStats(root);
+  for (const paths of [[], ["src"], ["src/sub"], ["src", "src/sub"], ["lib/deep", "stale"]]) {
+    const collapsed = new Set(paths);
+    const rows = indexVisibleDiffRows(root, collapsed, stats);
+    expect(Array.from({ length: rows.length }, (_, index) => rows.at(index))).toEqual(
+      flattenDiffTree(root, collapsed, stats),
+    );
+  }
 });
