@@ -1,3 +1,5 @@
+This branch carries the Paseo source and performance changes for [Paseo Bun](https://github.com/maci0/paseo-bun). See that repository for downloads, packaging, and release instructions.
+
 <p align="center">
   <img src="packages/website/public/logo.svg" width="64" height="64" alt="Paseo logo">
 </p>
