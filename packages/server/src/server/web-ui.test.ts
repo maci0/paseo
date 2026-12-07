@@ -180,6 +180,16 @@ describe("daemon web UI route module", () => {
     expect(res.body).not.toContain("evil.test</script>");
   });
 
+  test.each(["/_expo/static/js/web/index-stale0000000000.js", "/missing-icon.png"])(
+    "returns 404 instead of index.html for missing file %s",
+    async (requestPath) => {
+      const app = createApp({ enabled: true, distDir, publicDir });
+      const res = await request(app, "GET", requestPath);
+      expect(res.status).toBe(404);
+      expect(res.body).toBe("");
+    },
+  );
+
   test("falls back to index.html for SPA deep links", async () => {
     const app = createApp({ enabled: true, distDir, publicDir });
 

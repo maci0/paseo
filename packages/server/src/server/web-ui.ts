@@ -229,7 +229,16 @@ function serveWebUiFile(options: ServeWebUiFileOptions): void {
   const { distDir, requestPath, label, req, res } = options;
 
   const wellKnown = isWellKnownPath(requestPath);
-  const target = resolveTargetFile({ distDir, requestPath, spaFallback: !wellKnown });
+  // File-shaped paths (missing hashed bundle, stale favicon) get a real 404:
+  // serving index.html there makes the browser parse HTML as JS/CSS/image and
+  // delays the failure the page needs to show. Extensionless routes keep the
+  // SPA fallback for deep links.
+  const looksLikeFile = /\.[^/]+$/.test(requestPath);
+  const target = resolveTargetFile({
+    distDir,
+    requestPath,
+    spaFallback: !wellKnown && !looksLikeFile,
+  });
   if (!target) {
     if (wellKnown) {
       res.status(404).json({ error: "Not found" });
