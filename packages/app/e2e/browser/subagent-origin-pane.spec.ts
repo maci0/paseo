@@ -10,11 +10,12 @@ import { decodeWsTextFrame } from "../support/helpers/ws-frames";
 import {
   delegateFleetThroughMcp,
   expectManagedSubagentArchived,
+  mockSubagentDaemonConfig,
   openSubagentsTrack,
   seedParentWithSubagent,
 } from "../support/helpers/subagents";
 
-test.use({ e2eInjectPaseoTools: true });
+test.use({ e2eInjectPaseoTools: true, e2eDaemonConfig: mockSubagentDaemonConfig });
 
 const SETTINGS_KEY = "@paseo:app-settings";
 
