@@ -49,10 +49,10 @@ export function shouldShowCustomComboboxOption(input: {
     return false;
   }
 
+  const normalizedSearch = sanitizedSearchValue.toLowerCase();
   return !input.options.some(
     (opt) =>
-      opt.id.toLowerCase() === sanitizedSearchValue.toLowerCase() ||
-      opt.label.toLowerCase() === sanitizedSearchValue.toLowerCase(),
+      opt.id.toLowerCase() === normalizedSearch || opt.label.toLowerCase() === normalizedSearch,
   );
 }
 
@@ -88,24 +88,18 @@ export function buildVisibleComboboxOptions(
     allowCustomValue: input.allowCustomValue,
   });
 
-  const visibleOptions: ComboboxOptionModel[] = [];
+  if (!showCustomOption) return filteredOptions;
 
-  if (showCustomOption) {
-    const trimmedPrefix = input.customValuePrefix.trim();
-    const customLabel =
-      trimmedPrefix.length > 0
-        ? `${trimmedPrefix} "${sanitizedSearchValue}"`
-        : sanitizedSearchValue;
-    visibleOptions.push({
-      id: sanitizedSearchValue,
-      label: customLabel,
-      description: input.customValueDescription,
-      kind: input.customValueKind,
-    });
-  }
-
-  visibleOptions.push(...filteredOptions);
-  return visibleOptions;
+  const trimmedPrefix = input.customValuePrefix.trim();
+  const customLabel =
+    trimmedPrefix.length > 0 ? `${trimmedPrefix} "${sanitizedSearchValue}"` : sanitizedSearchValue;
+  const customOption: ComboboxOptionModel = {
+    id: sanitizedSearchValue,
+    label: customLabel,
+    description: input.customValueDescription,
+    kind: input.customValueKind,
+  };
+  return [customOption].concat(filteredOptions);
 }
 
 export function orderVisibleComboboxOptions(
@@ -115,7 +109,7 @@ export function orderVisibleComboboxOptions(
   if (optionsPosition !== "above-search") {
     return visibleOptions;
   }
-  return [...visibleOptions].toReversed();
+  return visibleOptions.toReversed();
 }
 
 export function getComboboxFallbackIndex(
