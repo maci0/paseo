@@ -30,6 +30,7 @@ import {
   selectPaneFocusSuspended,
   createWorkspaceLayoutStore,
   observeOpenWorkspaceAgentIds,
+  selectWorkspaceTabSnapshot,
   createDefaultLayout,
   createWorkspaceLayoutWithExplorerSidebar,
   findPaneById,
@@ -185,6 +186,41 @@ it("observes open chats across unmounted workspaces until their tabs close", () 
     intent: "reveal",
   });
   expect(received).toEqual([[], ["agent-a"], ["agent-a", "agent-b"], ["agent-b"]]);
+});
+
+it("skips scanning other workspace layouts on focus while observing tab closures", () => {
+  const store = createWorkspaceLayoutStore(workspaceLayoutIds);
+  store.persist.setOptions({ storage: { getItem: () => null, setItem() {}, removeItem() {} } });
+  const workspaceKey = "server-1:workspace-a";
+  const open = (agentId: string) =>
+    store
+      .getState()
+      .openTab({ workspaceKey, target: { kind: "agent", agentId }, intent: "reveal" });
+  const first = open("agent-a")!;
+  open("agent-b");
+  const other = createDefaultLayout();
+  const readOtherRoot = vi.fn(() => other.root);
+  store.setState((state) => ({
+    layoutByWorkspace: {
+      ...state.layoutByWorkspace,
+      "server-1:workspace-b": {
+        ...other,
+        get root() {
+          return readOtherRoot();
+        },
+      },
+    },
+  }));
+
+  const listener = vi.fn();
+  const stop = observeOpenWorkspaceAgentIds("server-1", listener, store);
+  expect(listener).toHaveBeenCalledWith(["agent-a", "agent-b"]);
+  readOtherRoot.mockClear();
+  store.getState().focusTab(workspaceKey, first);
+  expect(readOtherRoot).not.toHaveBeenCalled();
+  store.getState().closeTab(workspaceKey, first);
+  expect(listener).toHaveBeenLastCalledWith(["agent-b"]);
+  stop();
 });
 
 it("feeds restored layout to timeline sync as a release signal, not a subscription source", async () => {
@@ -5620,6 +5656,7 @@ it("keeps the pane's tab collection when selecting an existing chat", () => {
   const paneAfter = findPaneById(after.root, after.focusedPaneId)!;
   expect(paneAfter.focusedTabId).toBe(first);
   expect(paneAfter.tabIds).toBe(paneBefore.tabIds);
+  expect(selectWorkspaceTabSnapshot(after)).toBe(selectWorkspaceTabSnapshot(before));
   const previousTabs = collectAllTabs(before.root);
   collectAllTabs(after.root).forEach((tab, index) => expect(tab).toBe(previousTabs[index]));
 });

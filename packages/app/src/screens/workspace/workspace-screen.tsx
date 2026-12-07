@@ -87,7 +87,7 @@ import { openWorkspacePullRequest } from "@/workspace-tabs/open-supporting-view"
 import { traceInstant } from "@/performance/native-trace";
 import { useSessionStore, type WorkspaceDescriptor } from "@/stores/session-store";
 import {
-  collectAllTabs,
+  selectWorkspaceTabSnapshot,
   DEFAULT_PANE_ID,
   findPaneById,
   getFocusedBrowserId,
@@ -1350,7 +1350,7 @@ function WorkspaceScreenContent({
     supportsSetupObservation,
   );
   const uiTabs = useMemo(
-    () => (workspaceLayout ? collectAllTabs(workspaceLayout.root) : EMPTY_UI_TABS),
+    () => (workspaceLayout ? selectWorkspaceTabSnapshot(workspaceLayout) : EMPTY_UI_TABS),
     [workspaceLayout],
   );
   useOpenAgentTabLabels({

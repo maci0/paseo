@@ -10,6 +10,7 @@ const enabled = process.env.PASEO_SIDEBAR_INTERACTION_PERF_E2E === "1";
 const workload = Number(process.env.PASEO_SIDEBAR_INTERACTION_WORKSPACES ?? 24);
 const statusGrouping = process.env.PASEO_SIDEBAR_INTERACTION_STATUS_GROUPING === "1";
 const cachedLayouts = Number(process.env.PASEO_SIDEBAR_INTERACTION_CACHED_LAYOUTS ?? 0);
+const localCachedLayouts = process.env.PASEO_SIDEBAR_INTERACTION_LOCAL_LAYOUTS === "1";
 const samples = 12;
 
 async function metrics(cdp: CDPSession) {
@@ -73,6 +74,7 @@ test("profile populated sidebar interactions", async ({ page }, testInfo) => {
     await openAgentRoute(page, { workspaceId: workspace.workspaceId, agentId: agents[0]!.id });
     const initialChat = page.getByTestId(`workspace-tab-agent_${agents[0]!.id}`).first();
     await expect(initialChat).toHaveAttribute("aria-selected", "true", { timeout: 90_000 });
+    const cachedLayoutPrefix = `${localCachedLayouts ? getServerId() : "srv_unconnected"}:wks_cached_`;
     if (cachedLayouts > 0) {
       const layoutKey = `${getServerId()}:${workspace.workspaceId}`;
       await page.waitForFunction((key) => {
@@ -80,7 +82,7 @@ test("profile populated sidebar interactions", async ({ page }, testInfo) => {
         return stored && Boolean(JSON.parse(stored).state.layoutByWorkspace[key]);
       }, layoutKey);
       await page.evaluate(
-        ({ count, key }) => {
+        ({ count, key, prefix }) => {
           const stored = localStorage.getItem("workspace-layout-state");
           if (!stored) throw new Error("Workspace layout was not persisted");
           const envelope = JSON.parse(stored);
@@ -88,11 +90,11 @@ test("profile populated sidebar interactions", async ({ page }, testInfo) => {
           const layout = layouts[key];
           if (!layout) throw new Error(`Missing persisted layout for ${key}`);
           for (let index = 0; index < count; index++) {
-            layouts[`srv_unconnected:wks_cached_${index}`] = layout;
+            layouts[`${prefix}${index}`] = layout;
           }
           localStorage.setItem("workspace-layout-state", JSON.stringify(envelope));
         },
-        { count: cachedLayouts, key: layoutKey },
+        { count: cachedLayouts, key: layoutKey, prefix: cachedLayoutPrefix },
       );
       await page.reload({ waitUntil: "commit" });
       await expect(initialChat).toHaveAttribute("aria-selected", "true", { timeout: 90_000 });
@@ -185,12 +187,12 @@ test("profile populated sidebar interactions", async ({ page }, testInfo) => {
     }
 
     if (cachedLayouts > 0) {
-      const retained = await page.evaluate(() => {
+      const retained = await page.evaluate((prefix) => {
         const envelope = JSON.parse(localStorage.getItem("workspace-layout-state") ?? "{}");
         return Object.keys(envelope.state?.layoutByWorkspace ?? {}).filter((layoutKey) =>
-          layoutKey.startsWith("srv_unconnected:wks_cached_"),
+          layoutKey.startsWith(prefix),
         ).length;
-      });
+      }, cachedLayoutPrefix);
       expect(retained).toBe(cachedLayouts);
     }
 
@@ -198,6 +200,7 @@ test("profile populated sidebar interactions", async ({ page }, testInfo) => {
       {
         workspaces: workload,
         cachedLayouts,
+        localCachedLayouts,
         grouping: statusGrouping ? "status" : "project",
         visibleRows: targets.length,
         byAction,
