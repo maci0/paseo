@@ -63,6 +63,22 @@ async function sampleHistoryNavigation(
   }
 }
 
+async function sampleSettingsNavigation(
+  page: Page,
+  sample: (action: string, operation: () => Promise<void>) => Promise<void>,
+) {
+  const content = page.getByText("Language", { exact: true }).first();
+  for (let index = 0; index < 4; index++) {
+    const target = await point(page, "sidebar-settings");
+    await sample(index === 0 ? "settings-open-first" : "settings-open-repeat", async () => {
+      await page.mouse.click(target.x, target.y);
+      await expect(content).toBeVisible();
+    });
+    await page.goBack({ waitUntil: "commit" });
+    await expect(content).toHaveCount(0);
+  }
+}
+
 test("profile populated sidebar interactions", async ({ page }, testInfo) => {
   test.skip(!enabled, "Run with PASEO_SIDEBAR_INTERACTION_PERF_E2E=1");
   test.setTimeout(180_000);
@@ -218,6 +234,7 @@ test("profile populated sidebar interactions", async ({ page }, testInfo) => {
     }
 
     await sampleHistoryNavigation(page, agents[0]!.id, sample);
+    await sampleSettingsNavigation(page, sample);
 
     if (collectCpuProfile) {
       const { profile } = await cdp.send("Profiler.stop");
