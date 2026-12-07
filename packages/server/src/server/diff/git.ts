@@ -739,7 +739,7 @@ async function readComparisonList(
       if (compare.highlight !== false) {
         metrics.highlightCalls++;
         highlighted = await highlightDiffWithFileContent(parsed, cwd, {
-          loadSource: () => sources.read(file),
+          loadSource: (checkSizes) => sources.read(file, checkSizes),
         });
       }
       const hunks = highlighted.hunks.map((hunk) => ({

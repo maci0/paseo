@@ -41,7 +41,7 @@ interface HighlightDiffWithFileContentOptions {
   signal?: AbortSignal;
   oldFileContent?: string | null;
   newFileContent?: string | null;
-  loadSource?: () => Promise<{
+  loadSource?: (checkSizes: boolean) => Promise<{
     oldFileContent: string | null;
     newFileContent: string | null | undefined;
   }>;
@@ -401,11 +401,13 @@ export async function highlightDiffWithFileContent(
 ): Promise<ParsedDiffFile> {
   if (!isDiffHighlightEligible(file, options)) return file;
 
-  const source = options.loadSource ? await options.loadSource() : options;
+  const source = options.loadSource
+    ? await options.loadSource(likelyLargeHighlightSource(file))
+    : options;
   const newContent =
-    typeof source.newFileContent === "string"
-      ? source.newFileContent
-      : await readHighlightSource(resolve(cwd, file.path));
+    source.newFileContent === undefined || (!options.loadSource && source.newFileContent === null)
+      ? await readHighlightSource(resolve(cwd, file.path))
+      : source.newFileContent;
   if (options.signal?.aborted) return file;
 
   const oldTokens = await highlightAvailableSource(
@@ -424,6 +426,20 @@ export async function highlightDiffWithFileContent(
     newTokens ?? reconstructed.newTokensByLine,
     oldTokens ?? reconstructed.oldTokensByLine,
   );
+}
+
+function likelyLargeHighlightSource(file: ParsedDiffFile): boolean {
+  // Late hunks with wide lines suggest a large source, but only Git's size
+  // check decides whether we can read it.
+  return file.hunks.some((hunk) => {
+    const lines = Math.max(hunk.oldStart + hunk.oldCount, hunk.newStart + hunk.newCount);
+    if (lines < 1024) return false;
+    const bytes = hunk.lines.reduce(
+      (total, line) => total + (line.type === "header" ? 0 : Buffer.byteLength(line.content) + 1),
+      0,
+    );
+    return (lines * bytes) / Math.max(1, hunk.lines.length - 1) > HIGHLIGHT_MAX_SOURCE_BYTES;
+  });
 }
 
 function isDiffHighlightEligible(
