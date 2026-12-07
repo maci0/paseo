@@ -16,6 +16,8 @@
  *   BENCH_INCLUDE_L3=1   include the L3 level (L2 + a second noisy terminal)
  *
  * Output: pretty table to stdout + JSON to /tmp/paseo-terminal-bench/<ts>.json
+ * A level with zero echo hits or a burst missing its BURST_DONE marker throws
+ * instead of printing percentiles for work that never ran.
  *
  * Requires built client/protocol dist (packages/client/dist). Build with:
  *   npm run build:client
@@ -36,10 +38,15 @@ const SERVER_DIR = path.join(REPO_ROOT, "packages", "server");
 
 // --- minimal structural view of the dist DaemonClient we depend on ----------
 
+// Mirrors @getpaseo/client TerminalStreamEvent (terminal-stream-router.ts):
+// live output arrives as { type: "output" }, coerced bursts as replay
+// begin/data/end. There is no "snapshot"/"restore" event type anymore —
+// listening for those counted zero forever while bursts still streamed.
 interface TerminalStreamEvent {
   terminalId: string;
-  type: "output" | "snapshot" | "restore";
+  type: "output" | "replay";
   data?: Uint8Array;
+  replay?: { type: "begin" | "data" | "end"; data?: Uint8Array };
 }
 
 interface DaemonClientLike {
@@ -96,7 +103,9 @@ interface Stats {
 
 function summarize(values: number[]): Stats {
   if (values.length === 0) {
-    return { count: 0, min: 0, p50: 0, p95: 0, max: 0, avg: 0 };
+    // No samples is a broken run, not a 0ms run: NaN keeps a no-work result
+    // from printing as the fastest measurement ever recorded.
+    return { count: 0, min: NaN, p50: NaN, p95: NaN, max: NaN, avg: NaN };
   }
   const sorted = [...values].sort((a, b) => a - b);
   const pick = (q: number) => sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * q))];
@@ -251,7 +260,7 @@ interface EchoResult {
  * gap between send and the first output frame whose decoded text contains it.
  */
 async function measureEcho(client: DaemonClientLike, terminalId: string): Promise<EchoResult> {
-  const decoder = new TextDecoder();
+  const decoder = new TextDecoder(undefined, { stream: true });
   // The stream handler records the arrival time of the awaited echo byte; the
   // sender loop polls this between sends. A plain shared slot avoids juggling a
   // promise resolver across the handler/timeout boundary.
@@ -263,13 +272,24 @@ async function measureEcho(client: DaemonClientLike, terminalId: string): Promis
   };
 
   const unsubscribe = client.onTerminalStreamEvent((event) => {
-    if (event.terminalId !== terminalId || event.type !== "output" || !event.data) {
+    if (event.terminalId !== terminalId) {
+      return;
+    }
+    let data: Uint8Array | undefined;
+    if (event.type === "output") {
+      data = event.data;
+    } else if (event.replay?.type === "data") {
+      data = event.replay.data;
+    }
+    if (!data) {
       return;
     }
     if (slot.awaitedChar === null || slot.arrivalAt !== null) {
       return;
     }
-    if (decoder.decode(event.data).includes(slot.awaitedChar)) {
+    // stream:true — a fresh decode per frame replaces a split multibyte char
+    // with U+FFFD and the awaited byte is never seen in that frame.
+    if (decoder.decode(data, { stream: true }).includes(slot.awaitedChar)) {
       slot.arrivalAt = performance.now();
     }
   });
@@ -312,6 +332,7 @@ interface BurstResult {
   outputFrames: number;
   snapshotFrames: number;
   restoreFrames: number;
+  doneSeen: boolean;
   drainMs: number;
   interFrameGapMs: Stats;
 }
@@ -326,6 +347,8 @@ async function measureBurst(client: DaemonClientLike, terminalId: string): Promi
   let outputFrames = 0;
   let snapshotFrames = 0;
   let restoreFrames = 0;
+  let doneSeen = false;
+  const decoder = new TextDecoder(undefined, { stream: true });
   const gaps: number[] = [];
   let lastBurstFrameAt = 0;
   let firstBurstFrameAt = 0;
@@ -342,20 +365,26 @@ async function measureBurst(client: DaemonClientLike, terminalId: string): Promi
     }
     const now = performance.now();
     lastActivityAt = now;
-    if (event.type === "snapshot") {
-      snapshotFrames += 1;
+    // A coerced burst arrives as replay begin/data/end, not output frames:
+    // counting only "output" reported ~0 bytes for a fully streamed burst.
+    let data: Uint8Array | undefined;
+    if (event.type === "output") {
+      data = event.data;
+    } else if (event.replay?.type === "data") {
+      data = event.replay.data;
+    }
+    if (!data) {
+      if (event.type === "replay" && event.replay?.type === "begin") {
+        restoreFrames += 1;
+      }
       return;
     }
-    if (event.type === "restore") {
-      restoreFrames += 1;
-      return;
-    }
-    if (event.type !== "output" || !event.data) {
-      return;
+    if (decoder.decode(data, { stream: true }).includes("BURST_DONE")) {
+      doneSeen = true;
     }
     outputFrames += 1;
-    bytesSeen += event.data.byteLength;
-    if (event.data.byteLength < BURST_FRAME_MIN_BYTES && firstBurstFrameAt === 0) {
+    bytesSeen += data.byteLength;
+    if (data.byteLength < BURST_FRAME_MIN_BYTES && firstBurstFrameAt === 0) {
       return;
     }
     if (firstBurstFrameAt === 0) {
@@ -388,10 +417,11 @@ async function measureBurst(client: DaemonClientLike, terminalId: string): Promi
     while (performance.now() < deadline) {
       await sleep(50);
       const quietFor = performance.now() - lastActivityAt;
-      // The daemon coalesces a large pty write into a snapshot plus a handful of
-      // frames, so the client rarely sees the full BURST_TARGET_BYTES. Exit once
-      // real burst data has arrived and the stream has gone quiet.
-      if (firstBurstFrameAt > 0 && quietFor >= BURST_QUIET_MS) {
+      // The daemon coerces a large pty write into replay frames, so the client
+      // rarely sees the full BURST_TARGET_BYTES as output. Exit once the
+      // BURST_DONE marker has arrived (or the stream has gone quiet with real
+      // burst data flowing); the marker check below refuses a truncated run.
+      if (doneSeen || (firstBurstFrameAt > 0 && quietFor >= BURST_QUIET_MS)) {
         break;
       }
     }
@@ -404,7 +434,10 @@ async function measureBurst(client: DaemonClientLike, terminalId: string): Promi
     outputFrames,
     snapshotFrames,
     restoreFrames,
-    drainMs: round((lastBurstFrameAt || startedAt) - startedAt),
+    doneSeen,
+    // No burst frame at all: drainMs was startedAt-startedAt = 0, the best
+    // number in the table for a run that did no work. NaN refuses it instead.
+    drainMs: lastBurstFrameAt > 0 ? round(lastBurstFrameAt - startedAt) : NaN,
     interFrameGapMs: summarize(gaps),
   };
 }
@@ -423,10 +456,11 @@ async function measurePing(client: DaemonClientLike, durationMs: number): Promis
     try {
       const result = await client.ping({ timeoutMs: 5_000 });
       rtts.push(typeof result?.rttMs === "number" ? result.rttMs : performance.now() - start);
-    } catch {
-      const fallbackStart = performance.now();
-      await client.listTerminals().catch(() => undefined);
-      rtts.push(performance.now() - fallbackStart);
+    } catch (error) {
+      // No silent fallback to listTerminals: a ping that fails under load is
+      // the signal this section exists to measure. Swapping in a different
+      // RPC's round trip reported daemon health that was never measured.
+      throw new Error(`ping failed during measurement: ${String(error)}`, { cause: error });
     }
     await sleep(PING_INTERVAL_MS);
   }
@@ -590,8 +624,22 @@ async function runLevel(
       `    echo p50=${echo.latencyMs.p50}ms p95=${echo.latencyMs.p95}ms max=${echo.latencyMs.max}ms (${echo.hits}/${echo.samples} hits)`,
     );
 
+    // Refuse a level whose echo never arrived: its percentiles summarize
+    // fewer (or zero) samples than the rest, so levels stop comparing the
+    // same work. Zero hits is a refusal, not a 0ms level.
+    if (echo.hits === 0) {
+      throw new Error(
+        `${spec.id}: echo produced 0/${echo.samples} hits — refusing this level's verdict`,
+      );
+    }
+
     console.log("  measuring output burst/jitter (~2MB)...");
     const burst = await measureBurst(client, measuredTerminalId);
+    if (!burst.doneSeen) {
+      throw new Error(
+        `${spec.id}: burst never printed BURST_DONE (bytesSeen=${burst.bytesSeen}) — refusing this level's verdict`,
+      );
+    }
     console.log(
       `    burst drain=${burst.drainMs}ms frames=${burst.outputFrames} gap_p95=${burst.interFrameGapMs.p95}ms snap=${burst.snapshotFrames} restore=${burst.restoreFrames}`,
     );
