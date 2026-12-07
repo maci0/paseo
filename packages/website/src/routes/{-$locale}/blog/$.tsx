@@ -1,7 +1,7 @@
 import { createFileRoute } from "@tanstack/react-router";
 import * as React from "react";
 import { useTranslation } from "react-i18next";
-import ReactMarkdown from "react-markdown";
+import ReactMarkdown, { type Components } from "react-markdown";
 import { UntranslatedNotice } from "~/components/untranslated-notice";
 import { getTranslator, type Locale, localizePath, routeLocale, useLocale } from "~/i18n";
 import { getPost, formatDate } from "~/posts";
@@ -32,11 +32,9 @@ export const Route = createFileRoute("/{-$locale}/blog/$")({
   component: BlogPost,
 });
 
-function markdownComponents(locale: Locale) {
+function markdownComponents(locale: Locale): Components {
   return {
-    img: ({ node: _node, ...props }: React.ComponentPropsWithoutRef<"img">) => (
-      <img {...props} loading="lazy" decoding="async" />
-    ),
+    img: ({ node: _node, ...props }) => <img {...props} loading="lazy" decoding="async" />,
     a: ({ href, children, ...props }: React.ComponentPropsWithoutRef<"a">) => {
       const isExternal = typeof href === "string" && /^https?:\/\//i.test(href);
 
