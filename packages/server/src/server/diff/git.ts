@@ -355,7 +355,7 @@ interface ChangedTree {
   after?: string;
 }
 
-const RENAME_PATH_LIMIT = 64;
+const RENAME_PATH_LIMIT = 512;
 const RENAME_SCAN_BYTES = 8 * 1024 * 1024;
 
 async function readShallowRenameCandidates(
@@ -488,29 +488,31 @@ export async function listCommitPathComparison(
   // Rename detection only needs additions and deletions. Keep all candidates
   // so Git can resolve competing sources and destinations in its usual order.
   const candidates = await findRenameCandidates(cwd, parent, head);
-  if (candidates) {
+  const paths = candidates && [...candidates.deleted, ...candidates.added];
+  let pairingScope: string[] = [];
+  if (candidates && paths?.includes(path)) {
     const { added, deleted } = candidates;
-    const paths = [...deleted, ...added];
-    // Leave room for Git flags and Windows command-line quoting.
-    const commandCharacters = paths.reduce(
-      (total, candidate) => total + 2 * (candidate.length + 16),
+    if (added.length === 0 || deleted.length === 0) return scoped;
+    // Bound the argument payload, including Windows command-line quoting.
+    const bytes = paths.reduce(
+      (total, candidate) => total + 2 * (Buffer.byteLength(candidate) + 16),
       0,
     );
-    if (commandCharacters <= 24_000 && paths.includes(path)) {
-      if (added.length === 0 || deleted.length === 0) return scoped;
-      await scoped.close();
-      const paired = await readComparisonList({ ...compare, commitPaths: paths }, resolved, null);
-      return {
-        ...paired,
-        files: paired.files.filter((candidate) => candidate.entry.path === path),
-      };
+    if (bytes <= (process.platform === "win32" ? 24_000 : 64_000)) {
+      pairingScope = ["--", ...paths.map((candidate) => `:(literal)${candidate}`)];
     }
   }
-  // Ask Git for the global pairing without generating line counts or loading
-  // attributes and highlight inputs for unrelated paths.
+  // Use raw statuses for pairing. Numstat, attributes, and patch work only
+  // need to run for the requested file and its eventual partner.
   let target: string | null | undefined;
   await readFields(
-    [...diffArguments(compare, parent, head), "--diff-filter=ACDRT", "--raw", "-z"],
+    [
+      ...diffArguments(compare, parent, head),
+      "--diff-filter=ACDRT",
+      "--raw",
+      "-z",
+      ...pairingScope,
+    ],
     { cwd, envOverlay: { GIT_OPTIONAL_LOCKS: "0" } },
     rawReader((candidate, _header, oldPath) => {
       if (candidate === path) target = oldPath;
