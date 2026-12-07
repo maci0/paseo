@@ -1,8 +1,10 @@
 import { describe, it, expect, vi } from "vitest";
 import {
+  base64EncryptedWireByteLength,
   createClientChannel,
   createDaemonChannel,
   EncryptedChannel,
+  maxBase64EncryptedPlaintextByteLength,
   Transport,
 } from "./encrypted-channel.js";
 import {
@@ -530,5 +532,15 @@ describe("EncryptedChannel", () => {
     expect(typeof (daemonTransport.send as ReturnType<typeof vi.fn>).mock.calls[0]?.[0]).toBe(
       "string",
     );
+  });
+
+  it("never returns a negative plaintext bound for a small wire budget", () => {
+    for (const wireBytes of [0, 1, 4, 40, 44, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(maxBase64EncryptedPlaintextByteLength(wireBytes)).toBe(0);
+    }
+    const bound = maxBase64EncryptedPlaintextByteLength(100);
+    expect(bound).toBe(35);
+    expect(base64EncryptedWireByteLength(bound)).toBeLessThanOrEqual(100);
+    expect(base64EncryptedWireByteLength(bound + 1)).toBeGreaterThan(100);
   });
 });

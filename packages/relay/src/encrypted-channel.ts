@@ -125,7 +125,10 @@ export function base64EncryptedWireByteLength(plaintextBytes: number): number {
 }
 
 export function maxBase64EncryptedPlaintextByteLength(wireBytes: number): number {
-  return Math.floor(wireBytes / 4) * 3 - ENCRYPTED_PAYLOAD_OVERHEAD_BYTES;
+  if (!Number.isFinite(wireBytes) || wireBytes <= 0) {
+    return 0;
+  }
+  return Math.max(0, Math.floor(wireBytes / 4) * 3 - ENCRYPTED_PAYLOAD_OVERHEAD_BYTES);
 }
 const REHANDSHAKE_KEY_MISMATCH_CLOSE_REASON = "E2EE re-handshake key mismatch";
 
