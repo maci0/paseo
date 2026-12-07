@@ -1,10 +1,10 @@
-import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { open, readFile, rename, rm, stat, unlink, utimes, writeFile } from "node:fs/promises";
+import { open, readFile, stat, unlink, utimes } from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
 import { ensurePrivateDirectory } from "./private-files.js";
 import { join } from "node:path";
 import { uptime } from "node:os";
+import { writeJsonFileAtomic } from "./atomic-file.js";
 import { getHostName } from "./host-name.js";
 
 export interface PidLockInfo {
@@ -405,36 +405,16 @@ export async function updatePidLock(
   const pidPath = getPidFilePath(paseoHome);
   const lockOwnerPid = resolveOwnerPid(options?.ownerPid);
   const fd = await open(pidPath, "r+");
-  try {
-    const existingLock = await readPidLockFromHandleWithRetry(fd);
-    if (!existingLock) {
-      throw new PidLockError("Cannot update PID lock: invalid lock file");
-    }
-    if (existingLock.pid !== lockOwnerPid) {
-      throw new PidLockError(
-        `Cannot update PID lock owned by PID ${existingLock.pid}`,
-        existingLock,
-      );
-    }
-
-    const updatedLock: PidLockInfo = {
-      ...existingLock,
-      ...patch,
-    };
-    // Publish by rename, never truncate-in-place: a concurrent heartbeat refresh or
-    // getPidLockInfo reader must never observe an empty/partial lock (it would retry
-    // for 500ms, then fail with DAEMON_STATE_READ_FAILED or a wrong-owner error).
-    const temporary = `${pidPath}.${process.pid}.${randomUUID()}.tmp`;
-    try {
-      await writeFile(temporary, JSON.stringify(updatedLock));
-      await rename(temporary, pidPath);
-    } catch (error) {
-      await rm(temporary, { force: true });
-      throw error;
-    }
-  } finally {
-    await fd.close();
+  const existingLock = await readPidLockFromHandleWithRetry(fd).finally(() => fd.close());
+  if (!existingLock) {
+    throw new PidLockError("Cannot update PID lock: invalid lock file");
   }
+  if (existingLock.pid !== lockOwnerPid) {
+    throw new PidLockError(`Cannot update PID lock owned by PID ${existingLock.pid}`, existingLock);
+  }
+
+  // Close our handle before replacement because Windows can block renames of open files.
+  await writeJsonFileAtomic(pidPath, { ...existingLock, ...patch });
 }
 
 export async function releasePidLock(

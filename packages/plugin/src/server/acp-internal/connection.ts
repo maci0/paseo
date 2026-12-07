@@ -1360,7 +1360,7 @@ class AcpRuntime {
     }
     if (this.nativeSessionId && this.agentCapabilities.sessionCapabilities?.close) {
       await withTimeout(
-        this.call(this.connection.unstable_closeSession({ sessionId: this.nativeSessionId })),
+        this.call(this.connection.closeSession({ sessionId: this.nativeSessionId })),
         1_000,
         `ACP session ${this.nativeSessionId} did not close`,
       ).catch(() => undefined);

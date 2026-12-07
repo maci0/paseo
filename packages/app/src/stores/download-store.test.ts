@@ -319,7 +319,7 @@ describe("download store transport selection", () => {
 
 describe("formatSpeed and formatEta", () => {
   it("labels binary speed units and rolls over at the displayed boundary", async () => {
-    const { formatEta, formatSpeed } = await import("@/stores/download-store");
+    const { formatSpeed } = await import("@/stores/download-store");
     expect(formatSpeed(512)).toBe("512 B/s");
     expect(formatSpeed(1024)).toBe("1.0 KiB/s");
     expect(formatSpeed(1048576)).toBe("1.0 MiB/s");
