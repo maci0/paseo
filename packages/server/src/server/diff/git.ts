@@ -17,7 +17,11 @@ import pLimit from "p-limit";
 import { join, resolve } from "node:path";
 import type { DiffEndpoint, DiffSubscribeRequest } from "@getpaseo/protocol/messages";
 import type { DiffEntry, DiffBody } from "@getpaseo/protocol/binary-frames/index";
-import { runGitCommand, type GitCommandOptions } from "../../utils/run-git-command.js";
+import {
+  DEFAULT_MAX_OUTPUT_BYTES,
+  runGitCommand,
+  type GitCommandOptions,
+} from "../../utils/run-git-command.js";
 import { parseDiff, highlightDiffWithFileContent } from "../utils/diff-highlighter.js";
 
 export type Compare = Omit<DiffSubscribeRequest, "type" | "requestId"> & {
@@ -254,7 +258,7 @@ function trackedFile(
   };
 }
 
-async function readRevisionFiles(args: string[], options: GitCommandOptions, pathspec: string[]) {
+function revisionFileReader() {
   const files: ListedFile[] = [];
   const interpretationPaths = new Set<string>();
   let invalid = false;
@@ -276,20 +280,53 @@ async function readRevisionFiles(args: string[], options: GitCommandOptions, pat
     entry.additions = counts.additions;
     entry.deletions = counts.deletions;
   });
-  // Git prints the raw queue first and then numstat in the same order. Retain the
-  // path check so unusual layouts can fall back to matching statistics by name.
-  await readFields(
-    [...args, "--raw", "--numstat", "--no-abbrev", "-z", ...pathspec],
-    options,
-    (field) => {
+  return {
+    accept(field: string) {
       if (invalid) return;
       if (!readingStats && raw(field)) return;
       readingStats = true;
       stats(field);
     },
+    finish() {
+      if (invalid || statIndex !== files.length) return null;
+      return { files, interpretationPaths, worktreeInputs: new Map<string, WorktreeInput>() };
+    },
+  };
+}
+
+const REVISION_LIST_ARGS = ["--raw", "--numstat", "--no-abbrev", "-z"];
+
+async function readRevisionFiles(args: string[], options: GitCommandOptions, pathspec: string[]) {
+  // Git prints the raw queue first and then numstat in the same order.
+  const reader = revisionFileReader();
+  await readFields([...args, ...REVISION_LIST_ARGS, ...pathspec], options, reader.accept);
+  return reader.finish();
+}
+
+async function readCommitRenamePatch(
+  compare: Compare,
+  parent: string,
+  head: string,
+  pathspec: string[],
+) {
+  const result = await runGitCommand(
+    [...diffArguments(compare, parent, head), ...REVISION_LIST_ARGS, "--patch", ...pathspec],
+    {
+      cwd: compare.cwd,
+      envOverlay: { GIT_OPTIONAL_LOCKS: "0" },
+      maxOutputBytes: DEFAULT_MAX_OUTPUT_BYTES + 64 * 1024,
+    },
   );
-  if (invalid || statIndex !== files.length) return null;
-  return { files, interpretationPaths, worktreeInputs: new Map<string, WorktreeInput>() };
+  if (result.truncated) return null;
+  // Raw and numstat paths are nonempty NUL-delimited fields. Git writes
+  // an extra separator before the patch.
+  const separator = result.stdout.indexOf("\0\0diff --git ");
+  if (separator < 0) return null;
+  const reader = revisionFileReader();
+  for (const field of result.stdout.slice(0, separator).split("\0")) reader.accept(field);
+  const tracked = reader.finish();
+  if (!tracked || tracked.files.length !== 1 || !tracked.files[0]?.entry.oldPath) return null;
+  return { tracked, patch: { stdout: result.stdout.slice(separator + 2), truncated: false } };
 }
 
 export async function listComparison(
@@ -560,13 +597,17 @@ export async function listCommitPathComparison(
   if (target === null) return scoped;
   await scoped.close();
   if (target === undefined) return { ...scoped, files: [] };
-  return readComparisonList({ ...compare, commitPaths: [target, path] }, resolved, null);
+  const paired = { ...compare, commitPaths: [target, path] };
+  const pathspec = ["--", `:(literal)${target}`, `:(literal)${path}`];
+  const bundled = await readCommitRenamePatch(paired, parent, head, pathspec);
+  return readComparisonList(paired, resolved, null, bundled);
 }
 
 async function readComparisonList(
   compare: Compare,
   resolved: ResolvedComparison,
   privateIndex: Awaited<ReturnType<typeof prepareAllChangesIndex>>,
+  bundled?: Awaited<ReturnType<typeof readCommitRenamePatch>>,
 ): Promise<Comparison> {
   const { baseSha, headSha, mergeBaseSha, comparisonBaseSha } = resolved;
   const cwd = compare.cwd;
@@ -578,7 +619,7 @@ async function readComparisonList(
       ...(privateIndex ? { GIT_INDEX_FILE: privateIndex.indexFile } : {}),
     },
   };
-  const tracked = await readTrackedFiles(compare, args, options);
+  const tracked = bundled?.tracked ?? (await readTrackedFiles(compare, args, options));
   const files = tracked.files;
   const worktreeInputs = tracked.worktreeInputs;
   if (compare.head.kind === "worktree") {
@@ -621,7 +662,8 @@ async function readComparisonList(
         return { kind: "too_large" };
       }
       const result =
-        file.source.kind === "untracked"
+        bundled?.patch ??
+        (file.source.kind === "untracked"
           ? await runGitCommand(
               [
                 "diff",
@@ -638,7 +680,7 @@ async function readComparisonList(
                 maxOutputBytes: maxPatchBytes + 1,
               },
             )
-          : await patches.read(file, maxPatchBytes);
+          : await patches.read(file, maxPatchBytes));
       const bytes = Buffer.byteLength(result.stdout);
       if (result.truncated || bytes > remainingBytes || bytes > maxPatchBytes)
         return { kind: "too_large" };
