@@ -14,8 +14,10 @@ import type { DiffState } from "./index.js";
 interface PendingDiff {
   begin: DiffBegin;
   bodies: Map<string, DiffBody>;
+  bodyCandidates: string[];
   bodyPaths?: Set<string>;
-  entryPaths?: Set<string>;
+  entryPaths: Set<string> | null;
+  entriesCopied?: boolean;
   omitted?: Set<string>;
 }
 
@@ -28,10 +30,14 @@ export class DiffStream {
     if (frame.opcode === DiffOpcode.Begin) {
       if (frame.baseRevision !== 0 && frame.baseRevision !== this.committed?.revision)
         throw new Error("Unknown diff base revision");
-      const paths = new Set<string>();
-      for (const entry of frame.entries) paths.add(entry.path);
-      if (paths.size !== frame.entries.length) throw new Error("Duplicate diff entry");
-      this.pending = { begin: frame, bodies: new Map() };
+      const entryPaths = new Set<string>();
+      const bodyCandidates: string[] = [];
+      for (const entry of frame.entries) {
+        entryPaths.add(entry.path);
+        if (entry.body) bodyCandidates.push(entry.path);
+      }
+      if (entryPaths.size !== frame.entries.length) throw new Error("Duplicate diff entry");
+      this.pending = { begin: frame, bodies: new Map(), entryPaths, bodyCandidates };
       if (!this.committed)
         this.publish({
           phase: "loading",
@@ -50,34 +56,33 @@ export class DiffStream {
 
   private appendManifest(pending: PendingDiff, frame: DiffManifest): void {
     if (frame.entries.length > 0) {
-      if (pending.bodyPaths || pending.omitted) throw new Error("Unexpected diff entry chunk");
-      if (!pending.entryPaths) {
+      const { entryPaths, bodyCandidates } = pending;
+      if (!entryPaths) throw new Error("Unexpected diff entry chunk");
+      if (!pending.entriesCopied) {
         pending.begin = { ...pending.begin, entries: [...pending.begin.entries] };
-        pending.entryPaths = new Set(pending.begin.entries.map((entry) => entry.path));
+        pending.entriesCopied = true;
       }
       for (const entry of frame.entries) {
-        if (pending.entryPaths.has(entry.path)) throw new Error("Duplicate diff entry");
-        pending.entryPaths.add(entry.path);
+        if (entryPaths.has(entry.path)) throw new Error("Duplicate diff entry");
+        entryPaths.add(entry.path);
+        if (entry.body) bodyCandidates.push(entry.path);
         pending.begin.entries.push(entry);
       }
     }
     if (frame.omitted.length > 0) {
+      pending.entryPaths = null;
       pending.omitted ??= new Set();
       for (const path of frame.omitted) pending.omitted.add(path);
     }
   }
 
   private appendBodies(pending: PendingDiff, frame: DiffBodies): void {
-    pending.entryPaths = undefined;
-    if (!pending.bodyPaths) {
-      pending.bodyPaths = new Set();
-      for (const entry of pending.begin.entries) {
-        if (entry.body) pending.bodyPaths.add(entry.path);
-      }
-    }
+    pending.entryPaths = null;
+    const bodyPaths = (pending.bodyPaths ??= new Set(pending.bodyCandidates));
+    pending.bodyCandidates.length = 0;
     for (const body of frame.files) {
       if (pending.bodies.has(body.path)) throw new Error("Duplicate diff body");
-      if (!pending.bodyPaths.has(body.path)) throw new Error("Unexpected diff body");
+      if (!bodyPaths.has(body.path)) throw new Error("Unexpected diff body");
       pending.bodies.set(body.path, body);
     }
   }
@@ -92,7 +97,8 @@ export class DiffStream {
     let previousByPath: Map<string, ParsedDiffFile> | undefined;
     const entries = pending.begin.entries;
     let files: ParsedDiffFile[] | undefined;
-    pending.entryPaths = undefined;
+    pending.entryPaths = null;
+    pending.bodyCandidates.length = 0;
     const omitted = pending.omitted ?? new Set();
     for (const path of frame.omitted) omitted.add(path);
     for (let index = 0; index < entries.length; index++) {

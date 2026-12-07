@@ -148,3 +148,73 @@ test("inherited bodies survive reorder and metadata-only changes", () => {
   expect(refreshed.files[0]!.hunks).toBe(ready.files[1]!.hunks);
   expect(refreshed.files[1]).toBe(ready.files[0]);
 });
+
+test("manifest chunks extend the body index and reject duplicate paths across chunks", () => {
+  const states: DiffState[] = [];
+  const stream = new DiffStream((state) => states.push(state));
+  const second = { ...entry, path: "b.ts" };
+  const initial = begin(1);
+  stream.receive(initial);
+  stream.receive({
+    opcode: DiffOpcode.Manifest,
+    slot: 0,
+    revision: 1,
+    entries: [second],
+    omitted: [],
+  });
+  expect(initial.entries).toEqual([entry]);
+  expect(() =>
+    stream.receive({
+      opcode: DiffOpcode.Manifest,
+      slot: 0,
+      revision: 1,
+      entries: [entry],
+      omitted: [],
+    }),
+  ).toThrow("Duplicate diff entry");
+
+  stream.receive({
+    opcode: DiffOpcode.Bodies,
+    slot: 0,
+    revision: 1,
+    files: [
+      { path: entry.path, hunks: [] },
+      { path: second.path, hunks: [] },
+    ],
+  });
+  expect(() =>
+    stream.receive({
+      opcode: DiffOpcode.Bodies,
+      slot: 0,
+      revision: 1,
+      files: [{ path: second.path, hunks: [] }],
+    }),
+  ).toThrow("Duplicate diff body");
+  expect(() =>
+    stream.receive({
+      opcode: DiffOpcode.Manifest,
+      slot: 0,
+      revision: 1,
+      entries: [{ ...entry, path: "c.ts" }],
+      omitted: [],
+    }),
+  ).toThrow("Unexpected diff entry chunk");
+  stream.receive(end(1));
+  expect(states.at(-1)).toMatchObject({
+    phase: "ready",
+    files: [{ path: "a.ts" }, { path: "b.ts" }],
+  });
+});
+
+test("body frames still reject files whose manifest entry has no body", () => {
+  const stream = new DiffStream(() => {});
+  stream.receive({ ...begin(1), entries: [{ ...entry, content: "binary", body: false }] });
+  expect(() =>
+    stream.receive({
+      opcode: DiffOpcode.Bodies,
+      slot: 0,
+      revision: 1,
+      files: [{ path: entry.path, hunks: [] }],
+    }),
+  ).toThrow("Unexpected diff body");
+});
