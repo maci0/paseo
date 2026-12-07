@@ -405,8 +405,14 @@ export class SqliteTimelineBackend implements AgentTimelineBackend {
         record.id,
         input.retireFromSeq,
       );
-      for (const { callId } of retiredToolCalls) {
-        addRetiredKey(sql, record.id, "identity", callId);
+      if (retiredToolCalls.length > 0) {
+        sql.run(
+          "INSERT OR IGNORE INTO timeline_retired_keys (scope_id, kind, key) " +
+            "SELECT scope_id, 'identity', identity FROM timeline_rows WHERE scope_id = ? " +
+            "AND retired_by = ? AND item_type = 'tool_call' AND identity IS NOT NULL",
+          record.id,
+          retirement.seq,
+        );
       }
       sql.run(
         "INSERT OR IGNORE INTO timeline_retired_keys (scope_id, kind, key) " +
@@ -445,11 +451,12 @@ export class SqliteTimelineBackend implements AgentTimelineBackend {
       const retiredChildIds = [
         ...input.selectChildren(retiredToolCalls, listChildren(sql, scope.agentId)),
       ];
-      for (const subagentId of retiredChildIds) {
+      if (retiredChildIds.length > 0) {
         sql.run(
-          "UPDATE timeline_scopes SET child_retired = 1 WHERE agent_id = ? AND subagent_id = ?",
+          "UPDATE timeline_scopes SET child_retired = 1 WHERE agent_id = ? " +
+            "AND subagent_id IN (SELECT value FROM json_each(?))",
           scope.agentId,
-          subagentId,
+          JSON.stringify(retiredChildIds),
         );
       }
       record.next_seq = retirement.seq + 1;
@@ -676,7 +683,9 @@ function describe(record: ScopeRecord): TimelineHead {
   };
 }
 
-function toChild(subagentId: string, record: ScopeRecord): TimelineChild {
+type ChildScopeRecord = Pick<ScopeRecord, "descriptor" | "child_retired">;
+
+function toChild(subagentId: string, record: ChildScopeRecord): TimelineChild {
   return {
     subagentId,
     descriptor: record.descriptor
@@ -707,8 +716,8 @@ function requireScope(sql: ReadSql, scope: TimelineScope): ScopeRecord {
 
 function listChildren(sql: ReadSql, agentId: string): TimelineChild[] {
   return sql
-    .all<ScopeRecord & { subagent_id: string }>(
-      `SELECT ${SCOPE_COLUMNS}, subagent_id FROM timeline_scopes ` +
+    .all<ChildScopeRecord & { subagent_id: string }>(
+      "SELECT descriptor, child_retired, subagent_id FROM timeline_scopes " +
         "WHERE agent_id = ? AND subagent_id IS NOT NULL",
       agentId,
     )
@@ -1187,15 +1196,6 @@ function hasRetiredKey(sql: ReadSql, scopeId: number, kind: string, key: string)
       kind,
       key,
     ) !== undefined
-  );
-}
-
-function addRetiredKey(sql: WriteSql, scopeId: number, kind: string, key: string): void {
-  sql.run(
-    "INSERT OR IGNORE INTO timeline_retired_keys (scope_id, kind, key) VALUES (?, ?, ?)",
-    scopeId,
-    kind,
-    key,
   );
 }
 
