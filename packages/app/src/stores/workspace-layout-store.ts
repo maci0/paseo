@@ -3,7 +3,11 @@ import { useEffect, useLayoutEffect, useState } from "react";
 import { create } from "zustand";
 import { persist, type StateStorage } from "zustand/middleware";
 import type { z } from "zod";
-import { WorkspaceLayoutPersistedStateSchema } from "./workspace-layout-storage";
+import {
+  createWorkspaceLayoutSerializer,
+  createWorkspaceLayoutWriteSchema,
+  WorkspaceLayoutPersistedStateSchema,
+} from "./workspace-layout-storage";
 import type { JsonValue } from "@getpaseo/protocol/agent-types";
 import type { WorkspaceTab, WorkspaceTabTarget } from "@/workspace-tabs/model";
 import {
@@ -2406,6 +2410,8 @@ export function createWorkspaceLayoutStore(
         version: WORKSPACE_LAYOUT_PERSIST_VERSION,
         storage: createValidatedPersistStorage(storage, WorkspaceLayoutPersistedStateSchema, {
           skipUnchanged: true,
+          writeSchema: createWorkspaceLayoutWriteSchema(),
+          serialize: createWorkspaceLayoutSerializer(),
         }),
         migrate: (persistedState, version) =>
           migrateWorkspaceLayoutPersistedState(persistedState, version, ids),

@@ -47,6 +47,47 @@ import {
   type SplitPane,
 } from "@/stores/workspace-layout-store";
 
+import {
+  createWorkspaceLayoutSerializer,
+  createWorkspaceLayoutWriteSchema,
+  WorkspaceLayoutPersistedStateSchema,
+} from "./workspace-layout-storage";
+
+it("validates an updated workspace while reusing previously validated layouts", () => {
+  const schema = createWorkspaceLayoutWriteSchema();
+  const unchanged = createDefaultLayout();
+  const first = schema.parse({
+    layoutByWorkspace: { stable: unchanged, changed: createDefaultLayout() },
+  });
+  const updated = { ...createDefaultLayout(), focusedPaneId: null };
+  const next = schema.parse({ layoutByWorkspace: { stable: unchanged, changed: updated } });
+
+  expect(next.layoutByWorkspace.stable).toBe(first.layoutByWorkspace.stable);
+  expect(next.layoutByWorkspace.changed.focusedPaneId).toBeNull();
+  const invalid = {
+    layoutByWorkspace: { stable: unchanged, changed: { ...updated, focusedPaneId: 1 } },
+  };
+  expect(schema.safeParse(invalid).success).toBe(false);
+  expect(
+    WorkspaceLayoutPersistedStateSchema.safeParse(JSON.parse(JSON.stringify(invalid))).success,
+  ).toBe(false);
+});
+
+it("serializes cached layouts in the original storage envelope", () => {
+  const serialize = createWorkspaceLayoutSerializer();
+  const layout = createDefaultLayout();
+  const state = {
+    layoutByWorkspace: { 'workspace"\n': layout },
+    explorerPaneIdByWorkspace: { a: null },
+  };
+  expect(JSON.parse(serialize({ state, version: 2 }))).toEqual(
+    JSON.parse(JSON.stringify({ state, version: 2 })),
+  );
+  expect(JSON.parse(serialize({ state: { layoutByWorkspace: { second: layout } } }))).toEqual(
+    JSON.parse(JSON.stringify({ state: { layoutByWorkspace: { second: layout } } })),
+  );
+});
+
 const SERVER_ID = "server-1";
 const WORKSPACE_ID = "ws-main";
 
