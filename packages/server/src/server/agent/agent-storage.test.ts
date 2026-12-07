@@ -242,12 +242,38 @@ describe("AgentStorage", () => {
     await storage.flush();
     const reloaded = new AgentStorage(storagePath, createTestLogger());
     expect((await reloaded.listActive()).map((r) => r.id)).toEqual(["a"]);
+    expect((await reloaded.listByWorkspaces(["two"])).map((r) => r.id)).toEqual(["a"]);
     expect(
       await reloaded.lastUserMessageAtByWorkspace(["two"], { excludeAgentIds: ["a"] }),
     ).toEqual(new Map());
     await reloaded.remove("a");
     expect(await reloaded.listActive()).toEqual([]);
     expect(await reloaded.lastUserMessageAtByWorkspace(["two"])).toEqual(new Map());
+  });
+
+  test("skips archived workspace rows and follows restore, workspace changes, and deletion", async () => {
+    const base = {
+      id: "chat",
+      provider: "codex",
+      cwd: tmpDir,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+      workspaceId: "workspace",
+    };
+    await storage.upsert(base);
+    await storage.upsert({ ...base, archivedAt: base.createdAt });
+    expect(await storage.listByWorkspaces(["workspace"])).toEqual([]);
+    expect(await storage.listByWorkspaces(["workspace"], { includeArchived: true })).toHaveLength(
+      1,
+    );
+
+    await storage.upsert({ ...base, archivedAt: null });
+    expect(await storage.listByWorkspaces(["workspace", "workspace"])).toHaveLength(1);
+    await storage.upsert({ ...base, workspaceId: "other" });
+    expect(await storage.listByWorkspaces(["workspace"])).toEqual([]);
+    expect(await storage.listByWorkspaces(["other"])).toHaveLength(1);
+    await storage.remove(base.id);
+    expect(await storage.listByWorkspaces(["other"])).toEqual([]);
   });
 
   test("tracks tied latest prompts through exclusions, moves, and removal", async () => {

@@ -213,6 +213,7 @@ export class AgentStorage {
   private daemonAgentIdsByExecution: Map<string, string> = new Map();
   private daemonExecutionKeysByAgentId: Map<string, string> = new Map();
   private readonly idsByWorkspace = new Map<string, Set<string>>();
+  private readonly activeIdsByWorkspace = new Map<string, Set<string>>();
   private readonly activeIds = new Set<string>();
   private readonly unassignedIds = new Set<string>();
   private readonly restartCandidateIds = new Set<string>();
@@ -271,10 +272,10 @@ export class AgentStorage {
   ): Promise<StoredAgentRecord[]> {
     await this.load();
     const records: StoredAgentRecord[] = [];
+    const index = options?.includeArchived ? this.idsByWorkspace : this.activeIdsByWorkspace;
     for (const workspaceId of new Set(workspaceIds)) {
-      for (const id of this.idsByWorkspace.get(workspaceId) ?? []) {
-        const record = this.cache.get(id)!;
-        if (options?.includeArchived || !record.archivedAt) records.push(record);
+      for (const id of index.get(workspaceId) ?? []) {
+        records.push(this.cache.get(id)!);
       }
     }
     return records;
@@ -321,7 +322,7 @@ export class AgentStorage {
 
   private indexWorkspace(record: StoredAgentRecord, prior: StoredAgentRecord | undefined): void {
     const previous = prior?.workspaceId;
-    if (previous) this.idsByWorkspace.get(previous)?.delete(record.id);
+    if (previous) this.unindexWorkspaceAgent(previous, record.id);
     this.activeIds.delete(record.id);
     if (!record.archivedAt) this.activeIds.add(record.id);
     if (record.workspaceId) {
@@ -329,10 +330,22 @@ export class AgentStorage {
       const ids = this.idsByWorkspace.get(record.workspaceId) ?? new Set<string>();
       ids.add(record.id);
       this.idsByWorkspace.set(record.workspaceId, ids);
+      if (!record.archivedAt) {
+        const activeIds = this.activeIdsByWorkspace.get(record.workspaceId) ?? new Set<string>();
+        activeIds.add(record.id);
+        this.activeIdsByWorkspace.set(record.workspaceId, activeIds);
+      }
     } else {
       this.unassignedIds.add(record.id);
     }
     this.indexPromptTime(record, prior);
+  }
+
+  private unindexWorkspaceAgent(workspaceId: string, agentId: string): void {
+    for (const index of [this.idsByWorkspace, this.activeIdsByWorkspace]) {
+      const ids = index.get(workspaceId);
+      if (ids?.delete(agentId) && ids.size === 0) index.delete(workspaceId);
+    }
   }
 
   private indexPromptTime(record: StoredAgentRecord, prior: StoredAgentRecord | undefined): void {
@@ -498,7 +511,7 @@ export class AgentStorage {
     this.unassignedIds.delete(agentId);
     this.restartCandidateIds.delete(agentId);
     if (workspaceId) {
-      this.idsByWorkspace.get(workspaceId)?.delete(agentId);
+      this.unindexWorkspaceAgent(workspaceId, agentId);
       const time = workspacePromptTime(record);
       if (time) this.removePromptTime(workspaceId, time);
     }
@@ -617,6 +630,7 @@ export class AgentStorage {
     this.unassignedIds.clear();
     this.restartCandidateIds.clear();
     this.idsByWorkspace.clear();
+    this.activeIdsByWorkspace.clear();
     this.promptTimes.clear();
     catalog.read((record) => this.cacheRecord(parseStoredAgentRecord(record)));
     this.catalogReady = true;
