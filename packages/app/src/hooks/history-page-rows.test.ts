@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { indexSortedHistoryPages } from "./history-page-rows";
+import { createCachedHistoryPageIndex, indexSortedHistoryPages } from "./history-page-rows";
 
 describe("indexSortedHistoryPages", () => {
   const compare = (a: number, b: number) => b - a;
@@ -61,4 +61,26 @@ describe("indexSortedHistoryPages", () => {
     expect(indexed.getRow(2)).toBe(18);
     expect(indexed.getRow(9)).toBe(-1);
   });
+});
+
+it("reuses ordered snapshots without retaining copied overlap rows", () => {
+  const getIndex = createCachedHistoryPageIndex(
+    (page: number[]) => page,
+    (a, b) => b - a,
+  );
+  const ordered = [
+    [4, 3],
+    [2, 1],
+  ];
+  const indexed = getIndex(ordered);
+  expect(getIndex(ordered)).toBe(indexed);
+  expect(getIndex([...ordered])).not.toBe(indexed);
+
+  const overlapping = [
+    [4, 2],
+    [3, 1],
+  ];
+  const sorted = getIndex(overlapping);
+  expect(sorted.getRow(1)).toBe(3);
+  expect(getIndex(overlapping)).not.toBe(sorted);
 });

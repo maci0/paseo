@@ -20,7 +20,7 @@ interface HistoryPageSegment<Row> {
 export function indexSortedHistoryPages<Row>(
   pages: readonly ArrayLike<Row>[],
   compare: (a: Row, b: Row) => number,
-): IndexedRows<Row> {
+): IndexedRows<Row> & { hasOverlap: boolean } {
   const segments: HistoryPageSegment<Row>[] = [];
   let length = 0;
   let hasOverlap = false;
@@ -65,6 +65,7 @@ export function indexSortedHistoryPages<Row>(
 
   return {
     length,
+    hasOverlap,
     getRow(index) {
       let low = 0;
       let high = segments.length - 1;
@@ -76,5 +77,20 @@ export function indexSortedHistoryPages<Row>(
       const { page, end } = segments[low];
       return page[index - (end - page.length)];
     },
+  };
+}
+
+export function createCachedHistoryPageIndex<Page, Row>(
+  getRows: (page: Page) => ArrayLike<Row>,
+  compare: (a: Row, b: Row) => number,
+): (pages: readonly Page[]) => IndexedRows<Row> {
+  const cache = new WeakMap<readonly Page[], IndexedRows<Row>>();
+  return (pages) => {
+    const cached = cache.get(pages);
+    if (cached) return cached;
+    const indexed = indexSortedHistoryPages(pages.map(getRows), compare);
+    // Keep borrowed rows reusable without retaining sorted row copies after unmount.
+    if (!indexed.hasOverlap) cache.set(pages, indexed);
+    return indexed;
   };
 }

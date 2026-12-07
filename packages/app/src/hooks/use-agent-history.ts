@@ -17,7 +17,7 @@ import { useSessionStore } from "@/stores/session-store";
 import { normalizeAgentSnapshot } from "@/utils/agent-snapshots";
 import { resolveProjectPlacement } from "@/utils/project-placement";
 import { agentHistoryQueryKey, allAgentHistoryQueryKey } from "./agent-history-query-key";
-import { indexSortedHistoryPages } from "./history-page-rows";
+import { createCachedHistoryPageIndex } from "./history-page-rows";
 
 const AGENT_HISTORY_PAGE_LIMIT = 200;
 const AGENT_HISTORY_SORT: NonNullable<FetchAgentHistoryOptions["sort"]> = [
@@ -414,16 +414,14 @@ export function useAgentHistory(options: AgentHistoryOptions): AgentHistoryResul
   return { ...result, agents };
 }
 
+const getIndexedHistoryPages = createCachedHistoryPageIndex(
+  (page: AgentHistoryBatchPage) => page.agents,
+  compareLatestActivity,
+);
+
 export function useIndexedAgentHistory(options: AgentHistoryOptions) {
   const { pages, serverLabelById, ...result } = useAgentHistoryPages(options);
-  const rows = useMemo(
-    () =>
-      indexSortedHistoryPages(
-        pages.map((page) => page.agents),
-        compareLatestActivity,
-      ),
-    [pages],
-  );
+  const rows = useMemo(() => getIndexedHistoryPages(pages), [pages]);
   const agents = useMemo(() => {
     const relabeled = new WeakMap<AggregatedAgent, AggregatedAgent>();
     return {
