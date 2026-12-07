@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { WorkspaceDescriptorPayload } from "@getpaseo/protocol/messages";
 import {
   normalizeProjectDescriptor,
@@ -348,6 +348,35 @@ async function expectLegacyWorkspaceRefresh({
 }
 
 describe("ReplicaCache", () => {
+  it("coalesces open-turn snapshots across directory flushes and persists the final turn promptly", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    try {
+      const storage = new MemoryStorage();
+      const cache = createCache(storage);
+      const open = (text: string) => ({
+        ...timeline(text),
+        unsettledTurn: { turnId: "turn", startedAt: null },
+      });
+      cache.commitTimeline(SERVER_ID, "agent-1", { ...timeline(), items: [], range: null });
+      cache.commitTimeline(SERVER_ID, "agent-1", open("partial"));
+      commitDirectory(cache, SERVER_ID, directory());
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect([...storage.rows.values()].some((row) => row.kind === "timeline")).toBe(false);
+      cache.commitTimeline(SERVER_ID, "agent-1", open("latest"));
+      await vi.advanceTimersByTimeAsync(4_500);
+      expect(requireTimelineRow(storage).payload).toContain("latest");
+      cache.commitTimeline(SERVER_ID, "agent-1", open("more"));
+      cache.commitTimeline(SERVER_ID, "agent-1", timeline("complete"));
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(requireTimelineRow(storage).payload).toContain("complete");
+      cache.commitTimeline(SERVER_ID, "agent-1", open("flushed"));
+      await cache.flush();
+      expect(requireTimelineRow(storage).payload).toContain("flushed");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("reads only the recent whole-turn tail when persisting a deep timeline", async () => {
     const storage = new MemoryStorage();
     const writer = createCache(storage);

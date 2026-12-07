@@ -85,6 +85,7 @@ export interface TimelineCacheUpdate extends CachedTimeline {
 }
 
 const PERSIST_DELAY_MS = 1_000;
+const OPEN_TURN_PERSIST_DELAY_MS = 5_500;
 const MAX_TIMELINE_ITEMS = 50;
 const MAX_CACHE_BYTES = 32 * 1024 * 1024;
 const IsoDateSchema = z.iso.datetime();
@@ -425,7 +426,7 @@ type StructuredReplicaUpsert =
   | { serverId: string; kind: "agent"; id: string; value: Agent }
   | { serverId: string; kind: "workspace"; id: string; value: WorkspaceDescriptor }
   | { serverId: string; kind: "project"; id: string; value: ProjectDescriptor }
-  | { serverId: string; kind: "timeline"; id: string; value: TimelineCacheUpdate }
+  | { serverId: string; kind: "timeline"; id: string; value: TimelineCacheUpdate; readyAt?: number }
   | { serverId: string; kind: "checkpoint"; id: string; value: DirectoryCheckpoint };
 
 const DirectoryCursorSchema = z.strictObject({
@@ -1106,6 +1107,7 @@ export class ReplicaCache {
   private readonly maxBytes: number;
   private totalBytes = 0;
   private persistTimer: ReturnType<typeof setTimeout> | null = null;
+  private persistTimerDue = Infinity;
   private writeQueue: Promise<void> = Promise.resolve();
   private preparePromise: Promise<void> | null = null;
   private storedIndexPromise: Promise<void> | null = null;
@@ -1374,8 +1376,16 @@ export class ReplicaCache {
   commitTimeline(serverId: string, agentId: string, timeline: TimelineCacheUpdate): void {
     if (!this.activeServerIds.has(serverId)) return;
     if (timeline.agentId !== agentId) throw new Error("Timeline cache key does not match payload");
-    this.queueUpsert({ serverId, kind: "timeline", id: agentId, value: timeline });
-    this.schedulePersist();
+    const key = { serverId, kind: "timeline", id: agentId } as const;
+    let readyAt: number | undefined;
+    if (timeline.unsettledTurn) {
+      const previous = this.pendingUpserts.get(pendingRowKey(key));
+      // Keep the first open-turn checkpoint deadline during a continuous stream.
+      const pendingDeadline = previous?.kind === "timeline" ? previous.readyAt : undefined;
+      readyAt = pendingDeadline ?? performance.now() + OPEN_TURN_PERSIST_DELAY_MS;
+    }
+    this.queueUpsert({ ...key, value: timeline, readyAt });
+    this.schedulePersist(readyAt);
   }
 
   setHosts(serverIds: Iterable<string>): void {
@@ -1428,19 +1438,22 @@ export class ReplicaCache {
   }
 
   private async flushPending(): Promise<void> {
-    await this.persist();
+    await this.persist(true);
   }
 
-  private async persist(): Promise<boolean> {
+  private async persist(scheduled = false): Promise<boolean> {
     if (this.persistTimer) {
       clearTimeout(this.persistTimer);
       this.persistTimer = null;
+      this.persistTimerDue = Infinity;
     }
     if (!this.hasPendingChanges()) return true;
     const write = this.writeQueue
       .catch(() => undefined)
       .then(async () => {
-        const pending = this.drainPendingChanges();
+        const pending = this.drainPendingChanges(scheduled ? performance.now() : Infinity);
+        if (!pending.upserts.length && !pending.deletes.length && !pending.baselines.size)
+          return true;
         try {
           await this.prepareStore();
           await this.ensureStoredIndex();
@@ -1554,13 +1567,25 @@ export class ReplicaCache {
     return false;
   }
 
-  private drainPendingChanges(): PendingReplicaChanges {
+  private drainPendingChanges(now = Infinity): PendingReplicaChanges {
+    const upserts: StructuredReplicaUpsert[] = [];
+    const deferred = new Map<string, StructuredReplicaUpsert>();
+    let nextDue = Infinity;
+    for (const [key, row] of this.pendingUpserts) {
+      if (row.kind === "timeline" && row.readyAt !== undefined && row.readyAt > now) {
+        deferred.set(key, row);
+        nextDue = Math.min(nextDue, row.readyAt);
+        continue;
+      }
+      upserts.push(row);
+    }
+    if (nextDue !== Infinity) this.schedulePersist(nextDue);
     const changes = {
-      upserts: [...this.pendingUpserts.values()],
+      upserts,
       deletes: [...this.pendingDeletes.values()],
       baselines: this.pendingBaselines,
     };
-    this.pendingUpserts = new Map();
+    this.pendingUpserts = deferred;
     this.pendingDeletes = new Map();
     this.pendingBaselines = new Set();
     return changes;
@@ -1809,11 +1834,17 @@ export class ReplicaCache {
     return this.writeQueue;
   }
 
-  private schedulePersist(): void {
-    if (this.persistTimer) return;
-    this.persistTimer = setTimeout(() => {
-      this.persistTimer = null;
-      void this.flushPending();
-    }, PERSIST_DELAY_MS);
+  private schedulePersist(due = performance.now() + PERSIST_DELAY_MS): void {
+    if (this.persistTimer && this.persistTimerDue <= due) return;
+    if (this.persistTimer) clearTimeout(this.persistTimer);
+    this.persistTimerDue = due;
+    this.persistTimer = setTimeout(
+      () => {
+        this.persistTimer = null;
+        this.persistTimerDue = Infinity;
+        void this.flushPending();
+      },
+      Math.ceil(due - performance.now()),
+    );
   }
 }
