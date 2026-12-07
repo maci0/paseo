@@ -912,15 +912,49 @@ function readActiveRows(
   scopeId: number,
   range: { fromSeq?: number; beforeSeq?: number },
 ): ProjectedTimelineRow[] {
-  return sql
-    .all<RowRecord>(
-      `SELECT seq_start, item_type, row FROM timeline_rows WHERE ${ACTIVE} ` +
-        "AND seq_start >= ? AND seq_start < ? ORDER BY seq_start",
-      scopeId,
-      range.fromSeq ?? Number.MIN_SAFE_INTEGER,
-      range.beforeSeq ?? Number.MAX_SAFE_INTEGER,
+  const fromSeq = range.fromSeq ?? Number.MIN_SAFE_INTEGER;
+  const beforeSeq = range.beforeSeq ?? Number.MAX_SAFE_INTEGER;
+  const records = sql.all<RowRecord>(
+    `SELECT seq_start, item_type, row FROM timeline_rows WHERE ${ACTIVE} ` +
+      "AND seq_start >= ? AND seq_start < ? ORDER BY seq_start",
+    scopeId,
+    fromSeq,
+    beforeSeq,
+  );
+  if (
+    !records.some(
+      (record) => record.item_type === "assistant_message" || record.item_type === "reasoning",
     )
-    .map((record) => withText(sql, scopeId, parseRow(record)));
+  ) {
+    return records.map(parseRow);
+  }
+
+  const textRows = sql.iterate<{ seq_start: number; text_json: string }>(
+    "SELECT text.seq_start, text.text_json FROM timeline_text AS text " +
+      "JOIN timeline_rows AS rows ON rows.scope_id = text.scope_id AND rows.seq_start = text.seq_start " +
+      "WHERE text.scope_id = ? AND text.seq_start >= ? AND text.seq_start < ? " +
+      "AND rows.retired_by IS NULL ORDER BY text.seq_start, text.seq",
+    scopeId,
+    fromSeq,
+    beforeSeq,
+  );
+  const chunks = textRows[Symbol.iterator]();
+  try {
+    let chunk = chunks.next();
+    return records.map((record) => {
+      const row = parseRow(record);
+      if (row.item.type !== "assistant_message" && row.item.type !== "reasoning") return row;
+      const text: string[] = [];
+      while (!chunk.done && chunk.value.seq_start === row.seqStart) {
+        text.push(JSON.parse(chunk.value.text_json) as string);
+        chunk = chunks.next();
+      }
+      row.item.text = text.join("");
+      return row;
+    });
+  } finally {
+    chunks.return?.();
+  }
 }
 
 /** The last active row when it is a streamed text row, without its text. */
