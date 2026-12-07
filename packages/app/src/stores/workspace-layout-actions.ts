@@ -12,6 +12,7 @@ import {
 } from "@/workspace-tabs/identity";
 import { createNewWorkspaceTab } from "@/workspace-tabs/new-tab";
 import {
+  hasPaneTab,
   resolveTabDepartureSuccessor,
   type PaneTabFocusHistory,
 } from "@/stores/workspace-tab-focus-policy";
@@ -528,7 +529,7 @@ function findPanePathContainingTab(
   path: number[] = [],
 ): number[] | null {
   if (node.kind === "pane") {
-    return node.pane.tabs.some((tab) => tab.tabId === tabId) ? path : null;
+    return hasPaneTab(node.pane.tabIds, tabId) ? path : null;
   }
   for (let index = 0; index < node.group.children.length; index += 1) {
     const childPath = findPanePathContainingTab(node.group.children[index], tabId, [
@@ -1257,7 +1258,7 @@ export function findPaneById(root: SplitNode, paneId: string | null | undefined)
 export function findPaneContainingTab(root: SplitNode, tabId: string): SplitPane | null {
   const internalRoot = asInternalNode(root);
   if (internalRoot.kind === "pane") {
-    return internalRoot.pane.tabs.some((tab) => tab.tabId === tabId) ? internalRoot.pane : null;
+    return hasPaneTab(internalRoot.pane.tabIds, tabId) ? internalRoot.pane : null;
   }
   for (const child of internalRoot.group.children) {
     const pane = findPaneContainingTab(child, tabId);
@@ -1876,7 +1877,7 @@ export function selectTabInPaneInLayout(
 ): WorkspaceLayout | null {
   const layout = asInternalLayout(input.layout);
   const pane = findPaneById(layout.root, input.paneId);
-  if (!pane?.tabIds.includes(input.tabId) || pane.focusedTabId === input.tabId) {
+  if (!pane || !hasPaneTab(pane.tabIds, input.tabId) || pane.focusedTabId === input.tabId) {
     return null;
   }
   return withNormalizedParentTabMap({
