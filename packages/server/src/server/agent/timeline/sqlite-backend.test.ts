@@ -2,9 +2,15 @@ import { describe, expect, it } from "vitest";
 import type { AgentTimelineItem } from "../agent-sdk-types.js";
 import type { AgentTimelineFetchOptions } from "../agent-timeline-store-types.js";
 import type { ProviderSubagentDescriptor } from "../provider-subagents/store.js";
-import type { DaemonDatabase, ReadSql, WriteSql } from "../../database/index.js";
+import {
+  openDaemonDatabase,
+  type DaemonDatabase,
+  type ReadSql,
+  type WriteSql,
+} from "../../database/index.js";
 import { MemoryTimelineBackend } from "./internal/memory-backend.js";
-import { SqliteTimelineBackend } from "./internal/sqlite-backend.js";
+import { SqliteTimelineBackend, timelineSchema } from "./internal/sqlite-backend.js";
+import { createTestLogger } from "../../../test-utils/test-logger.js";
 import { nextTestDatabasePath } from "../../test-utils/test-database-path.js";
 import { DeferredTimelineBackend, openTestTimelineDatabase } from "./testing.js";
 import {
@@ -399,6 +405,27 @@ describe("SQLite timeline write failures", () => {
   });
 });
 
+it("rejects late output only for turns that lost every active row", () => {
+  const database = openTestTimelineDatabase();
+  try {
+    const backend = new SqliteTimelineBackend(database);
+    backend.create(scope, {
+      entries: [
+        entry({ type: "user_message", text: "one" }, { turnId: "partial" }),
+        entry({ type: "assistant_message", text: "reply" }, { turnId: "partial" }),
+        entry({ type: "user_message", text: "two" }, { turnId: "removed" }),
+        entry({ type: "assistant_message", text: "reply" }, { turnId: "removed" }),
+      ],
+    });
+    backend.retire(scope, { retireFromSeq: 2, selectChildren: () => [] });
+    const reply = { type: "assistant_message", text: "late" } as const;
+    expect(backend.isRetired(scope, entry(reply, { turnId: "partial" }))).toBe(false);
+    expect(backend.isRetired(scope, entry(reply, { turnId: "removed" }))).toBe(true);
+  } finally {
+    database.close();
+  }
+});
+
 describe("SQLite timeline reads", () => {
   function longHistory(): { database: CountingDatabase; backend: SqliteTimelineBackend } {
     const database = new CountingDatabase(openTestTimelineDatabase());
@@ -419,6 +446,29 @@ describe("SQLite timeline reads", () => {
     }
     return { database, backend };
   }
+
+  it("reads only retired tool metadata when rewinding a large history", () => {
+    const { database, backend } = longHistory();
+    try {
+      database.rowsRead = 0;
+      const result = backend.retire(scope, {
+        retireFromSeq: 201,
+        selectChildren(calls) {
+          expect(calls).toHaveLength(450);
+          expect(calls[0]?.callId).toBe("t50-call");
+          return [];
+        },
+      });
+      expect(result.head.size).toBe(150);
+      expect(database.rowsRead).toBeLessThan(460);
+      expect(backend.retiredRows(scope).at(-1)?.item).toMatchObject({
+        type: "assistant_message",
+        text: "ab",
+      });
+    } finally {
+      database.close();
+    }
+  });
 
   it("reads a bounded slice of a long history for a page", () => {
     const { database, backend } = longHistory();
@@ -483,6 +533,27 @@ describe("SQLite timeline reads", () => {
     database.close();
   });
 
+  it("coalesces source coverage within append batches and across their boundaries", () => {
+    const database = openTestTimelineDatabase();
+    const backend = new SqliteTimelineBackend(database);
+    const target = { agentId: "batched-coverage" };
+    backend.create(target, { epoch: "e" });
+    const chunk = (text: string) => entry({ type: "assistant_message", messageId: "reply", text });
+    backend.append(target, [
+      entry({ type: "user_message", text: "prompt" }),
+      chunk("a"),
+      chunk("b"),
+    ]);
+    backend.append(target, [chunk("c"), entry({ type: "user_message", text: "next" })]);
+    expect(backend.searchRows(target, 2, 5)).toEqual({
+      rows: [
+        { seqEnd: 4, item: { type: "assistant_message", text: "abc" } },
+        { seqEnd: 5, item: { type: "user_message", text: "next" } },
+      ],
+      endSeq: 5,
+    });
+  });
+
   it("reads back streamed text exactly, including a NUL and a pair split across chunks", () => {
     const file = nextTestDatabasePath();
     const chunks = ["before\0after ", "\ud83d", "\ude00 end"];
@@ -522,4 +593,31 @@ describe("SQLite timeline reads", () => {
     await timeline.close();
     database.close();
   });
+});
+
+it("indexes existing prompts and finds the first active match after reopening", () => {
+  const path = nextTestDatabasePath();
+  const oldSchema = { ...timelineSchema, migrations: timelineSchema.migrations.slice(0, 2) };
+  const original = openDaemonDatabase({ path, modules: [oldSchema], logger: createTestLogger() });
+  try {
+    const backend = new SqliteTimelineBackend(original);
+    backend.create(scope, {});
+    backend.append(scope, [
+      entry({ type: "user_message", text: "first", messageId: "shared" }, { turnId: "t1" }),
+      entry({ type: "user_message", text: "second", messageId: "shared" }, { turnId: "t2" }),
+      entry({ type: "user_message", text: "retired", messageId: "retired" }, { turnId: "t3" }),
+    ]);
+    backend.retire(scope, { retireFromSeq: 3, selectChildren: () => [] });
+  } finally {
+    original.close();
+  }
+
+  const database = openTestTimelineDatabase(path);
+  try {
+    const backend = new SqliteTimelineBackend(database);
+    expect(backend.findPromptSeq(scope, "shared")).toBe(1);
+    expect(backend.findPromptSeq(scope, "retired")).toBeUndefined();
+  } finally {
+    database.close();
+  }
 });
