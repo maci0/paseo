@@ -360,15 +360,17 @@ export class WorkspaceDirectory {
     for (let start = 0; start < includedWorkspaces.length; start += 256) {
       const batch = includedWorkspaces.slice(start, start + 256);
       const pending = describeBatch(batch, activeProjects);
-      const descriptors = Array.isArray(pending) ? pending : await pending;
-      for (const [index, workspace] of batch.entries()) {
+      const isPreview = Array.isArray(pending);
+      const descriptors = isPreview ? pending : await pending;
+      for (let index = 0; index < batch.length; index++) {
+        const workspace = batch[index]!;
         const workspaceId = workspace.workspaceId;
-        descriptorsByWorkspaceId.set(workspaceId, {
-          ...descriptors[index],
-          createdAt: workspace.createdAt,
-          lastUserMessageAt: lastUserMessageTimes.get(workspaceId) ?? null,
-          archivingAt: this.deps.getArchivingAt(workspaceId),
-        });
+        // Synchronous previews belong to this request. Full descriptors can be shared by callers.
+        const descriptor = isPreview ? descriptors[index]! : { ...descriptors[index]! };
+        descriptor.createdAt = workspace.createdAt;
+        descriptor.lastUserMessageAt = lastUserMessageTimes.get(workspaceId) ?? null;
+        descriptor.archivingAt = this.deps.getArchivingAt(workspaceId);
+        descriptorsByWorkspaceId.set(workspaceId, descriptor);
       }
     }
 
@@ -404,11 +406,15 @@ export class WorkspaceDirectory {
     // Resolve the workspace-level `statusEnteredAt` (see aggregate semantics
     // on `resolveStatusEnteredAt`).
     const nowIso = new Date().toISOString();
-    for (const workspace of includedWorkspaces) {
-      const workspaceId = workspace.workspaceId;
-      const descriptor = descriptorsByWorkspaceId.get(workspaceId)!;
-      const contributingAgents = contributingAgentsByWorkspaceId.get(workspaceId);
-      const activityEntries = activityEntriesByWorkspaceId.get(workspaceId);
+    const hasContributingAgents = contributingAgentsByWorkspaceId.size > 0;
+    const hasActivityEntries = activityEntriesByWorkspaceId.size > 0;
+    for (const [workspaceId, descriptor] of descriptorsByWorkspaceId) {
+      const contributingAgents = hasContributingAgents
+        ? contributingAgentsByWorkspaceId.get(workspaceId)
+        : undefined;
+      const activityEntries = hasActivityEntries
+        ? activityEntriesByWorkspaceId.get(workspaceId)
+        : undefined;
       const previous = this.bucketHistoryByWorkspaceId.get(workspaceId);
       if (!contributingAgents && !activityEntries && previous?.bucket === "done") {
         descriptor.statusEnteredAt = previous.enteredAt;
@@ -420,14 +426,12 @@ export class WorkspaceDirectory {
         contributingAgents: contributingAgents ?? [],
         activityEntries: activityEntries ?? [],
         previous: previous ?? null,
-        workspaceCreatedAt: workspace.createdAt,
+        workspaceCreatedAt: descriptor.createdAt ?? null,
         nowIso,
       });
       descriptor.statusEnteredAt = result.statusEnteredAt;
       if (result.recordUpdate) {
         this.bucketHistoryByWorkspaceId.set(workspaceId, result.recordUpdate);
-      } else if (result.recordDelete) {
-        this.bucketHistoryByWorkspaceId.delete(workspaceId);
       }
     }
 
@@ -581,7 +585,6 @@ export class WorkspaceDirectory {
   }): {
     statusEnteredAt: string | null;
     recordUpdate?: WorkspaceBucketHistoryEntry;
-    recordDelete?: true;
   } {
     const {
       winningBucket,
