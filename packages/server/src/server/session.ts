@@ -6568,18 +6568,12 @@ export class Session {
     const getPlacement = this.createAgentPagePlacementLookup(activeWorkspaces);
     const search = agentDirectorySearchQuery(request);
     const { cursor: cursorToken, limit = 200 } = request.page ?? {};
-    if (cursorToken) {
-      const cursor = this.decodeAgentCursor(cursorToken, sort);
-      agents = agents.filter(
-        (agent) => this.agentsPager.compareWithCursor(agent, cursor, sort) > 0,
-      );
-    }
-
+    const cursor = cursorToken ? this.decodeAgentCursor(cursorToken, sort) : undefined;
     const matchedEntries = await this.collectFetchAgentsEntries({
       candidates:
         !search && agents.length > (limit + 1) * 4
-          ? this.agentsPager.ordered(agents, sort, Math.max(25, (limit + 1) * 2))
-          : this.agentsPager.sorted(agents, sort),
+          ? this.agentsPager.ordered(agents, sort, Math.max(25, (limit + 1) * 2), cursor)
+          : this.agentsPager.sorted(agents, sort, cursor),
       limit,
       getPlacement,
       filter,
