@@ -8,6 +8,12 @@
 
 @property (nonatomic) BOOL blockAsyncRender;
 
+/// When YES, scheduleRender runs renderBlock and applyBlock inline on the
+/// calling thread instead of on the serial queue and the main queue.
+/// Default NO. Lets a caller (or a test) force synchronous rendering without
+/// touching blockAsyncRender, which suppresses rendering entirely.
+@property (nonatomic) BOOL renderInline;
+
 - (instancetype)initWithQueueLabel:(const char *)label NS_DESIGNATED_INITIALIZER;
 - (instancetype)init NS_UNAVAILABLE;
 
