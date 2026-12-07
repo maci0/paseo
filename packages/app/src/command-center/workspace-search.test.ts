@@ -39,6 +39,28 @@ function ids(rows: readonly CommandCenterWorkspaceResult[], query: string): stri
 }
 
 describe("workspace ranking", () => {
+  it("reuses selective agent matches when narrowing and rescans on query edits", () => {
+    let unrelatedReads = 0;
+    const unrelated = {
+      ...agent("unrelated", "Documentation"),
+      get title() {
+        unrelatedReads++;
+        return "Documentation";
+      },
+    };
+    const row = workspace({
+      id: "payments",
+      agents: [...Array(300).fill(unrelated), agent("selected", "Release 421")],
+    });
+    const rank = createWorkspaceRanker();
+    expect(rank([row], "pay release 42")[0]?.matchedAgent?.id).toBe("selected");
+    expect(unrelatedReads).toBe(300);
+    expect(rank([row], "pay release 421")[0]?.matchedAgent?.id).toBe("selected");
+    expect(unrelatedReads).toBe(300);
+    expect(rank([row], "pay doc")[0]?.matchedAgent?.id).toBe("unrelated");
+    expect(unrelatedReads).toBe(600);
+  });
+
   const subject = workspace({
     id: "payments",
     title: "Payments refactor",
