@@ -264,3 +264,65 @@ test("global prompt recency seeks by workspace and skips excluded, internal, and
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+test("indexes current and previous provider handles across migration and older writers", async () => {
+  const home = mkdtempSync(join(tmpdir(), "agent-catalog-handles-"));
+  const path = join(home, "paseo.db");
+  const logger = createTestLogger();
+  const open = (schema = agentCatalogSchema) =>
+    openDaemonDatabase({ path, logger, modules: [timelineSchema, schema] });
+  const olderSchema = {
+    ...agentCatalogSchema,
+    migrations: agentCatalogSchema.migrations.slice(0, 2),
+  };
+  const stamp = "2026-01-01T00:00:00Z";
+  const handle = { provider: "codex", sessionId: "current", nativeHandle: "native" };
+  const base = parseStoredAgentRecord({
+    id: "agent",
+    cwd: home,
+    provider: "codex",
+    createdAt: stamp,
+    updatedAt: stamp,
+    persistence: handle,
+    previousSessions: [handle, { ...handle, sessionId: "old", nativeHandle: 42 }],
+  });
+  let db = open(olderSchema);
+  try {
+    new SqliteAgentCatalog(db).importSnapshot([base]);
+    db.close();
+    db = open();
+    const catalog = new SqliteAgentCatalog(db);
+    const scan = vi.spyOn(catalog, "read");
+    const storage = new AgentStorage(home, logger, catalog);
+    const lookup = (id: string, includePreviousSessions = false) =>
+      storage.listByProviderSession("codex", id, { includePreviousSessions });
+    expect(await lookup("current", true)).toHaveLength(1);
+    expect(await lookup("native")).toHaveLength(1);
+    expect(await lookup("old")).toEqual([]);
+    expect(await lookup("old", true)).toHaveLength(1);
+    expect(await lookup("42", true)).toEqual([]);
+    expect(await storage.listByProviderSession("other", "native")).toEqual([]);
+    expect(scan).not.toHaveBeenCalled();
+    db.close();
+    db = open(olderSchema);
+    const olderWriter = new SqliteAgentCatalog(db);
+    olderWriter.upsert({
+      ...base,
+      persistence: { ...handle, sessionId: "new" },
+      previousSessions: [],
+    });
+    expect(
+      await new AgentStorage(home, logger, olderWriter).listByProviderSession("codex", "current"),
+    ).toEqual([]);
+    expect(
+      await new AgentStorage(home, logger, olderWriter).listByProviderSession("codex", "new"),
+    ).toHaveLength(1);
+    olderWriter.remove(base.id);
+    expect(
+      await new AgentStorage(home, logger, olderWriter).listByProviderSession("codex", "new"),
+    ).toEqual([]);
+  } finally {
+    db.close();
+    rmSync(home, { recursive: true, force: true });
+  }
+});

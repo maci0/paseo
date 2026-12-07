@@ -446,8 +446,18 @@ export class AgentStorage {
     providerHandleId: string,
     options?: { includePreviousSessions?: boolean },
   ): Promise<StoredAgentRecord[]> {
-    await this.load();
+    await this.initialize();
     const includePrevious = options?.includePreviousSessions === true;
+    if (this.catalogReady && this.catalog) {
+      const records: StoredAgentRecord[] = [];
+      this.catalog.readProviderSession(
+        (value) => records.push(parseStoredAgentRecord(value)),
+        provider,
+        providerHandleId,
+        includePrevious,
+      );
+      return records;
+    }
     const matchesHandle = (handle: StoredPersistenceHandle | null | undefined) =>
       handle?.provider === provider &&
       (handle.sessionId === providerHandleId || handle.nativeHandle === providerHandleId);
