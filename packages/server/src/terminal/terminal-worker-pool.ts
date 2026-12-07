@@ -245,11 +245,13 @@ export function createTerminalWorkerPool(
       return routed(id).captureTerminal(id, captureOptions);
     },
 
-    listTerminalSessions() {
+    listTerminalSessions(workspaceId?: string) {
       return [
         ...new Map(
           members().flatMap((member) =>
-            member.manager.listTerminalSessions().map((session) => [session.id, session] as const),
+            member.manager
+              .listTerminalSessions(workspaceId)
+              .map((session) => [session.id, session] as const),
           ),
         ).values(),
       ];

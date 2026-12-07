@@ -405,11 +405,7 @@ export class TerminalSessionController {
           subscription.pending = false;
           const terminals =
             subscription.cwd === undefined
-              ? (await this.getAllTerminalSessions()).filter(
-                  (terminal) =>
-                    subscription.workspaceId === undefined ||
-                    terminal.workspaceId === subscription.workspaceId,
-                )
+              ? await this.getAllTerminalSessions(subscription.workspaceId)
               : await this.getTerminalsForWorkspaceRoot(subscription.cwd, subscription.workspaceId);
           if (subscription.owner.signal.aborted) return;
           subscription.owner.emit({
@@ -456,9 +452,7 @@ export class TerminalSessionController {
       if (unavailable) throw unavailable;
       let terminals: TerminalSession[];
       if (msg.workspaceId !== undefined) {
-        terminals = (await this.getAllTerminalSessions()).filter(
-          (terminal) => terminal.workspaceId === msg.workspaceId,
-        );
+        terminals = await this.getAllTerminalSessions(msg.workspaceId);
       } else if (typeof msg.cwd === "string") {
         terminals = await this.getTerminalsForWorkspaceRoot(msg.cwd);
       } else {
@@ -512,13 +506,13 @@ export class TerminalSessionController {
     });
   }
 
-  private async getAllTerminalSessions(): Promise<TerminalSession[]> {
+  private async getAllTerminalSessions(workspaceId?: string): Promise<TerminalSession[]> {
     if (!this.terminalManager) {
       return [];
     }
     const unavailable = this.terminalManager.getUnavailableError?.();
     if (unavailable) throw unavailable;
-    return listAllTerminalSessions(this.terminalManager);
+    return listAllTerminalSessions(this.terminalManager, workspaceId);
   }
 
   private async getTerminalsForWorkspaceRoot(

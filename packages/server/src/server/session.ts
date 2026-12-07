@@ -86,7 +86,6 @@ import {
   type TerminalManager,
   type TerminalWorkspaceContributionChangedEvent,
 } from "../terminal/terminal-manager.js";
-import type { TerminalSession } from "../terminal/terminal.js";
 import { TerminalSessionController } from "../terminal/terminal-session-controller.js";
 import type { TerminalActivity } from "@getpaseo/protocol/terminal-activity";
 import {
@@ -6245,24 +6244,11 @@ export class Session {
     );
   }
 
-  private async listTerminalsByWorkspace(
-    manager: TerminalManager,
-  ): Promise<Map<string, TerminalSession[]>> {
-    const byWorkspace = new Map<string, TerminalSession[]>();
-    for (const terminal of await listAllTerminalSessions(manager)) {
-      if (terminal.workspaceId === undefined) continue;
-      const owned = byWorkspace.get(terminal.workspaceId);
-      if (owned) owned.push(terminal);
-      else byWorkspace.set(terminal.workspaceId, [terminal]);
-    }
-    return byWorkspace;
-  }
-
   private async clearFinishedTerminalAttention(
     manager: TerminalManager,
-    terminals: readonly TerminalSession[] | undefined,
+    workspaceId: string,
   ): Promise<void> {
-    for (const terminal of terminals ?? []) {
+    for (const terminal of await listAllTerminalSessions(manager, workspaceId)) {
       // A terminal waiting on the user still needs attention.
       if (terminal.getActivity()?.attentionReason === "finished") {
         await manager.clearTerminalAttention(terminal.id);
@@ -9091,7 +9077,6 @@ export class Session {
     }
     const clearableAgentIdsByWorkspace = groupClearableAgentIds(agents);
     const terminalManager = this.terminalManager;
-    let terminalsByWorkspace: Map<string, TerminalSession[]> | undefined;
     const results: Array<{
       workspaceId: string;
       clearedAgentIds: string[];
@@ -9128,11 +9113,7 @@ export class Session {
           clearedAgentIds.push(agentId);
         }
         if (terminalManager) {
-          terminalsByWorkspace ??= await this.listTerminalsByWorkspace(terminalManager);
-          await this.clearFinishedTerminalAttention(
-            terminalManager,
-            terminalsByWorkspace.get(workspace.workspaceId),
-          );
+          await this.clearFinishedTerminalAttention(terminalManager, workspace.workspaceId);
         }
 
         await this.emitWorkspaceUpdateForWorkspaceId(workspace.workspaceId);
