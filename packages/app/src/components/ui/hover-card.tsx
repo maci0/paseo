@@ -44,7 +44,8 @@ interface HoverCardContextValue {
   setTriggerRef: (node: View | null) => void;
   triggerRef: RefObject<View | null>;
   contentRef: RefObject<View | null>;
-  openNow: () => void;
+  scheduleOpen: () => void;
+  openOnPointerMove: boolean;
   scheduleClose: () => void;
   /** Keeps the card open while the pointer is on it, where no DOM safe zone tracks the pointer. */
   contentPointerHandlers: { onPointerEnter: () => void; onPointerLeave: () => void } | null;
@@ -66,15 +67,21 @@ const HoverCardContext = createContext<HoverCardContextValue | null>(null);
  */
 export function HoverCard({
   disabled = false,
+  openDelayMs = 0,
   children,
 }: {
   /** Closes the card and keeps it closed, e.g. while its trigger is dragged. */
   disabled?: boolean;
+  openDelayMs?: number;
   children: ReactNode;
 }): ReactNode {
   const { finePointer } = usePointerCapabilities();
   if (!finePointer) return children;
-  return <PointerHoverCard disabled={disabled}>{children}</PointerHoverCard>;
+  return (
+    <PointerHoverCard disabled={disabled} openDelayMs={openDelayMs}>
+      {children}
+    </PointerHoverCard>
+  );
 }
 
 // The focus tracking, keyboard opening, scroll detaching and safe zone below read the DOM, so they
@@ -82,9 +89,11 @@ export function HoverCard({
 // closes it with Escape.
 function PointerHoverCard({
   disabled,
+  openDelayMs,
   children,
 }: {
   disabled: boolean;
+  openDelayMs: number;
   children: ReactNode;
 }): ReactElement {
   const layer = useOverlayLayer("floating");
@@ -92,6 +101,7 @@ function PointerHoverCard({
   const contentRef = useRef<View>(null);
   const [open, setOpen] = useState(false);
   const graceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const openTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // Read when focus arrives: by focusout the element losing focus no longer matches :focus-visible.
   const keyboardFocusedRef = useRef(false);
 
@@ -99,6 +109,13 @@ function PointerHoverCard({
     if (graceTimerRef.current) {
       clearTimeout(graceTimerRef.current);
       graceTimerRef.current = null;
+    }
+  }, []);
+
+  const clearOpenTimer = useCallback(() => {
+    if (openTimerRef.current !== null) {
+      clearTimeout(openTimerRef.current);
+      openTimerRef.current = null;
     }
   }, []);
 
@@ -117,14 +134,14 @@ function PointerHoverCard({
   }, [focusInside]);
 
   const scheduleClose = useCallback(() => {
-    if (keyboardFocusInside()) return;
-    if (graceTimerRef.current) return;
+    clearOpenTimer();
+    if (!open || keyboardFocusInside() || graceTimerRef.current !== null) return;
     graceTimerRef.current = setTimeout(() => {
       graceTimerRef.current = null;
       if (keyboardFocusInside()) return;
       setOpen(false);
     }, CLOSE_GRACE_MS);
-  }, [keyboardFocusInside]);
+  }, [clearOpenTimer, keyboardFocusInside, open]);
 
   const closeNow = useCallback(() => {
     clearGraceTimer();
@@ -132,13 +149,21 @@ function PointerHoverCard({
   }, [clearGraceTimer]);
 
   const openNow = useCallback(() => {
+    clearOpenTimer();
     clearGraceTimer();
     if (disabled) return;
     const openSibling = openCardCloseByLayer.get(layer);
     if (openSibling && openSibling !== closeNow) openSibling();
     openCardCloseByLayer.set(layer, closeNow);
     setOpen(true);
-  }, [clearGraceTimer, closeNow, disabled, layer]);
+  }, [clearGraceTimer, clearOpenTimer, closeNow, disabled, layer]);
+
+  const scheduleOpen = useCallback(() => {
+    clearGraceTimer();
+    if (disabled || open || openTimerRef.current !== null) return;
+    if (openDelayMs === 0) openNow();
+    else openTimerRef.current = setTimeout(openNow, openDelayMs);
+  }, [clearGraceTimer, disabled, open, openDelayMs, openNow]);
 
   useEffect(() => {
     if (!open) return;
@@ -199,30 +224,9 @@ function PointerHoverCard({
     if (!isWeb) return;
     const trigger = triggerRef.current as unknown as HTMLElement | null;
     if (!trigger) return;
-    const close = () => {
-      clearGraceTimer();
-      setOpen(false);
-    };
     const focusEntered = (event: FocusEvent) => {
-      const target = event.target as Element;
-      keyboardFocusedRef.current = target.matches(":focus-visible");
-      if (trigger.contains(target)) {
-        openNow();
-      } else if ((contentRef.current as unknown as HTMLElement | null)?.contains(target)) {
-        clearGraceTimer();
-      }
-    };
-    // Only keyboard focus keeps the card open, so only losing keyboard focus closes it. A button
-    // that disables itself on press drops pointer focus while the pointer is still on the card.
-    const focusLeft = (event: FocusEvent) => {
-      const next = event.relatedTarget as Node | null;
-      if (
-        keyboardFocusedRef.current &&
-        !trigger.contains(next) &&
-        !(contentRef.current as unknown as HTMLElement | null)?.contains(next)
-      ) {
-        scheduleClose();
-      }
+      keyboardFocusedRef.current = (event.target as Element).matches(":focus-visible");
+      if (keyboardFocusedRef.current || openDelayMs === 0) openNow();
     };
     const activateClosedTrigger = (event: KeyboardEvent) => {
       if (
@@ -233,23 +237,46 @@ function PointerHoverCard({
       )
         keyPressed(event);
     };
-    // Only a scroll that moves the trigger detaches the card. A streaming chat beside it does not.
-    const scrolled = (event: Event) => {
-      if ((event.target as Node).contains(trigger)) close();
-    };
-    document.addEventListener("focusin", focusEntered);
-    document.addEventListener("focusout", focusLeft);
+    trigger.addEventListener("focusin", focusEntered);
     trigger.addEventListener("keydown", activateClosedTrigger);
-    document.addEventListener("scroll", scrolled, true);
-    window.addEventListener("resize", close);
     return () => {
-      document.removeEventListener("focusin", focusEntered);
-      document.removeEventListener("focusout", focusLeft);
+      trigger.removeEventListener("focusin", focusEntered);
       trigger.removeEventListener("keydown", activateClosedTrigger);
-      document.removeEventListener("scroll", scrolled, true);
-      window.removeEventListener("resize", close);
     };
-  }, [clearGraceTimer, keyPressed, open, openNow, scheduleClose]);
+  }, [keyPressed, open, openDelayMs, openNow]);
+
+  useEffect(() => {
+    if (!isWeb || !open) return;
+    const trigger = triggerRef.current as unknown as HTMLElement | null;
+    if (!trigger) return;
+    const content = () => contentRef.current as unknown as HTMLElement | null;
+    const focusEnteredContent = (event: FocusEvent) => {
+      const target = event.target as Element;
+      if (!content()?.contains(target)) return;
+      keyboardFocusedRef.current = target.matches(":focus-visible");
+      clearGraceTimer();
+    };
+    // A pointer-focused button that disables itself does not close the card.
+    const focusLeft = (event: FocusEvent) => {
+      if (!keyboardFocusedRef.current) return;
+      const next = event.relatedTarget as Node | null;
+      if (!trigger.contains(next) && !content()?.contains(next)) scheduleClose();
+    };
+    // Only a scroll that moves the trigger detaches the card.
+    const scrolled = (event: Event) => {
+      if ((event.target as Node).contains(trigger)) closeNow();
+    };
+    document.addEventListener("focusin", focusEnteredContent);
+    document.addEventListener("focusout", focusLeft);
+    document.addEventListener("scroll", scrolled, true);
+    window.addEventListener("resize", closeNow);
+    return () => {
+      document.removeEventListener("focusin", focusEnteredContent);
+      document.removeEventListener("focusout", focusLeft);
+      document.removeEventListener("scroll", scrolled, true);
+      window.removeEventListener("resize", closeNow);
+    };
+  }, [clearGraceTimer, closeNow, open, scheduleClose]);
 
   // While open, the safe zone covers trigger + content + the bridge between
   // them. Close only fires when the pointer leaves the safe zone; re-entering
@@ -264,12 +291,14 @@ function PointerHoverCard({
 
   useEffect(() => {
     if (disabled) {
+      clearOpenTimer();
       clearGraceTimer();
       setOpen(false);
     }
-  }, [clearGraceTimer, disabled]);
+  }, [clearGraceTimer, clearOpenTimer, disabled]);
 
   useEffect(() => clearGraceTimer, [clearGraceTimer]);
+  useEffect(() => clearOpenTimer, [clearOpenTimer]);
 
   const contentPointerHandlers = useMemo(
     () => (isWeb ? null : { onPointerEnter: clearGraceTimer, onPointerLeave: scheduleClose }),
@@ -283,11 +312,12 @@ function PointerHoverCard({
       setTriggerRef,
       triggerRef,
       contentRef,
-      openNow,
+      scheduleOpen,
+      openOnPointerMove: openDelayMs > 0,
       scheduleClose,
       contentPointerHandlers,
     }),
-    [open, layer, setTriggerRef, openNow, scheduleClose, contentPointerHandlers],
+    [open, layer, setTriggerRef, scheduleOpen, openDelayMs, scheduleClose, contentPointerHandlers],
   );
 
   return (
@@ -320,7 +350,8 @@ export function HoverCardTrigger({
       accessibilityRole={focusable ? "button" : undefined}
       accessibilityLabel={accessibilityLabel}
       collapsable={false}
-      onPointerEnter={ctx.openNow}
+      onPointerEnter={ctx.openOnPointerMove ? undefined : ctx.scheduleOpen}
+      onPointerMove={ctx.openOnPointerMove ? ctx.scheduleOpen : undefined}
       onPointerLeave={ctx.scheduleClose}
     >
       {children}
