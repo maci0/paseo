@@ -122,8 +122,9 @@ async function expectVimPageDown(page: Page, before: { topLine: number; lastLine
   await test.step("Vim pages down while Find stays closed", async () => {
     try {
       // Vim's Ctrl+F keeps two lines of overlap, so the new page starts before the old page ends.
-      await expect.poll(() => visibleTopLineNumber(page)).toBeGreaterThan(before.topLine);
-      await expect.poll(() => visibleTopLineNumber(page)).toBeGreaterThanOrEqual(40);
+      await expect
+        .poll(() => visibleTopLineNumber(page))
+        .toBeGreaterThanOrEqual(Math.max(before.topLine + 1, before.lastLine - 1));
       await expectFindClosed(page);
     } finally {
       await recordTerminalEvidence("vim-after-control-f", await getTerminalBufferText(page));
