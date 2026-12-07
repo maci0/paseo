@@ -5,9 +5,14 @@ export interface IndexedRows<Row> {
 
 interface HistoryPageRange<Row> {
   firstPage: number;
-  lastPage: number;
   newest: Row;
   oldest: Row;
+}
+
+interface HistoryPageSegment<Row> {
+  pageIndex: number;
+  page: ArrayLike<Row>;
+  overlap?: HistoryPageRange<Row>;
   end: number;
 }
 
@@ -16,35 +21,47 @@ export function indexSortedHistoryPages<Row>(
   pages: readonly ArrayLike<Row>[],
   compare: (a: Row, b: Row) => number,
 ): IndexedRows<Row> {
-  const ranges: HistoryPageRange<Row>[] = [];
+  const segments: HistoryPageSegment<Row>[] = [];
   let length = 0;
+  let hasOverlap = false;
   for (let pageIndex = 0; pageIndex < pages.length; pageIndex++) {
     const page = pages[pageIndex];
     if (page.length === 0) continue;
     length += page.length;
-    let firstPage = pageIndex;
-    let newest = page[0];
-    let oldest = page[page.length - 1];
-    let previous = ranges.at(-1);
-    while (previous && compare(previous.oldest, newest) > 0) {
-      firstPage = previous.firstPage;
-      if (compare(previous.newest, newest) < 0) newest = previous.newest;
-      if (compare(previous.oldest, oldest) > 0) oldest = previous.oldest;
-      ranges.pop();
-      previous = ranges.at(-1);
+    let overlap: HistoryPageRange<Row> | undefined;
+    let previous = segments.at(-1);
+    while (previous) {
+      const newest = overlap ? overlap.newest : page[0];
+      const previousOldest = previous.overlap
+        ? previous.overlap.oldest
+        : previous.page[previous.page.length - 1];
+      if (!(compare(previousOldest, newest) > 0)) break;
+      const previousNewest = previous.overlap ? previous.overlap.newest : previous.page[0];
+      const oldest = overlap ? overlap.oldest : page[page.length - 1];
+      overlap = {
+        firstPage: previous.overlap?.firstPage ?? previous.pageIndex,
+        newest: compare(previousNewest, newest) < 0 ? previousNewest : newest,
+        oldest: compare(previousOldest, oldest) > 0 ? previousOldest : oldest,
+      };
+      segments.pop();
+      previous = segments.at(-1);
     }
-    ranges.push({ firstPage, lastPage: pageIndex, newest, oldest, end: length });
+    if (overlap) hasOverlap = true;
+    segments.push({ pageIndex, page, overlap, end: length });
   }
 
-  const segments = ranges.map(({ firstPage, lastPage, end }) => {
-    if (firstPage === lastPage) return { page: pages[firstPage], end };
-    const rows: Row[] = [];
-    for (let pageIndex = firstPage; pageIndex <= lastPage; pageIndex++) {
-      const page = pages[pageIndex];
-      for (let index = 0; index < page.length; index++) rows.push(page[index]);
+  if (hasOverlap) {
+    for (const segment of segments) {
+      if (!segment.overlap) continue;
+      const rows: Row[] = [];
+      for (let pageIndex = segment.overlap.firstPage; pageIndex <= segment.pageIndex; pageIndex++) {
+        const page = pages[pageIndex];
+        for (let index = 0; index < page.length; index++) rows.push(page[index]);
+      }
+      segment.page = rows.sort(compare);
+      segment.overlap = undefined;
     }
-    return { page: rows.sort(compare), end };
-  });
+  }
 
   return {
     length,

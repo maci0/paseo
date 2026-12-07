@@ -416,11 +416,15 @@ export function useAgentHistory(options: AgentHistoryOptions): AgentHistoryResul
 
 export function useIndexedAgentHistory(options: AgentHistoryOptions) {
   const { pages, serverLabelById, ...result } = useAgentHistoryPages(options);
+  const rows = useMemo(
+    () =>
+      indexSortedHistoryPages(
+        pages.map((page) => page.agents),
+        compareLatestActivity,
+      ),
+    [pages],
+  );
   const agents = useMemo(() => {
-    const rows = indexSortedHistoryPages(
-      pages.map((page) => page.agents),
-      compareLatestActivity,
-    );
     const relabeled = new WeakMap<AggregatedAgent, AggregatedAgent>();
     return {
       length: rows.length,
@@ -433,6 +437,6 @@ export function useIndexedAgentHistory(options: AgentHistoryOptions) {
         return row;
       },
     };
-  }, [pages, serverLabelById]);
+  }, [rows, serverLabelById]);
   return { ...result, agents };
 }

@@ -18,7 +18,7 @@ describe("indexSortedHistoryPages", () => {
       },
     } as ArrayLike<number>;
     const indexed = indexSortedHistoryPages([page, [], [3, 2, 1]], compare);
-    expect(reads).toEqual([0, 999_999]);
+    expect(reads).toEqual([999_999]);
     expect(indexed.length).toBe(1_000_003);
     expect(indexed.getRow(0)).toBe(1_000_002);
     expect(indexed.getRow(999_999)).toBe(3);
