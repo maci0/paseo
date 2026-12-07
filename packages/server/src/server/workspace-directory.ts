@@ -302,9 +302,9 @@ export class WorkspaceDirectory {
   }): Promise<Map<string, WorkspaceDescriptorPayload>> {
     const { activeRecords, persistedProjects, includeGitData, includeScripts, requestedIds } =
       options;
-    const includedWorkspaces = activeRecords.filter(
-      (workspace) => !requestedIds || requestedIds.has(workspace.workspaceId),
-    );
+    const includedWorkspaces = requestedIds
+      ? activeRecords.filter((workspace) => requestedIds.has(workspace.workspaceId))
+      : activeRecords;
     if (includedWorkspaces.length === 0) {
       return new Map();
     }
@@ -666,16 +666,16 @@ export class WorkspaceDirectory {
     options?: { includeBackground?: boolean },
   ): WorkspaceProjectDescriptor[] {
     // A project whose only workspaces are hidden reads as empty to that caller.
-    const projectIdsWithActiveWorkspaces = new Set(
-      persistedWorkspaces
-        .filter(
-          (workspace) =>
-            !workspace.archivedAt &&
-            !this.deps.workspaceRegistry.isPublicationDeferred?.(workspace.workspaceId) &&
-            (options?.includeBackground === true || !workspace.background),
-        )
-        .map((workspace) => workspace.projectId),
-    );
+    const projectIdsWithActiveWorkspaces = new Set<string>();
+    for (const workspace of persistedWorkspaces) {
+      if (
+        !workspace.archivedAt &&
+        (options?.includeBackground === true || !workspace.background) &&
+        !this.deps.workspaceRegistry.isPublicationDeferred?.(workspace.workspaceId)
+      ) {
+        projectIdsWithActiveWorkspaces.add(workspace.projectId);
+      }
+    }
     return persistedProjects
       .filter(
         (project) => !project.archivedAt && !projectIdsWithActiveWorkspaces.has(project.projectId),
