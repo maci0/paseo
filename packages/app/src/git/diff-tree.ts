@@ -111,14 +111,30 @@ export function buildDiffTree(files: DiffFileHeader[]): DiffTreeDirNode {
 function compressNode(node: DiffTreeDirNode): DiffTreeDirNode {
   let name = node.name;
   let dirPath = node.dirPath;
-  let children = node.children.map((child) => (child.kind === "dir" ? compressNode(child) : child));
+  let children = node.children;
   while (children.length === 1 && children[0].kind === "dir") {
     const only = children[0];
     name = name ? `${name}/${only.name}` : only.name;
     dirPath = only.dirPath;
     children = only.children;
   }
-  return { kind: "dir", dirPath, name, children };
+  const compressed = compressChildren(children);
+  return children === node.children && compressed === children
+    ? node
+    : { kind: "dir", dirPath, name, children: compressed };
+}
+
+function compressChildren(children: DiffTreeNode[]): DiffTreeNode[] {
+  let result: DiffTreeNode[] | undefined;
+  for (let index = 0; index < children.length; index++) {
+    const child = children[index]!;
+    if (child.kind === "file") continue;
+    const compressed = compressNode(child);
+    if (compressed === child) continue;
+    result ??= children.slice();
+    result[index] = compressed;
+  }
+  return result ?? children;
 }
 
 /**
@@ -126,10 +142,8 @@ function compressNode(node: DiffTreeDirNode): DiffTreeDirNode {
  * (it isn't rendered); only its subtrees are compressed.
  */
 export function compressSingleChildChains(root: DiffTreeDirNode): DiffTreeDirNode {
-  return {
-    ...root,
-    children: root.children.map((child) => (child.kind === "dir" ? compressNode(child) : child)),
-  };
+  const children = compressChildren(root.children);
+  return children === root.children ? root : { ...root, children };
 }
 
 interface DirStats {
