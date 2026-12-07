@@ -34,6 +34,19 @@ export type AgentDirectoryCandidate =
       snapshot(): AgentSnapshotPayload;
     };
 
+class StoredCandidate {
+  private projected?: AgentSnapshotPayload;
+
+  constructor(
+    readonly stored: StoredAgentRecord,
+    private readonly project: (record: StoredAgentRecord) => AgentSnapshotPayload,
+  ) {}
+
+  snapshot(): AgentSnapshotPayload {
+    return (this.projected ??= this.project(this.stored));
+  }
+}
+
 export function candidateSnapshot(candidate: AgentDirectoryCandidate): AgentSnapshotPayload {
   return "stored" in candidate ? candidate.snapshot() : candidate;
 }
@@ -143,6 +156,30 @@ export class AgentDirectory {
     return (await this.listCandidates(filter)).map(candidateSnapshot);
   }
 
+  private async readBackgroundWorkspaces(agentGroups: DiscoverableAgent[][]) {
+    const backgroundWorkspaceIds = new Set<string>();
+    const workspaceIds = new Set<string>();
+    for (const agents of agentGroups) {
+      for (const agent of agents) {
+        if (agent.workspaceId) workspaceIds.add(agent.workspaceId);
+      }
+    }
+    const batch: string[] = [];
+    const resolveBatch = async () => {
+      const resolved = await Promise.all(batch.map((id) => this.deps.workspaces.get(id)));
+      for (const [index, workspace] of resolved.entries()) {
+        if (workspace?.background) backgroundWorkspaceIds.add(batch[index]!);
+      }
+      batch.length = 0;
+    };
+    for (const id of workspaceIds) {
+      batch.push(id);
+      if (batch.length === 256) await resolveBatch();
+    }
+    if (batch.length > 0) await resolveBatch();
+    return backgroundWorkspaceIds;
+  }
+
   async listCandidates(filter?: AgentDirectoryFilter): Promise<AgentDirectoryCandidate[]> {
     const requested = filter?.workspaceIds ? new Set(filter.workspaceIds) : null;
     const live = this.deps.manager.listAgents();
@@ -159,20 +196,10 @@ export class AgentDirectory {
       await this.appendAncestors(live, selectedLive, records);
     }
 
-    const backgroundWorkspaceIds = new Set<string>();
-    if (visibility !== true) {
-      const workspaceIds = new Set<string>();
-      for (const agents of [selectedLive, records]) {
-        for (const agent of agents) {
-          if (agent.workspaceId) workspaceIds.add(agent.workspaceId);
-        }
-      }
-      const ids = [...workspaceIds];
-      const resolved = await Promise.all(ids.map((id) => this.deps.workspaces.get(id)));
-      for (const [index, workspace] of resolved.entries()) {
-        if (workspace?.background) backgroundWorkspaceIds.add(ids[index]!);
-      }
-    }
+    const backgroundWorkspaceIds =
+      visibility === true
+        ? new Set<string>()
+        : await this.readBackgroundWorkspaces([selectedLive, records]);
     const matches = (
       agent: DiscoverableAgent & { archivedAt?: string | null; labels?: Record<string, string> },
     ) =>
@@ -184,28 +211,24 @@ export class AgentDirectory {
       ) &&
       labels.every(([key, value]) => agent.labels?.[key] === value);
     const providers = new Set(this.deps.registeredProviders());
-    const stored = records
-      .filter(
-        (record) =>
-          !liveIds.has(record.id) &&
-          matches(record) &&
-          this.deps.isProviderVisible(record.provider),
-      )
-      .filter((record) => filter?.includeUnavailablePersisted || providers.has(record.provider))
-      .map((record) => {
-        let snapshot: AgentSnapshotPayload | undefined;
-        return {
-          stored: record,
-          snapshot: () => (snapshot ??= this.deps.projectStored(record, providers)),
-        };
-      });
+    const storedProviderVisible = (provider: string) =>
+      this.deps.isProviderVisible(provider) &&
+      (filter?.includeUnavailablePersisted || providers.has(provider));
+    const candidates: AgentDirectoryCandidate[] = [];
+    const projectStored = (record: StoredAgentRecord) => this.deps.projectStored(record, providers);
+    for (const record of records) {
+      if (liveIds.has(record.id) || !matches(record) || !storedProviderVisible(record.provider)) {
+        continue;
+      }
+      candidates.push(new StoredCandidate(record, projectStored));
+    }
     const active = await Promise.all(
       selectedLive.filter(matches).map((agent) => this.deps.projectLive(agent)),
     );
-    return [
-      ...active.filter((agent) => matches(agent) && this.deps.isProviderVisible(agent.provider)),
-      ...stored,
-    ];
+    const visible = active.filter(
+      (agent) => matches(agent) && this.deps.isProviderVisible(agent.provider),
+    );
+    return visible.length === 0 ? candidates : [...visible, ...candidates];
   }
 }
 

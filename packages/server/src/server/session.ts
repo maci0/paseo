@@ -4080,7 +4080,7 @@ export class Session {
     const knownAgent =
       this.agentManager.getAgent(agentId) ?? (await this.agentStorage.get(agentId));
 
-    // File-backed storage still needs an early delete fence before closeAgent().
+    // Fence persistence before closeAgent() queues its final state.
     beginAgentDeleteIfSupported(this.agentStorage, agentId);
 
     try {
@@ -4100,11 +4100,11 @@ export class Session {
     // stays, so the user still sees the agent, can keep using it, and can delete it again.
     try {
       await this.agentManager.deleteAgentState(agentId);
+      await this.agentStorage.remove(agentId);
     } catch (error) {
       abandonAgentDeleteIfSupported(this.agentStorage, agentId);
       throw error;
     }
-    await this.agentStorage.remove(agentId);
     // Directory removal is daemon-wide; agent_deleted below stays a source-scoped RPC reply.
     if (knownAgent) this.agentManager.notifyAgentRemoved(knownAgent);
 
@@ -6461,7 +6461,7 @@ export class Session {
   }
 
   private async collectFetchAgentsEntries(params: {
-    candidates: AgentDirectoryCandidate[];
+    candidates: Iterable<AgentDirectoryCandidate>;
     limit: number;
     getPlacement: (workspaceId: string | undefined) => Promise<ProjectPlacementPayload | null>;
     filter: AgentUpdatesFilter | undefined;
@@ -6469,13 +6469,15 @@ export class Session {
   }): Promise<FetchAgentsResponseEntry[]> {
     const { candidates, limit, getPlacement, filter, search } = params;
     const matchedEntries: FetchAgentsResponseEntry[] = [];
-    const batchSize = 25;
-    for (
-      let start = 0;
-      start < candidates.length && matchedEntries.length <= limit;
-      start += batchSize
-    ) {
-      const batch = candidates.slice(start, start + batchSize);
+    const iterator = candidates[Symbol.iterator]();
+    while (matchedEntries.length <= limit) {
+      const batch: AgentDirectoryCandidate[] = [];
+      while (batch.length < 25) {
+        const next = iterator.next();
+        if (next.done) break;
+        batch.push(next.value);
+      }
+      if (batch.length === 0) break;
       const batchEntries = await Promise.all(
         batch.map(async (candidate) => {
           const row = "stored" in candidate ? candidate.stored : candidate;
@@ -6584,7 +6586,10 @@ export class Session {
     const limit = request.page?.limit ?? 200;
 
     const matchedEntries = await this.collectFetchAgentsEntries({
-      candidates: this.agentsPager.sorted(agents, sort),
+      candidates:
+        !search && agents.length > (limit + 1) * 4
+          ? this.agentsPager.ordered(agents, sort, Math.max(25, (limit + 1) * 2))
+          : this.agentsPager.sorted(agents, sort),
       limit,
       getPlacement,
       filter,

@@ -166,6 +166,8 @@ export const timelineSchema: SchemaModule = {
     },
     // Workspace storage raises the timeline minimum reader once it imports the JSON snapshot.
     { up: () => undefined },
+    // Agent catalog migration raises the minimum reader after committing its import.
+    { up: () => undefined },
   ],
 };
 

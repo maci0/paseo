@@ -91,6 +91,39 @@ describe("SortablePager.sorted", () => {
   });
 });
 
+describe("SortablePager.ordered", () => {
+  it("matches the full sort across mixed directions, ties, and rejected candidates", () => {
+    const rows = Array.from(
+      { length: 1_000 },
+      (_, index): Row => ({
+        id: String(index),
+        created_at: index,
+        title: index % 5 ? String(index % 7) : null,
+        updated_at: (index * 17) % 13,
+      }),
+    );
+    const sort: SortSpec<Key>[] = [
+      { key: "updated_at", direction: "desc" },
+      { key: "title", direction: "asc" },
+    ];
+    const sorted = pager.sorted(rows, sort);
+    expect([...pager.ordered(rows, sort)]).toEqual(sorted);
+    const cursor = pager.decode(pager.encode(sorted[40]!, sort), sort);
+    const eligible = rows.filter((row) => pager.compareWithCursor(row, cursor, sort) > 0);
+    expect(pager.ordered(eligible, sort).next().value).toBe(sorted[41]);
+  });
+
+  it("keeps stable ties and falls back to the full sort for invalid timestamps", () => {
+    const sort = pager.normalizeSort(undefined);
+    const duplicates = [rowC, rowA, { ...rowA }, rowB];
+    const ordered = [...pager.ordered(duplicates, sort)];
+    expect(ordered[0]).toBe(duplicates[1]);
+    expect(ordered[1]).toBe(duplicates[2]);
+    const invalid = [...duplicates, { ...rowA, updated_at: NaN }];
+    expect([...pager.ordered(invalid, sort)]).toEqual(pager.sorted(invalid, sort));
+  });
+});
+
 describe("SortablePager cursor roundtrip", () => {
   const sort: SortSpec<Key>[] = [{ key: "updated_at", direction: "desc" }];
 
