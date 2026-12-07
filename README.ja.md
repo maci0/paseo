@@ -36,7 +36,7 @@
 </p>
 
 <p align="center">
-  <img src="https://paseo.sh/mobile-mockup.png" alt="Paseo モバイルアプリ" width="100%">
+  <img src="https://paseo.sh/mobile-mockup.webp" alt="Paseo モバイルアプリ" width="100%">
 </p>
 
 > [!NOTE]
