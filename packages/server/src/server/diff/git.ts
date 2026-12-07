@@ -444,11 +444,20 @@ async function readTrackedFiles(
   return { files, worktreeInputs, interpretationPaths };
 }
 
-async function readDiffMetadata(reads: Array<() => Promise<void>>): Promise<void> {
-  // Finish pending Git reads before the caller can clean up its private index.
-  for (const result of await Promise.allSettled(reads.map((read) => read()))) {
-    if (result.status === "rejected") throw result.reason;
+async function readDiffMetadata(reads: Iterable<() => Promise<void>>): Promise<void> {
+  const batch: Promise<void>[] = [];
+  async function settleBatch(): Promise<void> {
+    // Finish in-flight Git reads before the caller can clean up its private index.
+    for (const result of await Promise.allSettled(batch)) {
+      if (result.status === "rejected") throw result.reason;
+    }
+    batch.length = 0;
   }
+  for (const read of reads) {
+    batch.push(read());
+    if (batch.length === 64) await settleBatch();
+  }
+  if (batch.length > 0) await settleBatch();
 }
 
 async function readWorktreeContent({
@@ -517,49 +526,52 @@ async function listUntrackedFiles(
     ["ls-files", "--others", "--exclude-standard", "-z"],
     options,
   );
-  await readDiffMetadata(
-    untracked.stdout
-      .split("\0")
-      .filter(Boolean)
-      .map(
-        (path) => () =>
-          diffMetadataIo(async () => {
-            const fullPath = resolve(cwd, path);
-            const value = await lstat(fullPath, { bigint: true });
-            if (!value.isFile() && !value.isSymbolicLink()) return;
-            const symlink = value.isSymbolicLink();
-            const size = Number(value.size);
-            const inspected = symlink ? null : await inspectUntrackedFile(cwd, path, size);
-            const binary = inspected?.stat?.isBinary === true;
-            const omitted = inspected?.truncated === true;
-            let content: Buffer = Buffer.alloc(0);
-            if (symlink) content = Buffer.from(await readlink(fullPath));
-            else if (!binary && !omitted)
-              content = inspected?.content ?? (await readFile(fullPath));
-            let additions = Number(content.length > 0 && content.at(-1) !== 10);
-            for (const byte of content) if (byte === 10) additions++;
-            worktreeInputs.set(path, {
-              oldMode: null,
-              oldBlob: null,
-              hashed: !symlink && !binary && !omitted,
-              literal: symlink ? `symlink:${content.toString("utf8")}` : null,
-            });
-            files.push({
-              entry: {
-                path,
-                oldPath: null,
-                change: "added",
-                content: binary ? "binary" : "text",
-                additions,
-                deletions: 0,
-                body: !binary,
-              },
-              identity: "",
-              source: { kind: "untracked", size },
-            });
-          }),
-      ),
-  );
+  function* readUntrackedMetadata() {
+    const output = untracked.stdout;
+    for (let start = 0; start < output.length; ) {
+      const delimiter = output.indexOf("\0", start);
+      const end = delimiter === -1 ? output.length : delimiter;
+      const path = output.slice(start, end);
+      start = end + 1;
+      if (!path) continue;
+      yield () =>
+        diffMetadataIo(async () => {
+          const fullPath = resolve(cwd, path);
+          const value = await lstat(fullPath, { bigint: true });
+          if (!value.isFile() && !value.isSymbolicLink()) return;
+          const symlink = value.isSymbolicLink();
+          const size = Number(value.size);
+          const inspected = symlink ? null : await inspectUntrackedFile(cwd, path, size);
+          const binary = inspected?.stat?.isBinary === true;
+          const omitted = inspected?.truncated === true;
+          let content: Buffer = Buffer.alloc(0);
+          if (symlink) content = Buffer.from(await readlink(fullPath));
+          else if (!binary && !omitted) content = inspected?.content ?? (await readFile(fullPath));
+          let additions = Number(content.length > 0 && content.at(-1) !== 10);
+          for (const byte of content) if (byte === 10) additions++;
+          worktreeInputs.set(path, {
+            oldMode: null,
+            oldBlob: null,
+            hashed: !symlink && !binary && !omitted,
+            literal: symlink ? `symlink:${content.toString("utf8")}` : null,
+          });
+          files.push({
+            entry: {
+              path,
+              oldPath: null,
+              change: "added",
+              content: binary ? "binary" : "text",
+              additions,
+              deletions: 0,
+              body: !binary,
+            },
+            identity: "",
+            source: { kind: "untracked", size },
+          });
+        });
+    }
+  }
+  await readDiffMetadata(readUntrackedMetadata());
   return { files, worktreeInputs };
 }
 
