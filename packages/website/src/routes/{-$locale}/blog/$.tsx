@@ -76,7 +76,9 @@ function BlogPost() {
             className="flex items-center gap-3 text-foreground hover:text-primary transition-colors"
           >
             <img
-              src="/9viSwGkz_400x400.jpg"
+              src="/mo-avatar-48.webp"
+              srcSet="/mo-avatar-48.webp 48w, /mo-avatar-96.webp 96w"
+              sizes="24px"
               alt="Mo Boudra"
               width={24}
               height={24}

@@ -67,10 +67,27 @@ function DocsPre({
   return <pre {...props}>{children}</pre>;
 }
 
+/** Responsive hero screenshot (2048w original is 538 KB); smaller widths are pre-generated in `public/`. */
+const HERO_MOCKUP_SRCSET =
+  "/hero-mockup-800.webp 800w, /hero-mockup-1200.webp 1200w, /hero-mockup-1600.webp 1600w, /hero-mockup.webp 2048w";
+
 /** Links to other site pages stay in the reader's language; files and external URLs are unchanged. */
 function markdownComponents(locale: Locale): Components {
   return {
-    img: ({ node: _node, ...props }) => <img decoding="async" loading="lazy" {...props} />,
+    img: ({ node: _node, ...props }) =>
+      props.src === "/hero-mockup.webp" ? (
+        <img
+          decoding="async"
+          loading="lazy"
+          {...props}
+          srcSet={HERO_MOCKUP_SRCSET}
+          sizes="(max-width: 768px) 100vw, 1152px"
+          width={2048}
+          height={1233}
+        />
+      ) : (
+        <img decoding="async" loading="lazy" {...props} />
+      ),
     pre: DocsPre,
     a: ({ href, node: _node, ...props }) => (
       <a {...props} href={href === undefined ? undefined : localizePath(href, locale)} />
