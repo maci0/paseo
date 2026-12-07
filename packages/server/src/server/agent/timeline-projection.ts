@@ -14,8 +14,13 @@ export type TimelineProjectionMode = "canonical" | "projected";
 
 export const SEARCH_SOURCE_PAGE_SIZE = 512;
 
+export interface TimelineSearchRow {
+  seqEnd: number;
+  item: { type: "user_message" | "assistant_message"; text: string };
+}
+
 export interface TimelineSearchPage {
-  rows: ProjectedTimelineRow[];
+  rows: TimelineSearchRow[];
   endSeq: number;
 }
 
@@ -750,7 +755,7 @@ export class TimelineProjection {
 
   searchRows(afterSeq: number, throughSeq: number): TimelineSearchPage {
     const start = this.firstSourceRangeEndingAtOrAfter(afterSeq + 1);
-    const rows: ProjectedTimelineRow[] = [];
+    const rows: TimelineSearchRow[] = [];
     let index = start;
     for (; index < Math.min(start + SEARCH_SOURCE_PAGE_SIZE, this.sourceRanges.length); index++) {
       const range = this.sourceRanges[index];
@@ -760,7 +765,7 @@ export class TimelineProjection {
         row?.seqEnd === range.endSeq &&
         (row.item.type === "user_message" || row.item.type === "assistant_message")
       )
-        rows.push(row);
+        rows.push({ seqEnd: row.seqEnd, item: { type: row.item.type, text: row.item.text } });
     }
     const endSeq =
       index - start === SEARCH_SOURCE_PAGE_SIZE ? this.sourceRanges[index - 1].endSeq : throughSeq;

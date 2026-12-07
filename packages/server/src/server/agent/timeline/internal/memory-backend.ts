@@ -267,8 +267,7 @@ export class MemoryTimelineBackend implements AgentTimelineBackend {
   }
 
   searchRows(scope: TimelineScope, afterSeq: number, throughSeq: number): TimelineSearchPage {
-    const page = this.requireState(scope).projection.searchRows(afterSeq, throughSeq);
-    return { ...page, rows: page.rows.map(cloneRow) };
+    return this.requireState(scope).projection.searchRows(afterSeq, throughSeq);
   }
 
   readRows(scope: TimelineScope): ProjectedTimelineRow[] {

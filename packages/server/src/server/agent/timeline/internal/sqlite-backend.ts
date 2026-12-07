@@ -13,6 +13,7 @@ import {
   SEARCH_SOURCE_PAGE_SIZE,
   TimelineProjection,
   type TimelineSearchPage,
+  type TimelineSearchRow,
   coalesceTimelineRetirements,
   foldTimelineRow,
   mergeAssistantEntries,
@@ -495,10 +496,18 @@ export class SqliteTimelineBackend implements AgentTimelineBackend {
       const { id } = requireScope(sql, scope);
       // Seek to the range that can straddle the cursor. Only the final source range
       // owns a hit for a merged message, even when its chunks span multiple pages.
-      const ranges = sql.all<
-        ({ end_seq: number } & RowRecord) | { end_seq: number; seq_start: null }
-      >(
-        "SELECT ranges.end_seq, rows.seq_start, rows.item_type, rows.row " +
+      // Keep chunks JSON-encoded until JavaScript can join split surrogate pairs.
+      const ranges = sql.all<{
+        end_seq: number;
+        item_type: TimelineSearchRow["item"]["type"] | null;
+        text_json: string | null;
+      }>(
+        "SELECT ranges.end_seq, rows.item_type, CASE " +
+          "WHEN rows.item_type = 'assistant_message' THEN (" +
+          "SELECT '[' || coalesce(group_concat(text_json, ','), '') || ']' FROM (" +
+          "SELECT text_json FROM timeline_text WHERE scope_id = rows.scope_id " +
+          "AND seq_start = rows.seq_start ORDER BY seq)" +
+          ") ELSE rows.row -> '$.item.text' END AS text_json " +
           "FROM timeline_source_ranges AS ranges " +
           "LEFT JOIN timeline_rows AS rows ON rows.scope_id = ranges.scope_id " +
           "AND rows.seq_start = ranges.row_seq_start AND rows.seq_end = ranges.end_seq " +
@@ -514,24 +523,17 @@ export class SqliteTimelineBackend implements AgentTimelineBackend {
         afterSeq,
         SEARCH_SOURCE_PAGE_SIZE,
       );
-      const records = ranges
-        .filter(
-          (range): range is RowRecord & { end_seq: number } =>
-            range.end_seq <= throughSeq && range.seq_start !== null,
-        )
-        .sort((left, right) => left.seq_start - right.seq_start);
+      const rows: TimelineSearchRow[] = [];
+      for (const { end_seq, item_type, text_json } of ranges) {
+        if (end_seq > throughSeq || item_type === null || text_json === null) continue;
+        const text =
+          item_type === "assistant_message"
+            ? (JSON.parse(text_json) as string[]).join("")
+            : (JSON.parse(text_json) as string);
+        rows.push({ seqEnd: end_seq, item: { type: item_type, text } });
+      }
       return {
-        rows: hydrateTextRows(records, () =>
-          readAnchoredTextChunks(
-            sql,
-            id,
-            JSON.stringify(
-              records
-                .filter(({ item_type }) => item_type === "assistant_message")
-                .map(({ seq_start }) => seq_start),
-            ),
-          ),
-        ).sort((left, right) => left.seqEnd - right.seqEnd),
+        rows,
         endSeq:
           ranges.length === SEARCH_SOURCE_PAGE_SIZE
             ? Math.min(throughSeq, ranges[ranges.length - 1].end_seq)

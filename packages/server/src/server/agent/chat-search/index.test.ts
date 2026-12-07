@@ -213,3 +213,25 @@ it("stops reading further pages when the requester disconnects", async () => {
   });
   expect(reads).toBe(1);
 });
+
+it("keeps escaped prompt text and joins assistant chunks in source order", () => {
+  const database = openTestTimelineDatabase();
+  try {
+    const backend = new SqliteTimelineBackend(database);
+    const scope = { agentId: "escaped-search" };
+    const prompt = 'prompt\u0000"\\quoted';
+    backend.create(scope, {
+      rows: rows([
+        { type: "user_message", text: prompt },
+        { type: "assistant_message", messageId: "reply", text: "before\ud83d" },
+        { type: "assistant_message", messageId: "reply", text: "\ude00\u0000after" },
+      ]),
+    });
+    expect(backend.searchRows(scope, 0, 3).rows).toEqual([
+      { seqEnd: 1, item: { type: "user_message", text: prompt } },
+      { seqEnd: 3, item: { type: "assistant_message", text: "before😀\u0000after" } },
+    ]);
+  } finally {
+    database.close();
+  }
+});

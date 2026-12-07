@@ -1,11 +1,7 @@
 import MarkdownIt from "markdown-it";
 import { setImmediate } from "node:timers/promises";
 import type { AgentTimelineRow } from "../agent-timeline-store-types.js";
-import {
-  projectTimelineRows,
-  type TimelineProjectionEntry,
-  type TimelineSearchPage,
-} from "../timeline-projection.js";
+import { projectTimelineRows, type TimelineSearchPage } from "../timeline-projection.js";
 
 const markdown = new MarkdownIt({ html: false });
 const PAGE_SIZE = 200;
@@ -16,7 +12,7 @@ export interface SearchLocation {
 }
 type SearchInput = { query: string; cursor?: number } & (
   | { rows: readonly AgentTimelineRow[] }
-  | { batches: AsyncIterable<readonly TimelineProjectionEntry[]> }
+  | { batches: AsyncIterable<TimelineSearchPage["rows"]> }
 );
 
 /** A merged reply is searchable once its last source sequence is in the page's coverage. */
