@@ -131,6 +131,47 @@ async function sampleNewChat(
   });
 }
 
+async function sampleGlobalNewWorkspace(
+  page: Page,
+  sample: (action: string, operation: () => Promise<void>) => Promise<void>,
+) {
+  const buttonId = "sidebar-global-new-workspace";
+  const resultId = "new-workspace-project-picker-trigger";
+  const outcomes: number[] = [];
+  for (let index = 0; index < 4; index++) {
+    const target = await point(page, buttonId);
+    await expect(page.getByTestId(resultId)).toBeHidden();
+    await page.getByTestId(buttonId).evaluate((button) => {
+      Reflect.deleteProperty(window, "__paseoNewWorkspaceClick");
+      button.addEventListener(
+        "click",
+        (event) => Reflect.set(window, "__paseoNewWorkspaceClick", event.timeStamp),
+        { capture: true, once: true },
+      );
+    });
+    await sample(
+      index === 0 ? "global-new-workspace-first" : "global-new-workspace-repeat",
+      async () => {
+        await page.mouse.click(target.x, target.y);
+        const visible = await page.waitForFunction((id) => {
+          const start = Reflect.get(window, "__paseoNewWorkspaceClick");
+          if (typeof start !== "number") return false;
+          const result = document.querySelector(`[data-testid="${id}"]`);
+          if (!result?.checkVisibility({ visibilityProperty: true })) return false;
+          return { ms: performance.now() - start };
+        }, resultId);
+        const measurement = await visible.jsonValue();
+        await visible.dispose();
+        if (!measurement) throw new Error("The project trigger never became visible");
+        outcomes.push(measurement.ms);
+      },
+    );
+    await page.goBack({ waitUntil: "commit" });
+    await expect(page.getByTestId(resultId)).toBeHidden();
+  }
+  return outcomes;
+}
+
 test("profile populated sidebar interactions", async ({ page }, testInfo) => {
   test.skip(!enabled, "Run with PASEO_SIDEBAR_INTERACTION_PERF_E2E=1");
   test.setTimeout(180_000);
@@ -287,6 +328,7 @@ test("profile populated sidebar interactions", async ({ page }, testInfo) => {
 
     await sampleHistoryNavigation(page, agents[0]!.id, sample);
     await sampleSettingsNavigation(page, sample);
+    const globalNewWorkspaceVisibleMs = await sampleGlobalNewWorkspace(page, sample);
     await sampleProjectWorkspace(page, sample);
     await sampleNewChat(page, sample);
 
@@ -318,6 +360,7 @@ test("profile populated sidebar interactions", async ({ page }, testInfo) => {
         grouping: statusGrouping ? "status" : "project",
         visibleRows: targets.length,
         byAction,
+        globalNewWorkspaceVisibleMs,
       },
       null,
       2,
