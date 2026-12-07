@@ -1,6 +1,7 @@
 import type { CommandCenterContribution, CommandCenterSublist } from "./contributions";
 import {
   buildContributionSections,
+  compareByRecency,
   LEADING_SECTION_BAND,
   PINNED_SECTION_BAND,
   type CommandCenterFileResult,
@@ -49,17 +50,29 @@ export interface CommandCenterSectionsInput {
   titles: CommandCenterSectionTitles;
 }
 
+export function takeRecentWorkspaces(
+  workspaces: Iterable<CommandCenterWorkspaceResult>,
+  currentWorkspaceId: string | null,
+): CommandCenterWorkspaceResult[] {
+  const recent: CommandCenterWorkspaceResult[] = [];
+  for (const workspace of workspaces) {
+    if (workspace.id === currentWorkspaceId || workspace.background) continue;
+    const worst = recent[RECENT_WORKSPACE_LIMIT - 1];
+    if (worst && compareByRecency(workspace, worst) >= 0) continue;
+    const index = recent.findIndex((other) => compareByRecency(workspace, other) < 0);
+    recent.splice(index === -1 ? recent.length : index, 0, workspace);
+    if (recent.length > RECENT_WORKSPACE_LIMIT) recent.pop();
+  }
+  return recent;
+}
+
 function recentWorkspacesSection(input: CommandCenterSectionsInput): CommandCenterResultSection {
-  const recent = input
-    .rankWorkspaces(input.workspaces, "")
-    .filter((workspace) => workspace.id !== input.currentWorkspaceId && !workspace.background)
-    .slice(0, RECENT_WORKSPACE_LIMIT);
   return {
     id: "recent-workspaces",
     band: LEADING_SECTION_BAND,
     rank: 0,
     title: input.titles.recentWorkspaces,
-    results: recent,
+    results: takeRecentWorkspaces(input.workspaces, input.currentWorkspaceId),
   };
 }
 
