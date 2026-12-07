@@ -320,6 +320,7 @@ import {
   WorkspaceDirectory,
   type WorkspaceUpdatesFilter,
 } from "./workspace-directory.js";
+import { groupClearableAgentIds } from "./agent-attention-policy.js";
 import { shouldEmitPendingBootstrapUpdate } from "./workspace-bootstrap-dedupe.js";
 import {
   createPaseoWorktree,
@@ -9090,6 +9091,7 @@ export class Session {
       });
       return;
     }
+    const clearableAgentIdsByWorkspace = groupClearableAgentIds(agents);
     const results: Array<{
       workspaceId: string;
       clearedAgentIds: string[];
@@ -9105,18 +9107,7 @@ export class Session {
           throw new Error(`Workspace not found: ${requestedWorkspaceId}`);
         }
 
-        // Clearing attention is scoped to the workspace that OWNS the agent, by
-        // workspaceId — never by comparing cwd strings. A sibling workspace
-        // sharing the same directory keeps its own agents' attention.
-        const clearableAgentIds = agents
-          .filter((agent) => !agent.archivedAt)
-          .filter((agent) => agent.workspaceId === workspace.workspaceId)
-          .filter((agent) => agent.requiresAttention === true)
-          .filter((agent) => (agent.pendingPermissions?.length ?? 0) === 0)
-          .filter((agent) => agent.attentionReason !== "permission")
-          .map((agent) => agent.id);
-
-        for (const agentId of clearableAgentIds) {
+        for (const agentId of clearableAgentIdsByWorkspace.get(workspace.workspaceId) ?? []) {
           const liveAgent = this.agentManager.getAgent(agentId);
           if (liveAgent) {
             await this.agentManager.clearAgentAttention(agentId);
