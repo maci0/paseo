@@ -42,6 +42,7 @@ function buildRow(input: {
   let text = "";
   const cells: number[] = [];
   const styles: number[] = [];
+  const style = { foreground: 0, background: 0, flags: 0 };
   const lastColumn = Math.min(input.columns, input.cells.length);
 
   for (let col = 0; col < lastColumn; col += 1) {
@@ -54,7 +55,7 @@ function buildRow(input: {
     text += cellText;
     cells.push(cellText.length, span);
 
-    const style = input.resolver.resolve(cell);
+    input.resolver.resolve(cell, style);
     const previous = styles.length - 4;
     if (
       previous >= 0 &&

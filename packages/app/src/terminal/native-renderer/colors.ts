@@ -42,7 +42,7 @@ export interface ResolvedCellStyle {
 export interface TerminalCellStyleResolver {
   readonly backgroundColor: number;
   readonly cursorColor: number;
-  resolve(cell: TerminalCell): ResolvedCellStyle;
+  resolve(cell: TerminalCell, into?: ResolvedCellStyle): ResolvedCellStyle;
 }
 
 export const DEFAULT_TERMINAL_THEME = toXtermTheme(darkTheme.colors.terminal);
@@ -131,22 +131,22 @@ function withDimAlpha(color: number): number {
   return (((Math.round(alpha * DIM_ALPHA) & 0xff) << 24) | (color & 0xffffff)) >>> 0;
 }
 
-function resolveColor(input: {
-  value: number | undefined;
-  mode: number | undefined;
-  fallback: number;
-  palette: number[];
-}): number {
-  const mode = input.mode ?? DEFAULT_COLOR_MODE;
-  const value = input.value ?? 0;
+function resolveColor(
+  value: number | undefined,
+  mode: number | undefined,
+  fallback: number,
+  palette: number[],
+): number {
+  const resolvedMode = mode ?? DEFAULT_COLOR_MODE;
+  const resolvedValue = value ?? 0;
 
-  if (mode === ANSI_COLOR_MODE || mode === INDEXED_COLOR_MODE) {
-    return input.palette[value] ?? input.fallback;
+  if (resolvedMode === ANSI_COLOR_MODE || resolvedMode === INDEXED_COLOR_MODE) {
+    return palette[resolvedValue] ?? fallback;
   }
-  if (mode === RGB_COLOR_MODE) {
-    return rgbColor(value);
+  if (resolvedMode === RGB_COLOR_MODE) {
+    return rgbColor(resolvedValue);
   }
-  return input.fallback;
+  return fallback;
 }
 
 function cellFlags(cell: TerminalCell): number {
@@ -174,27 +174,16 @@ export function createTerminalCellStyleResolver(theme: ITheme): TerminalCellStyl
   return {
     backgroundColor,
     cursorColor,
-    resolve(cell: TerminalCell): ResolvedCellStyle {
-      const foreground = resolveColor({
-        value: cell.fg,
-        mode: cell.fgMode,
-        fallback: foregroundColor,
-        palette,
-      });
-      const background = resolveColor({
-        value: cell.bg,
-        mode: cell.bgMode,
-        fallback: backgroundColor,
-        palette,
-      });
+    resolve(cell: TerminalCell, into?: ResolvedCellStyle): ResolvedCellStyle {
+      const foreground = resolveColor(cell.fg, cell.fgMode, foregroundColor, palette);
+      const background = resolveColor(cell.bg, cell.bgMode, backgroundColor, palette);
       const resolvedForeground = cell.inverse ? background : foreground;
       const resolvedBackground = cell.inverse ? foreground : background;
-      const flags = cellFlags(cell);
-      return {
-        foreground: cell.dim ? withDimAlpha(resolvedForeground) : resolvedForeground,
-        background: resolvedBackground === backgroundColor ? 0 : resolvedBackground,
-        flags,
-      };
+      const style = into ?? { foreground: 0, background: 0, flags: 0 };
+      style.foreground = cell.dim ? withDimAlpha(resolvedForeground) : resolvedForeground;
+      style.background = resolvedBackground === backgroundColor ? 0 : resolvedBackground;
+      style.flags = cellFlags(cell);
+      return style;
     },
   };
 }
