@@ -31,7 +31,10 @@ function resolveBalance({
   const format = (value: number) => formatAmount(value, unit, locale);
   if (limit != null && limit > 0) {
     const usedAmount = used ?? (remaining != null ? limit - remaining : null);
-    const usedPct = usedAmount != null ? (usedAmount / limit) * 100 : null;
+    // Over-limit spend saturates the meter at full instead of overflowing past 100%.
+    const rawPct = usedAmount != null ? (usedAmount / limit) * 100 : null;
+    const usedPct =
+      rawPct != null && !Number.isNaN(rawPct) ? Math.max(0, Math.min(100, rawPct)) : null;
     const usedText = usedAmount != null ? format(usedAmount) : "—";
     return { amountText: `${usedText} / ${format(limit)}`, usedPct };
   }

@@ -52,7 +52,12 @@ function round(value) {
 }
 
 function percentile(values, fraction) {
-  if (values.length === 0) return null;
+  // NaN, not null/0: a missing stamp makes the duration NaN, which sorted
+  // in and read as the fastest toggle; JSON wrote null over it silently.
+  if (values.length === 0) return NaN;
+  if (values.some((value) => !Number.isFinite(value))) {
+    throw new Error("Explorer-toggle scenario has non-finite durations — refusing this run");
+  }
   const sorted = [...values].sort((left, right) => left - right);
   return round(sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * fraction))]);
 }
@@ -60,10 +65,10 @@ function percentile(values, fraction) {
 function summarizeDurations(values) {
   return {
     count: values.length,
-    minMs: values.length > 0 ? round(Math.min(...values)) : null,
+    minMs: values.length > 0 ? round(Math.min(...values)) : NaN,
     medianMs: percentile(values, 0.5),
     p95Ms: percentile(values, 0.95),
-    maxMs: values.length > 0 ? round(Math.max(...values)) : null,
+    maxMs: values.length > 0 ? round(Math.max(...values)) : NaN,
   };
 }
 
@@ -313,6 +318,15 @@ async function readScenario(page, name) {
     reasons: globalThis.__PASEO_RENDER_PROFILE_REASONS__ ?? {},
   }));
   const events = result.measurements.events;
+  // A measured scenario with no toggle events timed no work: summarizeDurations
+  // would report count 0 with null min/median/p95/max, reading as an idle page
+  // instead of a broken press. The idle-baseline scenario legitimately has
+  // none; every other scenario must have pressed the shortcut.
+  if (name !== "idle-baseline" && events.length === 0) {
+    throw new Error(
+      `Explorer-toggle scenario "${name}" recorded no toggle events — refusing this run`,
+    );
+  }
   const inputToMutation = events.map((event) => event.mutationTime - event.inputTime);
   const inputToPaint = events.map((event) => event.paintTime - event.inputTime);
   const commits = groupCommits(result.samples);

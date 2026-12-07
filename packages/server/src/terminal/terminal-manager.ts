@@ -206,6 +206,15 @@ export function createTerminalManager(
     emitTerminalsChanged({ cwd: session.cwd });
   }
 
+  // Re-fetch the bucket at insert time: a concurrent create for this cwd may
+  // have installed its own array while this one was spawning, and pushing
+  // into a pre-await array would silently drop that terminal.
+  function addSessionToBucket(cwd: string, session: LocalTerminalSession): void {
+    const terminals = terminalsByCwd.get(cwd) ?? [];
+    terminals.push(session);
+    terminalsByCwd.set(cwd, terminals);
+  }
+
   function resolveDefaultEnvForCwd(cwd: string): Record<string, string> | undefined {
     const normalizedCwd = resolve(cwd);
     let bestMatchRoot: string | null = null;
@@ -406,8 +415,7 @@ export function createTerminalManager(
         throw error;
       }
 
-      terminals.push(session);
-      terminalsByCwd.set(options.cwd, terminals);
+      addSessionToBucket(options.cwd, session);
       emitTerminalsChanged({ cwd: options.cwd });
 
       return session;

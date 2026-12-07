@@ -117,6 +117,13 @@ const sitemapPages = [
 
 export default defineConfig((): UserConfig => {
   return {
+    build: {
+      // Fonts are unicode-range subsets: the one subset under Vite's 4 KiB
+      // inline limit (Jakarta cyrillic-ext, 1.7 KiB) became a dead base64 blob
+      // in every page's render-blocking CSS. Emit all woff2 as files instead;
+      // the browser fetches only the subsets its text matches.
+      assetsInlineLimit: (filePath) => !filePath.endsWith(".woff2"),
+    },
     server: {
       host: "0.0.0.0",
       port: 8082,

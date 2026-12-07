@@ -17,6 +17,7 @@ const customWebPlatform = (process.env.PASEO_WEB_PLATFORM ?? "")
   .toLowerCase();
 
 const config = getDefaultConfig(projectRoot);
+if (process.env.PASEO_AOT_BUILD === "1") config.maxWorkers = 1;
 if (!config.resolver.assetExts.includes("woff2")) {
   config.resolver.assetExts.push("woff2");
 }

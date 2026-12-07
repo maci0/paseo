@@ -32,7 +32,7 @@ function FinderSplitButton() {
   return (
     <span className="flex h-[28px] items-center overflow-hidden rounded-[7px] border border-mock-border-accent bg-mock-surface1 text-mock-fg-muted">
       <span className="flex h-full items-center px-[8px]">
-        <img src={finderIconUrl} alt="" className="size-[16px]" />
+        <img src={finderIconUrl} alt="" width={16} height={16} className="size-[16px]" />
       </span>
       <span className="h-full w-px bg-mock-border-accent" />
       <span className="flex h-full items-center px-[7px]">

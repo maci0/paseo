@@ -634,14 +634,22 @@ export class ScheduleService {
   }
 
   async runOnce(id: string): Promise<StoredSchedule> {
-    const schedule = await this.inspect(id);
-    if (schedule.status === "completed") {
-      throw new ScheduleStateConflictError(`Schedule ${id} is already completed`);
-    }
+    // Reserve synchronously before awaiting inspect, so two concurrent
+    // runOnce calls (or a tick overlapping inspect) cannot both pass the
+    // running check and start duplicate runs for the same schedule.
     if (this.runningScheduleIds.has(id)) {
       throw new ScheduleStateConflictError(`Schedule ${id} is already running`);
     }
-    await this.runSchedule(schedule, this.now(), { manual: true });
+    this.runningScheduleIds.add(id);
+    try {
+      const schedule = await this.inspect(id);
+      if (schedule.status === "completed") {
+        throw new ScheduleStateConflictError(`Schedule ${id} is already completed`);
+      }
+      await this.runSchedule(schedule, this.now(), { manual: true, reserved: true });
+    } finally {
+      this.runningScheduleIds.delete(id);
+    }
     return this.inspect(id);
   }
 
@@ -795,11 +803,14 @@ export class ScheduleService {
   private async runSchedule(
     schedule: StoredSchedule,
     now: Date,
-    options?: { manual?: boolean },
+    options?: { manual?: boolean; reserved?: boolean },
   ): Promise<void> {
     const manual = options?.manual === true;
     // Reserve before store I/O; persisted history cannot prove a run is still alive.
-    this.runningScheduleIds.add(schedule.id);
+    // Manual runs pre-reserve in runOnce across its inspect await; adding again
+    // is a no-op and the finally delete below would free the outer reservation
+    // early, so skip the delete when the caller reserved.
+    if (options?.reserved !== true) this.runningScheduleIds.add(schedule.id);
     try {
       let runId: string;
       let scheduleWithRun: StoredSchedule;
@@ -849,7 +860,7 @@ export class ScheduleService {
         });
       }
     } finally {
-      this.runningScheduleIds.delete(schedule.id);
+      if (options?.reserved !== true) this.runningScheduleIds.delete(schedule.id);
     }
   }
 

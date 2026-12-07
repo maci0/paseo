@@ -1,31 +1,32 @@
-import { createFileRoute, Link, Outlet, useLocation } from "@tanstack/react-router";
+import { createFileRoute, Link, Outlet, useMatches } from "@tanstack/react-router";
 import { Menu, X } from "lucide-react";
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useState } from "react";
 import { DocsBreadcrumbs } from "~/components/docs-breadcrumbs";
 import { DocsNav } from "~/components/docs-nav";
 import { DocsOutline } from "~/components/docs-outline";
 import { SponsorsSection } from "~/components/sponsorship";
 import { useTranslation } from "react-i18next";
-import { buildDocsNavTree, getDoc, getDocs } from "~/docs";
-import { splitLocalePath, useLocale, useLocalizePath } from "~/i18n";
+import { loadDocsNav } from "~/docs-loader";
+import { routeLocale, useLocalizePath } from "~/i18n";
 import { LanguageSelector } from "~/components/language-selector";
 import { PaseoLockup } from "~/components/paseo-brand";
 import "~/styles.css";
 
 export const Route = createFileRoute("/{-$locale}/docs")({
+  loader: ({ params }) => loadDocsNav({ data: routeLocale(params) }),
   component: DocsLayout,
 });
 
 function DocsLayout() {
   const { t } = useTranslation();
-  const locale = useLocale();
   const localize = useLocalizePath();
-  const location = useLocation();
-  const tree = useMemo(() => buildDocsNavTree(getDocs(locale)), [locale]);
-
-  const pathname = splitLocalePath(location.pathname).path;
-  const slug = pathname === "/docs" ? "" : pathname.slice("/docs/".length);
-  const doc = getDoc(slug, locale);
+  const tree = Route.useLoaderData();
+  const page = useMatches({
+    select: (matches) =>
+      matches.find(
+        (match) => match.routeId === "/{-$locale}/docs/" || match.routeId === "/{-$locale}/docs/$",
+      )?.loaderData,
+  });
 
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const toggleMobileNav = useCallback(() => setMobileNavOpen((v) => !v), []);
@@ -82,7 +83,7 @@ function DocsLayout() {
         {/* Main content */}
         <main className="flex-1 min-w-0 px-6 md:px-12 py-8 md:py-12">
           <div className="max-w-prose mx-auto">
-            {doc && <DocsBreadcrumbs doc={doc} tree={tree} />}
+            {page && <DocsBreadcrumbs doc={page.doc} groups={page.groups} />}
             <Outlet />
             <SponsorsSection placement="footer" />
           </div>
@@ -90,7 +91,7 @@ function DocsLayout() {
 
         {/* Right outline */}
         <aside className="hidden xl:block sticky top-0 h-screen w-60 shrink-0 px-2 overflow-y-auto">
-          {doc && <DocsOutline headings={doc.headings} />}
+          {page && <DocsOutline headings={page.doc.headings} />}
         </aside>
       </div>
     </div>

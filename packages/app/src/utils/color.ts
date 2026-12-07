@@ -16,6 +16,10 @@ interface Oklab {
   b: number;
 }
 
+const HEX_BODY_RE = /^[0-9a-fA-F]+$/;
+const HEX_RGBA_RE = /^#[0-9a-fA-F]{4}$/;
+const HEX_ARGB_RE = /^#[0-9a-fA-F]{8}$/;
+
 function srgbToLinear(channel: number): number {
   return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
 }
@@ -49,7 +53,7 @@ function oklabToLinearRgb({ L, a, b }: Oklab): [number, number, number] {
 /** Parses `#rgb` and `#rrggbb` into 0–1 sRGB channels. Anything else is not a colour we own. */
 export function parseHexColor(hex: string): [number, number, number] | null {
   const body = hex.startsWith("#") ? hex.slice(1) : hex;
-  if (!/^[0-9a-fA-F]+$/.test(body)) return null;
+  if (!HEX_BODY_RE.test(body)) return null;
 
   let expanded: string;
   if (body.length === 3) {
@@ -112,8 +116,8 @@ function relativeLuminance([r, g, b]: [number, number, number]): number {
 // Derivation compares opaque colors. `#rgba` and `#rrggbbaa` are valid theme input, so their alpha
 // channel is dropped here and the colour is read as the opaque one it sits on.
 function withoutAlpha(hex: string): string {
-  if (/^#[0-9a-fA-F]{4}$/.test(hex)) return hex.slice(0, 4);
-  if (/^#[0-9a-fA-F]{8}$/.test(hex)) return hex.slice(0, 7);
+  if (HEX_RGBA_RE.test(hex)) return hex.slice(0, 4);
+  if (HEX_ARGB_RE.test(hex)) return hex.slice(0, 7);
   return hex;
 }
 

@@ -96,7 +96,7 @@ describe("ProviderSubagentStore", () => {
     const [row] = (await subagents.fetchTimeline("parent-a", "child-1")).rows;
     expect(row?.item).toMatchObject({
       type: "tool_call",
-      detail: { type: "shell", output: expect.stringMatching(/^x+…\[truncated \d+\.\d KB\]$/) },
+      detail: { type: "shell", output: expect.stringMatching(/^x+…\[truncated \d+\.\d KiB\]$/) },
     });
   });
 

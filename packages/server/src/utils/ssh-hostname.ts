@@ -5,6 +5,7 @@ import { execCommand } from "./spawn.js";
 export type SshHostnameResolver = (host: string) => Promise<string | null>;
 
 const SSH_HOSTNAME_RESOLVE_TIMEOUT_MS = 5_000;
+const SSH_HOSTNAME_CACHE_MAX = 256;
 
 let sshExecutableLookup: Promise<string | null> | null = null;
 const sshHostnameResolutionCache = new Map<string, Promise<string | null>>();
@@ -26,6 +27,9 @@ export async function resolveSshHostname(host: string): Promise<string | null> {
   }
 
   const resolution = runSshHostnameLookup(normalized);
+  if (sshHostnameResolutionCache.size >= SSH_HOSTNAME_CACHE_MAX) {
+    sshHostnameResolutionCache.clear();
+  }
   sshHostnameResolutionCache.set(normalized, resolution);
   return resolution;
 }

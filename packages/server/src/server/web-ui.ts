@@ -1,5 +1,6 @@
 import { createReadStream, readFileSync, statSync } from "node:fs";
 import path from "node:path";
+import { brotliCompress, gzip } from "node:zlib";
 import type { RequestHandler, Response } from "express";
 import type { Logger } from "pino";
 
@@ -47,24 +48,12 @@ function getContentType(filePath: string): string {
   return CONTENT_TYPES[ext] ?? "application/octet-stream";
 }
 
-function selectEncoding(acceptEncoding: string | undefined): "br" | "gzip" | null {
-  if (!acceptEncoding) {
-    return null;
-  }
-  const normalized = acceptEncoding.toLowerCase();
-  if (normalized.includes("br")) {
-    return "br";
-  }
-  if (normalized.includes("gzip")) {
-    return "gzip";
-  }
-  return null;
-}
-
 function isHashedAsset(filePath: string): boolean {
   const base = path.basename(filePath);
-  // Match content hashes like index-abc123def456.js or main.abc123def456.css.
-  return /[-.][0-9a-f]{16,}[-.]/i.test(base);
+  // Match content hashes: index-<hash>.js (hash at end of stem) and
+  // main.<hash>.css. Expo/Metro emits 32-hex hashes; accept 12+ hex so short
+  // numeric suffixes and dates stay out of the immutable bucket.
+  return /[-.][0-9a-f]{12,}(?:[-.][^.]+)?$/i.test(base);
 }
 
 function isInsideDir(targetPath: string, dirPath: string): boolean {
@@ -130,18 +119,30 @@ interface ContentEncodingResult {
 
 function resolveContentEncoding(
   resolvedFile: string,
-  acceptEncoding: string | undefined,
-): ContentEncodingResult {
-  const encoding = selectEncoding(acceptEncoding);
-  if (!encoding) {
-    return { finalFile: resolvedFile, contentEncoding: null };
+  req: Parameters<RequestHandler>[0],
+): ContentEncodingResult | null {
+  const encodings = ["br", "gzip", "identity"];
+  while (true) {
+    const encoding = req.acceptsEncodings(...encodings);
+    if (!encoding) return null;
+    if (encoding === "identity") return { finalFile: resolvedFile, contentEncoding: null };
+
+    const compressedFile = `${resolvedFile}.${encoding === "br" ? "br" : "gz"}`;
+    if (safeStat(compressedFile)?.isFile()) {
+      return { finalFile: compressedFile, contentEncoding: encoding };
+    }
+    encodings.splice(encodings.indexOf(encoding), 1);
   }
-  const compressedFile = `${resolvedFile}.${encoding === "br" ? "br" : "gz"}`;
-  const compressedStat = safeStat(compressedFile);
-  if (compressedStat?.isFile()) {
-    return { finalFile: compressedFile, contentEncoding: encoding };
-  }
-  return { finalFile: resolvedFile, contentEncoding: null };
+}
+
+function resolveNegotiatedEncoding(
+  resolvedFile: string,
+  req: Parameters<RequestHandler>[0],
+): ContentEncodingResult | null {
+  const accepted = req.acceptsEncodings("br", "gzip", "identity");
+  if (!accepted) return null;
+  if (accepted === "identity") return { finalFile: resolvedFile, contentEncoding: null };
+  return { finalFile: resolvedFile, contentEncoding: accepted };
 }
 
 function setResponseCacheHeaders(res: Response, isIndexHtml: boolean, resolvedFile: string): void {
@@ -154,6 +155,26 @@ function setResponseCacheHeaders(res: Response, isIndexHtml: boolean, resolvedFi
   } else {
     res.setHeader("Cache-Control", "no-cache");
   }
+}
+
+function fileETag(size: number, mtimeMs: number): string {
+  return `"${size.toString(16)}-${Math.floor(mtimeMs).toString(16)}"`;
+}
+
+function isNotModified(etag: string, mtime: Date, headers: Record<string, unknown>): boolean {
+  const ifNoneMatch = headers["if-none-match"];
+  if (typeof ifNoneMatch === "string") {
+    return ifNoneMatch
+      .split(",")
+      .map((value) => value.trim().replace(/^W\//, ""))
+      .some((value) => value === "*" || value === etag);
+  }
+  const ifModifiedSince = headers["if-modified-since"];
+  if (typeof ifModifiedSince === "string") {
+    const since = Date.parse(ifModifiedSince);
+    return !Number.isNaN(since) && Math.floor(mtime.getTime() / 1000) <= Math.floor(since / 1000);
+  }
+  return false;
 }
 
 export interface WebUiMiddlewareOptions {
@@ -208,7 +229,16 @@ function serveWebUiFile(options: ServeWebUiFileOptions): void {
   const { distDir, requestPath, label, req, res } = options;
 
   const wellKnown = isWellKnownPath(requestPath);
-  const target = resolveTargetFile({ distDir, requestPath, spaFallback: !wellKnown });
+  // File-shaped paths (missing hashed bundle, stale favicon) get a real 404:
+  // serving index.html there makes the browser parse HTML as JS/CSS/image and
+  // delays the failure the page needs to show. Extensionless routes keep the
+  // SPA fallback for deep links.
+  const looksLikeFile = /\.[^/]+$/.test(requestPath);
+  const target = resolveTargetFile({
+    distDir,
+    requestPath,
+    spaFallback: !wellKnown && !looksLikeFile,
+  });
   if (!target) {
     if (wellKnown) {
       res.status(404).json({ error: "Not found" });
@@ -219,13 +249,44 @@ function serveWebUiFile(options: ServeWebUiFileOptions): void {
   }
 
   const { resolvedFile, isIndexHtml } = target;
-  const acceptEncoding = isIndexHtml ? undefined : req.headers["accept-encoding"];
-  const { finalFile, contentEncoding } = resolveContentEncoding(resolvedFile, acceptEncoding);
-
+  res.vary("Accept-Encoding");
+  // Index HTML carries a per-request injected hint, so its precompressed
+  // siblings on disk cannot be served. Negotiate the encoding directly and
+  // compress the injected body in sendIndexHtml; other assets stay on the
+  // precompressed-file path.
+  const representation = isIndexHtml
+    ? resolveNegotiatedEncoding(resolvedFile, req)
+    : resolveContentEncoding(resolvedFile, req);
+  if (!representation) {
+    res.status(406).end();
+    return;
+  }
+  const { finalFile, contentEncoding } = representation;
   res.setHeader("Content-Type", getContentType(resolvedFile));
-  if (contentEncoding) {
-    res.setHeader("Content-Encoding", contentEncoding);
-    res.setHeader("Vary", "Accept-Encoding");
+  if (contentEncoding && !isIndexHtml) res.setHeader("Content-Encoding", contentEncoding);
+  // Static assets stream precompressed; pin length + validators so a repeat
+  // request can be answered 304 instead of re-sending the whole body. Index
+  // keeps its no-store policy and Express-generated ETag on the injected body.
+  if (!isIndexHtml) {
+    const stats = safeStat(finalFile);
+    if (stats) {
+      const etag = fileETag(Number(stats.size), Number(stats.mtimeMs));
+      res.setHeader("ETag", etag);
+      res.setHeader("Last-Modified", stats.mtime.toUTCString());
+      res.setHeader("Content-Length", String(stats.size));
+      setResponseCacheHeaders(res, isIndexHtml, resolvedFile);
+      if (isNotModified(etag, stats.mtime, req.headers)) {
+        res.removeHeader("Content-Length");
+        res.status(304).end();
+        return;
+      }
+      if (req.method === "HEAD") {
+        res.status(200).end();
+        return;
+      }
+      serveStaticFile(res, finalFile);
+      return;
+    }
   }
   setResponseCacheHeaders(res, isIndexHtml, resolvedFile);
 
@@ -235,11 +296,15 @@ function serveWebUiFile(options: ServeWebUiFileOptions): void {
   }
 
   if (isIndexHtml) {
-    sendIndexHtml(res, finalFile, req, label);
+    sendIndexHtml(res, finalFile, req, label, contentEncoding);
     return;
   }
 
-  const stream = createReadStream(finalFile);
+  serveStaticFile(res, finalFile);
+}
+
+function serveStaticFile(res: Response, filePath: string): void {
+  const stream = createReadStream(filePath);
   stream.on("error", () => {
     if (!res.headersSent) {
       res.status(500).end();
@@ -255,10 +320,30 @@ function sendIndexHtml(
   filePath: string,
   req: Parameters<RequestHandler>[0],
   label: string,
+  contentEncoding: string | null,
 ): void {
   try {
     const html = readFileSync(filePath, "utf-8");
     const injected = injectConnectionHint(html, req, label);
+    // The hint is per-request, so the precompressed bytes on disk cannot be
+    // reused. Compress the injected body instead of sending it identity:
+    // the 3.2 KB shell drops to ~1.0-1.4 KB on the wire. Only `identity`
+    // falls through uncompressed; negotiation already happened in
+    // `resolveNegotiatedEncoding` before we get here.
+    if (contentEncoding === "br" || contentEncoding === "gzip") {
+      const encoding = contentEncoding === "br" ? "br" : "gzip";
+      res.setHeader("Content-Encoding", encoding);
+      const compress = contentEncoding === "br" ? brotliCompress : gzip;
+      compress(Buffer.from(injected, "utf-8"), (error, body) => {
+        if (error) {
+          res.status(200).send(injected);
+          return;
+        }
+        res.setHeader("Content-Length", String(body.length));
+        res.status(200).send(body);
+      });
+      return;
+    }
     res.status(200).send(injected);
   } catch {
     res.status(500).end();

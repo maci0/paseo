@@ -11,7 +11,7 @@ Superset 是一个源代码可见的桌面工作区，用于在并行的 Git wor
 
 Paseo 可以从桌面端、移动端、Web 和 CLI 编排编码 Agent。它以 Apache-2.0 许可开源。
 
-![Paseo 桌面端和移动端应用](/hero-mockup.png)
+![Paseo 桌面端和移动端应用](/hero-mockup.webp)
 
 ## 主要区别 {#the-main-difference}
 

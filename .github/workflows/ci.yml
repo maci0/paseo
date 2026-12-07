@@ -301,7 +301,7 @@ jobs:
       - &server_fetch
         name: Fetch origin/main (worktree tests)
         if: ${{ needs.changes.outputs.full != 'false' || needs.changes.outputs.server != 'false' }}
-        run: git fetch --no-tags origin main:refs/remotes/origin/main
+        run: git fetch --no-tags origin HEAD:refs/remotes/origin/main
 
       - &server_install
         name: Install dependencies

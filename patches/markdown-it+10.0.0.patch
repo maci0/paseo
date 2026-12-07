@@ -1,0 +1,73 @@
+diff --git a/node_modules/markdown-it/lib/rules_block/state_block.js b/node_modules/markdown-it/lib/rules_block/state_block.js
+index e42cb4b..952cd6f 100644
+--- a/node_modules/markdown-it/lib/rules_block/state_block.js
++++ b/node_modules/markdown-it/lib/rules_block/state_block.js
+@@ -7,7 +7,7 @@ var isSpace = require('../common/utils').isSpace;
+ 
+ 
+ function StateBlock(src, md, env, tokens) {
+-  var ch, s, start, pos, len, indent, offset, indent_found;
++  var ch, s, start, pos, len, indent, offset;
+ 
+   this.src = src;
+ 
+@@ -60,39 +60,30 @@ function StateBlock(src, md, env, tokens) {
+   // Create caches
+   // Generate markers.
+   s = this.src;
+-  indent_found = false;
++  len = s.length;
+ 
+-  for (start = pos = indent = offset = 0, len = s.length; pos < len; pos++) {
+-    ch = s.charCodeAt(pos);
++  for (start = 0; start < len; start = pos + 1) {
++    pos = start;
++    offset = 0;
+ 
+-    if (!indent_found) {
+-      if (isSpace(ch)) {
+-        indent++;
+-
+-        if (ch === 0x09) {
+-          offset += 4 - offset % 4;
+-        } else {
+-          offset++;
+-        }
+-        continue;
+-      } else {
+-        indent_found = true;
+-      }
++    // Only the indent requires per-character processing.
++    while (pos < len && isSpace(ch = s.charCodeAt(pos))) {
++      offset += ch === 0x09 ? 4 - offset % 4 : 1;
++      pos++;
+     }
+ 
+-    if (ch === 0x0A || pos === len - 1) {
+-      if (ch !== 0x0A) { pos++; }
+-      this.bMarks.push(start);
+-      this.eMarks.push(pos);
+-      this.tShift.push(indent);
+-      this.sCount.push(offset);
+-      this.bsCount.push(0);
+-
+-      indent_found = false;
+-      indent = 0;
+-      offset = 0;
+-      start = pos + 1;
+-    }
++    // A trailing line of only indentation was never a complete line.
++    if (pos === len) { break; }
++
++    indent = pos - start;
++    pos = s.indexOf('\n', pos);
++    if (pos === -1) { pos = len; }
++
++    this.bMarks.push(start);
++    this.eMarks.push(pos);
++    this.tShift.push(indent);
++    this.sCount.push(offset);
++    this.bsCount.push(0);
+   }
+ 
+   // Push fake entry to simplify cache bounds checks

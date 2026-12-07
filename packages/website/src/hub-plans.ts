@@ -59,11 +59,17 @@ export const getHubPlans = createServerFn({ method: "GET" }).handler(async () =>
 
 /** The plan's monthly figure in its own currency, e.g. "$15". */
 export function formatPlanPrice(price: HubPlanOffer["price"], locale: Locale): string {
+  const currency = price.currency.toUpperCase();
+  // unitAmount is in minor units, but the exponent is not always 2 (JPY/KRW: 0, BHD: 3).
+  // Resolve it from Intl instead of assuming cents.
+  const exponent =
+    new Intl.NumberFormat(locale, { style: "currency", currency }).resolvedOptions()
+      .minimumFractionDigits ?? 2;
   return new Intl.NumberFormat(locale, {
     style: "currency",
-    currency: price.currency.toUpperCase(),
+    currency,
     minimumFractionDigits: 0,
-  }).format(price.unitAmount / 100);
+  }).format(price.unitAmount / 10 ** exponent);
 }
 
 /** What the figure is for: "per seat / month" when each seat is charged, "/ month" when the
@@ -161,6 +167,8 @@ function parsePrice(value: unknown): HubBillingPrice {
     !Number.isInteger(intervalCount) ||
     intervalCount < 1 ||
     typeof value["unitAmount"] !== "number" ||
+    !Number.isInteger(value["unitAmount"]) ||
+    value["unitAmount"] < 0 ||
     typeof value["currency"] !== "string" ||
     !isNullableString(value["tooltip"])
   )

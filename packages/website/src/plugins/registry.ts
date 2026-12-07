@@ -141,8 +141,10 @@ export function authorAvatarUrl(author: Author): string {
   return `https://github.com/${author.github}.png?size=80`;
 }
 export function formatInstalls(count: number): string {
-  if (count < 1000) return String(count);
-  const k = count / 1000;
+  if (!Number.isFinite(count) || count < 0) return "0";
+  const rounded = Math.round(count);
+  if (rounded < 1000) return String(rounded);
+  const k = rounded / 1000;
   return `${k % 1 === 0 ? k.toFixed(0) : k.toFixed(1)}k`;
 }
 /**

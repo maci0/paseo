@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { i18n } from "@/i18n/i18next";
 import {
+  clampPct,
   formatDisplayPct,
   formatAgo,
   formatAmount,
@@ -223,4 +224,11 @@ it("preserves provider-defined labels even when their IDs match a standard perio
   expect(formatProviderUsageLabel("code_review:weekly", "Custom review allowance")).toBe(
     "Custom review allowance",
   );
+});
+
+it("saturates infinite percentages instead of reading them as empty", () => {
+  expect(clampPct(Number.POSITIVE_INFINITY)).toBe(100);
+  expect(clampPct(Number.NEGATIVE_INFINITY)).toBe(0);
+  expect(clampPct(Number.NaN)).toBe(0);
+  expect(formatPct(Number.POSITIVE_INFINITY, "en")).toBe("100%");
 });

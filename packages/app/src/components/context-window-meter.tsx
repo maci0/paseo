@@ -1,3 +1,4 @@
+import { useWindowMetric } from "@/hooks/use-window-metric";
 import { useCallback, useMemo, useState } from "react";
 import {
   Keyboard,
@@ -5,7 +6,6 @@ import {
   type PressableStateCallbackType,
   Text,
   View,
-  useWindowDimensions,
 } from "react-native";
 import Svg, { Circle } from "react-native-svg";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
@@ -66,6 +66,11 @@ function clampPercentage(value: number): number {
 function formatSessionCost(value: number): string | null {
   if (!Number.isFinite(value) || value <= 0) {
     return null;
+  }
+  // Sub-cent costs would round to "$0.0000" (free) at four decimals; say so
+  // instead, matching the "<$0.001" convention in the server metrics formatter.
+  if (value < 0.0005) {
+    return "<$0.001";
   }
   if (value < 0.01) {
     return `$${value.toFixed(4)}`;
@@ -167,12 +172,12 @@ export function ContextWindowMeter({
   toolbarRing,
 }: ContextWindowMeterProps) {
   const { t, i18n } = useTranslation();
-  const { width } = useWindowDimensions();
+
   // Usage cards and session metrics need a wider popover; without them it keeps the plain tooltip
   // shape.
   const showsUsage = useHostReportsUsage(serverId);
   const isWide = showsUsage || sessionMetrics.length > 0;
-  const popoverWidth = Math.min(USAGE_POPOVER_WIDTH, width - 24);
+  const popoverWidth = useWindowMetric(({ width }) => Math.min(USAGE_POPOVER_WIDTH, width - 24));
   // Compact screens and touch-first browsers open the details in a sheet, which can hold a
   // pressable Refresh.
   const isCompact = useIsCompactFormFactor();

@@ -22,7 +22,29 @@ export function findMessageMatches(
   messageId: string,
   query: string,
 ): Range[] {
-  return findMessageRows(root, messageId).flatMap((row) => findRenderedMatches(row, query));
+  const pattern = searchPatternForQuery(query);
+  if (!pattern) return [];
+  return findMessageRows(root, messageId).flatMap((row) =>
+    findRenderedMatches(row, query, pattern),
+  );
+}
+
+const SEARCH_PATTERN_CACHE_MAX = 32;
+const searchPatternCache = new Map<string, RegExp>();
+function searchPatternForQuery(query: string): RegExp | null {
+  const trimmed = query.trim();
+  if (!trimmed) return null;
+  let pattern = searchPatternCache.get(trimmed);
+  if (!pattern) {
+    const source = trimmed
+      .split(/\s+/)
+      .map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+      .join("\\s+");
+    pattern = new RegExp(source, "giu");
+    if (searchPatternCache.size >= SEARCH_PATTERN_CACHE_MAX) searchPatternCache.clear();
+    searchPatternCache.set(trimmed, pattern);
+  }
+  return pattern;
 }
 
 function renderedTextGroups(row: HTMLElement): Text[][] {
@@ -65,13 +87,13 @@ function renderedTextGroups(row: HTMLElement): Text[][] {
 }
 
 /** Local offsets belong to the DOM that supplied the text, never to a host parser. */
-export function findRenderedMatches(row: HTMLElement, query: string): Range[] {
-  if (!query.trim()) return [];
-  const pattern = query
-    .trim()
-    .split(/\s+/)
-    .map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
-    .join("\\s+");
+export function findRenderedMatches(
+  row: HTMLElement,
+  query: string,
+  compiledPattern?: RegExp,
+): Range[] {
+  const pattern = compiledPattern ?? searchPatternForQuery(query);
+  if (!pattern) return [];
   const ranges: Range[] = [];
   for (const texts of renderedTextGroups(row)) {
     const points = texts.map((node) => ({ node, start: 0, end: 0 }));
@@ -81,7 +103,8 @@ export function findRenderedMatches(row: HTMLElement, query: string): Range[] {
       text += point.node.data;
       point.end = text.length;
     }
-    for (const match of text.matchAll(new RegExp(pattern, "giu"))) {
+    pattern.lastIndex = 0;
+    for (const match of text.matchAll(pattern)) {
       const start = points.find((point) => point.start <= match.index && point.end > match.index);
       const endOffset = match.index + match[0].length;
       const end = points.find((point) => point.start < endOffset && point.end >= endOffset);
