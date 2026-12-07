@@ -161,6 +161,8 @@ test("upgrades an existing catalog and uses indexes for cold startup and workspa
     updatedAt: stamp,
     lastStatus: "running",
     lastUserMessageAt: stamp,
+    persistence: { provider: "codex", sessionId: "current", nativeHandle: "native" },
+    previousSessions: [{ provider: "claude", sessionId: "previous" }],
   });
   const open = (schema = agentCatalogSchema) =>
     openDaemonDatabase({ path, logger, modules: [timelineSchema, schema] });
@@ -174,8 +176,16 @@ test("upgrades an existing catalog and uses indexes for cold startup and workspa
         lastStatus: "closed",
         archivedAt: stamp,
         lastUserMessageAt: "2026-02-01T00:00:00Z",
+        persistence: { provider: "codex", sessionId: "archived" },
       },
-      { ...base, id: "unassigned", lastStatus: "closed", workspaceId: undefined },
+      {
+        ...base,
+        id: "unassigned",
+        lastStatus: "closed",
+        workspaceId: undefined,
+        persistence: null,
+        previousSessions: [],
+      },
     ]);
     db.close();
     db = open();
@@ -186,6 +196,19 @@ test("upgrades an existing catalog and uses indexes for cold startup and workspa
     expect((await storage.listRestartCandidates()).map((row) => row.id)).toEqual(["active"]);
     expect((await storage.listWithoutWorkspace()).map((row) => row.id)).toEqual(["unassigned"]);
     expect((await storage.listActive()).map((row) => row.id)).toEqual(["active", "unassigned"]);
+    const persistence: unknown[] = [];
+    await storage.visitActivePersistence((record) => persistence.push(record));
+    expect(persistence).toHaveLength(2);
+    expect(persistence).toEqual(
+      expect.arrayContaining([
+        { provider: base.provider, persistence: null, previousSessions: [] },
+        {
+          provider: base.provider,
+          persistence: base.persistence,
+          previousSessions: base.previousSessions,
+        },
+      ]),
+    );
     expect((await storage.listByWorkspaces(["workspace"])).map((row) => row.id)).toEqual([
       "active",
     ]);
