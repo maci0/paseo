@@ -2303,27 +2303,21 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
     target: WorkingTreeWatchTarget,
     events: FileChange[],
   ): void {
-    if (target.knownDirectories.size === 0) {
-      return;
-    }
-    for (const event of events) {
-      if (event.type !== "delete" || !target.knownDirectories.has(event.path)) {
-        continue;
-      }
-      for (const directory of target.knownDirectories) {
-        if (!isPathInsideRoot(event.path, directory)) {
-          continue;
-        }
-        target.knownDirectories.delete(directory);
-        // Not required for correctness — both refresh outcomes tolerate a
-        // stale entry that no longer resolves to anything live: a
-        // successful refresh clears `pendingKnownDirectories` outright, and
-        // a failed one's `rearmPendingKnownDirectories` no-ops a delete of
-        // an already-absent key. Dropping it here keeps
-        // `pendingKnownDirectories` a subset of `knownDirectories` at all
-        // times instead of "true except right after a deletion."
-        target.pendingKnownDirectories.delete(directory);
-      }
+    if (target.knownDirectories.size === 0) return;
+    const deletedRoots = events
+      .filter((event) => event.type === "delete" && target.knownDirectories.has(event.path))
+      .map((event) => event.path);
+    if (deletedRoots.length === 0) return;
+
+    const removed = createPathContainmentMatcher({
+      roots: deletedRoots,
+      compareAsWindows: looksLikeDefiniteWindowsPath(target.watchPath),
+    });
+    for (const directory of target.knownDirectories) {
+      if (!removed.matches(directory)) continue;
+      target.knownDirectories.delete(directory);
+      // Pending discoveries must stay a subset of known directories.
+      target.pendingKnownDirectories.delete(directory);
     }
   }
 

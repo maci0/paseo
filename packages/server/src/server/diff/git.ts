@@ -12,6 +12,7 @@ import {
   type CheckoutDiffCompare,
 } from "../../utils/checkout-git.js";
 import { lstat, readFile, readlink } from "node:fs/promises";
+import pLimit from "p-limit";
 import { join, resolve } from "node:path";
 import type { DiffEndpoint, DiffSubscribeRequest } from "@getpaseo/protocol/messages";
 import type { DiffEntry, DiffBody } from "@getpaseo/protocol/binary-frames/index";
@@ -357,6 +358,8 @@ async function readComparisonList(
   };
 }
 
+const diffMetadataIo = pLimit(4);
+
 async function readTrackedFiles(
   compare: Compare,
   args: string[],
@@ -377,6 +380,7 @@ async function readTrackedFiles(
   const files: ListedFile[] = [];
   const worktreeInputs = new Map<string, WorktreeInput>();
   const interpretationPaths = new Set<string>();
+  const metadata = [];
   for (let index = 0; index < fields.length - 1; index++) {
     const header = fields[index].split(" ");
     const code = header[4]?.[0];
@@ -405,14 +409,18 @@ async function readTrackedFiles(
         literal: null,
       };
       if (code !== "D") {
-        const worktree = await readWorktreeContent({
-          path,
-          header,
-          text: !counts.binary,
-          options,
-        });
-        input.hashed = worktree.hashed;
-        input.literal = worktree.literal;
+        metadata.push(() =>
+          diffMetadataIo(async () => {
+            const worktree = await readWorktreeContent({
+              path,
+              header,
+              text: !counts.binary,
+              options,
+            });
+            input.hashed = worktree.hashed;
+            input.literal = worktree.literal;
+          }),
+        );
       }
       worktreeInputs.set(path, input);
       identity = "";
@@ -432,7 +440,15 @@ async function readTrackedFiles(
       source: { kind: "tracked" },
     });
   }
+  await readDiffMetadata(metadata);
   return { files, worktreeInputs, interpretationPaths };
+}
+
+async function readDiffMetadata(reads: Array<() => Promise<void>>): Promise<void> {
+  // Finish pending Git reads before the caller can clean up its private index.
+  for (const result of await Promise.allSettled(reads.map((read) => read()))) {
+    if (result.status === "rejected") throw result.reason;
+  }
 }
 
 async function readWorktreeContent({
@@ -511,42 +527,50 @@ async function listUntrackedFiles(
     ["ls-files", "--others", "--exclude-standard", "-z"],
     options,
   );
-  for (const path of untracked.stdout.split("\0").filter(Boolean)) {
-    const value = await lstat(resolve(cwd, path), { bigint: true });
-    if (!value.isFile() && !value.isSymbolicLink()) continue;
-    const symlink = value.isSymbolicLink();
-    let binary = false;
-    let omitted = false;
-    if (!symlink) {
-      const inspected = await inspectUntrackedFile(cwd, path);
-      binary = inspected.stat?.isBinary === true;
-      omitted = inspected.truncated;
-    }
-    const content = await readUntrackedText(resolve(cwd, path), symlink, binary || omitted);
-    const additions =
-      binary || content.length === 0
-        ? 0
-        : content.toString("utf8").split("\n").length - Number(content.at(-1) === 10);
-    worktreeInputs.set(path, {
-      oldMode: null,
-      oldBlob: null,
-      hashed: !symlink && !binary && !omitted,
-      literal: symlink ? `symlink:${content.toString("utf8")}` : null,
-    });
-    files.push({
-      entry: {
-        path,
-        oldPath: null,
-        change: "added",
-        content: binary ? "binary" : "text",
-        additions,
-        deletions: 0,
-        body: !binary,
-      },
-      identity: "",
-      source: { kind: "untracked", size: Number(value.size) },
-    });
-  }
+  await readDiffMetadata(
+    untracked.stdout
+      .split("\0")
+      .filter(Boolean)
+      .map(
+        (path) => () =>
+          diffMetadataIo(async () => {
+            const value = await lstat(resolve(cwd, path), { bigint: true });
+            if (!value.isFile() && !value.isSymbolicLink()) return;
+            const symlink = value.isSymbolicLink();
+            let binary = false;
+            let omitted = false;
+            if (!symlink) {
+              const inspected = await inspectUntrackedFile(cwd, path);
+              binary = inspected.stat?.isBinary === true;
+              omitted = inspected.truncated;
+            }
+            const content = await readUntrackedText(resolve(cwd, path), symlink, binary || omitted);
+            const additions =
+              binary || content.length === 0
+                ? 0
+                : content.toString("utf8").split("\n").length - Number(content.at(-1) === 10);
+            worktreeInputs.set(path, {
+              oldMode: null,
+              oldBlob: null,
+              hashed: !symlink && !binary && !omitted,
+              literal: symlink ? `symlink:${content.toString("utf8")}` : null,
+            });
+            files.push({
+              entry: {
+                path,
+                oldPath: null,
+                change: "added",
+                content: binary ? "binary" : "text",
+                additions,
+                deletions: 0,
+                body: !binary,
+              },
+              identity: "",
+              source: { kind: "untracked", size: Number(value.size) },
+            });
+          }),
+      ),
+  );
   return { files, worktreeInputs };
 }
 

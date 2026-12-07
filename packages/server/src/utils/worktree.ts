@@ -1369,6 +1369,8 @@ function parseWorktreeEntriesTokens(
   return entries;
 }
 
+const worktreeListingIo = pLimit(4);
+
 async function resolveWorktreeCreatedAtIso(worktreePath: string): Promise<string> {
   try {
     const stats = await stat(worktreePath);
@@ -1446,18 +1448,22 @@ async function listPaseoWorktreesAtRepositoryRoot({
 
   const mainCheckoutPath = await resolveRepoRootFromGitCommonDir(await getGitCommonDir(cwd));
   const roots = await ownershipPathVariants(projectWorktreesRoot);
-  const worktrees: PaseoWorktreeInfo[] = [];
-  // Inspect foreign paths sequentially; a large worktree list must not consume the FS pool.
-  for (const { unusable: _unusable, isBare: _isBare, ...entry } of entries) {
-    const path = await normalizePathForOwnership(entry.path);
-    if (
-      !roots.some((root) => getRelativePathInsideRoot(root, path) !== null) &&
-      !(path !== mainCheckoutPath && (await hasPaseoWorktreeMetadata(path)))
-    )
-      continue;
-    worktrees.push({ ...entry, path, createdAt: await resolveWorktreeCreatedAtIso(path) });
-  }
-  return worktrees;
+  // Share the I/O limit across listings so large repositories cannot monopolize the FS pool.
+  const worktrees = await Promise.all(
+    entries.map(({ unusable: _unusable, isBare: _isBare, ...entry }) =>
+      worktreeListingIo(async () => {
+        const path = await normalizePathForOwnership(entry.path);
+        if (
+          !roots.some((root) => getRelativePathInsideRoot(root, path) !== null) &&
+          !(path !== mainCheckoutPath && (await hasPaseoWorktreeMetadata(path)))
+        ) {
+          return null;
+        }
+        return { ...entry, path, createdAt: await resolveWorktreeCreatedAtIso(path) };
+      }),
+    ),
+  );
+  return worktrees.filter((entry): entry is PaseoWorktreeInfo => entry !== null);
 }
 
 /**
