@@ -3152,6 +3152,9 @@ function parseCheckoutShortstat(text: string): CheckoutShortstat | null {
 }
 
 const UNTRACKED_SHORTSTAT_MAX_FILES = 500;
+// 500 files run stat+sniff+read sequentially before; bound concurrency so a
+// large untracked tree cannot open hundreds of handles at once.
+const UNTRACKED_ADDITIONS_CONCURRENCY = 16;
 
 async function countUntrackedAdditions(
   cwd: string,
@@ -3166,23 +3169,30 @@ async function countUntrackedAdditions(
         envOverlay: READ_ONLY_GIT_ENV,
       },
     );
-    const files = stdout.split("\0").filter(Boolean);
+    const files = stdout.split("\0").filter(Boolean).slice(0, UNTRACKED_SHORTSTAT_MAX_FILES);
 
     let additions = 0;
-    for (const file of files.slice(0, UNTRACKED_SHORTSTAT_MAX_FILES)) {
-      const absolutePath = resolve(cwd, file);
-      try {
-        const metadata = await statFile(absolutePath);
-        if (metadata.size > PER_FILE_DIFF_MAX_BYTES) continue;
-        if (await isLikelyBinaryFile(absolutePath)) continue;
-        const content = await readFile(absolutePath, "utf-8");
-        if (content.length === 0) continue;
-        const normalized = content.replace(/\r\n/g, "\n");
-        const lineCount = normalized.split("\n").length;
-        additions += normalized.endsWith("\n") ? lineCount - 1 : lineCount;
-      } catch {
-        // Skip unreadable files.
-      }
+    for (let start = 0; start < files.length; start += UNTRACKED_ADDITIONS_CONCURRENCY) {
+      const batch = files.slice(start, start + UNTRACKED_ADDITIONS_CONCURRENCY);
+      const counts = await Promise.all(
+        batch.map(async (file) => {
+          const absolutePath = resolve(cwd, file);
+          try {
+            const metadata = await statFile(absolutePath);
+            if (metadata.size > PER_FILE_DIFF_MAX_BYTES) return 0;
+            if (await isLikelyBinaryFile(absolutePath)) return 0;
+            const content = await readFile(absolutePath, "utf-8");
+            if (content.length === 0) return 0;
+            const normalized = content.replace(/\r\n/g, "\n");
+            const lineCount = normalized.split("\n").length;
+            return normalized.endsWith("\n") ? lineCount - 1 : lineCount;
+          } catch {
+            // Skip unreadable files.
+            return 0;
+          }
+        }),
+      );
+      for (const count of counts) additions += count;
     }
     return additions;
   } catch (error) {

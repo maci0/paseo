@@ -167,8 +167,10 @@ export class AgentDirectory {
           if (agent.workspaceId) workspaceIds.add(agent.workspaceId);
         }
       }
-      for (const id of workspaceIds) {
-        if ((await this.deps.workspaces.get(id))?.background) backgroundWorkspaceIds.add(id);
+      const ids = [...workspaceIds];
+      const resolved = await Promise.all(ids.map((id) => this.deps.workspaces.get(id)));
+      for (const [index, workspace] of resolved.entries()) {
+        if (workspace?.background) backgroundWorkspaceIds.add(ids[index]!);
       }
     }
     const matches = (

@@ -1612,10 +1612,16 @@ export class Session {
     source?: object,
   ): Promise<Record<string, "current" | "behind">> {
     const timelines: Record<string, "current" | "behind"> = {};
-    for (const agentId of agentIds) {
+    // Heads are independent per-agent reads; fetch concurrently, then compare.
+    const heads = await Promise.all(
+      agentIds.map((agentId) =>
+        cursors[agentId] ? this.agentManager.getLoadedTimelineHead(agentId) : Promise.resolve(null),
+      ),
+    );
+    for (const [index, agentId] of agentIds.entries()) {
       const cursor = cursors[agentId];
       if (!cursor) continue;
-      const head = await this.agentManager.getLoadedTimelineHead(agentId);
+      const head = heads[index] ?? null;
       // The client holds the epoch it was sent, which for a client that cannot apply rewinds
       // changes with every retirement.
       const epoch = head ? this.wireEpoch(head.epoch, head.retirementCount, source) : null;
