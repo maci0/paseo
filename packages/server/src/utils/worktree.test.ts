@@ -5,6 +5,7 @@ import {
   deletePaseoWorktree,
   readWorktreeHead,
   readWorktreeRegistration,
+  readGitWorktreeEntries,
   isPaseoOwnedWorktreeCwd,
   listPaseoWorktrees,
   mapWorkspaceCwdToWorktree,
@@ -74,6 +75,38 @@ async function startSilentRemote(): Promise<{ url: string; close: () => Promise<
     },
   };
 }
+
+it("reads chunked worktree porcelain across UTF-8 and record boundaries", async () => {
+  const listedPath = "/repo/新\nname ";
+  const result = await readGitWorktreeEntries("/repo", async (_args, options) => {
+    const output = Buffer.from(
+      `worktree ${listedPath}\0HEAD aabb\0branch refs/heads/feature\0\0worktree /bare\0bare`,
+    );
+    for (const byte of output) options.onStdout!(Buffer.from([byte]));
+    return { stdout: "", stderr: "", exitCode: 0, signal: null, truncated: false };
+  });
+  expect(result).toEqual({
+    exact: true,
+    entries: [
+      { path: listedPath, head: "aabb", branchName: "feature" },
+      { path: "/bare", isBare: true, unusable: true },
+    ],
+  });
+});
+
+it("falls back to buffered line porcelain only when Git rejects NUL mode", async () => {
+  const result = await readGitWorktreeEntries("/repo", async (args) => {
+    const exact = args.includes("-z");
+    return {
+      stdout: exact ? "ignored" : "worktree /repo/checkout \r\nHEAD aabb\r\n",
+      stderr: "",
+      exitCode: exact ? 129 : 0,
+      signal: null,
+      truncated: false,
+    };
+  });
+  expect(result).toEqual({ exact: false, entries: [{ path: "/repo/checkout ", head: "aabb" }] });
+});
 
 describe("paseo worktree manager", () => {
   let tempDir: string;
