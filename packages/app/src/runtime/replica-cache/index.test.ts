@@ -348,6 +348,34 @@ async function expectLegacyWorkspaceRefresh({
 }
 
 describe("ReplicaCache", () => {
+  it("reads only the recent whole-turn tail when persisting a deep timeline", async () => {
+    const storage = new MemoryStorage();
+    const writer = createCache(storage);
+    const history = { ...timelineItem("older"), turnId: "older" };
+    const recent = Array.from({ length: 60 }, (_, index) => ({
+      ...timelineItem(`recent-${index}`),
+      id: `recent-${index}`,
+      turnId: "recent",
+    }));
+    let historyReads = 0;
+    const items = new Proxy([...Array(100_000).fill(history), ...recent.slice(0, 30)], {
+      get(target, key, receiver) {
+        if (typeof key === "string" && /^\d+$/.test(key)) historyReads++;
+        return Reflect.get(target, key, receiver);
+      },
+    });
+    writer.commitTimeline(SERVER_ID, "agent-1", {
+      ...timeline(),
+      items,
+      liveHead: recent.slice(30),
+    });
+    await writer.flush();
+    const restored = await createCache(storage).readTimeline(SERVER_ID, "agent-1");
+    expect(restored?.items.map((item) => item.id)).toEqual(recent.map((item) => item.id));
+    expect(restored?.range).toBeNull();
+    expect(historyReads).toBe(31);
+  });
+
   it("persists the complete newest turn beyond the cache item target", async () => {
     const storage = new MemoryStorage();
     const writer = createCache(storage);
