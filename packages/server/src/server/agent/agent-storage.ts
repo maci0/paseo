@@ -200,7 +200,7 @@ function mergeStoredAgentSnapshot(
 export class AgentStorage {
   private cache: Map<string, StoredAgentRecord> = new Map();
   private pathById: Map<string, string> = new Map();
-  private pathsById: Map<string, Set<string>> = new Map();
+  private duplicatePathsById: Map<string, Set<string>> = new Map();
   private pendingWrites: Map<string, Promise<void>> = new Map();
   private deleting: Set<string> = new Set();
   private daemonAgentIdsByExecution: Map<string, string> = new Map();
@@ -409,7 +409,7 @@ export class AgentStorage {
     const previousPath = this.pathById.get(agentId);
 
     await writeJsonFileAtomic(nextPath, record);
-    this.addIndexedPath(agentId, nextPath);
+    this.removeDuplicatePath(agentId, nextPath);
 
     if (previousPath && previousPath !== nextPath) {
       try {
@@ -425,7 +425,7 @@ export class AgentStorage {
       } catch {
         // ignore cleanup errors
       }
-      this.removeIndexedPath(agentId, previousPath);
+      this.removeDuplicatePath(agentId, previousPath);
     }
 
     this.cache.set(agentId, record);
@@ -446,7 +446,9 @@ export class AgentStorage {
     await this.load();
     this.beginDelete(agentId);
     await (this.pendingWrites.get(agentId) ?? Promise.resolve());
-    const paths = Array.from(this.pathsById.get(agentId) ?? []);
+    const paths = Array.from(this.duplicatePathsById.get(agentId) ?? []);
+    const primaryPath = this.pathById.get(agentId);
+    if (primaryPath) paths.push(primaryPath);
     await Promise.all(
       paths.map(async (filePath) => {
         try {
@@ -474,7 +476,7 @@ export class AgentStorage {
     this.cache.delete(agentId);
     this.removeOwnerIndex(agentId);
     this.pathById.delete(agentId);
-    this.pathsById.delete(agentId);
+    this.duplicatePathsById.delete(agentId);
   }
 
   async applySnapshot(
@@ -535,7 +537,7 @@ export class AgentStorage {
   private async doLoad(): Promise<void> {
     this.cache.clear();
     this.pathById.clear();
-    this.pathsById.clear();
+    this.duplicatePathsById.clear();
     this.daemonAgentIdsByExecution.clear();
     this.daemonExecutionKeysByAgentId.clear();
 
@@ -563,42 +565,36 @@ export class AgentStorage {
       throw error;
     }
 
-    const rootRecordPaths = entries
-      .filter((entry) => entry.isFile() && entry.name.endsWith(".json"))
-      .map((entry) => path.join(this.baseDir, entry.name));
+    await this.loadRecordFiles(this.baseDir, entries);
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const projectDir = path.join(this.baseDir, entry.name);
+      const files = await fs.readdir(projectDir, { withFileTypes: true }).catch(() => []);
+      await this.loadRecordFiles(projectDir, files);
+    }
+  }
 
-    const projectDirs = entries
-      .filter((entry) => entry.isDirectory())
-      .map((entry) => path.join(this.baseDir, entry.name));
-
-    const projectFileLists = await Promise.all(
-      projectDirs.map(async (projectDir) => {
-        try {
-          const files = await fs.readdir(projectDir, { withFileTypes: true });
-          return files
-            .filter((file) => file.isFile() && file.name.endsWith(".json"))
-            .map((file) => path.join(projectDir, file.name));
-        } catch {
-          return [];
+  private async loadRecordFiles(directory: string, entries: readonly Dirent[]): Promise<void> {
+    // Apply each batch in directory order so duplicate records keep the same precedence.
+    for (let start = 0; start < entries.length; start += 64) {
+      const paths = entries
+        .slice(start, start + 64)
+        .filter((entry) => entry.isFile() && entry.name.endsWith(".json"))
+        .map((entry) => path.join(directory, entry.name));
+      const records = await Promise.all(paths.map((filePath) => this.readRecordFile(filePath)));
+      for (const [index, record] of records.entries()) {
+        if (!record) continue;
+        const filePath = paths[index]!;
+        this.cache.set(record.id, record);
+        this.indexOwner(record);
+        const previousPath = this.pathById.get(record.id);
+        if (previousPath && previousPath !== filePath) {
+          const duplicates = this.duplicatePathsById.get(record.id) ?? new Set<string>();
+          duplicates.add(previousPath);
+          this.duplicatePathsById.set(record.id, duplicates);
         }
-      }),
-    );
-
-    const allFilePaths = [...rootRecordPaths, ...projectFileLists.flat()];
-    const loaded = await Promise.all(
-      allFilePaths.map(async (filePath) => {
-        const record = await this.readRecordFile(filePath);
-        return record ? { record, filePath } : null;
-      }),
-    );
-
-    for (const item of loaded) {
-      if (!item) continue;
-      const { record, filePath } = item;
-      this.cache.set(record.id, record);
-      this.indexOwner(record);
-      this.pathById.set(record.id, filePath);
-      this.addIndexedPath(record.id, filePath);
+        this.pathById.set(record.id, filePath);
+      }
     }
   }
 
@@ -618,20 +614,14 @@ export class AgentStorage {
     return path.join(this.baseDir, projectDir, `${record.id}.json`);
   }
 
-  private addIndexedPath(agentId: string, filePath: string): void {
-    const paths = this.pathsById.get(agentId) ?? new Set<string>();
-    paths.add(filePath);
-    this.pathsById.set(agentId, paths);
-  }
-
-  private removeIndexedPath(agentId: string, filePath: string): void {
-    const paths = this.pathsById.get(agentId);
+  private removeDuplicatePath(agentId: string, filePath: string): void {
+    const paths = this.duplicatePathsById.get(agentId);
     if (!paths) {
       return;
     }
     paths.delete(filePath);
     if (paths.size === 0) {
-      this.pathsById.delete(agentId);
+      this.duplicatePathsById.delete(agentId);
     }
   }
 
