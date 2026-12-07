@@ -73,6 +73,36 @@ describe("filterAndRankComboboxOptions", () => {
     expect(filterAndRankComboboxOptions(options, "")).toEqual(options);
   });
 
+  it("preserves fresh-query results while typing, deleting, and swapping catalogs", () => {
+    const catalog = [
+      { id: "one", label: "Release", description: "release branch notes" },
+      { id: "two", label: "Release", searchText: "branch notes" },
+      { id: "three", label: "Release Notes", searchText: "branch" },
+      { id: "four", label: "ΒΟΣ", searchText: "Greek project" },
+      { id: "five", label: "Other", searchText: "alternate branch" },
+    ];
+    for (const query of [
+      "re",
+      "rel",
+      "release",
+      "release b",
+      "release branch",
+      "release branch n",
+      "release b",
+      "another",
+      "βος",
+      "βοσα",
+      "alternate",
+    ]) {
+      // A new array bypasses the previous-query candidate cache.
+      const expected = filterAndRankComboboxOptions([...catalog], query);
+      expect(filterAndRankComboboxOptions(catalog, query)).toEqual(expected);
+    }
+    expect(
+      filterAndRankComboboxOptions([{ id: "new", label: "alternate" }], "alternate"),
+    ).toHaveLength(1);
+  });
+
   it("filters by label substring", () => {
     const result = filterAndRankComboboxOptions(options, "login");
     expect(result.map((o) => o.id)).toEqual(["feat/login"]);
