@@ -94,6 +94,16 @@ export function clampToSafeRevealBoundary(text: string, index: number): number {
     return text.length;
   }
 
+  // Two ASCII code units always sit on a grapheme boundary, except CR x LF,
+  // which is one cluster. Every other pair falls through to the segmenter, so
+  // a cut inside code or prose returns `index` for two charCodeAt reads
+  // instead of a segmenter lookup on every 60Hz reveal frame.
+  const before = text.charCodeAt(index - 1);
+  const at = text.charCodeAt(index);
+  if (before < 0x80 && at < 0x80 && !(before === 0x0d && at === 0x0a)) {
+    return index;
+  }
+
   const segment = graphemeSegmenter?.segment(text).containing(index);
   return segment?.index ?? 0;
 }
@@ -230,7 +240,11 @@ export function withholdPartialClosingFence(text: string): string {
   if (!run) return text;
   // Source maps include container boundaries: a list closer must not become a
   // new top-level opener, and a fence-looking line in indented code is not one.
-  const lastLine = text.split("\n").length - 1;
+  // Counted without materializing every line: the reveal runs this per frame.
+  let lastLine = 0;
+  for (let at = text.indexOf("\n"); at !== -1; at = text.indexOf("\n", at + 1)) {
+    lastLine += 1;
+  }
   const open = fenceParser
     .parse(text, {})
     .findLast(
