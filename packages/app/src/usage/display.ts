@@ -8,7 +8,6 @@ import {
   setUsageCardOn,
   setUsageDisplayAs,
   toggleUsagePin,
-  usagePinKey,
   type UsageCardDrop,
   type UsageDisplayAs,
   type UsagePin,
@@ -66,10 +65,10 @@ export function useUsageDisplay(reports: readonly UsageReportEntry[]): UsagePref
     [updateSettings],
   );
   const isPinned = useMemo(() => {
-    let pins: Set<string> | undefined;
+    let pins: ReturnType<typeof indexUsagePins> | undefined;
     return (pin: UsagePin) => {
       pins ??= indexUsagePins(preferences, reports);
-      return pins.has(usagePinKey(pin.sourceId, pin.windowId));
+      return pins.get(pin.sourceId)?.has(pin.windowId) ?? false;
     };
   }, [preferences, reports]);
   const display = useMemo<UsageDisplay>(
