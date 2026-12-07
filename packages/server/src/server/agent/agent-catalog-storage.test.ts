@@ -181,6 +181,7 @@ test("upgrades an existing catalog and uses indexes for cold startup and workspa
       {
         ...base,
         id: "unassigned",
+        provider: "claude",
         lastStatus: "closed",
         workspaceId: undefined,
         persistence: null,
@@ -201,7 +202,7 @@ test("upgrades an existing catalog and uses indexes for cold startup and workspa
     expect(persistence).toHaveLength(2);
     expect(persistence).toEqual(
       expect.arrayContaining([
-        { provider: base.provider, persistence: null, previousSessions: [] },
+        { provider: "claude", persistence: null, previousSessions: [] },
         {
           provider: base.provider,
           persistence: base.persistence,
@@ -209,6 +210,17 @@ test("upgrades an existing catalog and uses indexes for cold startup and workspa
         },
       ]),
     );
+    const filtered: Array<string | undefined> = [];
+    await storage.visitActivePersistence(
+      (record) => filtered.push(record.persistence?.sessionId),
+      new Set(["codex"]),
+    );
+    expect(filtered).toEqual(["current"]);
+    await storage.visitActivePersistence(
+      (record) => filtered.push(record.persistence?.sessionId),
+      new Set(["claude"]),
+    );
+    expect(filtered.slice(1)).toEqual(expect.arrayContaining(["current", undefined]));
     expect((await storage.listByWorkspaces(["workspace"])).map((row) => row.id)).toEqual([
       "active",
     ]);

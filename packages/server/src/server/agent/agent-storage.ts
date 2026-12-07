@@ -304,15 +304,29 @@ export class AgentStorage {
 
   async visitActivePersistence(
     visit: (record: z.infer<typeof STORED_AGENT_PERSISTENCE_SCHEMA>) => void,
+    providers?: ReadonlySet<string>,
   ): Promise<void> {
+    if (providers?.size === 0) return;
     await this.initialize();
     const catalog = this.unloadedCatalog;
     if (catalog) {
-      catalog.readActivePersistence((value) => visit(STORED_AGENT_PERSISTENCE_SCHEMA.parse(value)));
+      catalog.readActivePersistence(
+        (value) => visit(STORED_AGENT_PERSISTENCE_SCHEMA.parse(value)),
+        providers,
+      );
       return;
     }
     await this.load();
-    for (const id of this.activeIds) visit(this.cache.get(id)!);
+    for (const id of this.activeIds) {
+      const record = this.cache.get(id)!;
+      if (
+        !providers ||
+        providers.has(record.provider) ||
+        record.previousSessions?.some((session) => providers.has(session.provider))
+      ) {
+        visit(record);
+      }
+    }
   }
 
   async listByWorkspaces(

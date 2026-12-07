@@ -374,7 +374,7 @@ async function collectImportedProviderSessions(
     for (const previous of record.previousSessions ?? []) {
       collect(previous.provider, previous);
     }
-  });
+  }, providerFilter);
 
   for (const agent of agentManager.listAgents()) {
     if (!agent.persistence || (providerFilter && !providerFilter.has(agent.provider))) continue;

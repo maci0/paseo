@@ -168,14 +168,26 @@ export class SqliteAgentCatalog {
     this.readWhere(visit, ACTIVE);
   }
 
-  readActivePersistence(visit: (value: unknown) => void): void {
+  readActivePersistence(visit: (value: unknown) => void, providers?: ReadonlySet<string>): void {
+    if (providers?.size === 0) return;
+    const providerIds = providers ? [...providers] : [];
+    const placeholders = providerIds.map(() => "?").join(", ");
+    const filter = providers
+      ? `AND (json_extract(record, '$.provider') IN (${placeholders})
+        OR EXISTS (
+          SELECT 1 FROM json_each(record, '$.previousSessions') AS session
+          WHERE json_extract(session.value, '$.provider') IN (${placeholders})
+        ))`
+      : "";
     this.database.read((sql) => {
       for (const row of sql.iterate<{ persistence: string }>(
         `SELECT json_object(
           'provider', json_extract(record, '$.provider'),
           'persistence', json_extract(record, '$.persistence'),
           'previousSessions', coalesce(json_extract(record, '$.previousSessions'), json('[]'))
-        ) AS persistence FROM agent_catalog_records WHERE ${ACTIVE}`,
+        ) AS persistence FROM agent_catalog_records WHERE ${ACTIVE} ${filter}`,
+        ...providerIds,
+        ...providerIds,
       )) {
         visit(JSON.parse(row.persistence));
       }
