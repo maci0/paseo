@@ -1,6 +1,6 @@
 # paseo-bun native AOT distribution
 
-These native packages contain the Paseo 0.19.2 CLI, daemon and terminal/speech
+These native packages contain the Paseo CLI, daemon and terminal/speech
 worker entry points compiled to native code with Bun. They need no separate
 Node or Bun installation for those processes. Agent tools remain separate
 installations. Native dependencies and runtime assets must stay beside the
