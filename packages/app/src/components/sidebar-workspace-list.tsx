@@ -775,14 +775,16 @@ function NewWorktreeButton({
     [onPress],
   );
 
+  // The slot controls hit testing so hover can change during a press without disabling it.
   return (
     <View style={styles.projectTrailingControlSlot} pointerEvents={visible ? "auto" : "none"}>
       <Tooltip delayDuration={0} enabledOnDesktop enabledOnMobile={false}>
-        <TooltipTrigger asChild disabled={!visible}>
+        <TooltipTrigger asChild>
           <Pressable
             style={pressableStyle}
             onPress={handlePress}
             disabled={loading}
+            tabIndex={visible && !loading ? 0 : -1}
             accessibilityRole={platformIsWeb ? undefined : "button"}
             accessibilityLabel={t("sidebar.workspace.actions.createWorkspaceFor", {
               projectName: displayName,
@@ -904,7 +906,7 @@ function ProjectHeaderRow({
   dragHandleProps,
 }: ProjectHeaderRowProps) {
   const { isHovered, contextMenuOpen, onContextMenuOpenChange, hoverHandlers } =
-    useSidebarRowHover();
+    useSidebarRowHover(0);
   const [isHighlighted, setIsHighlighted] = useState(false);
   const localDaemonServerId = useLocalDaemonServerId();
   const projectPath = resolveSidebarProjectLocalPath(project, localDaemonServerId);

@@ -60,7 +60,7 @@ const ThemedCircleAlert = withUnistyles(CircleAlert);
 const ThemedLoadingSpinner = withUnistyles(LoadingSpinner);
 
 /** CSS paints the highlight while a resting pointer reveals the action buttons. */
-export function useSidebarRowHover() {
+export function useSidebarRowHover(delayMs = 60) {
   const [isHovered, setIsHovered] = useState(false);
   const [contextMenuOpen, setContextMenuOpen] = useState(false);
   const hoverTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -72,15 +72,15 @@ export function useSidebarRowHover() {
   const onPointerEnter = useCallback(() => {
     if (contextMenuOpen) return;
     cancelHover();
-    if (isWeb) {
+    if (isWeb && delayMs > 0) {
       hoverTimer.current = setTimeout(() => {
         hoverTimer.current = null;
         setIsHovered(true);
-      }, 60);
+      }, delayMs);
     } else {
       setIsHovered(true);
     }
-  }, [cancelHover, contextMenuOpen]);
+  }, [cancelHover, contextMenuOpen, delayMs]);
   const onPointerLeave = useCallback(() => {
     cancelHover();
     setIsHovered(false);
