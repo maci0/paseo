@@ -2064,7 +2064,7 @@ export class AgentManager {
       publicParents.map(async (agent) => {
         const running = this.runningProviderSubagents.get(agent.id);
         if (!running?.size) return [];
-        const listed = await this.providerSubagents.list(agent.id);
+        const listed = await this.providerSubagents.list(agent.id, running);
         return listed.filter((child) => this.runningProviderSubagents.get(agent.id)?.has(child.id));
       }),
     );

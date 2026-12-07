@@ -290,8 +290,8 @@ export class AgentTimeline {
   }
 
   /** The agent's provider children, retired ones included. */
-  listChildren(agentId: string): Promise<TimelineChild[]> {
-    return this.run({ agentId }, () => this.backendFor({ agentId }).children(agentId));
+  listChildren(agentId: string, ids?: ReadonlySet<string>): Promise<TimelineChild[]> {
+    return this.run({ agentId }, () => this.backendFor({ agentId }).children(agentId, ids));
   }
 
   getChild(scope: TimelineScope): Promise<TimelineChild | null> {
