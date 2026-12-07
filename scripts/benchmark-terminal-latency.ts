@@ -349,6 +349,8 @@ async function measureBurst(client: DaemonClientLike, terminalId: string): Promi
   let restoreFrames = 0;
   let doneSeen = false;
   const decoder = new TextDecoder(undefined, { stream: true });
+  // Marker may split across frames; keep the partial last line for next frame.
+  let partialLine = "";
   const gaps: number[] = [];
   let lastBurstFrameAt = 0;
   let firstBurstFrameAt = 0;
@@ -379,7 +381,15 @@ async function measureBurst(client: DaemonClientLike, terminalId: string): Promi
       }
       return;
     }
-    if (decoder.decode(data, { stream: true }).includes("BURST_DONE")) {
+    // Proof is a standalone output line, not a substring: the typed command
+    // itself contains BURST_DONE, so the shell echo of `node -e "..."` made
+    // doneSeen true (and printed "burst complete") before a byte of burst
+    // output arrived. Same trap hasStandaloneLine guards in terminal-perf.ts.
+    // Carry the partial last line across frames so a split marker still
+    // proves completion instead of falsely refusing a finished burst.
+    const lines = `${partialLine}${decoder.decode(data, { stream: true })}`.split("\n");
+    partialLine = lines.pop() ?? "";
+    if (lines.some((line) => line.trim() === "BURST_DONE")) {
       doneSeen = true;
     }
     outputFrames += 1;
@@ -547,8 +557,8 @@ async function startLoad(
     bigDiffTimer = setInterval(() => {
       const target = agentIds[0];
       // Fire-and-forget stays: a diff burst failing mid-level must not crash
-    // the harness, but the failure decides nothing silently (see below).
-    void client
+      // the harness, but the failure decides nothing silently (see below).
+      void client
         .sendAgentMessage(target, "emit 200000 byte large diff agent stream update")
         .catch((error: unknown) => {
           loadFailure = error instanceof Error ? error.message : String(error);
@@ -675,9 +685,7 @@ async function runLevel(
 
     await pingDone;
     if (pingMs.count === 0) {
-      throw new Error(
-        `${spec.id}: ping produced no samples — refusing this level's verdict`,
-      );
+      throw new Error(`${spec.id}: ping produced no samples — refusing this level's verdict`);
     }
     console.log(`    ping p50=${pingMs.p50}ms p95=${pingMs.p95}ms max=${pingMs.max}ms`);
 
