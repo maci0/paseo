@@ -43,8 +43,27 @@ export class SortablePager<TItem, K extends string> {
   }
 
   /** Yield candidates in cursor order when the caller only needs an initial page. */
-  *ordered(items: readonly TItem[], sort: readonly SortSpec<K>[]): IterableIterator<TItem> {
-    yield* this.rank(items, sort, true);
+  *ordered(
+    items: readonly TItem[],
+    sort: readonly SortSpec<K>[],
+    prefixSize = 0,
+  ): IterableIterator<TItem> {
+    const prefix =
+      prefixSize > 0 && sort.length === 1 && items.length > 2 * prefixSize
+        ? this.takeSingleKey(items, sort[0]!, prefixSize)
+        : null;
+    if (!prefix) {
+      yield* this.rank(items, sort, true);
+      return;
+    }
+    yield* prefix;
+    // A caller may reject candidates. Build the remaining order only if it
+    // actually exhausts the prefix, and skip the candidates it already saw.
+    let skipped = 0;
+    for (const item of this.rank(items, sort, true)) {
+      if (skipped < prefix.length) skipped++;
+      else yield item;
+    }
   }
 
   take(items: readonly TItem[], sort: readonly SortSpec<K>[], limit: number): TItem[] {

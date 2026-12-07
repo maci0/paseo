@@ -6583,7 +6583,7 @@ export class Session {
     const matchedEntries = await this.collectFetchAgentsEntries({
       candidates:
         !search && agents.length > (limit + 1) * 4
-          ? this.agentsPager.ordered(agents, sort)
+          ? this.agentsPager.ordered(agents, sort, Math.max(25, (limit + 1) * 2))
           : this.agentsPager.sorted(agents, sort),
       limit,
       getPlacement,

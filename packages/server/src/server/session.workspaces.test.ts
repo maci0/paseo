@@ -2992,6 +2992,54 @@ test("active-scoped fetch_agents pages within active scope instead of global his
   expect(secondPage.pageInfo.hasMore).toBe(false);
 });
 
+test("conversation paging continues past a ranked prefix with no valid placements", async () => {
+  const session = createSessionForWorkspaceTests();
+  const project = createPersistedProjectRecord({
+    projectId: "project-prefix",
+    rootPath: "/tmp/prefix",
+    kind: "non_git",
+    displayName: "prefix",
+    createdAt: "2026-03-01T12:00:00.000Z",
+    updatedAt: "2026-03-01T12:00:00.000Z",
+  });
+  const workspace = createPersistedWorkspaceRecord({
+    workspaceId: "prefix-workspace",
+    projectId: project.projectId,
+    cwd: project.rootPath,
+    kind: "directory",
+    displayName: "prefix",
+    createdAt: project.createdAt,
+    updatedAt: project.updatedAt,
+  });
+  session.projectRegistry.get = async () => project;
+  session.workspaceRegistry.get = async (id) => (id === workspace.workspaceId ? workspace : null);
+  function candidate(id: string, workspaceId: string, updatedAt: string) {
+    return makeAgent({ id, workspaceId, updatedAt, status: "idle", cwd: workspace.cwd });
+  }
+  session.agentDirectory.listCandidates = async () => [
+    ...Array.from({ length: 55 }, (_, id) =>
+      candidate(`missing-${id}`, "missing-workspace", "2026-03-03T12:00:00.000Z"),
+    ),
+    candidate("first", workspace.workspaceId, "2026-03-02T12:00:00.000Z"),
+    candidate("second", workspace.workspaceId, "2026-03-01T12:00:00.000Z"),
+  ];
+
+  const first = await session.listFetchAgentsEntries({
+    type: "fetch_agents_request",
+    requestId: "prefix-1",
+    page: { limit: 1 },
+  });
+  expect(agentIdsFromEntries(first.entries)).toEqual(["first"]);
+  expect(first.pageInfo.hasMore).toBe(true);
+  const second = await session.listFetchAgentsEntries({
+    type: "fetch_agents_request",
+    requestId: "prefix-2",
+    page: { limit: 1, cursor: first.pageInfo.nextCursor },
+  });
+  expect(agentIdsFromEntries(second.entries)).toEqual(["second"]);
+  expect(second.pageInfo.hasMore).toBe(false);
+});
+
 test("legacy unscoped fetch_agents keeps global workspace behavior", async () => {
   const session = createSessionForWorkspaceTests();
   const legacyRoot = path.resolve("/tmp/legacy");
