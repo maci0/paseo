@@ -336,3 +336,55 @@ test("demand tracks active owners across sources through release and detach", as
     ["events", false],
   ]);
 });
+
+test("family lookups isolate sources and hide owners while cleanup is pending", async () => {
+  const delivery = new SessionDelivery(() => {});
+  const firstSource = {};
+  const secondSource = {};
+  const finished: string[] = [];
+  let finish!: () => void;
+  const pending = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+
+  await delivery.request(firstSource, { type: "ping" }, async () => {
+    const first = delivery.begin(
+      "agents",
+      undefined,
+      async () => {
+        await pending;
+        finished.push("first");
+      },
+      "first",
+    );
+    delivery.begin("terminal", undefined, () => {
+      finished.push("terminal");
+    });
+    const next = delivery.begin(
+      "agents",
+      undefined,
+      () => {
+        finished.push("next");
+      },
+      "next",
+    );
+    expect(delivery.subscriptionIds(firstSource, "agents")).toEqual([first.id, next.id]);
+  });
+  await delivery.request(secondSource, { type: "ping" }, async () => {
+    delivery.begin("agents", undefined, () => {
+      finished.push("second");
+    });
+  });
+  expect(delivery.hasLegacySources()).toBe(true);
+  const releasing = delivery.releaseFamily("agents");
+  expect(delivery.subscriptionIds(firstSource, "agents")).toEqual([]);
+  expect(delivery.subscriptionIds(secondSource, "agents")).toEqual([]);
+  expect(finished).toEqual(["next", "second"]);
+  finish();
+  await releasing;
+  await Promise.all([delivery.detach(firstSource), delivery.detach(firstSource)]);
+  expect(delivery.hasLegacySources()).toBe(true);
+  await delivery.close();
+  expect(delivery.hasLegacySources()).toBe(false);
+  expect(finished).toEqual(["next", "second", "first", "terminal"]);
+});
