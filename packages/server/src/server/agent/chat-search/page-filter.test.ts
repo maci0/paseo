@@ -109,7 +109,7 @@ it("learns completed SQLite pages and preserves matches after append, rewind, an
           item: { ...reply.item, text: "epochneedle" },
         },
       ],
-      epoch: "second",
+      epoch: "first",
     });
     expect(cachedPages()).toBe(0);
     await check("epochneedle", 1);
