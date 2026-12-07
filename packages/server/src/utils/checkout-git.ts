@@ -2471,61 +2471,50 @@ function appendStructuredFile(
 }
 const UNTRACKED_BINARY_SNIFF_BYTES = 16 * 1024;
 
-async function isLikelyBinaryFile(absolutePath: string): Promise<boolean> {
+async function readUntrackedPrefix(absolutePath: string): Promise<Buffer> {
   const handle = await openFile(absolutePath, "r");
   try {
     const buffer = Buffer.allocUnsafe(UNTRACKED_BINARY_SNIFF_BYTES);
     const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
-    if (bytesRead === 0) {
-      return false;
-    }
-
-    let suspicious = 0;
-    for (let i = 0; i < bytesRead; i += 1) {
-      const byte = buffer[i];
-      if (byte === 0) {
-        return true;
-      }
-      // Treat control bytes as suspicious while allowing common whitespace.
-      if (byte < 7 || (byte > 14 && byte < 32) || byte === 127) {
-        suspicious += 1;
-      }
-    }
-
-    return suspicious / bytesRead > 0.3;
+    return buffer.subarray(0, bytesRead);
   } finally {
     await handle.close();
   }
 }
 
+function isLikelyBinaryPrefix(prefix: Buffer): boolean {
+  let suspicious = 0;
+  for (const byte of prefix) {
+    if (byte === 0) return true;
+    // Treat control bytes as suspicious while allowing common whitespace.
+    if (byte < 7 || (byte > 14 && byte < 32) || byte === 127) suspicious++;
+  }
+  return suspicious > prefix.length * 0.3;
+}
+
 export async function inspectUntrackedFile(
   cwd: string,
   relativePath: string,
-): Promise<{ stat: FileStat; truncated: boolean }> {
+  knownFileSize?: number,
+): Promise<{ stat: FileStat; truncated: boolean; content?: Buffer }> {
   const absolutePath = resolve(cwd, relativePath);
-  const metadata = await statFile(absolutePath);
-
-  if (!metadata.isFile()) {
-    return { stat: null, truncated: false };
+  let size = knownFileSize;
+  if (size === undefined) {
+    const metadata = await statFile(absolutePath);
+    if (!metadata.isFile()) return { stat: null, truncated: false };
+    size = metadata.size;
   }
-
-  if (await isLikelyBinaryFile(absolutePath)) {
-    return {
-      stat: { additions: 0, deletions: 0, isBinary: true },
-      truncated: false,
-    };
-  }
-
-  if (metadata.size > PER_FILE_DIFF_MAX_BYTES) {
-    return {
-      stat: { additions: 0, deletions: 0, isBinary: false },
-      truncated: true,
-    };
-  }
-
+  const prefix = await readUntrackedPrefix(absolutePath);
+  const isBinary = isLikelyBinaryPrefix(prefix);
+  const truncated = !isBinary && size > PER_FILE_DIFF_MAX_BYTES;
   return {
-    stat: { additions: 0, deletions: 0, isBinary: false },
-    truncated: false,
+    stat: { additions: 0, deletions: 0, isBinary },
+    truncated,
+    // A short prefix matching the stat size reached EOF and can serve as the full text.
+    ...(knownFileSize !== undefined &&
+      !isBinary &&
+      prefix.length === size &&
+      size < UNTRACKED_BINARY_SNIFF_BYTES && { content: prefix }),
   };
 }
 
@@ -3185,7 +3174,7 @@ async function countUntrackedAdditions(
           try {
             const metadata = await statFile(absolutePath);
             if (metadata.size > PER_FILE_DIFF_MAX_BYTES) return 0;
-            if (await isLikelyBinaryFile(absolutePath)) return 0;
+            if (isLikelyBinaryPrefix(await readUntrackedPrefix(absolutePath))) return 0;
             const content = await readFile(absolutePath, "utf-8");
             if (content.length === 0) return 0;
             const normalized = content.replace(/\r\n/g, "\n");

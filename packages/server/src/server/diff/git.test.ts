@@ -436,6 +436,48 @@ test.skipIf(process.platform === "win32")(
   },
 );
 
+test("lists full line counts for short and long untracked text and omits binary bodies", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "diff-untracked-text-"));
+  const git = (...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" });
+  try {
+    git("init", "-b", "main");
+    git(
+      "-c",
+      "user.name=Test",
+      "-c",
+      "user.email=test@example.com",
+      "-c",
+      "commit.gpgsign=false",
+      "commit",
+      "--allow-empty",
+      "-m",
+      "base",
+    );
+    await writeFile(join(cwd, "short.txt"), "é\nlast");
+    await writeFile(join(cwd, "long.txt"), "line\n".repeat(5000));
+    await writeFile(join(cwd, "binary.bin"), Buffer.from([12, 0, 42]));
+    const comparison = await listComparison({
+      cwd,
+      base: { kind: "rev", rev: "HEAD" },
+      head: { kind: "worktree" },
+      highlight: false,
+    });
+    try {
+      expect(
+        comparison.files.map(({ entry }) => [entry.path, entry.additions, entry.body]),
+      ).toEqual([
+        ["binary.bin", 0, false],
+        ["long.txt", 5000, true],
+        ["short.txt", 2, true],
+      ]);
+    } finally {
+      await comparison.close();
+    }
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
 test("untracked nested repositories do not hide tracked edits", async () => {
   const cwd = await mkdtemp(join(tmpdir(), "diff-nested-repository-"));
   const git = (...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" });

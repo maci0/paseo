@@ -507,16 +507,6 @@ function diffArguments(compare: Compare, baseSha: string, headSha: string): stri
   return args;
 }
 
-async function readUntrackedText(
-  path: string,
-  symlink: boolean,
-  omitted: boolean,
-): Promise<Buffer> {
-  if (symlink) return Buffer.from(await readlink(path));
-  if (omitted) return Buffer.alloc(0);
-  return readFile(path);
-}
-
 async function listUntrackedFiles(
   options: GitCommandOptions,
 ): Promise<{ files: ListedFile[]; worktreeInputs: Map<string, WorktreeInput> }> {
@@ -534,21 +524,20 @@ async function listUntrackedFiles(
       .map(
         (path) => () =>
           diffMetadataIo(async () => {
-            const value = await lstat(resolve(cwd, path), { bigint: true });
+            const fullPath = resolve(cwd, path);
+            const value = await lstat(fullPath, { bigint: true });
             if (!value.isFile() && !value.isSymbolicLink()) return;
             const symlink = value.isSymbolicLink();
-            let binary = false;
-            let omitted = false;
-            if (!symlink) {
-              const inspected = await inspectUntrackedFile(cwd, path);
-              binary = inspected.stat?.isBinary === true;
-              omitted = inspected.truncated;
-            }
-            const content = await readUntrackedText(resolve(cwd, path), symlink, binary || omitted);
-            const additions =
-              binary || content.length === 0
-                ? 0
-                : content.toString("utf8").split("\n").length - Number(content.at(-1) === 10);
+            const size = Number(value.size);
+            const inspected = symlink ? null : await inspectUntrackedFile(cwd, path, size);
+            const binary = inspected?.stat?.isBinary === true;
+            const omitted = inspected?.truncated === true;
+            let content: Buffer = Buffer.alloc(0);
+            if (symlink) content = Buffer.from(await readlink(fullPath));
+            else if (!binary && !omitted)
+              content = inspected?.content ?? (await readFile(fullPath));
+            let additions = Number(content.length > 0 && content.at(-1) !== 10);
+            for (const byte of content) if (byte === 10) additions++;
             worktreeInputs.set(path, {
               oldMode: null,
               oldBlob: null,
@@ -566,7 +555,7 @@ async function listUntrackedFiles(
                 body: !binary,
               },
               identity: "",
-              source: { kind: "untracked", size: Number(value.size) },
+              source: { kind: "untracked", size },
             });
           }),
       ),
