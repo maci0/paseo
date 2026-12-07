@@ -153,6 +153,18 @@ test("profile populated sidebar interactions", async ({ page }, testInfo) => {
       });
     }
 
+    const chatPoint = chatTargets[0]!;
+    await page.mouse.move(chatPoint.x, chatPoint.y);
+    const closePoint = await point(page, `workspace-agent-close-${agents[0]!.id}`);
+    for (let index = 0; index < samples; index++) {
+      await sample("chat-close-pointer-enter", async () => {
+        await page.mouse.move(closePoint.x, closePoint.y);
+      });
+      await sample("chat-close-pointer-leave", async () => {
+        await page.mouse.move(chatPoint.x, chatPoint.y);
+      });
+    }
+
     const workspacePoint = targets[0]!;
     const key = workspacePoint.id.slice("sidebar-workspace-row-".length);
     for (let index = 0; index < 4; index++) {
