@@ -777,6 +777,43 @@ function withUpdatedWorkspaceLayout(
   };
 }
 
+// Focus can replace the layout map while preserving open tabs. Tokens never retain older maps.
+const layoutMembershipTokens = new WeakMap<WorkspaceLayoutStore["layoutByWorkspace"], symbol>();
+
+const workspaceTabSnapshots = new WeakMap<WorkspaceLayout, { tabs?: WorkspaceTab[] }>();
+
+function workspaceTabSnapshot(layout: WorkspaceLayout): { tabs?: WorkspaceTab[] } {
+  let snapshot = workspaceTabSnapshots.get(layout);
+  if (!snapshot) {
+    snapshot = {};
+    workspaceTabSnapshots.set(layout, snapshot);
+  }
+  return snapshot;
+}
+
+/** A stable tab collection across changes that only move focus. */
+export function selectWorkspaceTabSnapshot(layout: WorkspaceLayout): WorkspaceTab[] {
+  const snapshot = workspaceTabSnapshot(layout);
+  return (snapshot.tabs ??= collectAllTabs(layout.root));
+}
+
+function withFocusedWorkspaceLayout(
+  state: WorkspaceLayoutStore,
+  workspaceKey: string,
+  nextLayout: WorkspaceLayout,
+) {
+  const patch = withUpdatedWorkspaceLayout(state, workspaceKey, nextLayout);
+  const previousLayout = state.layoutByWorkspace[workspaceKey];
+  if (previousLayout && patch.layoutByWorkspace !== state.layoutByWorkspace) {
+    workspaceTabSnapshots.set(nextLayout, workspaceTabSnapshot(previousLayout));
+    const before = state.layoutByWorkspace;
+    const token = layoutMembershipTokens.get(before) ?? Symbol();
+    layoutMembershipTokens.set(before, token);
+    layoutMembershipTokens.set(patch.layoutByWorkspace, token);
+  }
+  return patch;
+}
+
 function reconcileRememberedSidePane(
   state: WorkspaceLayoutStore,
   workspaceKey: string,
@@ -1657,7 +1694,7 @@ export function createWorkspaceLayoutStore(
               // Choosing a tab dismisses the sheets that cover it.
               ...dismissSheets(state, normalizedWorkspaceKey),
               ...(nextLayout
-                ? withUpdatedWorkspaceLayout(state, normalizedWorkspaceKey, nextLayout)
+                ? withFocusedWorkspaceLayout(state, normalizedWorkspaceKey, nextLayout)
                 : {}),
             };
           });
@@ -1683,7 +1720,7 @@ export function createWorkspaceLayoutStore(
                   focusRequest: { workspaceKey: normalizedWorkspaceKey, tabId: normalizedTabId },
                   // Choosing a tab dismisses the sheets that cover it.
                   ...dismissSheets(state, normalizedWorkspaceKey),
-                  ...withUpdatedWorkspaceLayout(
+                  ...withFocusedWorkspaceLayout(
                     state,
                     normalizedWorkspaceKey,
                     nextLayout ?? layout,
@@ -2150,7 +2187,7 @@ export function createWorkspaceLayoutStore(
                 : null,
               ...withoutFocusRestoration(state, normalizedWorkspaceKey),
               ...(nextLayout
-                ? withUpdatedWorkspaceLayout(state, normalizedWorkspaceKey, nextLayout)
+                ? withFocusedWorkspaceLayout(state, normalizedWorkspaceKey, nextLayout)
                 : {}),
             };
           });
@@ -2541,12 +2578,12 @@ export function observeOpenWorkspaceAgentIds(
     listener(next);
   };
   const unsubscribe = store.subscribe((state, before) => {
-    if (
-      state.layoutByWorkspace !== before.layoutByWorkspace ||
-      state.sheetsByWorkspace !== before.sheetsByWorkspace
-    ) {
-      publish(state);
-    }
+    const layouts = state.layoutByWorkspace;
+    const token = layoutMembershipTokens.get(layouts);
+    const tabsChanged =
+      layouts !== before.layoutByWorkspace &&
+      (token === undefined || token !== layoutMembershipTokens.get(before.layoutByWorkspace));
+    if (tabsChanged || state.sheetsByWorkspace !== before.sheetsByWorkspace) publish(state);
   });
   publish(store.getState());
   return unsubscribe;
