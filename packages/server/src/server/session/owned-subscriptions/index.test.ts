@@ -206,3 +206,64 @@ test("owned send completion retains source proofs and reports physical failures 
   );
   await delivery.close();
 });
+
+test("legacy slot replacement keeps the new owner after the previous teardown completes", async () => {
+  const delivery = new SessionDelivery(() => {});
+  const source = {};
+  delivery.attach(source, false);
+  let finishFirst!: () => void;
+  const firstStop = new Promise<void>((resolve) => {
+    finishFirst = resolve;
+  });
+  let stopped = 0;
+  await delivery.request(source, { type: "ping" }, async () => {
+    const first = delivery.begin("terminal", undefined, () => firstStop, "workspace");
+    const other = delivery.begin(
+      "terminal",
+      undefined,
+      () => {
+        stopped++;
+      },
+      "other",
+    );
+    const next = delivery.begin(
+      "terminal",
+      undefined,
+      () => {
+        stopped++;
+      },
+      "workspace",
+    );
+    expect(first.signal.aborted).toBe(true);
+    expect(other.signal.aborted).toBe(false);
+    finishFirst();
+    await first.release();
+    await delivery.releaseLegacySlot("workspace");
+    expect(next.signal.aborted).toBe(true);
+    expect(other.signal.aborted).toBe(false);
+    expect(stopped).toBe(1);
+  });
+  await delivery.close();
+  expect(stopped).toBe(2);
+});
+
+test("legacy replacement retains a failed teardown for close to report", async () => {
+  const delivery = new SessionDelivery(() => {});
+  const source = {};
+  delivery.attach(source, false);
+  const failure = new Error("Legacy teardown failed");
+  await delivery.request(source, { type: "ping" }, async () => {
+    delivery.begin(
+      "terminal",
+      undefined,
+      () => {
+        throw failure;
+      },
+      "workspace",
+    );
+    const next = delivery.begin("terminal", undefined, () => {}, "workspace");
+    await expect(delivery.releaseLegacySlot("workspace")).rejects.toBe(failure);
+    expect(next.signal.aborted).toBe(false);
+  });
+  await expect(delivery.close()).rejects.toBe(failure);
+});

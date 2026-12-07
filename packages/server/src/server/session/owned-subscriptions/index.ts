@@ -10,6 +10,7 @@ interface Source {
   handshakePending: boolean;
   cancellation: AbortController;
   subscriptions: Map<string, SubscriptionOwner>;
+  legacySlots?: Map<string, Set<SubscriptionOwner>>;
   operations: Set<RetainedOwner>;
 }
 interface DeliveryOwner {
@@ -33,7 +34,6 @@ interface RetainedOwner extends DeliveryOwner {
 interface SubscriptionOwner extends RetainedOwner {
   id: string;
   family: string;
-  legacySlot: string;
   responseId: string;
 }
 
@@ -107,6 +107,7 @@ export class SessionDelivery {
       handshakePending: true,
       cancellation: new AbortController(),
       subscriptions: new Map(),
+      legacySlots: modern ? undefined : new Map(),
       operations: new Set(),
     });
   }
@@ -292,11 +293,11 @@ export class SessionDelivery {
     if (source.modern && requestedId !== undefined)
       throw new Error("Subscription IDs are assigned by the host");
     // COMPAT(ownedSubscriptions): added in v0.8.0, remove after 2027-03-09 once client floor >= v0.8.0.
-    if (!source.modern) {
-      for (const prior of source.subscriptions.values()) {
-        // Keep failed teardown registered so disconnect/close can report it.
-        if (prior.legacySlot === legacySlot) void this.releaseOwner(prior).catch(() => {});
-      }
+    const legacySlots = source.legacySlots;
+    const priorOwners = legacySlots?.get(legacySlot);
+    for (const prior of priorOwners ?? []) {
+      // Keep failed teardown registered so disconnect/close can report it.
+      void this.releaseOwner(prior).catch(() => {});
     }
     const id = randomUUID();
     const responseId = source.modern ? id : requestedId?.trim() || id;
@@ -305,15 +306,22 @@ export class SessionDelivery {
       responseId,
       source,
       family,
-      legacySlot,
       active: true,
       cancellation: new AbortController(),
       stop: () => stop(id),
       forget: () => {
         source.subscriptions.delete(id);
+        const slot = legacySlots?.get(legacySlot);
+        slot?.delete(owner);
+        if (slot?.size === 0) legacySlots?.delete(legacySlot);
       },
     };
     source.subscriptions.set(id, owner);
+    if (legacySlots) {
+      const slot = legacySlots.get(legacySlot);
+      if (slot) slot.add(owner);
+      else legacySlots.set(legacySlot, new Set([owner]));
+    }
     const tagForSource = (message: SessionOutboundMessage): SessionOutboundMessage =>
       source.modern || message.type === "fs.file.update" || message.type === "checkout_diff_update"
         ? withSubscriptionId(message, responseId)
@@ -391,9 +399,7 @@ export class SessionDelivery {
     if (!source) return;
     if (source.modern)
       throw new Error("Release subscriptions using the server-assigned subscription ID");
-    const owner = [...source.subscriptions.values()].find(
-      (candidate) => candidate.legacySlot === slot,
-    );
+    const owner = source.legacySlots?.get(slot)?.values().next().value;
     if (owner) await this.releaseOwner(owner);
   }
 
