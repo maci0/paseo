@@ -1,3 +1,4 @@
+import { areAllDiffFilesCollapsed } from "@/git/diff-tree";
 import type { DiffFileHeader } from "@/git/diff-snapshot";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { floatingActionsClearance } from "@/components/ui/floating-action-button";
@@ -1511,6 +1512,7 @@ export function ChangesSurface({
   const desktopTreeVisible = instanceState.treeVisible;
   const effectiveLayout = resolveDiffLayout(preferences.layout, canUseSplitLayout);
   const collapsedFilePaths = instanceState.collapsedFilePaths;
+  const collapsedFilePathSet = useMemo(() => new Set(collapsedFilePaths), [collapsedFilePaths]);
   const updateCollapsedFilePaths = useCallback(
     (paths: string[]) => updateState({ ...instanceState, collapsedFilePaths: paths }),
     [instanceState, updateState],
@@ -1520,8 +1522,12 @@ export function ChangesSurface({
     [instanceState, updateState],
   );
   const collapseState = useMemo(
-    () => ({ paths: collapsedFilePaths, onChange: updateCollapsedFilePaths }),
-    [collapsedFilePaths, updateCollapsedFilePaths],
+    () => ({
+      paths: collapsedFilePaths,
+      pathSet: collapsedFilePathSet,
+      onChange: updateCollapsedFilePaths,
+    }),
+    [collapsedFilePaths, collapsedFilePathSet, updateCollapsedFilePaths],
   );
 
   const handleToggleWrapLines = useCallback(() => {
@@ -1756,8 +1762,10 @@ export function ChangesSurface({
     () => computeSelectedDiffStat(files, isDiffLoading),
     [files, isDiffLoading],
   );
-  const allFilesCollapsed =
-    hasChanges && files.every((file) => collapsedFilePaths.includes(file.path));
+  const allFilesCollapsed = useMemo(
+    () => areAllDiffFilesCollapsed(files, collapsedFilePathSet),
+    [collapsedFilePathSet, files],
+  );
   const handleCollapseAllFiles = useCallback(
     () => updateCollapsedFilePaths(files.map((file) => file.path)),
     [files, updateCollapsedFilePaths],

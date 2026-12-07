@@ -9,6 +9,7 @@ import { DiffFolderRow } from "@/git/diff-folder-row";
 import {
   buildDiffTree,
   collectDirPaths,
+  computeDirStats,
   compressSingleChildChains,
   flattenDiffTree,
   type DiffTreeRow,
@@ -34,11 +35,12 @@ export const ChangedFilesTree = memo(function ChangedFilesTree({
 }: ChangedFilesTreeProps) {
   const [selection] = useState(createChangedFileSelection);
   const compressedTree = useMemo(() => compressSingleChildChains(buildDiffTree(files)), [files]);
+  const statsByNode = useMemo(() => computeDirStats(compressedTree), [compressedTree]);
   const allFolderPaths = useMemo(() => collectDirPaths(compressedTree), [compressedTree]);
   const collapsedFolders = useMemo(() => new Set(collapsedFolderPaths), [collapsedFolderPaths]);
   const items = useMemo(
-    () => flattenDiffTree(compressedTree, collapsedFolders),
-    [collapsedFolders, compressedTree],
+    () => flattenDiffTree(compressedTree, collapsedFolders, statsByNode),
+    [collapsedFolders, compressedTree, statsByNode],
   );
   const handleSelectFile = useCallback(
     (path: string) => {
