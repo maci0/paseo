@@ -1704,12 +1704,10 @@ export function ChangesSurface({
     },
     [onSelectDiffFile, presentation],
   );
-  const workingMode = useMemo(
+  const treeMode = useMemo(
     () => ({
       kind: "working" as const,
       reviewActions,
-      focusPath: documentFocusRequest?.path,
-      focusRequestId: documentFocusRequest?.revision,
       workspaceFileDragScope: workspaceId ? { serverId, workspaceId } : undefined,
       onOpenFile,
       onOpenToSide,
@@ -1724,8 +1722,6 @@ export function ChangesSurface({
     }),
     [
       reviewActions,
-      documentFocusRequest?.path,
-      documentFocusRequest?.revision,
       serverId,
       workspaceId,
       onOpenFile,
@@ -1736,6 +1732,15 @@ export function ChangesSurface({
       fsEntryDuplicateEnabled,
       onRevertPath,
     ],
+  );
+
+  const workingMode = useMemo(
+    () => ({
+      ...treeMode,
+      focusPath: documentFocusRequest?.path,
+      focusRequestId: documentFocusRequest?.revision,
+    }),
+    [treeMode, documentFocusRequest?.path, documentFocusRequest?.revision],
   );
 
   const { bottom: bottomInset } = useSafeAreaInsets();
@@ -1832,7 +1837,7 @@ export function ChangesSurface({
       desktopTreeVisible={desktopTreeVisible}
       isMobile={isMobile}
       files={treeFiles}
-      mode={workingMode}
+      mode={treeMode}
       onSelectFile={handleSelectTreeFile}
       treeWidth={instanceState.treeWidth}
       onTreeWidthChange={handleChangesTreeWidth}
@@ -1963,7 +1968,7 @@ export function ChangesSurface({
       <View style={styles.diffContainer}>
         {bodyContent}
         {showJumpToFile ? (
-          <JumpToFile files={files} mode={workingMode} onSelectFile={handleSelectTreeFile} />
+          <JumpToFile files={files} mode={treeMode} onSelectFile={handleSelectTreeFile} />
         ) : null}
       </View>
 
