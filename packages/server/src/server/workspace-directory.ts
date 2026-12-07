@@ -323,28 +323,28 @@ export class WorkspaceDirectory {
         .map((project) => [project.projectId, project] as const),
     );
     const descriptorsByWorkspaceId = new Map<string, WorkspaceDescriptorPayload>();
-    const activeWorkspaceIds = new Set(activeRecords.map((workspace) => workspace.workspaceId));
-    const activeRecordsByWorkspaceId = new Map(
-      activeRecords.map((workspace) => [workspace.workspaceId, workspace] as const),
-    );
-    const workspaceDescriptors = await Promise.all(
-      includedWorkspaces.map((workspace) =>
-        this.deps.buildWorkspaceDescriptor({
-          workspace,
-          projectRecord: activeProjects.get(workspace.projectId) ?? null,
-          includeGitData,
-          ...(includeScripts === false ? { includeScripts: false } : {}),
-        }),
-      ),
-    );
-    for (let i = 0; i < includedWorkspaces.length; i += 1) {
-      const workspaceId = includedWorkspaces[i].workspaceId;
-      descriptorsByWorkspaceId.set(workspaceId, {
-        ...workspaceDescriptors[i],
-        createdAt: includedWorkspaces[i].createdAt,
-        lastUserMessageAt: lastUserMessageTimes.get(workspaceId) ?? null,
-        archivingAt: this.deps.getArchivingAt(workspaceId),
-      });
+    // Bound pending descriptor and script reads independently of registry size.
+    for (let start = 0; start < includedWorkspaces.length; start += 256) {
+      const batch = includedWorkspaces.slice(start, start + 256);
+      const descriptors = await Promise.all(
+        batch.map((workspace) =>
+          this.deps.buildWorkspaceDescriptor({
+            workspace,
+            projectRecord: activeProjects.get(workspace.projectId) ?? null,
+            includeGitData,
+            ...(includeScripts === false ? { includeScripts: false } : {}),
+          }),
+        ),
+      );
+      for (const [index, workspace] of batch.entries()) {
+        const workspaceId = workspace.workspaceId;
+        descriptorsByWorkspaceId.set(workspaceId, {
+          ...descriptors[index],
+          createdAt: workspace.createdAt,
+          lastUserMessageAt: lastUserMessageTimes.get(workspaceId) ?? null,
+          archivingAt: this.deps.getArchivingAt(workspaceId),
+        });
+      }
     }
 
     // Background agents report to their creator; they never move the workspace's status.
@@ -373,13 +373,15 @@ export class WorkspaceDirectory {
 
     const contributingAgentsByWorkspaceId = groupAgentsByWorkspaceId(
       activeAgents,
-      activeWorkspaceIds,
+      descriptorsByWorkspaceId,
     );
 
     // Resolve the workspace-level `statusEnteredAt` (see aggregate semantics
     // on `resolveStatusEnteredAt`).
     const nowIso = new Date().toISOString();
-    for (const [workspaceId, descriptor] of descriptorsByWorkspaceId) {
+    for (const workspace of includedWorkspaces) {
+      const workspaceId = workspace.workspaceId;
+      const descriptor = descriptorsByWorkspaceId.get(workspaceId)!;
       const contributingAgents = contributingAgentsByWorkspaceId.get(workspaceId) ?? [];
       const activityEntries = activityEntriesByWorkspaceId.get(workspaceId) ?? [];
       const result = this.resolveStatusEnteredAt({
@@ -388,7 +390,7 @@ export class WorkspaceDirectory {
         contributingAgents,
         activityEntries,
         previous: this.bucketHistoryByWorkspaceId.get(workspaceId) ?? null,
-        workspaceCreatedAt: activeRecordsByWorkspaceId.get(workspaceId)?.createdAt ?? null,
+        workspaceCreatedAt: workspace.createdAt,
         nowIso,
       });
       descriptor.statusEnteredAt = result.statusEnteredAt;
@@ -786,7 +788,12 @@ export class WorkspaceDirectory {
   ): Promise<WorkspaceDescriptorPayload[]> {
     const readScripts = this.deps.workspaceScriptsSnapshot;
     if (!readScripts || page.length === 0) return page;
-    const recordsById = new Map(records.map((record) => [record.workspaceId, record]));
+    const pageIds = new Set(page.map(({ id }) => id));
+    const recordsById = new Map<string, PersistedWorkspaceRecord>();
+    for (const record of records) {
+      if (pageIds.has(record.workspaceId)) recordsById.set(record.workspaceId, record);
+      if (recordsById.size === pageIds.size) break;
+    }
     return Promise.all(
       page.map(async (workspace) => ({
         ...workspace,
@@ -830,8 +837,13 @@ export class WorkspaceDirectory {
       );
     }
 
-    entries = this.pager.sorted(entries, sort);
-    const pagedEntries = entries.slice(0, limit);
+    const pagedEntries: WorkspaceDescriptorPayload[] = [];
+    if (limit > 0) {
+      for (const workspace of this.pager.ordered(entries, sort)) {
+        pagedEntries.push(workspace);
+        if (pagedEntries.length === limit) break;
+      }
+    }
     const hasMore = entries.length > limit;
     const nextCursor =
       hasMore && pagedEntries.length > 0
@@ -878,12 +890,12 @@ export class WorkspaceDirectory {
 
 function groupAgentsByWorkspaceId(
   agents: AgentSnapshotPayload[],
-  activeWorkspaceIds: ReadonlySet<string>,
+  activeWorkspaces: ReadonlyMap<string, WorkspaceDescriptorPayload>,
 ): Map<string, AgentSnapshotPayload[]> {
   const byWorkspaceId = new Map<string, AgentSnapshotPayload[]>();
   for (const agent of agents) {
     const workspaceId = agent.workspaceId;
-    if (!workspaceId || !activeWorkspaceIds.has(workspaceId)) {
+    if (!workspaceId || !activeWorkspaces.has(workspaceId)) {
       continue;
     }
     const entries = byWorkspaceId.get(workspaceId) ?? [];
