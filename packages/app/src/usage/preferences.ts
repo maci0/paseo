@@ -79,13 +79,17 @@ function samePin(a: UsagePin, b: UsagePin): boolean {
   return a.sourceId === b.sourceId && a.windowId === b.windowId;
 }
 
+export function usagePinKey(sourceId: string, windowId: string): string {
+  return JSON.stringify([sourceId, windowId]);
+}
+
 /** The only owner of default and customized pin selection, shared by every usage surface. */
 export function effectiveUsagePins(
   preferences: UsagePreferences,
   reports: readonly UsageReportEntry[],
 ): UsagePin[] {
   if (preferences.pins !== null) return preferences.pins;
-  const pins: UsagePin[] = [];
+  const pins = new Map<string, UsagePin>();
   for (const entry of reports) {
     const snapshot = resolveUsageSnapshot(entry);
     if (!snapshot) continue;
@@ -94,11 +98,13 @@ export function effectiveUsagePins(
     );
     const marked = withPercent.filter((window) => window.summary);
     for (const window of marked.length > 0 ? marked : withPercent.slice(0, 1)) {
-      const pin = { sourceId: entry.sourceId, windowId: window.id };
-      if (!pins.some((existing) => samePin(existing, pin))) pins.push(pin);
+      pins.set(usagePinKey(entry.sourceId, window.id), {
+        sourceId: entry.sourceId,
+        windowId: window.id,
+      });
     }
   }
-  return pins;
+  return [...pins.values()];
 }
 
 export function isUsagePinned(

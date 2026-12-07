@@ -89,6 +89,27 @@ describe("choosePinnedUsageLayout", () => {
 });
 
 describe("resolvePinnedUsage", () => {
+  it("keeps pin pairs distinct when IDs contain separators", () => {
+    const sources = [
+      report({
+        sourceId: "a/b",
+        sourceLabel: "First",
+        windows: [{ id: "c", label: "Daily", usedPct: 31 }],
+      }),
+      report({
+        sourceId: "a",
+        sourceLabel: "Second",
+        windows: [{ id: "b/c", label: "Daily", usedPct: 42 }],
+      }),
+    ];
+    expect(windows(sources, preferences(null)).map((window) => window.percent)).toEqual([31, 42]);
+    expect(
+      windows(sources, preferences([{ sourceId: "a", windowId: "b/c" }])).map(
+        (window) => window.percent,
+      ),
+    ).toEqual([42]);
+  });
+
   it("defaults to source-wide pins collected from each account", () => {
     const work = report({
       sourceId: "claude",

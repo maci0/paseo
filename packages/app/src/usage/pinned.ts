@@ -7,7 +7,12 @@ import {
   formatUsageAccountName,
 } from "./format";
 import { displayPercent, resolveUsageSnapshot } from "./model";
-import { effectiveUsagePins, usageReportsOn, type UsagePreferences } from "./preferences";
+import {
+  effectiveUsagePins,
+  usagePinKey,
+  usageReportsOn,
+  type UsagePreferences,
+} from "./preferences";
 import { windowTone } from "./tone";
 import type { UsageReportEntry, UsageTone } from "./types";
 
@@ -112,7 +117,10 @@ export function resolvePinnedUsage(
   preferences: UsagePreferences,
   t: TFunction = i18n.t,
 ): PinnedUsageSource[] {
-  const pins = effectiveUsagePins(preferences, reports);
+  const pins = new Set(
+    effectiveUsagePins(preferences, reports).map((pin) => usagePinKey(pin.sourceId, pin.windowId)),
+  );
+  if (pins.size === 0) return [];
   return usageReportsOn(reports, preferences).flatMap((entry) => {
     const snapshot = resolveUsageSnapshot(entry);
     if (!snapshot) return [];
@@ -120,7 +128,7 @@ export function resolvePinnedUsage(
       .filter(
         (window) =>
           displayPercent(window, preferences.displayAs) !== null &&
-          pins.some((pin) => pin.sourceId === entry.sourceId && pin.windowId === window.id),
+          pins.has(usagePinKey(entry.sourceId, window.id)),
       )
       .map((window) => {
         const percent = displayPercent(window, preferences.displayAs) ?? 0;
