@@ -207,7 +207,7 @@ export async function searchDirectoryEntries(
   if (exact && input.limit === 1) return [exact];
 
   const ranked = await searchCandidates(input);
-  const results = sortAndFormat(ranked, input.root, input.pathFormat).slice(0, input.limit);
+  const results = sortAndFormat(ranked, input.root, input.pathFormat, input.limit);
   return exact
     ? [exact, ...results.filter((entry) => !sameEntry(entry, exact))].slice(0, input.limit)
     : results;
@@ -379,14 +379,26 @@ async function searchTree(
   const ranked: RankedEntry[] = [];
   let scanned = 0;
   const threshold = input.confidentResultScanThreshold;
+  const maxFuzzyScore =
+    (input.plan.normalizedQuery || input.plan.searchTerm).length *
+    MAX_CONFIDENT_FUZZY_SKIPS_PER_CHARACTER;
+  let hasConfidentMatch = false;
   for await (const entry of roundRobin(branches)) {
     scanned += 1;
-    if (shouldSuggest(entry, input)) ranked.push(rank(entry, input));
+    if (shouldSuggest(entry, input)) {
+      const candidate = rank(entry, input);
+      ranked.push(candidate);
+      if (
+        threshold &&
+        (candidate.matchTier < 4 ||
+          (candidate.matchTier === 4 && candidate.fuzzyScore <= maxFuzzyScore))
+      ) {
+        hasConfidentMatch = true;
+      }
+    }
     if (
       scanned >= input.maxEntriesScanned ||
-      (threshold &&
-        scanned >= threshold &&
-        hasConfidentResult(ranked, input.plan.normalizedQuery || input.plan.searchTerm))
+      (threshold && scanned >= threshold && hasConfidentMatch)
     )
       break;
   }
@@ -620,6 +632,7 @@ function sortAndFormat(
   entries: RankedEntry[],
   root: string,
   format: DirectorySuggestionPathFormat,
+  limit: number,
 ): DirectorySuggestionEntry[] {
   const unique = new Map<string, RankedEntry>();
   for (const entry of entries) {
@@ -627,7 +640,10 @@ function sortAndFormat(
     const existing = unique.get(key);
     if (!existing || compareRank(entry, existing) < 0) unique.set(key, entry);
   }
-  return [...unique.values()].sort(compareRank).map((entry) => formatEntry(entry, root, format));
+  return [...unique.values()]
+    .sort(compareRank)
+    .slice(0, limit)
+    .map((entry) => formatEntry(entry, root, format));
 }
 
 function formatEntry(
@@ -656,13 +672,6 @@ function compareRank(left: RankedEntry, right: RankedEntry): number {
 function compareKinds(left: DirectorySuggestionKind, right: DirectorySuggestionKind): number {
   if (left === right) return 0;
   return left === "directory" ? -1 : 1;
-}
-
-function hasConfidentResult(entries: RankedEntry[], query: string): boolean {
-  const maxFuzzyScore = query.length * MAX_CONFIDENT_FUZZY_SKIPS_PER_CHARACTER;
-  return entries.some(
-    (entry) => entry.matchTier < 4 || (entry.matchTier === 4 && entry.fuzzyScore <= maxFuzzyScore),
-  );
 }
 
 function suffixMatches(visiblePath: string, root: string, query: string): boolean {
