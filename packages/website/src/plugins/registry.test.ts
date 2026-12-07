@@ -424,6 +424,8 @@ describe("plugin registry", () => {
   it("offers a registry install command", () => {
     expect(installCommand(plugin)).toBe("paseo plugin add acme/example");
     expect(formatInstalls(1250)).toBe("1.3k");
+    expect(formatInstalls(Number.NaN)).toBe("0");
+    expect(formatInstalls(-1)).toBe("0");
   });
   it("reports bugs on the source repository's GitHub issue tracker", () => {
     const at = (url: string) => reportBugUrl({ ...plugin, repository: { url } });

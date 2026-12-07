@@ -1,8 +1,11 @@
 export interface GitCommandDurationStats {
   count: number;
-  p50Ms: number;
-  p95Ms: number;
-  maxMs: number;
+  // Null when count is 0: no command ran in the window, so there is no
+  // duration to report. Reporting 0 would read as "instant" and pass any
+  // latency gate on an idle window.
+  p50Ms: number | null;
+  p95Ms: number | null;
+  maxMs: number | null;
 }
 
 export interface GitCommandRuntimeMetricsSnapshot {
@@ -167,7 +170,7 @@ function topCounts(counts: ReadonlyMap<string, number>): Array<[string, number]>
 
 function summarizeDurations(samples: number[]): GitCommandDurationStats {
   if (samples.length === 0) {
-    return { count: 0, p50Ms: 0, p95Ms: 0, maxMs: 0 };
+    return { count: 0, p50Ms: null, p95Ms: null, maxMs: null };
   }
   const sorted = [...samples].sort((left, right) => left - right);
   return {

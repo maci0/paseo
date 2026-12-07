@@ -510,6 +510,26 @@ describe("Hub relationship", () => {
     expect(relationship.relationshipFile()).toBeNull();
   });
 
+  test("a permission update in flight during disconnect fails without touching the removed relationship", async () => {
+    relationship = await HubRelationshipHarness.start();
+    relationship.returnEnrollmentPermissions([]);
+    await relationship.beginConnect("ceremony-token", "https://hub.example", false).result;
+
+    relationship.holdPermissionUpdate();
+    const granting = relationship.beginGrantPermission("hub.execute");
+
+    const disconnected = await relationship.disconnect();
+    expect(disconnected).toMatchObject({ state: "not_connected" });
+    expect(relationship.relationshipFile()).toBeNull();
+
+    relationship.completePermissionUpdate();
+    await expect(granting.result).rejects.toThrow(
+      "Hub relationship changed before permissions were updated",
+    );
+    expect(relationship.relationshipFile()).toBeNull();
+    expect(await relationship.status()).toMatchObject({ state: "not_connected" });
+  });
+
   test("force disconnect does not wait for or notify an in-flight enrollment", async () => {
     relationship = await HubRelationshipHarness.start();
     relationship.holdEnrollment();

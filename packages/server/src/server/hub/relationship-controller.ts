@@ -336,12 +336,22 @@ export class HubRelationshipController implements HubRelationshipManagement {
       ...this.record.relationship.permissions.filter((permission) => !revoke.includes(permission)),
       ...grant,
     ]);
+    // Capture the relationship generation this update was computed from. A
+    // disconnect or revoke landing during this remote call bumps the
+    // generation and replaces this.record; without the guard below, the
+    // stale completion crashes spreading the null record (or, during the
+    // disconnecting window, persists permissions for a relationship that
+    // is being torn down).
+    const generation = this.generation;
     const result = await this.options.remote.updatePermissions({
       daemonId: this.record.relationship.daemonId,
       hubOrigin: this.record.relationship.hubOrigin,
       credential: this.record.credential.secret,
       permissions,
     });
+    if (generation !== this.generation || this.record?.state !== "active") {
+      throw new Error("Hub relationship changed before permissions were updated");
+    }
     if (!samePermissions(result.permissions, permissions)) {
       throw new Error("Hub permission response did not match the local grant");
     }

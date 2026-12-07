@@ -266,10 +266,10 @@ index abaa2ee..000d8e3 100644
          style: styleSecrets.styles
        } : {}),
 diff --git a/node_modules/react-native-unistyles/lib/commonjs/web/css/core.js b/node_modules/react-native-unistyles/lib/commonjs/web/css/core.js
-index 1e28e32..2bee9e4 100644
+index 1e28e32..91fc2a8 100644
 --- a/node_modules/react-native-unistyles/lib/commonjs/web/css/core.js
 +++ b/node_modules/react-native-unistyles/lib/commonjs/web/css/core.js
-@@ -3,9 +3,15 @@
+@@ -3,19 +3,29 @@
  Object.defineProperty(exports, "__esModule", {
    value: true
  });
@@ -284,14 +284,53 @@ index 1e28e32..2bee9e4 100644
 +};
 +exports.getClassNameHash = getClassNameHash;
  const convertToCSS = (hash, value, state) => {
-   Object.entries(value).forEach(([styleKey, styleValue]) => {
+-  Object.entries(value).forEach(([styleKey, styleValue]) => {
++  const styleEntries = Object.entries(value);
++  let propertyBreakpoints;
++
++  styleEntries.forEach(([styleKey, styleValue]) => {
      if (styleKey[0] === '_') {
+       const isStylePseudoClass = (0, _pseudo.isPseudoClass)(styleKey);
+       const pseudoClassName = `${hash}${isStylePseudoClass ? ':' : '::'}${styleKey.slice(1)}`;
+       Object.entries(styleValue).forEach(([pseudoStyleKey, pseudoStyleValue]) => {
+         if (typeof pseudoStyleValue === 'object' && pseudoStyleValue !== null) {
+           const allBreakpoints = Object.keys(styleValue);
++          let mediaQuery;
+           Object.entries(pseudoStyleValue).forEach(([breakpointStyleKey, breakpointStyleValue]) => {
+-            const mediaQuery = (0, _utils.getMediaQuery)(pseudoStyleKey, allBreakpoints);
++            mediaQuery ??= (0, _utils.getMediaQuery)(pseudoStyleKey, allBreakpoints);
+             state.set({
+               mediaQuery,
+               className: pseudoClassName,
+@@ -35,12 +45,17 @@ const convertToCSS = (hash, value, state) => {
+     }
+     if (typeof styleValue === 'object') {
+       Object.entries(styleValue).forEach(([breakpointStyleKey, breakpointStyleValue]) => {
+-        const allBreakpoints = Object.entries(value).filter(([_, value]) => {
+-          if (typeof value !== 'object' || value === null) {
+-            return false;
++        propertyBreakpoints ??= new Map();
++        let allBreakpoints = propertyBreakpoints.get(breakpointStyleKey);
++        if (!allBreakpoints) {
++          allBreakpoints = [];
++          for (const [key, breakpointStyles] of styleEntries) {
++            if (breakpointStyles !== null && typeof breakpointStyles === 'object' && breakpointStyleKey in breakpointStyles) {
++              allBreakpoints.push(key);
++            }
+           }
+-          return breakpointStyleKey in value;
+-        }).map(([key]) => key);
++          propertyBreakpoints.set(breakpointStyleKey, allBreakpoints);
++        }
+         const mediaQuery = (0, _utils.getMediaQuery)(styleKey, allBreakpoints);
+         state.set({
+           mediaQuery,
 diff --git a/node_modules/react-native-unistyles/lib/commonjs/web/css/sheet.js b/node_modules/react-native-unistyles/lib/commonjs/web/css/sheet.js
 new file mode 100644
-index 0000000..db1c970
+index 0000000..43fcbcf
 --- /dev/null
 +++ b/node_modules/react-native-unistyles/lib/commonjs/web/css/sheet.js
-@@ -0,0 +1,216 @@
+@@ -0,0 +1,227 @@
 +"use strict";
 +
 +Object.defineProperty(exports, "__esModule", {
@@ -307,13 +346,24 @@ index 0000000..db1c970
 +const BASE_MEDIA_QUERY = '@media all';
 +const getSelector = className => `.${className}`;
 +exports.getSelector = getSelector;
++const declarationNames = new Map();
++
 +const getDeclarations = styles => {
 +  let declarations = '';
 +  for (const [propertyKey, value] of styles) {
 +    if (value === undefined) {
 +      continue;
 +    }
-+    declarations += `${(0, _utils.hyphenate)(propertyKey)}:${value};`;
++    let name = declarationNames.get(propertyKey);
++    if (name === undefined) {
++      name = (0, _utils.hyphenate)(propertyKey);
++
++      // Standard CSS properties recur across styles. Keep custom keys from growing the cache.
++      if (declarationNames.size < 256) {
++        declarationNames.set(propertyKey, name);
++      }
++    }
++    declarations += `${name}:${value};`;
 +  }
 +  return declarations;
 +};
@@ -509,10 +559,10 @@ index 0000000..db1c970
 +}
 +exports.CSSSheet = CSSSheet;
 diff --git a/node_modules/react-native-unistyles/lib/commonjs/web/css/state.js b/node_modules/react-native-unistyles/lib/commonjs/web/css/state.js
-index 7c7214e..d66bc3f 100644
+index 7c7214e..ca439cf 100644
 --- a/node_modules/react-native-unistyles/lib/commonjs/web/css/state.js
 +++ b/node_modules/react-native-unistyles/lib/commonjs/web/css/state.js
-@@ -7,53 +7,75 @@ exports.CSSState = void 0;
+@@ -7,53 +7,73 @@ exports.CSSState = void 0;
  var _convert = require("../convert");
  var _utils = require("../utils");
  var _core = require("./core");
@@ -592,21 +642,19 @@ index 7c7214e..d66bc3f 100644
 +      }
 +    });
 +    const previousClassNames = this.owners.get(hash);
-+    forEachClassName(previousClassNames, (mediaQuery, className) => {
-+      this.mainMap.get(mediaQuery)?.get(className)?.clear();
-+    });
-+    this.owners.delete(hash);
++    const classNames = styles.size === 0 ? undefined : new Map();
++
++    // Conversion already grouped declarations. Updating the existing class key keeps cascade order.
 +    styles.forEach((classes, mediaQuery) => {
-+      classes.forEach((properties, className) => {
-+        properties.forEach((value, propertyKey) => this.set({
-+          mediaQuery,
-+          className,
-+          propertyKey,
-+          value
-+        }));
-+      });
++      const currentClasses = (0, _utils2.safeGetMap)(this.mainMap, mediaQuery);
++      classes.forEach((properties, className) => currentClasses.set(className, properties));
++      classNames?.set(mediaQuery, new Set(classes.keys()));
 +    });
-+    const classNames = this.owners.get(hash);
++    if (classNames) {
++      this.owners.set(hash, classNames);
++    } else {
++      this.owners.delete(hash);
++    }
 +    forEachClassName(previousClassNames, (mediaQuery, className) => {
 +      if (!classNames?.get(mediaQuery)?.has(className)) {
 +        this.mainMap.get(mediaQuery)?.delete(className);
@@ -621,7 +669,7 @@ index 7c7214e..d66bc3f 100644
      }
    };
    addTheme = (theme, values) => {
-@@ -67,62 +89,55 @@ class CSSState {
+@@ -67,62 +87,55 @@ class CSSState {
        }
      };
      Object.entries(values).forEach(([key, value]) => convertToCSS(key, value));
@@ -710,7 +758,7 @@ index 7c7214e..d66bc3f 100644
      const config = this.services.state.getConfig();
      return {
        mainState,
-@@ -130,11 +145,12 @@ class CSSState {
+@@ -130,11 +143,12 @@ class CSSState {
        config
      };
    };
@@ -728,7 +776,7 @@ index 7c7214e..d66bc3f 100644
        map.forEach(([mediaQuery, classNames]) => {
          classNames.forEach(([className, style]) => {
            style.forEach(([propertyKey, value]) => {
-@@ -142,19 +158,22 @@ class CSSState {
+@@ -142,19 +156,22 @@ class CSSState {
                className,
                propertyKey,
                value,
@@ -988,10 +1036,10 @@ index b89343e..00cde6a 100644
          style: styleSecrets.styles
        } : {}),
 diff --git a/node_modules/react-native-unistyles/lib/module/web/css/core.js b/node_modules/react-native-unistyles/lib/module/web/css/core.js
-index 2bd36d5..6a321bf 100644
+index 2bd36d5..d215a7e 100644
 --- a/node_modules/react-native-unistyles/lib/module/web/css/core.js
 +++ b/node_modules/react-native-unistyles/lib/module/web/css/core.js
-@@ -2,6 +2,11 @@
+@@ -2,16 +2,25 @@
  
  import { isPseudoClass } from '../convert/pseudo';
  import { getMediaQuery } from '../utils';
@@ -1001,14 +1049,53 @@ index 2bd36d5..6a321bf 100644
 +  return pseudoIndex === -1 ? className : className.slice(0, pseudoIndex);
 +};
  export const convertToCSS = (hash, value, state) => {
-   Object.entries(value).forEach(([styleKey, styleValue]) => {
+-  Object.entries(value).forEach(([styleKey, styleValue]) => {
++  const styleEntries = Object.entries(value);
++  let propertyBreakpoints;
++
++  styleEntries.forEach(([styleKey, styleValue]) => {
      if (styleKey[0] === '_') {
+       const isStylePseudoClass = isPseudoClass(styleKey);
+       const pseudoClassName = `${hash}${isStylePseudoClass ? ':' : '::'}${styleKey.slice(1)}`;
+       Object.entries(styleValue).forEach(([pseudoStyleKey, pseudoStyleValue]) => {
+         if (typeof pseudoStyleValue === 'object' && pseudoStyleValue !== null) {
+           const allBreakpoints = Object.keys(styleValue);
++          let mediaQuery;
+           Object.entries(pseudoStyleValue).forEach(([breakpointStyleKey, breakpointStyleValue]) => {
+-            const mediaQuery = getMediaQuery(pseudoStyleKey, allBreakpoints);
++            mediaQuery ??= getMediaQuery(pseudoStyleKey, allBreakpoints);
+             state.set({
+               mediaQuery,
+               className: pseudoClassName,
+@@ -31,12 +40,17 @@ export const convertToCSS = (hash, value, state) => {
+     }
+     if (typeof styleValue === 'object') {
+       Object.entries(styleValue).forEach(([breakpointStyleKey, breakpointStyleValue]) => {
+-        const allBreakpoints = Object.entries(value).filter(([_, value]) => {
+-          if (typeof value !== 'object' || value === null) {
+-            return false;
++        propertyBreakpoints ??= new Map();
++        let allBreakpoints = propertyBreakpoints.get(breakpointStyleKey);
++        if (!allBreakpoints) {
++          allBreakpoints = [];
++          for (const [key, breakpointStyles] of styleEntries) {
++            if (breakpointStyles !== null && typeof breakpointStyles === 'object' && breakpointStyleKey in breakpointStyles) {
++              allBreakpoints.push(key);
++            }
+           }
+-          return breakpointStyleKey in value;
+-        }).map(([key]) => key);
++          propertyBreakpoints.set(breakpointStyleKey, allBreakpoints);
++        }
+         const mediaQuery = getMediaQuery(styleKey, allBreakpoints);
+         state.set({
+           mediaQuery,
 diff --git a/node_modules/react-native-unistyles/lib/module/web/css/sheet.js b/node_modules/react-native-unistyles/lib/module/web/css/sheet.js
 new file mode 100644
-index 0000000..cec10a6
+index 0000000..ca3bbfd
 --- /dev/null
 +++ b/node_modules/react-native-unistyles/lib/module/web/css/sheet.js
-@@ -0,0 +1,209 @@
+@@ -0,0 +1,220 @@
 +"use strict";
 +
 +import { hyphenate, isServer } from '../utils';
@@ -1019,13 +1106,24 @@ index 0000000..cec10a6
 +// Styles without a media query get a group too, so every group is an ordinary child list of one top level rule
 +const BASE_MEDIA_QUERY = '@media all';
 +export const getSelector = className => `.${className}`;
++const declarationNames = new Map();
++
 +export const getDeclarations = styles => {
 +  let declarations = '';
 +  for (const [propertyKey, value] of styles) {
 +    if (value === undefined) {
 +      continue;
 +    }
-+    declarations += `${hyphenate(propertyKey)}:${value};`;
++    let name = declarationNames.get(propertyKey);
++    if (name === undefined) {
++      name = hyphenate(propertyKey);
++
++      // Standard CSS properties recur across styles. Keep custom keys from growing the cache.
++      if (declarationNames.size < 256) {
++        declarationNames.set(propertyKey, name);
++      }
++    }
++    declarations += `${name}:${value};`;
 +  }
 +  return declarations;
 +};
@@ -1219,10 +1317,10 @@ index 0000000..cec10a6
 +  };
 +}
 diff --git a/node_modules/react-native-unistyles/lib/module/web/css/state.js b/node_modules/react-native-unistyles/lib/module/web/css/state.js
-index 88e02b3..583aaaa 100644
+index 88e02b3..6929011 100644
 --- a/node_modules/react-native-unistyles/lib/module/web/css/state.js
 +++ b/node_modules/react-native-unistyles/lib/module/web/css/state.js
-@@ -1,55 +1,77 @@
+@@ -1,55 +1,75 @@
  "use strict";
  
  import { convertUnistyles } from '../convert';
@@ -1305,21 +1403,19 @@ index 88e02b3..583aaaa 100644
 +      }
 +    });
 +    const previousClassNames = this.owners.get(hash);
-+    forEachClassName(previousClassNames, (mediaQuery, className) => {
-+      this.mainMap.get(mediaQuery)?.get(className)?.clear();
-+    });
-+    this.owners.delete(hash);
++    const classNames = styles.size === 0 ? undefined : new Map();
++
++    // Conversion already grouped declarations. Updating the existing class key keeps cascade order.
 +    styles.forEach((classes, mediaQuery) => {
-+      classes.forEach((properties, className) => {
-+        properties.forEach((value, propertyKey) => this.set({
-+          mediaQuery,
-+          className,
-+          propertyKey,
-+          value
-+        }));
-+      });
++      const currentClasses = safeGetMap(this.mainMap, mediaQuery);
++      classes.forEach((properties, className) => currentClasses.set(className, properties));
++      classNames?.set(mediaQuery, new Set(classes.keys()));
 +    });
-+    const classNames = this.owners.get(hash);
++    if (classNames) {
++      this.owners.set(hash, classNames);
++    } else {
++      this.owners.delete(hash);
++    }
 +    forEachClassName(previousClassNames, (mediaQuery, className) => {
 +      if (!classNames?.get(mediaQuery)?.has(className)) {
 +        this.mainMap.get(mediaQuery)?.delete(className);
@@ -1334,7 +1430,7 @@ index 88e02b3..583aaaa 100644
      }
    };
    addTheme = (theme, values) => {
-@@ -63,62 +85,55 @@ export class CSSState {
+@@ -63,62 +83,55 @@ export class CSSState {
        }
      };
      Object.entries(values).forEach(([key, value]) => convertToCSS(key, value));
@@ -1423,7 +1519,7 @@ index 88e02b3..583aaaa 100644
      const config = this.services.state.getConfig();
      return {
        mainState,
-@@ -126,11 +141,12 @@ export class CSSState {
+@@ -126,11 +139,12 @@ export class CSSState {
        config
      };
    };
@@ -1441,7 +1537,7 @@ index 88e02b3..583aaaa 100644
        map.forEach(([mediaQuery, classNames]) => {
          classNames.forEach(([className, style]) => {
            style.forEach(([propertyKey, value]) => {
-@@ -138,19 +154,22 @@ export class CSSState {
+@@ -138,19 +152,22 @@ export class CSSState {
                className,
                propertyKey,
                value,
@@ -1708,14 +1804,15 @@ index e347b7a..fc155ad 100644
                  ? {
                        // Override default component styles with undefined values to reset them
 diff --git a/node_modules/react-native-unistyles/src/web/css/core.ts b/node_modules/react-native-unistyles/src/web/css/core.ts
-index 2615985..0dd715d 100644
+index 2615985..61b3982 100644
 --- a/node_modules/react-native-unistyles/src/web/css/core.ts
 +++ b/node_modules/react-native-unistyles/src/web/css/core.ts
-@@ -3,7 +3,16 @@ import type { CSSState } from './state'
+@@ -3,8 +3,20 @@ import type { CSSState } from './state'
  import { isPseudoClass } from '../convert/pseudo'
  import { getMediaQuery } from '../utils'
  
 -export const convertToCSS = (hash: string, value: Record<string, any>, state: CSSState) => {
+-    Object.entries(value).forEach(([styleKey, styleValue]) => {
 +type StyleTarget = Pick<CSSState, 'set'>
 +
 +// hash:hover and hash::before belong to hash. Hashes have no colons, a forChild one keeps ' > *'
@@ -1726,15 +1823,63 @@ index 2615985..0dd715d 100644
 +}
 +
 +export const convertToCSS = (hash: string, value: Record<string, any>, state: StyleTarget) => {
-     Object.entries(value).forEach(([styleKey, styleValue]) => {
++    const styleEntries = Object.entries(value)
++    let propertyBreakpoints: Map<string, string[]> | undefined
++
++    styleEntries.forEach(([styleKey, styleValue]) => {
          if (styleKey[0] === '_') {
              const isStylePseudoClass = isPseudoClass(styleKey)
+             const pseudoClassName = `${hash}${isStylePseudoClass ? ':' : '::'}${styleKey.slice(1)}`
+@@ -12,8 +24,9 @@ export const convertToCSS = (hash: string, value: Record<string, any>, state: CS
+             Object.entries(styleValue).forEach(([pseudoStyleKey, pseudoStyleValue]) => {
+                 if (typeof pseudoStyleValue === 'object' && pseudoStyleValue !== null) {
+                     const allBreakpoints = Object.keys(styleValue)
++                    let mediaQuery: string | undefined
+                     Object.entries(pseudoStyleValue).forEach(([breakpointStyleKey, breakpointStyleValue]) => {
+-                        const mediaQuery = getMediaQuery(pseudoStyleKey, allBreakpoints)
++                        mediaQuery ??= getMediaQuery(pseudoStyleKey, allBreakpoints)
+-
++
+                         state.set({
+                             mediaQuery,
+@@ -38,15 +51,21 @@ export const convertToCSS = (hash: string, value: Record<string, any>, state: CS
+-
++
+         if (typeof styleValue === 'object') {
+             Object.entries(styleValue).forEach(([breakpointStyleKey, breakpointStyleValue]) => {
+-                const allBreakpoints = Object.entries(value)
+-                    .filter(([_, value]) => {
+-                        if (typeof value !== 'object' || value === null) {
+-                            return false
++                propertyBreakpoints ??= new Map()
++                let allBreakpoints = propertyBreakpoints.get(breakpointStyleKey)
++                if (!allBreakpoints) {
++                    allBreakpoints = []
++                    for (const [key, breakpointStyles] of styleEntries) {
++                        if (
++                            breakpointStyles !== null &&
++                            typeof breakpointStyles === 'object' &&
++                            breakpointStyleKey in breakpointStyles
++                        ) {
++                            allBreakpoints.push(key)
+                         }
+-
+-                        return breakpointStyleKey in value
+-                    })
+-                    .map(([key]) => key)
++                    }
++                    propertyBreakpoints.set(breakpointStyleKey, allBreakpoints)
++                }
+                 const mediaQuery = getMediaQuery(styleKey, allBreakpoints)
+-
++
+                 state.set({
 diff --git a/node_modules/react-native-unistyles/src/web/css/sheet.ts b/node_modules/react-native-unistyles/src/web/css/sheet.ts
 new file mode 100644
-index 0000000..cb1afb9
+index 0000000..91b6248
 --- /dev/null
 +++ b/node_modules/react-native-unistyles/src/web/css/sheet.ts
-@@ -0,0 +1,264 @@
+@@ -0,0 +1,275 @@
 +import { hyphenate, isServer } from '../utils'
 +
 +// Paseo backport of https://github.com/jpudysz/react-native-unistyles/pull/1354 (released in 3.8.0).
@@ -1756,6 +1901,8 @@ index 0000000..cb1afb9
 +
 +export const getSelector = (className: string) => `.${className}`
 +
++const declarationNames = new Map<string, string>()
++
 +export const getDeclarations = (styles: Styles) => {
 +    let declarations = ''
 +
@@ -1764,7 +1911,16 @@ index 0000000..cb1afb9
 +            continue
 +        }
 +
-+        declarations += `${hyphenate(propertyKey)}:${value};`
++        let name = declarationNames.get(propertyKey)
++        if (name === undefined) {
++            name = hyphenate(propertyKey)
++
++            // Standard CSS properties recur across styles. Keep custom keys from growing the cache.
++            if (declarationNames.size < 256) {
++                declarationNames.set(propertyKey, name)
++            }
++        }
++        declarations += `${name}:${value};`
 +    }
 +
 +    return declarations
@@ -2000,10 +2156,10 @@ index 0000000..cb1afb9
 +    }
 +}
 diff --git a/node_modules/react-native-unistyles/src/web/css/state.ts b/node_modules/react-native-unistyles/src/web/css/state.ts
-index a0eea57..27d71a1 100644
+index a0eea57..e359cc6 100644
 --- a/node_modules/react-native-unistyles/src/web/css/state.ts
 +++ b/node_modules/react-native-unistyles/src/web/css/state.ts
-@@ -2,73 +2,86 @@ import type { UnistylesValues } from '../../types'
+@@ -2,73 +2,88 @@ import type { UnistylesValues } from '../../types'
  import type { UnistylesServices } from '../types'
  
  import { convertUnistyles } from '../convert'
@@ -2104,17 +2260,19 @@ index a0eea57..27d71a1 100644
 -    }
 +        const previousClassNames = this.owners.get(hash)
 +
-+        forEachClassName(previousClassNames, (mediaQuery, className) => {
-+            this.mainMap.get(mediaQuery)?.get(className)?.clear()
-+        })
-+        this.owners.delete(hash)
-+        styles.forEach((classes, mediaQuery) => {
-+            classes.forEach((properties, className) => {
-+                properties.forEach((value, propertyKey) => this.set({ mediaQuery, className, propertyKey, value }))
-+            })
-+        })
++        const classNames: ClassNames | undefined = styles.size === 0 ? undefined : new Map()
 +
-+        const classNames = this.owners.get(hash)
++        // Conversion already grouped declarations. Updating the existing class key keeps cascade order.
++        styles.forEach((classes, mediaQuery) => {
++            const currentClasses = safeGetMap(this.mainMap, mediaQuery)
++            classes.forEach((properties, className) => currentClasses.set(className, properties))
++            classNames?.set(mediaQuery, new Set(classes.keys()))
++        })
++        if (classNames) {
++            this.owners.set(hash, classNames)
++        } else {
++            this.owners.delete(hash)
++        }
 +
 +        forEachClassName(previousClassNames, (mediaQuery, className) => {
 +            if (!classNames?.get(mediaQuery)?.has(className)) {
@@ -2133,7 +2291,7 @@ index a0eea57..27d71a1 100644
          }
      }
  
-@@ -90,20 +103,30 @@ export class CSSState {
+@@ -90,20 +105,30 @@ export class CSSState {
          Object.entries(values).forEach(([key, value]) => convertToCSS(key, value))
  
          if (theme === 'light' || theme === 'dark') {
@@ -2172,7 +2330,7 @@ index a0eea57..27d71a1 100644
      }
  
      getStyles = () => {
-@@ -111,23 +134,13 @@ export class CSSState {
+@@ -111,23 +136,13 @@ export class CSSState {
              return acc + themeCss
          }, '')
  
@@ -2198,7 +2356,7 @@ index a0eea57..27d71a1 100644
              }
  
              if (mediaQuery) {
-@@ -135,43 +148,38 @@ export class CSSState {
+@@ -135,43 +150,38 @@ export class CSSState {
              }
          }
  
@@ -2265,7 +2423,7 @@ index a0eea57..27d71a1 100644
              map.forEach(([mediaQuery, classNames]) => {
                  classNames.forEach(([className, style]) => {
                      style.forEach(([propertyKey, value]) => {
-@@ -180,19 +188,22 @@ export class CSSState {
+@@ -180,19 +190,22 @@ export class CSSState {
                              propertyKey,
                              value,
                              mediaQuery,

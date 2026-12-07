@@ -19,19 +19,6 @@ const getAudioContextCtor = (): typeof AudioContext | null => {
   return ctor ?? null;
 };
 
-const concatInt16 = (a: Int16Array, b: Int16Array): Int16Array => {
-  if (a.length === 0) {
-    return b;
-  }
-  if (b.length === 0) {
-    return a;
-  }
-  const out = new Int16Array(a.length + b.length);
-  out.set(a, 0);
-  out.set(b, a.length);
-  return out;
-};
-
 const int16ToFloat32 = (input: Int16Array): Float32Array => {
   const out = new Float32Array(input.length);
   for (let i = 0; i < input.length; i += 1) {
@@ -178,6 +165,7 @@ export function useDictationAudioSource(config: DictationAudioSourceConfig): Dic
     processor: ScriptProcessorNode | null;
     gain: GainNode | null;
     pending: Int16Array;
+    pendingOffset: number;
     started: boolean;
     mode: "pcm" | "recorder";
     recorder: RecorderRefs;
@@ -188,6 +176,7 @@ export function useDictationAudioSource(config: DictationAudioSourceConfig): Dic
     processor: null,
     gain: null,
     pending: new Int16Array(0),
+    pendingOffset: 0,
     started: false,
     mode: "pcm",
     recorder: {
@@ -270,12 +259,32 @@ export function useDictationAudioSource(config: DictationAudioSourceConfig): Dic
         setVolume(normalized);
 
         const next = resampleToPcm16(input, context.sampleRate, outputRate);
-        refs.current.pending = concatInt16(refs.current.pending, next);
+        // Accumulate behind an offset instead of copying the tail on every drain:
+        // each callback appends once and emits whole chunks by view.
+        const pending = refs.current.pending;
+        const buffered = pending.length - refs.current.pendingOffset;
+        const merged =
+          buffered === 0
+            ? next
+            : (() => {
+                const out = new Int16Array(buffered + next.length);
+                out.set(pending.subarray(refs.current.pendingOffset), 0);
+                out.set(next, buffered);
+                return out;
+              })();
+        refs.current.pending = merged;
+        refs.current.pendingOffset = 0;
 
-        while (refs.current.pending.length >= chunkSamples) {
-          const chunk = refs.current.pending.slice(0, chunkSamples);
-          refs.current.pending = refs.current.pending.slice(chunkSamples);
-          onPcmSegmentRef.current(int16ToBase64(chunk));
+        while (merged.length - refs.current.pendingOffset >= chunkSamples) {
+          const chunkStart = refs.current.pendingOffset;
+          onPcmSegmentRef.current(
+            int16ToBase64(merged.subarray(chunkStart, chunkStart + chunkSamples)),
+          );
+          refs.current.pendingOffset = chunkStart + chunkSamples;
+        }
+        if (refs.current.pendingOffset === merged.length) {
+          refs.current.pending = new Int16Array(0);
+          refs.current.pendingOffset = 0;
         }
       };
 
@@ -291,6 +300,7 @@ export function useDictationAudioSource(config: DictationAudioSourceConfig): Dic
         processor,
         gain,
         pending: new Int16Array(0),
+        pendingOffset: 0,
         started: true,
       };
       return;
@@ -359,6 +369,7 @@ export function useDictationAudioSource(config: DictationAudioSourceConfig): Dic
       processor: null,
       gain: null,
       pending: new Int16Array(0),
+      pendingOffset: 0,
       started: true,
       mode: "recorder",
       recorder: recorderRefs,
@@ -369,7 +380,8 @@ export function useDictationAudioSource(config: DictationAudioSourceConfig): Dic
     refs.current.started = false;
     setVolume(0);
 
-    const { processor, source, gain, context, stream, pending, mode, recorder } = refs.current;
+    const { processor, source, gain, context, stream, pending, pendingOffset, mode, recorder } =
+      refs.current;
 
     disconnectDictationAudioGraph({ processor, source, gain, stream });
 
@@ -394,8 +406,8 @@ export function useDictationAudioSource(config: DictationAudioSourceConfig): Dic
       }
     }
 
-    if (pending.length > 0) {
-      onPcmSegmentRef.current(int16ToBase64(pending));
+    if (pending.length - pendingOffset > 0) {
+      onPcmSegmentRef.current(int16ToBase64(pending.subarray(pendingOffset)));
     }
 
     refs.current = {
@@ -405,6 +417,7 @@ export function useDictationAudioSource(config: DictationAudioSourceConfig): Dic
       processor: null,
       gain: null,
       pending: new Int16Array(0),
+      pendingOffset: 0,
       started: false,
       mode: "pcm",
       recorder: {

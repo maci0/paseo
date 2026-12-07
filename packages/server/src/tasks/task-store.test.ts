@@ -1,8 +1,24 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdtemp, rm } from "node:fs/promises";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FileTaskStore } from "./task-store.js";
+import { readTaskDocument } from "./task-document.js";
+
+const cryptoState = vi.hoisted(() => ({ collideBudget: 0 }));
+vi.mock("node:crypto", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:crypto")>();
+  return {
+    ...actual,
+    randomBytes: (size: number) => {
+      if (cryptoState.collideBudget > 0) {
+        cryptoState.collideBudget -= 1;
+        return Buffer.alloc(size, 0xaa);
+      }
+      return actual.randomBytes(size);
+    },
+  };
+});
 
 let tempDir: string;
 let store: FileTaskStore;
@@ -13,6 +29,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  cryptoState.collideBudget = 0;
   await rm(tempDir, { recursive: true, force: true });
 });
 
@@ -37,6 +54,21 @@ describe("create", () => {
 
     expect(task.priority).toBe(1);
   });
+
+  it.each(["NaN", "high", "9999999999999999999999"])(
+    "treats non-integer persisted priority %s as absent",
+    async (priority) => {
+      const filePath = join(tempDir, "bad-priority.md");
+      await writeFile(
+        filePath,
+        `---\nid: abcdef12\ntitle: Bad\nstatus: open\ndeps: []\ncreated: 2024-01-01T00:00:00.000Z\npriority: ${priority}\n---\n\nBody\n`,
+      );
+
+      const task = await readTaskDocument(filePath);
+
+      expect(task.priority).toBeUndefined();
+    },
+  );
 
   it("creates a task with custom status", async () => {
     const task = await store.create("Draft task", { status: "draft" });
@@ -444,6 +476,28 @@ describe("notes", () => {
       "Second note",
       "Third note",
     ]);
+  });
+
+  it("gives concurrent creates distinct ids when random ids collide", async () => {
+    cryptoState.collide = true;
+    const [first, second] = await Promise.all([store.create("First"), store.create("Second")]);
+    cryptoState.collideBudget = 0;
+
+    expect(first.id).not.toBe(second.id);
+    expect((await store.get(first.id))?.title).toBe("First");
+    expect((await store.get(second.id))?.title).toBe("Second");
+  });
+
+  it("does not lose concurrent notes or updates", async () => {
+    const task = await store.create("Task");
+    await Promise.all([
+      store.addNote(task.id, "A"),
+      store.addNote(task.id, "B"),
+      store.update(task.id, { title: "Renamed" }),
+    ]);
+    const updated = await store.get(task.id);
+    expect(updated?.notes.map((n) => n.content).sort()).toEqual(["A", "B"]);
+    expect(updated?.title).toBe("Renamed");
   });
 });
 

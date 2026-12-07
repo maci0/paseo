@@ -29,11 +29,14 @@ export interface StampGeometry {
   offsetY: number;
 }
 
+const MONOSPACE_FONT_PATTERNS = MONOSPACE_FONT_CANDIDATES.map(
+  (candidate) => new RegExp(`^\\s*Font:\\s*${candidate}\\b`, "im"),
+);
+
 export function resolveMonospaceFont(fontsListOutput: string): string {
-  for (const candidate of MONOSPACE_FONT_CANDIDATES) {
-    const regex = new RegExp(`^\\s*Font:\\s*${candidate}\\b`, "im");
-    if (regex.test(fontsListOutput)) {
-      return candidate;
+  for (let index = 0; index < MONOSPACE_FONT_CANDIDATES.length; index++) {
+    if (MONOSPACE_FONT_PATTERNS[index]!.test(fontsListOutput)) {
+      return MONOSPACE_FONT_CANDIDATES[index];
     }
   }
   return "Courier";

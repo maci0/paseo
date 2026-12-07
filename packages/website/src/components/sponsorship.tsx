@@ -276,7 +276,15 @@ export function HomepageSponsorsSection() {
               rel="noopener noreferrer"
               className="block"
             >
-              <img src={sponsor.logo.onDark} alt={sponsor.name} className="h-7 w-auto sm:h-12" />
+              <img
+                src={sponsor.logo.onDark}
+                alt={sponsor.name}
+                width={sponsor.logoSize.width}
+                height={sponsor.logoSize.height}
+                loading="lazy"
+                decoding="async"
+                className="h-7 w-auto sm:h-12"
+              />
             </a>
             <p className="mt-2 max-w-60 text-xs text-balance text-white/55 sm:text-sm">
               {sponsor.description}
@@ -373,6 +381,10 @@ export function SponsorsSection({ placement }: SponsorsSectionProps) {
               <img
                 src={sponsor.logo.onDark}
                 alt={sponsor.name}
+                width={sponsor.logoSize.width}
+                height={sponsor.logoSize.height}
+                loading="lazy"
+                decoding="async"
                 className={`${style.logo} w-auto`}
               />
             </a>

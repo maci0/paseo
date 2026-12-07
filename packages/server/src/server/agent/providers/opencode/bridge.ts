@@ -19,6 +19,12 @@ import {
 import type { McpClientTool } from "../../mcp-client-connection.js";
 
 const INTERNAL_PREFIX = "/_internal/opencode";
+const CONTEXT_PATH_PATTERN = new RegExp(`^${INTERNAL_PREFIX}/sessions/([^/]+)/context$`);
+const MCP_TOOL_PATH_PATTERN = new RegExp(`^${INTERNAL_PREFIX}/sessions/([^/]+)/mcp-tools/([^/]+)$`);
+const DESCENDANT_PATH_PATTERN = new RegExp(
+  `^${INTERNAL_PREFIX}/sessions/([^/]+)/descendants/([^/]+)$`,
+);
+const TOOL_PATH_PATTERN = new RegExp(`^${INTERNAL_PREFIX}/sessions/([^/]+)/tools/([^/]+)$`);
 const MAX_REQUEST_BYTES = 1024 * 1024;
 
 class OpenCodeBridgeClientError extends Error {
@@ -212,18 +218,14 @@ export class OpenCodeBridge {
       return;
     }
 
-    const contextMatch = url.pathname.match(
-      new RegExp(`^${INTERNAL_PREFIX}/sessions/([^/]+)/context$`),
-    );
+    const contextMatch = url.pathname.match(CONTEXT_PATH_PATTERN);
     if (request.method === "GET" && contextMatch) {
       const binding = this.requireBinding(decodeURIComponent(contextMatch[1]));
       sendJson(response, 200, sessionContext(binding, url.searchParams.has("tools")));
       return;
     }
 
-    const mcpMatch = url.pathname.match(
-      new RegExp(`^${INTERNAL_PREFIX}/sessions/([^/]+)/mcp-tools/([^/]+)$`),
-    );
+    const mcpMatch = url.pathname.match(MCP_TOOL_PATH_PATTERN);
     if (request.method === "POST" && mcpMatch) {
       await this.executeMcpTool({
         sessionId: decodeURIComponent(mcpMatch[1]),
@@ -234,9 +236,7 @@ export class OpenCodeBridge {
       return;
     }
 
-    const descendantMatch = url.pathname.match(
-      new RegExp(`^${INTERNAL_PREFIX}/sessions/([^/]+)/descendants/([^/]+)$`),
-    );
+    const descendantMatch = url.pathname.match(DESCENDANT_PATH_PATTERN);
     if (request.method === "POST" && descendantMatch) {
       const binding = this.requireBinding(decodeURIComponent(descendantMatch[1]));
       await binding.adoptDescendant?.(decodeURIComponent(descendantMatch[2]));
@@ -244,9 +244,7 @@ export class OpenCodeBridge {
       return;
     }
 
-    const toolMatch = url.pathname.match(
-      new RegExp(`^${INTERNAL_PREFIX}/sessions/([^/]+)/tools/([^/]+)$`),
-    );
+    const toolMatch = url.pathname.match(TOOL_PATH_PATTERN);
     if (request.method === "POST" && toolMatch) {
       await this.executeTool({
         sessionId: decodeURIComponent(toolMatch[1]),

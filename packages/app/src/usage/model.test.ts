@@ -215,6 +215,14 @@ describe("displayPercent", () => {
   it("has no percent when the window reports none", () => {
     expect(displayPercent(window({}), "remaining")).toBeNull();
   });
+
+  it("saturates out-of-range shares and drops non-finite ones", () => {
+    expect(displayPercent(window({ remainingPct: 150 }), "used")).toBe(0);
+    expect(displayPercent(window({ remainingPct: -20 }), "remaining")).toBe(0);
+    expect(displayPercent(window({ usedPct: 150 }), "used")).toBe(100);
+    expect(displayPercent(window({ usedPct: Number.NaN }), "used")).toBeNull();
+    expect(displayPercent(window({ remainingPct: Number.POSITIVE_INFINITY }), "used")).toBeNull();
+  });
 });
 
 describe("resolveUsageRefresh", () => {

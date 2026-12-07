@@ -43,13 +43,18 @@ class LRUCache<K, V> {
 }
 
 const tokenizationCache = new LRUCache<string, HighlightToken[][]>(200);
+const keyedLinesCache = new LRUCache<string, KeyedLine[]>(200);
+
+function tokenizationCacheKey(code: string, filename: string): string {
+  return `${filename.length}:${filename}${code}`;
+}
 
 // Tokenize `code` to per-line tokens, cached. Returns null when the filename is absent,
 // the input exceeds the size cap, or parsing throws.
 export function tokenizeToLines(code: string, filename: string | null): HighlightToken[][] | null {
   if (!filename) return null;
   if (code.length > MAX_HIGHLIGHT_CHARS) return null;
-  const cacheKey = `${filename.length}:${filename}${code}`;
+  const cacheKey = tokenizationCacheKey(code, filename);
   const cached = tokenizationCache.get(cacheKey);
   if (cached) return cached;
   let lines: HighlightToken[][];
@@ -73,6 +78,13 @@ function toKeyedLine(tokens: HighlightToken[], lineIndex: number): KeyedLine {
 }
 
 export function highlightToKeyedLines(code: string, filename: string | null): KeyedLine[] | null {
+  if (!filename || code.length > MAX_HIGHLIGHT_CHARS) return null;
+  const cacheKey = tokenizationCacheKey(code, filename);
+  const cached = keyedLinesCache.get(cacheKey);
+  if (cached) return cached;
   const lines = tokenizeToLines(code, filename);
-  return lines ? lines.map(toKeyedLine) : null;
+  if (!lines) return null;
+  const keyed = lines.map(toKeyedLine);
+  keyedLinesCache.set(cacheKey, keyed);
+  return keyed;
 }

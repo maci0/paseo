@@ -32,6 +32,8 @@ export function formatProviderUsageLabel(id: string, label: string, t: TFunction
 }
 
 export function clampPct(value: number): number {
+  // NaN has no share; infinities saturate to the ends instead of reading as empty.
+  if (Number.isNaN(value)) return 0;
   return Math.max(0, Math.min(100, value));
 }
 
@@ -194,6 +196,7 @@ export function formatAgo(
 
 /** A balance amount as the app's language writes it: "$1,234.50", "12,345". */
 export function formatAmount(value: number, unit: UsageBalanceUnit, locale?: string): string {
+  if (!Number.isFinite(value)) value = 0;
   switch (unit) {
     case "usd":
       return new Intl.NumberFormat(locale, { style: "currency", currency: "USD" }).format(value);

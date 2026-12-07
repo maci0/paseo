@@ -331,6 +331,7 @@ class InMemoryHubRelationships implements HubRelationshipRemote {
   private enrollmentPermissions: string[] | null = null;
   private revokeFailures = 0;
   private revocationGate: Deferred<void> | null = null;
+  private permissionUpdateGate: Deferred<void> | null = null;
   private readonly relationships = new Set<string>();
   readonly enrollmentSnapshots: RelationshipInvocationSnapshot[] = [];
   readonly socketSnapshots: RelationshipInvocationSnapshot[] = [];
@@ -425,7 +426,18 @@ class InMemoryHubRelationships implements HubRelationshipRemote {
     credential: string;
     permissions: string[];
   }): Promise<{ permissions: string[] }> {
+    await this.permissionUpdateGate?.promise;
     return { permissions: input.permissions.slice() };
+  }
+
+  holdPermissionUpdate(): void {
+    this.permissionUpdateGate = deferred<void>();
+  }
+
+  completePermissionUpdate(): void {
+    if (!this.permissionUpdateGate) throw new Error("No permission update is waiting");
+    this.permissionUpdateGate.resolve();
+    this.permissionUpdateGate = null;
   }
 
   openSocket(input: HubSocketCredentials, events: HubSocketEvents): HubSocketConnection {
@@ -588,6 +600,10 @@ export class HubRelationshipHarness {
     );
   }
 
+  beginGrantPermission(permission: string): RelationshipOperation {
+    return { result: this.grantPermission(permission) };
+  }
+
   beginDisconnect(force = false): RelationshipOperation {
     return { result: this.disconnect(force) };
   }
@@ -698,6 +714,14 @@ export class HubRelationshipHarness {
 
   failRevocations(count: number): void {
     this.remote.failRevocations(count);
+  }
+
+  holdPermissionUpdate(): void {
+    this.remote.holdPermissionUpdate();
+  }
+
+  completePermissionUpdate(): void {
+    this.remote.completePermissionUpdate();
   }
 
   holdRevocation(): void {

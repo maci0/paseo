@@ -50,6 +50,36 @@ function searchPattern(query: string): RegExp {
   return new RegExp(source, "giu");
 }
 
+// A match needs every query term in one rendered block. Most messages contain
+// none of the terms at all, so a case-folded substring check on the raw text
+// skips the Markdown parse for those. The check is its own prefilter and is
+// never counted: the parsed blocks still decide the count. Raw text keeps
+// Markdown syntax and entities (`&amp;`), so decode the entities the renderer
+// resolves and check each term, not the joined phrase, since terms may sit on
+// opposite sides of formatting. A term split by inline markup (`he**l**lo`)
+// misses this check; that is the accepted cost of skipping the parse.
+const SEARCH_ENTITY_DECODINGS: readonly (readonly [RegExp, string])[] = [
+  [/&amp;/g, "&"],
+  [/&lt;/g, "<"],
+  [/&gt;/g, ">"],
+  [/&quot;/g, '"'],
+  [/&#39;/g, "'"],
+  [/&apos;/g, "'"],
+  [/&nbsp;/g, " "],
+];
+
+function mayContainQuery(raw: string, terms: readonly string[]): boolean {
+  if (!raw.includes("&")) {
+    return terms.every((term) => raw.toLowerCase().includes(term));
+  }
+  let haystack = raw;
+  for (const [pattern, replacement] of SEARCH_ENTITY_DECODINGS) {
+    if (pattern.test(haystack)) haystack = haystack.replace(pattern, replacement);
+  }
+  const folded = haystack.toLowerCase();
+  return terms.every((term) => folded.includes(term));
+}
+
 function countMatches(text: string, pattern: RegExp): number {
   let count = 0;
   for (const _ of text.matchAll(pattern)) count += 1;
@@ -60,12 +90,17 @@ export async function searchTimeline({ rows, query, cursor = 0 }: SearchInput) {
   const locations: SearchLocation[] = [];
   if (!query.trim()) return { locations, nextCursor: null };
   const pattern = searchPattern(query);
+  const terms = query
+    .trim()
+    .split(/\s+/)
+    .map((term) => term.toLowerCase());
   let lastYield = performance.now();
   for (const entry of projectTimelineRows({ rows, mode: "projected" })) {
     if (entry.seqEnd <= cursor) continue;
     const item = entry.item;
     if (item.type !== "user_message" && item.type !== "assistant_message") continue;
     const raw = item.text.replace(/\r/g, "");
+    if (!mayContainQuery(raw, terms)) continue;
     const blocks = item.type === "assistant_message" ? searchableBlocks(raw) : [raw];
     const count = blocks.reduce((sum, block) => sum + countMatches(block, pattern), 0);
     if (count) {

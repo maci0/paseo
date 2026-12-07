@@ -178,7 +178,10 @@ export function createWorkerTerminalManager(
   const terminalActivityTokenById = new Map<string, string>();
   // Creation owns a reference to the session independently of the live-terminal
   // index. Only terminalCreated registers it; terminalExit removes it permanently.
-  const pendingCreationsById = new Map<string, { session: TerminalSession | null }>();
+  const pendingCreationsById = new Map<
+    string,
+    { session: TerminalSession | null; settled: Promise<void> }
+  >();
   const terminalsChangedListeners = new Set<TerminalsChangedListener>();
   const terminalActivityListeners = new Set<TerminalActivityListener>();
   const terminalWorkspaceContributionChangedListeners =
@@ -840,8 +843,22 @@ export function createWorkerTerminalManager(
       const terminalId = options.id ?? randomUUID();
       const activityToken = createActivityToken();
       const terminalActivityUrl = managerOptions.getTerminalActivityUrl?.() ?? null;
+      // Queue behind an in-flight create for this id. The check and the
+      // pending-record install below must not span an await: two concurrent
+      // calls here would both pass an async check before either installs,
+      // then clobber each other's pending record and activity token.
+      for (let prior = pendingCreationsById.get(terminalId); prior; ) {
+        await prior.settled;
+        prior = pendingCreationsById.get(terminalId);
+      }
       terminalActivityTokenById.set(terminalId, activityToken);
-      const creation = { session: null as TerminalSession | null };
+      let settleCreation: (() => void) | undefined;
+      const creation = {
+        session: null as TerminalSession | null,
+        settled: new Promise<void>((resolve) => {
+          settleCreation = resolve;
+        }),
+      };
       pendingCreationsById.set(terminalId, creation);
       try {
         const environment = resolveCreateEnvironment();
@@ -864,7 +881,10 @@ export function createWorkerTerminalManager(
         terminalActivityTokenById.delete(terminalId);
         throw error;
       } finally {
-        pendingCreationsById.delete(terminalId);
+        if (pendingCreationsById.get(terminalId) === creation) {
+          pendingCreationsById.delete(terminalId);
+        }
+        settleCreation?.();
       }
     },
 

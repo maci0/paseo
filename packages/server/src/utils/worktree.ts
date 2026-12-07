@@ -1410,21 +1410,24 @@ export async function listGitWorktrees({ cwd }: { cwd: string }): Promise<GitWor
     envOverlay: READ_ONLY_GIT_ENV,
   });
   const cwdWorktree = await normalizePathForOwnership(toplevel.replace(/\r?\n$/, ""));
-  const worktrees: GitWorktree[] = [];
-  for (const entry of entries) {
-    if (entry.unusable) continue;
-    // A locked worktree whose directory was deleted is neither prunable nor workable.
-    if (!(await pathExists(entry.path))) continue;
-    const path = await normalizePathForOwnership(entry.path);
-    worktrees.push({
-      path,
-      branchName: entry.branchName ?? null,
-      head: entry.head ?? null,
-      createdAt: await resolveWorktreeCreatedAtIso(path),
-      containsCwd: path === cwdWorktree,
-    });
-  }
-  return worktrees;
+  // Normalize + stat are independent per entry; ownership realpath is already
+  // bounded by ownershipIdentityIo (pLimit 2), so concurrency stays capped there.
+  const usable = entries.filter((entry) => !entry.unusable);
+  const resolved = await Promise.all(
+    usable.map(async (entry) => {
+      // A locked worktree whose directory was deleted is neither prunable nor workable.
+      if (!(await pathExists(entry.path))) return null;
+      const path = await normalizePathForOwnership(entry.path);
+      return {
+        path,
+        branchName: entry.branchName ?? null,
+        head: entry.head ?? null,
+        createdAt: await resolveWorktreeCreatedAtIso(path),
+        containsCwd: path === cwdWorktree,
+      };
+    }),
+  );
+  return resolved.filter((entry): entry is GitWorktree => entry !== null);
 }
 
 export interface ListPaseoWorktreesOptions {

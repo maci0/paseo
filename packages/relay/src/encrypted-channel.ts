@@ -125,7 +125,10 @@ export function base64EncryptedWireByteLength(plaintextBytes: number): number {
 }
 
 export function maxBase64EncryptedPlaintextByteLength(wireBytes: number): number {
-  return Math.floor(wireBytes / 4) * 3 - ENCRYPTED_PAYLOAD_OVERHEAD_BYTES;
+  if (!Number.isFinite(wireBytes) || wireBytes <= 0) {
+    return 0;
+  }
+  return Math.max(0, Math.floor(wireBytes / 4) * 3 - ENCRYPTED_PAYLOAD_OVERHEAD_BYTES);
 }
 const REHANDSHAKE_KEY_MISMATCH_CLOSE_REASON = "E2EE re-handshake key mismatch";
 
@@ -324,6 +327,7 @@ export class EncryptedChannel {
   private events: EncryptedChannelEvents;
   private options: EncryptedChannelOptions;
   private pendingSends: Array<string | ArrayBuffer> = [];
+  private flushingPendingSends = false;
   private onOpenCallbacks: Array<() => void> = [];
   private onCloseCallbacks: Array<() => void> = [];
 
@@ -364,6 +368,10 @@ export class EncryptedChannel {
         if (isE2EEReadyMessage(parsed)) {
           this.options.binaryCiphertext = supportsBinaryCiphertext(parsed);
           this.state = "open";
+          // Mark the drain before notifying, so sends issued by open
+          // callbacks queue behind the handshake backlog instead of
+          // overtaking it.
+          this.flushingPendingSends = true;
           this.events.onopen?.();
           for (const cb of this.onOpenCallbacks) cb();
           try {
@@ -460,7 +468,9 @@ export class EncryptedChannel {
   }
 
   async send(data: string | ArrayBuffer): Promise<void> {
-    if (this.state === "handshaking") {
+    // Sends issued while the handshake backlog drains must queue behind it;
+    // going straight to the transport would let them overtake earlier sends.
+    if (this.state === "handshaking" || this.flushingPendingSends) {
       if (this.pendingSends.length >= MAX_PENDING_SENDS) {
         this.pendingSends.shift();
       }
@@ -472,6 +482,10 @@ export class EncryptedChannel {
       throw new Error("Channel not open");
     }
 
+    await this.sendNow(data);
+  }
+
+  private async sendNow(data: string | ArrayBuffer): Promise<void> {
     const ciphertext = encrypt(this.sharedKey, data);
     if (this.options.binaryCiphertext && data instanceof ArrayBuffer) {
       await this.transport.send(ciphertext);
@@ -493,10 +507,17 @@ export class EncryptedChannel {
 
   private async flushPendingSends(): Promise<void> {
     if (this.state !== "open") return;
-    const pending = this.pendingSends;
-    this.pendingSends = [];
-    for (const item of pending) {
-      await this.send(item);
+    this.flushingPendingSends = true;
+    try {
+      while (this.pendingSends.length > 0) {
+        const pending = this.pendingSends;
+        this.pendingSends = [];
+        for (const item of pending) {
+          await this.sendNow(item);
+        }
+      }
+    } finally {
+      this.flushingPendingSends = false;
     }
   }
 

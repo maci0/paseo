@@ -104,6 +104,64 @@ test("stop tokens follow a live item and change when an id is reused", () => {
   expect(second.stopToken).not.toBe(first.stopToken);
 });
 
+test("admits only one concurrent daemon stop for a token", async () => {
+  const store = new AgentBackgroundWorkStore();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let stops = 0;
+  store.setDaemonBackgroundWork({
+    agentId: "agent",
+    namespace: "heartbeat",
+    id: "schedule-1",
+    kind: "heartbeat",
+    description: "Check build",
+    startedAt: T0,
+    stop: async () => {
+      stops += 1;
+      await gate;
+    },
+  });
+  const [item] = store.list("agent");
+
+  const first = store.stopDaemon("agent", item.id, item.stopToken!);
+  await expect(store.stopDaemon("agent", item.id, item.stopToken!)).rejects.toThrow(
+    "Background work is no longer available to stop",
+  );
+  release();
+  await first;
+  expect(stops).toBe(1);
+});
+
+test("rotates the daemon stop token when replaced during an in-flight stop", async () => {
+  const store = new AgentBackgroundWorkStore();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const input = {
+    agentId: "agent",
+    namespace: "heartbeat" as const,
+    id: "schedule-1",
+    kind: "heartbeat",
+    description: "Check build",
+    startedAt: T0,
+  };
+  store.setDaemonBackgroundWork({ ...input, stop: () => gate });
+  const [first] = store.list("agent");
+  const stopping = store.stopDaemon("agent", first.id, first.stopToken!);
+
+  store.setDaemonBackgroundWork({ ...input, stop: async () => undefined });
+  const [replacement] = store.list("agent");
+  expect(replacement.stopToken).not.toBe(first.stopToken);
+  await expect(store.stopDaemon("agent", first.id, first.stopToken!)).rejects.toThrow(
+    "Background work is no longer available to stop",
+  );
+  release();
+  await stopping;
+});
+
 test("revokes a stop token while inventory ownership is being re-established", () => {
   const store = new AgentBackgroundWorkStore();
   const item = { id: "1", kind: "shell", description: null, canStop: true };

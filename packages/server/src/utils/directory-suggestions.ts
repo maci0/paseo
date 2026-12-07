@@ -130,7 +130,12 @@ const pendingFilesystemCalls = new Map<string, Promise<unknown>>();
 function sharedFilesystemCall<T>(key: string, call: () => Promise<T>): Promise<T> {
   const pending = pendingFilesystemCalls.get(key);
   if (pending) return pending as Promise<T>;
-  const started = filesystemCalls(call).finally(() => pendingFilesystemCalls.delete(key));
+  const started = filesystemCalls(call).finally(() => {
+    // A caller with no pending entry may have restarted this key meanwhile.
+    if (pendingFilesystemCalls.get(key) === started) {
+      pendingFilesystemCalls.delete(key);
+    }
+  });
   pendingFilesystemCalls.set(key, started);
   return started;
 }

@@ -87,4 +87,42 @@ describe("OpenAISTT", () => {
       }),
     );
   });
+
+  test("ignores non-finite logprobs instead of averaging them into a confident transcript", async () => {
+    // typeof NaN is "number", so a guard on type alone let NaN reach the
+    // average; NaN < threshold is false, so the transcript passed as confident
+    // and avgLogprob serialized to null downstream.
+    transcriptionsCreateMock.mockImplementation(async () => ({
+      text: "garbled",
+      logprobs: [
+        { token: "ga", logprob: Number.NaN },
+        { token: "rbled", logprob: -12 },
+      ],
+    }));
+
+    const provider = new OpenAISTT(
+      { apiKey: "sk-test", model: "gpt-4o-transcribe" },
+      pino({ level: "silent" }),
+    );
+    const session = provider.createSession({ logger: pino({ level: "silent" }) });
+
+    const finalEvent = new Promise<{ avgLogprob?: number; isLowConfidence?: boolean }>(
+      (resolve, reject) => {
+        session.on("transcript", (event) => {
+          if (event.isFinal) resolve(event);
+        });
+        session.on("error", (error) => {
+          reject(error instanceof Error ? error : new Error(String(error)));
+        });
+      },
+    );
+
+    await session.connect();
+    session.appendPcm16(Buffer.from([0, 0, 0, 0]));
+    session.commit();
+
+    const event = await finalEvent;
+    expect(event.avgLogprob).toBeUndefined();
+    expect(event.isLowConfidence).toBe(false);
+  });
 });

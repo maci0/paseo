@@ -10,13 +10,23 @@ const SIZE_CLASS = {
   lg: "h-14 w-14 text-xl",
 } as const;
 
+const SIZE_PX: Record<keyof typeof SIZE_CLASS, number> = { xs: 16, sm: 20, lg: 56 };
+
 export function AuthorAvatar({ author, size }: { author: Author; size: keyof typeof SIZE_CLASS }) {
   const url = authorAvatarUrl(author);
   const className = `flex flex-shrink-0 items-center justify-center overflow-hidden rounded-full border border-white/10 bg-white/[0.06] font-medium text-white/60 ${SIZE_CLASS[size]}`;
   if (url) {
     return (
       <span className={className}>
-        <img src={url} alt="" loading="lazy" className="h-full w-full object-cover" />
+        <img
+          src={url}
+          alt=""
+          width={SIZE_PX[size]}
+          height={SIZE_PX[size]}
+          loading="lazy"
+          decoding="async"
+          className="h-full w-full object-cover"
+        />
       </span>
     );
   }

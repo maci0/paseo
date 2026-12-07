@@ -4,6 +4,7 @@ import {
   type MeasuredStep,
   measuredTurnMetrics,
   ReplayedTurns,
+  tokensMetric,
   type TurnMessageReader,
   TurnMeter,
 } from "./turn-metrics.js";
@@ -84,6 +85,21 @@ describe("measured turn metrics", () => {
       toolMs: null,
     });
     expect(metrics.find((metric) => metric.label === "Speed")).toBeUndefined();
+  });
+
+  test("a sum overflowing the finite range hides its total instead of showing Infinity", () => {
+    const metrics = measuredTurnMetrics({
+      steps: [step({ costUsd: 1e308 }), step({ costUsd: 1e308 })],
+      startedAt: null,
+      endedAt: null,
+      toolMs: null,
+    });
+    expect(metrics.find((metric) => metric.label === "Cost")).toBeUndefined();
+  });
+
+  test("non-finite token totals show nothing rather than a zero pair", () => {
+    expect(tokensMetric({ input: Number.NaN, output: 5 })).toEqual([]);
+    expect(tokensMetric({ input: 5, output: Number.POSITIVE_INFINITY })).toEqual([]);
   });
 
   test("a turn without steps reports nothing", () => {
