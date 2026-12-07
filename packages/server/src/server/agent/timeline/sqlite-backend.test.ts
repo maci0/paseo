@@ -2,9 +2,15 @@ import { describe, expect, it } from "vitest";
 import type { AgentTimelineItem } from "../agent-sdk-types.js";
 import type { AgentTimelineFetchOptions } from "../agent-timeline-store-types.js";
 import type { ProviderSubagentDescriptor } from "../provider-subagents/store.js";
-import type { DaemonDatabase, ReadSql, WriteSql } from "../../database/index.js";
+import {
+  openDaemonDatabase,
+  type DaemonDatabase,
+  type ReadSql,
+  type WriteSql,
+} from "../../database/index.js";
 import { MemoryTimelineBackend } from "./internal/memory-backend.js";
-import { SqliteTimelineBackend } from "./internal/sqlite-backend.js";
+import { SqliteTimelineBackend, timelineSchema } from "./internal/sqlite-backend.js";
+import { createTestLogger } from "../../../test-utils/test-logger.js";
 import { nextTestDatabasePath } from "../../test-utils/test-database-path.js";
 import { DeferredTimelineBackend, openTestTimelineDatabase } from "./testing.js";
 import {
@@ -566,4 +572,31 @@ describe("SQLite timeline reads", () => {
     await timeline.close();
     database.close();
   });
+});
+
+it("indexes existing prompts and finds the first active match after reopening", () => {
+  const path = nextTestDatabasePath();
+  const oldSchema = { ...timelineSchema, migrations: timelineSchema.migrations.slice(0, 2) };
+  const original = openDaemonDatabase({ path, modules: [oldSchema], logger: createTestLogger() });
+  try {
+    const backend = new SqliteTimelineBackend(original);
+    backend.create(scope, {});
+    backend.append(scope, [
+      entry({ type: "user_message", text: "first", messageId: "shared" }, { turnId: "t1" }),
+      entry({ type: "user_message", text: "second", messageId: "shared" }, { turnId: "t2" }),
+      entry({ type: "user_message", text: "retired", messageId: "retired" }, { turnId: "t3" }),
+    ]);
+    backend.retire(scope, { retireFromSeq: 3, selectChildren: () => [] });
+  } finally {
+    original.close();
+  }
+
+  const database = openTestTimelineDatabase(path);
+  try {
+    const backend = new SqliteTimelineBackend(database);
+    expect(backend.findPromptSeq(scope, "shared")).toBe(1);
+    expect(backend.findPromptSeq(scope, "retired")).toBeUndefined();
+  } finally {
+    database.close();
+  }
 });

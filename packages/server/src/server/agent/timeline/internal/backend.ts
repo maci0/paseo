@@ -171,6 +171,8 @@ export interface AgentTimelineBackend {
     scope: TimelineScope,
     window?: TimelinePromptWindow,
   ): MaybePromise<ProjectedTimelineRow[]>;
+  /** Sequence of the earliest active prompt with this message ID. */
+  findPromptSeq(scope: TimelineScope, messageId: string): MaybePromise<number | undefined>;
   setRewind(scope: TimelineScope, rewind: TimelineRewindIntent | null): MaybePromise<TimelineHead>;
   setProviderSwitch(
     scope: TimelineScope,

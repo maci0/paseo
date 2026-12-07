@@ -140,12 +140,22 @@ ALTER TABLE timeline_scopes ADD COLUMN provider_switch TEXT;
 ALTER TABLE timeline_scopes ADD COLUMN active_segment_start_seq INTEGER NOT NULL DEFAULT 0;
 `;
 
+const PROMPT_MESSAGE_ID = "json_extract(row, '$.item.messageId')";
+const ACTIVE_PROMPT = "retired_by IS NULL AND item_type = 'user_message'";
+
 /** The timeline store's schema in the daemon database. */
 export const timelineSchema: SchemaModule = {
   name: "timeline",
   migrations: [
     { up: (sql) => sql.exec(SCHEMA_V1) },
     { breaking: true, up: (sql) => sql.exec(SCHEMA_V2) },
+    {
+      up: (sql) =>
+        sql.exec(
+          `CREATE INDEX timeline_rows_prompt_message ON timeline_rows
+           (scope_id, ${PROMPT_MESSAGE_ID}, seq_start) WHERE ${ACTIVE_PROMPT}`,
+        ),
+    },
   ],
 };
 
@@ -254,6 +264,18 @@ export class SqliteTimelineBackend implements AgentTimelineBackend {
       const identity = timelineItemIdentity(entry.item);
       if (identity === null || findIdentityRow(sql, id, identity)) return false;
       return hasRetiredKey(sql, id, "identity", identity);
+    });
+  }
+
+  findPromptSeq(scope: TimelineScope, messageId: string): number | undefined {
+    return this.database.read((sql) => {
+      const { id } = requireScope(sql, scope);
+      return sql.get<{ seq_start: number }>(
+        `SELECT seq_start FROM timeline_rows WHERE scope_id = ? AND ${ACTIVE_PROMPT}
+         AND ${PROMPT_MESSAGE_ID} = ? ORDER BY seq_start LIMIT 1`,
+        id,
+        messageId,
+      )?.seq_start;
     });
   }
 

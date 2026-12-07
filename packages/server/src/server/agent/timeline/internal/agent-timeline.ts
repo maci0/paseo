@@ -586,15 +586,15 @@ export class AgentTimeline {
       const head = await this.requireHead(scope);
       if (head.rewind) throw new TimelineRewindPendingError(head.rewind);
       if (head.providerSwitch) throw new TimelineProviderSwitchPendingError(head.providerSwitch);
-      const target = (await this.prompts(scope)).find((prompt) => prompt.messageId === messageId);
-      if (!target) throw new TimelineRewindTargetError(messageId);
-      if (target.seqStart <= head.activeSegmentStartSeq) {
+      const targetSeq = await this.backendFor(scope).findPromptSeq(scope, messageId);
+      if (targetSeq === undefined) throw new TimelineRewindTargetError(messageId);
+      if (targetSeq <= head.activeSegmentStartSeq) {
         throw new TimelineRewindSegmentBoundaryError(messageId);
       }
       const intent: TimelineRewindIntent = {
         id: randomUUID(),
         messageId,
-        targetSeq: target.seqStart,
+        targetSeq,
       };
       await this.backendFor(scope).setRewind(scope, intent);
       return intent;
