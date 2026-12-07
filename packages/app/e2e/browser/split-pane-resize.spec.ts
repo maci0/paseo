@@ -58,6 +58,26 @@ async function splitRight({
   await expect(splitDividers(page)).toHaveCount(expectedDividers);
 }
 
+async function expectImmediateDividerHighlight(divider: Locator) {
+  await divider.evaluate((element) => {
+    element.addEventListener(
+      "pointerover",
+      () => {
+        const highlight = element.querySelector(
+          '[data-testid="workspace-split-resize-handle-highlight"]',
+        );
+        element.setAttribute(
+          "data-hover-opacity",
+          highlight ? getComputedStyle(highlight).opacity : "0",
+        );
+      },
+      { once: true },
+    );
+  });
+  await divider.getByRole("separator").hover();
+  await expect(divider).toHaveAttribute("data-hover-opacity", "1");
+}
+
 test.describe("Split pane resize", () => {
   test("every divider drags in a four-pane row", async ({ page }) => {
     await page.setViewportSize({ width: 1600, height: 900 });
@@ -69,6 +89,8 @@ test.describe("Split pane resize", () => {
       await splitRight({ page, expectedDividers: 1 });
       await splitRight({ page, expectedDividers: 2 });
       await splitRight({ page, expectedDividers: 3 });
+
+      await expectImmediateDividerHighlight(splitDividers(page).first());
 
       for (const index of [0, 1, 2]) {
         await expectDividerFollowsDrag({ page, index });
