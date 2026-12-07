@@ -349,73 +349,44 @@ export default function TerminalEmulator({
     const VERTICAL_CANCEL_PX = 12;
     const HORIZONTAL_DOMINANCE_RATIO = 1.2;
 
-    let tracking = false;
     let activePointerId: number | null = null;
     let startX = 0;
     let startY = 0;
-    let fired = false;
 
     const reset = () => {
-      tracking = false;
       activePointerId = null;
-      startX = 0;
-      startY = 0;
-      fired = false;
-    };
-
-    const shouldTreatAsVertical = (dx: number, dy: number) => {
-      const absDx = Math.abs(dx);
-      const absDy = Math.abs(dy);
-      if (absDy < VERTICAL_CANCEL_PX) {
-        return false;
-      }
-      return absDy > absDx;
-    };
-
-    const shouldTreatAsHorizontal = (dx: number, dy: number) => {
-      const absDx = Math.abs(dx);
-      const absDy = Math.abs(dy);
-      if (absDx < SWIPE_MIN_PX) {
-        return false;
-      }
-      if (absDy === 0) {
-        return true;
-      }
-      return absDx / absDy >= HORIZONTAL_DOMINANCE_RATIO;
+      root.removeEventListener("pointermove", onPointerMove);
     };
 
     const onPointerDown = (event: PointerEvent) => {
       if (!event.isPrimary) {
         return;
       }
-      tracking = true;
-      fired = false;
       activePointerId = event.pointerId;
       startX = event.clientX;
       startY = event.clientY;
+      root.addEventListener("pointermove", onPointerMove, { passive: false });
     };
 
     const onPointerMove = (event: PointerEvent) => {
-      if (!tracking || fired) {
-        return;
-      }
-      if (activePointerId !== null && event.pointerId !== activePointerId) {
+      if (event.pointerId !== activePointerId) {
         return;
       }
 
       const dx = event.clientX - startX;
-      const dy = event.clientY - startY;
+      const absDx = Math.abs(dx);
+      const absDy = Math.abs(event.clientY - startY);
 
-      if (shouldTreatAsVertical(dx, dy)) {
+      if (absDy >= VERTICAL_CANCEL_PX && absDy > absDx) {
         reset();
         return;
       }
 
-      if (!shouldTreatAsHorizontal(dx, dy)) {
+      if (absDx < SWIPE_MIN_PX || absDx / absDy < HORIZONTAL_DOMINANCE_RATIO) {
         return;
       }
 
-      fired = true;
+      reset();
 
       if (dx > 0) {
         onSwipeRight?.();
@@ -428,30 +399,19 @@ export default function TerminalEmulator({
       }
     };
 
-    const onPointerUp = (event: PointerEvent) => {
-      if (activePointerId !== null && event.pointerId !== activePointerId) {
-        return;
-      }
-      reset();
-    };
-
-    const onPointerCancel = (event: PointerEvent) => {
-      if (activePointerId !== null && event.pointerId !== activePointerId) {
-        return;
-      }
-      reset();
+    const onPointerEnd = (event: PointerEvent) => {
+      if (event.pointerId === activePointerId) reset();
     };
 
     root.addEventListener("pointerdown", onPointerDown, { passive: true });
-    root.addEventListener("pointermove", onPointerMove, { passive: false });
-    root.addEventListener("pointerup", onPointerUp, { passive: true });
-    root.addEventListener("pointercancel", onPointerCancel, { passive: true });
+    root.addEventListener("pointerup", onPointerEnd, { passive: true });
+    root.addEventListener("pointercancel", onPointerEnd, { passive: true });
 
     return () => {
       root.removeEventListener("pointerdown", onPointerDown);
-      root.removeEventListener("pointermove", onPointerMove);
-      root.removeEventListener("pointerup", onPointerUp);
-      root.removeEventListener("pointercancel", onPointerCancel);
+      reset();
+      root.removeEventListener("pointerup", onPointerEnd);
+      root.removeEventListener("pointercancel", onPointerEnd);
     };
   }, [onSwipeLeft, onSwipeRight, swipeGesturesEnabled]);
 
