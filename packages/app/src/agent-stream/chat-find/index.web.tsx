@@ -74,10 +74,10 @@ export function ChatFind({
   const model = useMemo(
     () =>
       new ChatFindModel({
-        search(query, cursor) {
+        search(query, cursor, pageSize) {
           const client = getHostRuntimeStore().getClient(serverId);
           if (!client) return Promise.reject(new Error("Host disconnected"));
-          return client.searchAgentTimeline({ agentId, query, cursor });
+          return client.searchAgentTimeline({ agentId, query, cursor, pageSize });
         },
         load(targetEpoch, seq) {
           return getHostRuntimeStore().fetchAgentTimeline(

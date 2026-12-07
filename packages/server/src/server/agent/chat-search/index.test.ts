@@ -253,3 +253,22 @@ it("counts repeated matches in a plain single-line assistant reply", async () =>
     nextCursor: null,
   });
 });
+
+it("uses an expanded page size without skipping the next match", async () => {
+  const history = rows([
+    { type: "user_message", text: "marker" },
+    { type: "user_message", text: "marker" },
+    { type: "user_message", text: "marker" },
+  ]);
+  const first = await searchTimeline({ rows: history, query: "marker", pageSize: 2 });
+  expect(first.locations.map(({ seq }) => seq)).toEqual([1, 2]);
+  expect(first.nextCursor).toBe(2);
+  const last = await searchTimeline({
+    rows: history,
+    query: "marker",
+    cursor: first.nextCursor!,
+    pageSize: 2,
+  });
+  expect(last.locations.map(({ seq }) => seq)).toEqual([3]);
+  expect(last.nextCursor).toBeNull();
+});
