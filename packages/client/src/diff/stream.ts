@@ -88,29 +88,30 @@ export class DiffStream {
       this.publish({ phase: "error", revision: frame.revision, error: frame.error });
       return;
     }
-    const previous = new Map(this.committed?.files.map((file) => [file.path, file]));
+    const previous = this.committed?.files;
+    let previousByPath: Map<string, ParsedDiffFile> | undefined;
+    const entries = pending.begin.entries;
+    let files: ParsedDiffFile[] | undefined;
     pending.entryPaths = undefined;
     const omitted = pending.omitted ?? new Set();
     for (const path of frame.omitted) omitted.add(path);
-    const files = pending.begin.entries.map((entry) => {
-      const old = previous.get(entry.path);
-      const body = pending.bodies.get(entry.path);
-      const isOmitted = omitted.delete(entry.path);
-      if (entry.content === "text" && !isOmitted && entry.body && !body)
-        throw new Error(`Missing diff body: ${entry.path}`);
-      if (
-        entry.content === "text" &&
-        !entry.body &&
-        !isOmitted &&
-        (!old || pending.begin.baseRevision === 0)
-      )
-        throw new Error(`Missing inherited diff: ${entry.path}`);
-      let file = materializeDiffFile(entry, body ?? null, isOmitted);
-      if (entry.content === "text" && !entry.body && !isOmitted && old)
-        file = { ...file, hunks: old.hunks, status: old.status };
-      return old && sameFile(old, file) ? old : file;
-    });
+    for (let index = 0; index < entries.length; index++) {
+      const entry = entries[index]!;
+      const atIndex = previous?.[index];
+      const old =
+        atIndex?.path === entry.path
+          ? atIndex
+          : previous &&
+            (previousByPath ??= new Map(previous.map((file) => [file.path, file]))).get(entry.path);
+      const file = resolveEntry(pending, entry, old, omitted.delete(entry.path));
+      if (!files && file !== atIndex) files = previous?.slice(0, index) ?? [];
+      files?.push(file);
+    }
     if (omitted.size > 0) throw new Error("Unknown omitted diff path");
+    if (!files) {
+      files = previous ?? [];
+      if (files.length > entries.length) files = files.slice(0, entries.length);
+    }
     const { revision, baseSha, headSha, mergeBaseSha } = pending.begin;
     this.committed = {
       phase: "ready",
@@ -122,6 +123,35 @@ export class DiffStream {
     this.publish(this.committed);
   }
 }
+function resolveEntry(
+  pending: PendingDiff,
+  entry: DiffBegin["entries"][number],
+  old: ParsedDiffFile | undefined,
+  isOmitted: boolean,
+): ParsedDiffFile {
+  const body = pending.bodies.get(entry.path);
+  if (entry.content === "text" && !isOmitted && entry.body && !body)
+    throw new Error(`Missing diff body: ${entry.path}`);
+
+  if (entry.content === "text" && !entry.body && !isOmitted) {
+    if (!old || pending.begin.baseRevision === 0)
+      throw new Error(`Missing inherited diff: ${entry.path}`);
+    if (
+      old.oldPath === (entry.oldPath ?? undefined) &&
+      old.isNew === (entry.change === "added") &&
+      old.isDeleted === (entry.change === "deleted") &&
+      old.additions === entry.additions &&
+      old.deletions === entry.deletions
+    ) {
+      return old;
+    }
+    return { ...materializeDiffFile(entry, null, false), hunks: old.hunks, status: old.status };
+  }
+
+  const file = materializeDiffFile(entry, body ?? null, isOmitted);
+  return old && sameFile(old, file) ? old : file;
+}
+
 function sameFile(a: ParsedDiffFile, b: ParsedDiffFile): boolean {
   if (
     a.path !== b.path ||

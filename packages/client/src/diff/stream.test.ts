@@ -87,7 +87,7 @@ test("publishes the initial tree, commits on End and buffers refreshes with stab
   stream.receive(end(2));
   const refreshed = states[2];
   if (refreshed.phase !== "ready") throw new Error("Expected ready");
-  expect(refreshed.files[0]).toBe(ready.files[0]);
+  expect(refreshed.files).toBe(ready.files);
 });
 test("superseded and stale frames cannot leave the client loading; End is authoritative", () => {
   const states: DiffState[] = [];
@@ -114,4 +114,37 @@ test("unchanged entries retain hunks, omissions override cache, removed paths di
   stream.receive({ ...begin(3, 2), entries: [] });
   stream.receive(end(3));
   expect(states.at(-1)).toMatchObject({ phase: "ready", files: [] });
+});
+
+test("inherited bodies survive reorder and metadata-only changes", () => {
+  const states: DiffState[] = [];
+  const stream = new DiffStream((state) => states.push(state));
+  const other = { ...entry, path: "b.ts" };
+  stream.receive({ ...begin(1), entries: [entry, other] });
+  stream.receive({
+    opcode: DiffOpcode.Bodies,
+    slot: 0,
+    revision: 1,
+    files: [
+      { path: entry.path, hunks: [] },
+      { path: other.path, hunks: [] },
+    ],
+  });
+  stream.receive(end(1));
+  const ready = states.at(-1);
+  if (ready?.phase !== "ready") throw new Error("Expected ready");
+
+  stream.receive({
+    ...begin(2, 1),
+    entries: [
+      { ...other, body: false, additions: 9 },
+      { ...entry, body: false },
+    ],
+  });
+  stream.receive(end(2));
+  const refreshed = states.at(-1);
+  if (refreshed?.phase !== "ready") throw new Error("Expected ready");
+  expect(refreshed.files[0]).toMatchObject({ path: "b.ts", additions: 9 });
+  expect(refreshed.files[0]!.hunks).toBe(ready.files[1]!.hunks);
+  expect(refreshed.files[1]).toBe(ready.files[0]);
 });
