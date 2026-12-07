@@ -71,6 +71,13 @@ it("finds ordinary Markdown entities and line breaks without requiring identical
   ]);
 });
 
+it("still normalizes embedded carriage returns and folds every query word", async () => {
+  const source = rows([{ type: "user_message", text: "FIR\rST SeCoNd" }]);
+  expect((await searchTimeline({ rows: source, query: "first second" })).locations).toEqual([
+    { seq: 1, role: "user", count: 1 },
+  ]);
+});
+
 it("counts occurrences per rendered block rather than across block boundaries", async () => {
   const source = rows([
     { type: "assistant_message", text: "target one\n\ntarget two\n\n- target three\n- end target" },

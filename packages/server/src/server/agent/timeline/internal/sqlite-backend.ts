@@ -573,6 +573,7 @@ export class SqliteTimelineBackend implements AgentTimelineBackend {
       const { id } = requireScope(sql, scope);
       // Seek to the range that can straddle the cursor. Only the final source range
       // owns a hit for a merged message, even when its chunks span multiple pages.
+      // Use the active sequence index to probe each source range once.
       // Keep chunks JSON-encoded until JavaScript can join split surrogate pairs.
       const ranges = sql.all<{
         end_seq: number;
@@ -586,7 +587,7 @@ export class SqliteTimelineBackend implements AgentTimelineBackend {
           "AND seq_start = rows.seq_start ORDER BY seq)" +
           ") ELSE rows.row -> '$.item.text' END AS text_json " +
           "FROM timeline_source_ranges AS ranges " +
-          "LEFT JOIN timeline_rows AS rows ON rows.scope_id = ranges.scope_id " +
+          "LEFT JOIN timeline_rows AS rows INDEXED BY timeline_rows_active ON rows.scope_id = ranges.scope_id " +
           "AND rows.seq_start = ranges.row_seq_start AND rows.seq_end = ranges.end_seq " +
           "AND rows.retired_by IS NULL AND rows.item_type IN ('user_message', 'assistant_message') " +
           "WHERE ranges.scope_id = ? AND ranges.start_seq >= COALESCE(" +
