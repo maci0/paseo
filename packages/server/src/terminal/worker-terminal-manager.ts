@@ -557,16 +557,6 @@ export function createWorkerTerminalManager(
     });
   }
 
-  // A second create for an id already being created must not clobber the
-  // first one's pending record: the terminalCreated event resolves by id,
-  // so the first caller would never see its session. Queue behind it.
-  async function awaitPriorCreation(terminalId: string): Promise<void> {
-    const priorCreation = pendingCreationsById.get(terminalId);
-    if (priorCreation) {
-      await priorCreation.settled;
-    }
-  }
-
   function handleWorkerEvent(message: TerminalWorkerToParentMessage): void {
     switch (message.type) {
       case "terminalCreated": {
@@ -853,7 +843,14 @@ export function createWorkerTerminalManager(
       const terminalId = options.id ?? randomUUID();
       const activityToken = createActivityToken();
       const terminalActivityUrl = managerOptions.getTerminalActivityUrl?.() ?? null;
-      await awaitPriorCreation(terminalId);
+      // Queue behind an in-flight create for this id. The check and the
+      // pending-record install below must not span an await: two concurrent
+      // calls here would both pass an async check before either installs,
+      // then clobber each other's pending record and activity token.
+      for (let prior = pendingCreationsById.get(terminalId); prior; ) {
+        await prior.settled;
+        prior = pendingCreationsById.get(terminalId);
+      }
       terminalActivityTokenById.set(terminalId, activityToken);
       let settleCreation: (() => void) | undefined;
       const creation = {

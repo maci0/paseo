@@ -1644,6 +1644,63 @@ it("rejects createTerminal and registers nothing when the worker cannot start th
   expect(snapshots).toEqual([]);
 });
 
+it("queues a concurrent create for the same id behind the in-flight one", async () => {
+  const worker = new FakeTerminalWorker();
+  manager = createWorkerTerminalManager({
+    requestTimeoutMs: 50,
+    worker,
+  });
+
+  const terminal = {
+    id: "terminal-a",
+    name: "Shell",
+    cwd: "/workspace",
+    workspaceId: "ws-test",
+    activity: null,
+  };
+  const state = createTerminalState();
+
+  const first = manager.createTerminal({
+    id: "terminal-a",
+    cwd: "/workspace",
+    workspaceId: "ws-test",
+  });
+  const second = manager.createTerminal({
+    id: "terminal-a",
+    cwd: "/workspace",
+    workspaceId: "ws-test",
+  });
+
+  // Both calls issued; only the first may be in flight. The second waits for
+  // the first to settle instead of clobbering its pending record and token.
+  await new Promise((resolve) => setImmediate(resolve));
+  const createRequests = () =>
+    worker.sentMessages.filter((message) => message.type === "createTerminal");
+  expect(createRequests()).toHaveLength(1);
+
+  const firstRequest = createRequests()[0]!;
+  worker.emitWorkerMessage({ type: "terminalCreated", terminal, state });
+  worker.emitWorkerMessage({
+    type: "response",
+    requestId: firstRequest.requestId,
+    ok: true,
+    result: { terminal, state },
+  });
+  const firstSession = await first;
+  expect(firstSession.id).toBe("terminal-a");
+
+  const secondRequest = createRequests()[1]!;
+  worker.emitWorkerMessage({ type: "terminalCreated", terminal, state });
+  worker.emitWorkerMessage({
+    type: "response",
+    requestId: secondRequest.requestId,
+    ok: true,
+    result: { terminal, state },
+  });
+  const secondSession = await second;
+  expect(secondSession.id).toBe("terminal-a");
+});
+
 // The live worker records in a home, by worker pid.
 async function workerRecords(paseoHome: string): Promise<TerminalWorkerRecord[]> {
   return (await listTerminalWorkerRecords(paseoHome)).flatMap((file) =>
