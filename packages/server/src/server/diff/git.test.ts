@@ -925,6 +925,30 @@ test("scopes modified commit files while preserving cross-directory renames", as
       ["moved/renamed.txt", "original.txt"],
     ]);
     await ambiguous.close();
+
+    // Add another identical source and destination across different directories.
+    // Git's association for identical blobs is compared with the full diff.
+    git("checkout", "--detach", base);
+    await writeFile(join(cwd, "second-source.txt"), "renamed contents\n");
+    git("add", ".");
+    git("-c", "commit.gpgsign=false", "commit", "-m", "two identical sources");
+    const twoSources = git("rev-parse", "HEAD");
+    await mkdir(join(cwd, "moved"));
+    git("mv", "original.txt", "moved/renamed.txt");
+    git("mv", "second-source.txt", "moved/second-target.txt");
+    git("-c", "commit.gpgsign=false", "commit", "-m", "two identical renames");
+    const twoDestinations = git("rev-parse", "HEAD");
+    const full = await listComparison({
+      cwd,
+      base: { kind: "rev", rev: twoSources },
+      head: { kind: "rev", rev: twoDestinations },
+    });
+    for (const file of full.files) {
+      const one = await listCommitPathComparison(cwd, twoDestinations, twoSources, file.entry.path);
+      expect(one.files.map((candidate) => candidate.entry)).toEqual([file.entry]);
+      await one.close();
+    }
+    await full.close();
   } finally {
     await rm(cwd, { recursive: true, force: true });
   }

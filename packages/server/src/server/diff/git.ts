@@ -345,36 +345,43 @@ export async function listComparison(
 }
 
 interface RenameCandidates {
-  added?: string;
-  deleted?: string;
+  added: string[];
+  deleted: string[];
 }
 
 interface ChangedTree {
   path: string;
-  before: string;
-  after: string;
+  before?: string;
+  after?: string;
 }
+
+const RENAME_PATH_LIMIT = 64;
+const RENAME_SCAN_BYTES = 8 * 1024 * 1024;
 
 async function readShallowRenameCandidates(
   cwd: string,
   before: string,
   after: string,
 ): Promise<{ paths: RenameCandidates; trees: ChangedTree[] } | null> {
-  const paths: RenameCandidates = {};
+  const paths: RenameCandidates = { added: [], deleted: [] };
   const trees: ChangedTree[] = [];
   let ambiguous = false;
   const output = createGitOutputFields(
     "\0",
     rawReader((path, { fields }) => {
+      if (ambiguous) return;
       const [oldMode, newMode, oldOid, newOid, status] = fields;
-      if (oldMode === ":040000" && newMode === "040000" && status === "M") {
-        trees.push({ path, before: oldOid, after: newOid });
-      } else if (oldMode === ":040000" || newMode === "040000" || status === "T") {
+      if (status === "T") {
         ambiguous = true;
+      } else if (oldMode === ":040000" || newMode === "040000") {
+        trees.push({
+          path,
+          before: oldMode === ":040000" ? oldOid : undefined,
+          after: newMode === "040000" ? newOid : undefined,
+        });
       } else if (status === "A" || status === "D") {
-        const key = status === "A" ? "added" : "deleted";
-        if (paths[key] !== undefined) ambiguous = true;
-        paths[key] = path;
+        paths[status === "A" ? "added" : "deleted"].push(path);
+        ambiguous = paths.added.length + paths.deleted.length > RENAME_PATH_LIMIT;
       }
     }),
   );
@@ -393,7 +400,7 @@ async function readShallowRenameCandidates(
     {
       cwd,
       envOverlay: { GIT_OPTIONAL_LOCKS: "0" },
-      maxOutputBytes: 8 * 1024 * 1024,
+      maxOutputBytes: RENAME_SCAN_BYTES,
       onStdout: output.write,
     },
   );
@@ -402,19 +409,46 @@ async function readShallowRenameCandidates(
   return ambiguous ? null : { paths, trees };
 }
 
-async function findSingleRenamePair(
+async function readOneSidedRenameCandidates(
+  cwd: string,
+  oid: string,
+  kind: keyof RenameCandidates,
+): Promise<RenameCandidates | null> {
+  const paths: RenameCandidates = { added: [], deleted: [] };
+  const output = createGitOutputFields("\0", (path) => {
+    if (paths[kind].length <= RENAME_PATH_LIMIT) paths[kind].push(path);
+  });
+  const result = await runGitCommand(["ls-tree", "-r", "-z", "--name-only", oid], {
+    cwd,
+    envOverlay: { GIT_OPTIONAL_LOCKS: "0" },
+    maxOutputBytes: RENAME_SCAN_BYTES,
+    onStdout: output.write,
+  });
+  if (result.truncated) return null;
+  output.finish(result.stdout);
+  return paths[kind].length > RENAME_PATH_LIMIT ? null : paths;
+}
+
+async function findRenameCandidates(
   cwd: string,
   before: string,
   after: string,
 ): Promise<RenameCandidates | null> {
   const memo = new Map<string, RenameCandidates>();
   let reads = 0;
-  async function scan(oldTree: string, newTree: string): Promise<RenameCandidates | null> {
-    const key = `${oldTree}:${newTree}`;
+  async function scan(oldTree?: string, newTree?: string): Promise<RenameCandidates | null> {
+    const key = `${oldTree ?? ""}:${newTree ?? ""}`;
     const cached = memo.get(key);
     if (cached) return cached;
     // shortcut: defer to Git after 16 distinct subtree pairs, increase only if wide commits benefit.
     if (++reads > 16) return null;
+    if (!oldTree || !newTree) {
+      const oid = oldTree ?? newTree;
+      if (!oid) return null;
+      const paths = await readOneSidedRenameCandidates(cwd, oid, oldTree ? "deleted" : "added");
+      if (paths) memo.set(key, paths);
+      return paths;
+    }
     const shallow = await readShallowRenameCandidates(cwd, oldTree, newTree);
     if (!shallow) return null;
     const paths = shallow.paths;
@@ -422,10 +456,9 @@ async function findSingleRenamePair(
       const children = await scan(tree.before, tree.after);
       if (!children) return null;
       for (const kind of ["added", "deleted"] as const) {
-        if (children[kind] === undefined) continue;
-        if (paths[kind] !== undefined) return null;
-        paths[kind] = `${tree.path}/${children[kind]}`;
+        for (const path of children[kind]) paths[kind].push(`${tree.path}/${path}`);
       }
+      if (paths.added.length + paths.deleted.length > RENAME_PATH_LIMIT) return null;
     }
     memo.set(key, paths);
     return paths;
@@ -452,19 +485,21 @@ export async function listCommitPathComparison(
   const file = scoped.files.find((candidate) => candidate.entry.path === path);
   // A path-only diff cannot see rename partners outside its pathspec.
   if (!parent || !file || file.identity.split(" ", 5)[4]?.startsWith("M")) return scoped;
-  // With at most one source and destination, Git can resolve the same
-  // pairing using just those paths. Reuse identical subtree comparisons.
-  const singlePair = await findSingleRenamePair(cwd, parent, head);
-  if (singlePair) {
-    const { added, deleted } = singlePair;
-    if (!added || !deleted) return scoped;
-    if (path === added || path === deleted) {
+  // Rename detection only needs additions and deletions. Keep all candidates
+  // so Git can resolve competing sources and destinations in its usual order.
+  const candidates = await findRenameCandidates(cwd, parent, head);
+  if (candidates) {
+    const { added, deleted } = candidates;
+    const paths = [...deleted, ...added];
+    // Leave room for Git flags and Windows command-line quoting.
+    const commandCharacters = paths.reduce(
+      (total, candidate) => total + 2 * (candidate.length + 16),
+      0,
+    );
+    if (commandCharacters <= 24_000 && paths.includes(path)) {
+      if (added.length === 0 || deleted.length === 0) return scoped;
       await scoped.close();
-      const paired = await readComparisonList(
-        { ...compare, commitPaths: [deleted, added] },
-        resolved,
-        null,
-      );
+      const paired = await readComparisonList({ ...compare, commitPaths: paths }, resolved, null);
       return {
         ...paired,
         files: paired.files.filter((candidate) => candidate.entry.path === path),
