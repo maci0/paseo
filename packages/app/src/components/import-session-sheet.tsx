@@ -519,7 +519,16 @@ function SessionRows({
   );
 }
 
-export function ImportSessionSheet({
+export function ImportSessionSheet(props: ImportSessionSheetProps) {
+  const [hasOpened, setHasOpened] = useState(props.visible);
+  if (!hasOpened) {
+    if (!props.visible) return null;
+    setHasOpened(true);
+  }
+  return <ImportSessionSheetContent {...props} />;
+}
+
+function ImportSessionSheetContent({
   visible,
   client,
   serverId,
