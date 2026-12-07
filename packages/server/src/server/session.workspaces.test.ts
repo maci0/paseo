@@ -6656,7 +6656,7 @@ test("listWorkspaceDescriptorsSnapshot keeps git workspaces on the baseline desc
     ).values(),
   );
 
-  expect(describeWorkspaceRecord).toHaveBeenCalledWith(workspace, project);
+  expect(describeWorkspaceRecord).toHaveBeenCalledWith(workspace, project, undefined);
   expect(describeWorkspaceRecordWithGitData).not.toHaveBeenCalled();
   expect(descriptors).toEqual([
     { ...baselineDescriptor, createdAt: workspace.createdAt, lastUserMessageAt: null },
@@ -7651,6 +7651,7 @@ test("subscribed fetch_workspaces includes git enrichment in the initial snapsho
   expect(describeWorkspaceRecordWithGitDataSubscribed).toHaveBeenCalledWith(
     gitWorkspace,
     gitProject,
+    undefined,
   );
 });
 

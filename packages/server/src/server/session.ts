@@ -1509,6 +1509,7 @@ export class Session {
       isProviderVisibleToClient: (provider) => this.isProviderVisibleToClient(provider),
       resolveWorkspaceName: (workspace, nameOptions) =>
         this.resolveWorkspaceDescriptorName(workspace, nameOptions),
+      workspacePagePreview: true,
       buildWorkspaceDescriptor: (input) => this.buildWorkspaceDescriptor(input),
       workspaceScriptsSnapshot: (workspace) => this.workspaceScripts.buildSnapshot(workspace),
     });

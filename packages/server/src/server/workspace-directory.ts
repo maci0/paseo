@@ -73,6 +73,28 @@ export type ProviderSubagentWorkspaceActivity = Pick<
   "parentAgentId" | "status" | "updatedAt"
 >;
 
+type WorkspacePageFields = Pick<
+  WorkspaceDescriptorPayload,
+  | "id"
+  | "projectId"
+  | "status"
+  | "activityAt"
+  | "background"
+  | "createdAt"
+  | "lastUserMessageAt"
+  | "archivingAt"
+  | "statusEnteredAt"
+> & { name?: string };
+
+type WorkspaceStatusLookup = (id: string) => Pick<WorkspacePageFields, "status"> | undefined;
+
+type WorkspacePageCandidate = WorkspaceDescriptorPayload | WorkspacePagePreview;
+
+type WorkspacePagePreview = WorkspacePageFields & {
+  record: PersistedWorkspaceRecord;
+  projectRecord: PersistedProjectRecord | null;
+};
+
 export interface WorkspaceDirectoryDeps {
   logger: pino.Logger;
   projectRegistry: {
@@ -97,6 +119,8 @@ export interface WorkspaceDirectoryDeps {
     workspace: PersistedWorkspaceRecord,
     options: { includeGitData: boolean },
   ): string;
+  /** The descriptor starts with done status and no activity before activity aggregation. */
+  workspacePagePreview?: boolean;
   buildWorkspaceDescriptor(input: {
     workspace: PersistedWorkspaceRecord;
     projectRecord?: PersistedProjectRecord | null;
@@ -240,7 +264,7 @@ export class WorkspaceDirectory {
   private readonly bucketHistoryByWorkspaceId = new Map<string, WorkspaceBucketHistoryEntry>();
 
   private readonly pager = new SortablePager<
-    WorkspaceDescriptorPayload,
+    WorkspacePageCandidate,
     FetchWorkspacesRequestSort["key"]
   >({
     validKeys: FETCH_WORKSPACES_SORT_KEYS,
@@ -254,7 +278,7 @@ export class WorkspaceDirectory {
         case "activity_at":
           return workspace.activityAt ? Date.parse(workspace.activityAt) : null;
         case "name":
-          return workspace.name.toLocaleLowerCase();
+          return workspace.name?.toLocaleLowerCase() ?? null;
         case "project_id":
           return workspace.projectId.toLocaleLowerCase();
         default:
@@ -302,13 +326,51 @@ export class WorkspaceDirectory {
   }): Promise<Map<string, WorkspaceDescriptorPayload>> {
     const { activeRecords, persistedProjects, includeGitData, includeScripts, requestedIds } =
       options;
-    const includedWorkspaces = activeRecords.filter(
-      (workspace) => !requestedIds || requestedIds.has(workspace.workspaceId),
-    );
+    const includedWorkspaces = requestedIds
+      ? activeRecords.filter((workspace) => requestedIds.has(workspace.workspaceId))
+      : activeRecords;
     if (includedWorkspaces.length === 0) {
       return new Map();
     }
 
+    const activity = await this.readWorkspaceActivity(requestedIds);
+    const { lastUserMessageTimes } = activity;
+    const activeProjects = activeProjectsById(persistedProjects);
+    const descriptorsByWorkspaceId = new Map<string, WorkspaceDescriptorPayload>();
+    // Bound pending descriptor and script reads independently of registry size.
+    for (let start = 0; start < includedWorkspaces.length; start += 256) {
+      const batch = includedWorkspaces.slice(start, start + 256);
+      const descriptors = await Promise.all(
+        batch.map((workspace) =>
+          this.deps.buildWorkspaceDescriptor({
+            workspace,
+            projectRecord: activeProjects.get(workspace.projectId) ?? null,
+            includeGitData,
+            ...(includeScripts === false ? { includeScripts: false } : {}),
+          }),
+        ),
+      );
+      for (let index = 0; index < batch.length; index++) {
+        const workspace = batch[index]!;
+        const workspaceId = workspace.workspaceId;
+        const descriptor = { ...descriptors[index]! };
+        descriptor.createdAt = workspace.createdAt;
+        descriptor.lastUserMessageAt = lastUserMessageTimes.get(workspaceId) ?? null;
+        descriptor.archivingAt = this.deps.getArchivingAt(workspaceId);
+        descriptorsByWorkspaceId.set(workspaceId, descriptor);
+      }
+    }
+
+    const updateStatus = this.workspaceStatusUpdater(activity, (id) =>
+      descriptorsByWorkspaceId.get(id),
+    );
+    for (const [workspaceId, descriptor] of descriptorsByWorkspaceId) {
+      updateStatus(workspaceId, descriptor);
+    }
+    return descriptorsByWorkspaceId;
+  }
+
+  private async readWorkspaceActivity(requestedIds: Set<string> | undefined) {
     const [agents, lastUserMessageTimes, providerSubagentActivity, terminalContributions] =
       await Promise.all([
         this.deps.listAgentPayloads(requestedIds),
@@ -316,37 +378,17 @@ export class WorkspaceDirectory {
         this.deps.listProviderSubagentActivity(),
         this.deps.listTerminalActivityContributions(),
       ]);
+    return { agents, lastUserMessageTimes, providerSubagentActivity, terminalContributions };
+  }
 
-    const activeProjects = new Map(
-      persistedProjects
-        .filter((project) => !project.archivedAt)
-        .map((project) => [project.projectId, project] as const),
-    );
-    const descriptorsByWorkspaceId = new Map<string, WorkspaceDescriptorPayload>();
-    const activeWorkspaceIds = new Set(activeRecords.map((workspace) => workspace.workspaceId));
-    const activeRecordsByWorkspaceId = new Map(
-      activeRecords.map((workspace) => [workspace.workspaceId, workspace] as const),
-    );
-    const workspaceDescriptors = await Promise.all(
-      includedWorkspaces.map((workspace) =>
-        this.deps.buildWorkspaceDescriptor({
-          workspace,
-          projectRecord: activeProjects.get(workspace.projectId) ?? null,
-          includeGitData,
-          ...(includeScripts === false ? { includeScripts: false } : {}),
-        }),
-      ),
-    );
-    for (let i = 0; i < includedWorkspaces.length; i += 1) {
-      const workspaceId = includedWorkspaces[i].workspaceId;
-      descriptorsByWorkspaceId.set(workspaceId, {
-        ...workspaceDescriptors[i],
-        createdAt: includedWorkspaces[i].createdAt,
-        lastUserMessageAt: lastUserMessageTimes.get(workspaceId) ?? null,
-        archivingAt: this.deps.getArchivingAt(workspaceId),
-      });
-    }
-
+  private workspaceStatusUpdater(
+    {
+      agents,
+      terminalContributions,
+      providerSubagentActivity,
+    }: Awaited<ReturnType<WorkspaceDirectory["readWorkspaceActivity"]>>,
+    descriptorFor: WorkspaceStatusLookup,
+  ) {
     // Background agents report to their creator; they never move the workspace's status.
     const activeAgents = agents.filter(
       (agent) =>
@@ -356,64 +398,103 @@ export class WorkspaceDirectory {
     );
     this.applyAgentBucketContributions({
       activeAgents,
-      descriptorsByWorkspaceId,
+      descriptorFor,
     });
 
     // Terminal activity contributions: working terminal → running bucket.
     const activityEntriesByWorkspaceId = this.applyTerminalContributions(
       terminalContributions,
-      descriptorsByWorkspaceId,
+      descriptorFor,
     );
     this.applyProviderSubagentContributions({
       activeAgents,
       providerSubagentActivity,
-      descriptorsByWorkspaceId,
+      descriptorFor,
       activityEntriesByWorkspaceId,
     });
 
-    const contributingAgentsByWorkspaceId = groupAgentsByWorkspaceId(
-      activeAgents,
-      activeWorkspaceIds,
-    );
-
-    // Resolve the workspace-level `statusEnteredAt` (see aggregate semantics
-    // on `resolveStatusEnteredAt`).
+    const contributingAgentsByWorkspaceId = groupAgentsByWorkspaceId(activeAgents);
     const nowIso = new Date().toISOString();
-    for (const [workspaceId, descriptor] of descriptorsByWorkspaceId) {
-      const contributingAgents = contributingAgentsByWorkspaceId.get(workspaceId) ?? [];
-      const activityEntries = activityEntriesByWorkspaceId.get(workspaceId) ?? [];
+    const hasContributingAgents = contributingAgentsByWorkspaceId.size > 0;
+    const hasActivityEntries = activityEntriesByWorkspaceId.size > 0;
+    return (workspaceId: string, descriptor: WorkspacePageFields) => {
+      const contributingAgents = hasContributingAgents
+        ? contributingAgentsByWorkspaceId.get(workspaceId)
+        : undefined;
+      const activityEntries = hasActivityEntries
+        ? activityEntriesByWorkspaceId.get(workspaceId)
+        : undefined;
+      const previous = this.bucketHistoryByWorkspaceId.get(workspaceId);
+      if (!contributingAgents && !activityEntries && previous?.bucket === "done") {
+        descriptor.statusEnteredAt = previous.enteredAt;
+        return;
+      }
       const result = this.resolveStatusEnteredAt({
         workspaceId,
         winningBucket: descriptor.status,
-        contributingAgents,
-        activityEntries,
-        previous: this.bucketHistoryByWorkspaceId.get(workspaceId) ?? null,
-        workspaceCreatedAt: activeRecordsByWorkspaceId.get(workspaceId)?.createdAt ?? null,
+        contributingAgents: contributingAgents ?? [],
+        activityEntries: activityEntries ?? [],
+        previous: previous ?? null,
+        workspaceCreatedAt: descriptor.createdAt ?? null,
         nowIso,
       });
       descriptor.statusEnteredAt = result.statusEnteredAt;
       if (result.recordUpdate) {
         this.bucketHistoryByWorkspaceId.set(workspaceId, result.recordUpdate);
-      } else if (result.recordDelete) {
-        this.bucketHistoryByWorkspaceId.delete(workspaceId);
       }
-    }
+    };
+  }
 
-    return descriptorsByWorkspaceId;
+  private async buildPagePreviews(
+    records: PersistedWorkspaceRecord[],
+    persistedProjects: PersistedProjectRecord[],
+    requestedIds: Set<string> | undefined,
+    resolveNames: boolean,
+  ): Promise<WorkspacePagePreview[]> {
+    const activity = await this.readWorkspaceActivity(requestedIds);
+    const projects = activeProjectsById(persistedProjects);
+    // Only workspaces reached by an activity source need an entry in this map.
+    const statuses = new Map<string, Pick<WorkspacePageFields, "status">>();
+    const updateStatus = this.workspaceStatusUpdater(activity, (id) => {
+      let status = statuses.get(id);
+      if (!status) {
+        status = { status: "done" };
+        statuses.set(id, status);
+      }
+      return status;
+    });
+    const hasStatuses = statuses.size > 0;
+    return records.map((record) => {
+      const id = record.workspaceId;
+      const preview: WorkspacePagePreview = {
+        id,
+        projectId: record.projectId,
+        name: resolveNames
+          ? this.deps.resolveWorkspaceName(record, { includeGitData: true })
+          : undefined,
+        background: record.background,
+        status: (hasStatuses ? statuses.get(id)?.status : undefined) ?? "done",
+        activityAt: null,
+        archivingAt: this.deps.getArchivingAt(id),
+        statusEnteredAt: null,
+        createdAt: record.createdAt,
+        lastUserMessageAt: activity.lastUserMessageTimes.get(id) ?? null,
+        record,
+        projectRecord: projects.get(record.projectId) ?? null,
+      };
+      updateStatus(id, preview);
+      return preview;
+    });
   }
 
   private applyProviderSubagentContributions(params: {
     activeAgents: AgentSnapshotPayload[];
     providerSubagentActivity: ProviderSubagentWorkspaceActivity[];
-    descriptorsByWorkspaceId: Map<string, WorkspaceDescriptorPayload>;
+    descriptorFor: WorkspaceStatusLookup;
     activityEntriesByWorkspaceId: Map<string, WorkspaceBucketTimestampEntry[]>;
   }): void {
-    const {
-      activeAgents,
-      providerSubagentActivity,
-      descriptorsByWorkspaceId,
-      activityEntriesByWorkspaceId,
-    } = params;
+    const { activeAgents, providerSubagentActivity, descriptorFor, activityEntriesByWorkspaceId } =
+      params;
     const activeAgentsById = new Map(activeAgents.map((agent) => [agent.id, agent] as const));
 
     for (const subagent of providerSubagentActivity) {
@@ -429,7 +510,7 @@ export class WorkspaceDirectory {
       if (!workspaceId) {
         continue;
       }
-      const descriptor = descriptorsByWorkspaceId.get(workspaceId);
+      const descriptor = descriptorFor(workspaceId);
       if (!descriptor) {
         continue;
       }
@@ -452,9 +533,9 @@ export class WorkspaceDirectory {
   // running activity to the nearest ancestor in that workspace.
   private applyAgentBucketContributions(params: {
     activeAgents: AgentSnapshotPayload[];
-    descriptorsByWorkspaceId: Map<string, WorkspaceDescriptorPayload>;
+    descriptorFor: WorkspaceStatusLookup;
   }): void {
-    const { activeAgents, descriptorsByWorkspaceId } = params;
+    const { activeAgents, descriptorFor } = params;
     const activeAgentsById = new Map(activeAgents.map((agent) => [agent.id, agent] as const));
 
     for (const agent of activeAgents) {
@@ -480,7 +561,7 @@ export class WorkspaceDirectory {
       if (!workspaceId) {
         continue;
       }
-      const existing = descriptorsByWorkspaceId.get(workspaceId);
+      const existing = descriptorFor(workspaceId);
       if (!existing) {
         continue;
       }
@@ -502,7 +583,7 @@ export class WorkspaceDirectory {
       workspaceId?: string;
       activity: TerminalActivity | null;
     }>,
-    descriptorsByWorkspaceId: Map<string, WorkspaceDescriptorPayload>,
+    descriptorFor: WorkspaceStatusLookup,
   ): Map<string, WorkspaceBucketTimestampEntry[]> {
     const activityEntriesByWorkspaceId = new Map<string, WorkspaceBucketTimestampEntry[]>();
     for (const { workspaceId, activity } of terminalContributions) {
@@ -511,7 +592,7 @@ export class WorkspaceDirectory {
       }
       const bucket = deriveTerminalActivityStatusBucket(activity);
       if (!bucket) continue;
-      const existing = descriptorsByWorkspaceId.get(workspaceId);
+      const existing = descriptorFor(workspaceId);
       if (!existing) {
         continue;
       }
@@ -549,7 +630,6 @@ export class WorkspaceDirectory {
   }): {
     statusEnteredAt: string | null;
     recordUpdate?: WorkspaceBucketHistoryEntry;
-    recordDelete?: true;
   } {
     const {
       winningBucket,
@@ -664,16 +744,16 @@ export class WorkspaceDirectory {
     options?: { includeBackground?: boolean },
   ): WorkspaceProjectDescriptor[] {
     // A project whose only workspaces are hidden reads as empty to that caller.
-    const projectIdsWithActiveWorkspaces = new Set(
-      persistedWorkspaces
-        .filter(
-          (workspace) =>
-            !workspace.archivedAt &&
-            !this.deps.workspaceRegistry.isPublicationDeferred?.(workspace.workspaceId) &&
-            (options?.includeBackground === true || !workspace.background),
-        )
-        .map((workspace) => workspace.projectId),
-    );
+    const projectIdsWithActiveWorkspaces = new Set<string>();
+    for (const workspace of persistedWorkspaces) {
+      if (
+        !workspace.archivedAt &&
+        (options?.includeBackground === true || !workspace.background) &&
+        !this.deps.workspaceRegistry.isPublicationDeferred?.(workspace.workspaceId)
+      ) {
+        projectIdsWithActiveWorkspaces.add(workspace.projectId);
+      }
+    }
     return persistedProjects
       .filter(
         (project) => !project.archivedAt && !projectIdsWithActiveWorkspaces.has(project.projectId),
@@ -734,7 +814,7 @@ export class WorkspaceDirectory {
   }
 
   matchesFilter(input: {
-    workspace: WorkspaceDescriptorPayload;
+    workspace: WorkspacePageFields;
     filter: FetchWorkspacesRequestFilter | undefined;
   }): boolean {
     const { workspace, filter } = input;
@@ -742,7 +822,7 @@ export class WorkspaceDirectory {
       id: workspace.id,
       projectId: workspace.projectId,
       background: workspace.background === true,
-      getName: () => workspace.name,
+      getName: () => workspace.name ?? "",
       filter,
     });
   }
@@ -752,21 +832,33 @@ export class WorkspaceDirectory {
     persistedProjects: PersistedProjectRecord[];
     filter: FetchWorkspacesRequestFilter | undefined;
     deferScripts: boolean;
-  }): Promise<WorkspaceDescriptorPayload[]> {
-    const { activeRecords, persistedProjects, filter, deferScripts } = input;
+    preview: boolean;
+    sort: readonly FetchWorkspacesRequestSort[];
+  }): Promise<WorkspacePageCandidate[]> {
+    const { activeRecords, persistedProjects, filter, deferScripts, preview, sort } = input;
     const candidateRecords = activeRecords.filter((workspace) =>
       this.matchesRecordFilter({ workspace, filter }),
     );
     if (candidateRecords.length === 0) {
       return [];
     }
+    const hasQuery = Boolean(filter?.query?.trim());
     const isScoped =
       Boolean(filter?.projectId?.trim()) ||
-      Boolean(filter?.query?.trim()) ||
+      hasQuery ||
       candidateRecords.length < activeRecords.length;
     const requestedIds = isScoped
       ? new Set(candidateRecords.map((workspace) => workspace.workspaceId))
       : undefined;
+    if (preview) {
+      const resolveNames = hasQuery || sort.some(({ key }) => key === "name");
+      return this.buildPagePreviews(
+        candidateRecords,
+        persistedProjects,
+        requestedIds,
+        resolveNames,
+      );
+    }
     return Array.from(
       (
         await this.buildDescriptorsForRecords({
@@ -786,12 +878,41 @@ export class WorkspaceDirectory {
   ): Promise<WorkspaceDescriptorPayload[]> {
     const readScripts = this.deps.workspaceScriptsSnapshot;
     if (!readScripts || page.length === 0) return page;
-    const recordsById = new Map(records.map((record) => [record.workspaceId, record]));
+    const pageIds = new Set(page.map(({ id }) => id));
+    const recordsById = new Map<string, PersistedWorkspaceRecord>();
+    for (const record of records) {
+      if (pageIds.has(record.workspaceId)) recordsById.set(record.workspaceId, record);
+      if (recordsById.size === pageIds.size) break;
+    }
     return Promise.all(
       page.map(async (workspace) => ({
         ...workspace,
         scripts: await readScripts(recordsById.get(workspace.id)!),
       })),
+    );
+  }
+
+  private async hydratePage(
+    page: WorkspacePageCandidate[],
+    records: PersistedWorkspaceRecord[],
+    deferScripts: boolean,
+    preview: boolean,
+  ): Promise<WorkspaceDescriptorPayload[]> {
+    if (!preview) {
+      const descriptors = page as WorkspaceDescriptorPayload[];
+      return deferScripts ? this.hydratePageScripts(descriptors, records) : descriptors;
+    }
+    return Promise.all(
+      page.map(async (candidate) => {
+        if (!("record" in candidate)) return candidate;
+        const { record, projectRecord, name, ...fields } = candidate;
+        const descriptor = await this.deps.buildWorkspaceDescriptor({
+          workspace: record,
+          projectRecord,
+          includeGitData: true,
+        });
+        return { ...descriptor, ...fields, name: name ?? descriptor.name };
+      }),
     );
   }
 
@@ -813,11 +934,14 @@ export class WorkspaceDirectory {
     const limit = request.page?.limit ?? 200;
     // Scripts do not affect sorting or filtering and off-page configs need no read.
     const deferScripts = listedCount > limit && this.deps.workspaceScriptsSnapshot !== undefined;
+    const preview = listedCount > limit && this.deps.workspacePagePreview === true;
     let entries = await this.listCandidateDescriptors({
       activeRecords,
       persistedProjects,
       filter,
       deferScripts,
+      preview,
+      sort,
     });
     entries = entries.filter((workspace) => this.matchesFilter({ workspace, filter }));
     const filteredCount = entries.length;
@@ -830,8 +954,7 @@ export class WorkspaceDirectory {
       );
     }
 
-    entries = this.pager.sorted(entries, sort);
-    const pagedEntries = entries.slice(0, limit);
+    const pagedEntries = this.pager.take(entries, sort, limit);
     const hasMore = entries.length > limit;
     const nextCursor =
       hasMore && pagedEntries.length > 0
@@ -863,9 +986,7 @@ export class WorkspaceDirectory {
     );
 
     return {
-      entries: deferScripts
-        ? await this.hydratePageScripts(pagedEntries, activeRecords)
-        : pagedEntries,
+      entries: await this.hydratePage(pagedEntries, activeRecords, deferScripts, preview),
       emptyProjects,
       pageInfo: {
         nextCursor,
@@ -876,14 +997,21 @@ export class WorkspaceDirectory {
   }
 }
 
+function activeProjectsById(projects: PersistedProjectRecord[]) {
+  return new Map(
+    projects
+      .filter((project) => !project.archivedAt)
+      .map((project) => [project.projectId, project]),
+  );
+}
+
 function groupAgentsByWorkspaceId(
   agents: AgentSnapshotPayload[],
-  activeWorkspaceIds: ReadonlySet<string>,
 ): Map<string, AgentSnapshotPayload[]> {
   const byWorkspaceId = new Map<string, AgentSnapshotPayload[]>();
   for (const agent of agents) {
     const workspaceId = agent.workspaceId;
-    if (!workspaceId || !activeWorkspaceIds.has(workspaceId)) {
+    if (!workspaceId) {
       continue;
     }
     const entries = byWorkspaceId.get(workspaceId) ?? [];
