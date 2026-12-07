@@ -271,6 +271,10 @@ it("stops a search still receiving pages when a rewind lands between them", asyn
     model.updateHistory("epoch", [message(1), message(2)], null);
     model.open();
     model.setQuery("target");
+    await expect.poll(() => model.getSnapshot().phase).toBe("ready");
+    expect(pages).toBe(1);
+    expect(model.getSnapshot().hasMore).toBe(true);
+    model.next();
     await expect.poll(() => pages).toBe(2);
     model.updateHistory("epoch", [message(1)], 3);
     releaseSecondPage();
@@ -447,3 +451,42 @@ it("counts one match per message from a host that reports no counts", async () =
     model.close();
   }
 });
+
+it.each(["next", "previous"] as const)(
+  "reveals the first page immediately and loads more on %s",
+  async (step) => {
+    const cursors: Array<number | undefined> = [];
+    const model = new ChatFindModel({
+      async search(_query, cursor) {
+        cursors.push(cursor);
+        return cursor === undefined
+          ? { ...response([{ seq: 1, role: "assistant" }]), nextCursor: 1 }
+          : response([{ seq: 2, role: "assistant" }]);
+      },
+      async load() {},
+      async reveal() {
+        return { count: 1, occurrence: 0 };
+      },
+      clear() {},
+    });
+    try {
+      model.updateHistory("epoch", [message(1), message(2)], null);
+      model.open();
+      model.setQuery("target");
+      await expect.poll(() => model.getSnapshot().phase).toBe("ready");
+      expect(model.getSnapshot()).toMatchObject({
+        selectedItemId: "row-1",
+        count: 1,
+        hasMore: true,
+      });
+      expect(cursors).toEqual([undefined]);
+
+      model[step]();
+      await expect.poll(() => model.getSnapshot().selectedItemId).toBe("row-2");
+      expect(model.getSnapshot()).toMatchObject({ occurrence: 1, count: 2, hasMore: false });
+      expect(cursors).toEqual([undefined, 1]);
+    } finally {
+      model.close();
+    }
+  },
+);

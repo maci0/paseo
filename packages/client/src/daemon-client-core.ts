@@ -4478,13 +4478,22 @@ export class DaemonClientCore {
 
   async listAgentTimelinePrompts(
     agentId: string,
-    options: { requestId?: string; timeout?: number } = {},
+    options: {
+      requestId?: string;
+      timeout?: number;
+      page?: { direction: "before" | "after"; cursorSeq?: number };
+    } = {},
   ): Promise<AgentTimelinePromptIndexPayload> {
     const requestId = this.createRequestId(options.requestId);
+    // COMPAT(timelinePromptPages): added in v0.19.3-bun.3, remove after 2027-06-07.
+    const page = this.lastServerInfoMessage?.features?.timelinePromptPages
+      ? options.page
+      : undefined;
     const message = this.codec.parseInbound({
       type: "agent.timeline.list_prompts.request",
       agentId,
       requestId,
+      ...(page && { page }),
     });
     const payload = await this.sendRequest({
       requestId,
