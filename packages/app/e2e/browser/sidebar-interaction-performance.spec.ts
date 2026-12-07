@@ -1,0 +1,175 @@
+import { writeFile } from "node:fs/promises";
+import type { CDPSession, Page } from "@playwright/test";
+import { test, expect } from "../support/fixtures";
+import { openAgentRoute } from "../support/helpers/mock-agent";
+import { seedWorkspace, type SeededWorkspace } from "../support/helpers/seed-client";
+import { getServerId } from "../support/helpers/server-id";
+import { selectSidebarStatusGrouping } from "../support/helpers/sidebar";
+
+const enabled = process.env.PASEO_SIDEBAR_INTERACTION_PERF_E2E === "1";
+const workload = Number(process.env.PASEO_SIDEBAR_INTERACTION_WORKSPACES ?? 24);
+const statusGrouping = process.env.PASEO_SIDEBAR_INTERACTION_STATUS_GROUPING === "1";
+const samples = 12;
+
+async function metrics(cdp: CDPSession) {
+  return Object.fromEntries(
+    (await cdp.send("Performance.getMetrics")).metrics.map(({ name, value }) => [name, value]),
+  );
+}
+
+async function measure(cdp: CDPSession, action: () => Promise<void>) {
+  const before = await metrics(cdp);
+  const start = performance.now();
+  await action();
+  const automationWallMs = performance.now() - start;
+  const after = await metrics(cdp);
+  const ms = (key: string) => ((after[key] ?? 0) - (before[key] ?? 0)) * 1000;
+  return {
+    taskMs: ms("TaskDuration"),
+    scriptMs: ms("ScriptDuration"),
+    layoutMs: ms("LayoutDuration"),
+    styleMs: ms("RecalcStyleDuration"),
+    automationWallMs,
+  };
+}
+
+async function point(page: Page, testId: string) {
+  const row = page.getByTestId(testId).first();
+  await expect(row).toBeVisible();
+  await row.scrollIntoViewIfNeeded();
+  const bounds = await row.boundingBox();
+  if (!bounds) throw new Error(`Cannot measure ${testId}`);
+  return { x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2 };
+}
+
+test("profile populated sidebar interactions", async ({ page }, testInfo) => {
+  test.skip(!enabled, "Run with PASEO_SIDEBAR_INTERACTION_PERF_E2E=1");
+  test.setTimeout(180_000);
+  if (!Number.isSafeInteger(workload) || workload < 4)
+    throw Error("Expected at least four workspaces");
+  const workspaces: SeededWorkspace[] = [];
+  try {
+    for (let index = 0; index < workload; index++) {
+      workspaces.push(await seedWorkspace({ repoPrefix: `sidebar-perf-${index}-` }));
+    }
+    const workspace = workspaces.at(-1)!;
+    const agents = await Promise.all(
+      Array.from({ length: 8 }, (_, index) =>
+        workspace.client.createAgent({
+          provider: "mock",
+          modeId: "load-test",
+          model: "ten-second-stream",
+          cwd: workspace.repoPath,
+          workspaceId: workspace.workspaceId,
+          title: `Chat ${index}`,
+        }),
+      ),
+    );
+    await page.setViewportSize({ width: 1440, height: 1000 });
+    await openAgentRoute(page, { workspaceId: workspace.workspaceId, agentId: agents[0]!.id });
+    const rowPrefix = `sidebar-workspace-row-${getServerId()}:`;
+    const rows = page.getByTestId(new RegExp(`^${rowPrefix}`));
+    await expect(rows.first()).toBeVisible({ timeout: 90_000 });
+    if (statusGrouping) {
+      await selectSidebarStatusGrouping(page);
+      await expect(page.getByTestId("sidebar-status-list-scroll")).toBeVisible();
+    }
+    const targets = await rows.evaluateAll((nodes) =>
+      nodes.flatMap((node) => {
+        const bounds = node.getBoundingClientRect();
+        if (bounds.top < 0 || bounds.bottom > innerHeight || bounds.height === 0) return [];
+        const x = bounds.x + Math.min(60, bounds.width / 2);
+        const y = bounds.y + bounds.height / 2;
+        if (!node.contains(document.elementFromPoint(x, y))) return [];
+        return [{ x, y, id: node.getAttribute("data-testid")! }];
+      }),
+    );
+    expect(targets.length).toBeGreaterThanOrEqual(4);
+    await expect(page.getByTestId(`workspace-tab-agent_${agents[0]!.id}`).first()).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    await page.evaluate(
+      () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+    );
+    const cdp = await page.context().newCDPSession(page);
+    await cdp.send("Performance.enable");
+    const collectCpuProfile = process.env.PASEO_SIDEBAR_INTERACTION_CPU_PROFILE === "1";
+    if (collectCpuProfile) {
+      await cdp.send("Profiler.enable");
+      await cdp.send("Profiler.start");
+    }
+    const byAction: Record<string, Awaited<ReturnType<typeof measure>>[]> = {};
+    async function sample(action: string, operation: () => Promise<void>) {
+      (byAction[action] ??= []).push(await measure(cdp, operation));
+    }
+
+    for (let index = 0; index < samples; index++) {
+      const target = targets[index % targets.length]!;
+      await sample("workspace-pointer-enter", async () => {
+        await page.mouse.move(target.x, target.y);
+      });
+    }
+
+    const workspacePoint = targets[0]!;
+    const key = workspacePoint.id.slice("sidebar-workspace-row-".length);
+    for (let index = 0; index < 4; index++) {
+      await sample("workspace-menu-open", async () => {
+        await page.mouse.click(workspacePoint.x, workspacePoint.y, { button: "right" });
+        await expect(page.getByTestId(`sidebar-workspace-context-menu-${key}`)).toBeVisible();
+      });
+      await sample("workspace-menu-close", async () => {
+        await page.keyboard.press("Escape");
+        await expect(page.getByTestId(`sidebar-workspace-context-menu-${key}`)).toBeHidden();
+      });
+    }
+
+    for (const agent of agents.slice(1, 5)) {
+      const target = await point(page, `workspace-tab-agent_${agent.id}`);
+      await sample("chat-switch", async () => {
+        await page.mouse.click(target.x, target.y);
+        await expect(page.getByTestId(`workspace-tab-agent_${agent.id}`).first()).toHaveAttribute(
+          "aria-selected",
+          "true",
+        );
+      });
+    }
+
+    for (const row of targets.slice(0, 4)) {
+      const target = await point(page, row.id);
+      const workspaceId = row.id.slice(rowPrefix.length);
+      await sample("workspace-switch", async () => {
+        await page.mouse.click(target.x, target.y);
+        await expect(page).toHaveURL(new RegExp(workspaceId));
+      });
+    }
+
+    if (collectCpuProfile) {
+      const { profile } = await cdp.send("Profiler.stop");
+      const path = testInfo.outputPath("sidebar-interaction.cpuprofile");
+      await writeFile(path, JSON.stringify(profile));
+      await testInfo.attach("sidebar-interaction.cpuprofile", {
+        path,
+        contentType: "application/json",
+      });
+    }
+
+    const data = JSON.stringify(
+      {
+        workspaces: workload,
+        grouping: statusGrouping ? "status" : "project",
+        visibleRows: targets.length,
+        byAction,
+      },
+      null,
+      2,
+    );
+    console.log(data);
+    await testInfo.attach("sidebar-interaction-measurements.json", {
+      body: data,
+      contentType: "application/json",
+    });
+  } finally {
+    await Promise.all(workspaces.map((workspace) => workspace.cleanup()));
+  }
+});
