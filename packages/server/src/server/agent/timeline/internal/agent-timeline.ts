@@ -659,11 +659,14 @@ export class AgentTimeline {
       const intent = head.rewind;
       if (intent?.id !== intentId) return { kind: "absent" };
       if (!intent.cut) throw new Error("Cannot complete a rewind before its provider outcome");
-      const segmentPrompts = activeSegmentPrompts(
-        await this.prompts(scope),
-        head.activeSegmentStartSeq,
-      );
-      const retireFromSeq = resolveRetireFromSeq(intent, segmentPrompts);
+      const retireFromSeq =
+        intent.cut.kind === "at_target"
+          ? intent.targetSeq
+          : resolveRetireFromSeq(
+              intent.cut.retainedMessageId,
+              intent.targetSeq,
+              activeSegmentPrompts(await this.prompts(scope), head.activeSegmentStartSeq),
+            );
       if (retireFromSeq === null || retireFromSeq <= head.activeSegmentStartSeq) {
         throw new TimelineRewindBoundaryError(intent);
       }
@@ -793,29 +796,25 @@ function publishCommitted<T>(
 }
 
 /**
- * The anchor where retirement starts: the target for `at_target`; for `after`, the first active
- * prompt after the retained one. Null when the cut does not resolve at or before the target.
+ * For an `after` cut, finds the first active prompt after the retained one, if it is at or
+ * before the rewind target.
  * Prompts without a provider id (never acknowledged) are retired with the turns around them.
  */
 function resolveRetireFromSeq(
-  intent: TimelineRewindIntent,
+  retainedId: string | null,
+  targetSeq: number,
   prompts: readonly TimelinePrompt[],
 ): number | null {
-  const cut = intent.cut;
-  if (!cut) return null;
   let retireFromSeq: number | undefined;
-  if (cut.kind === "at_target") {
-    retireFromSeq = intent.targetSeq;
-  } else if (cut.retainedMessageId === null) {
+  if (retainedId === null) {
     retireFromSeq = prompts[0]?.seqStart;
   } else {
-    const retainedId = cut.retainedMessageId;
     const retained = prompts.findIndex(
       (prompt) => (prompt.providerMessageId ?? prompt.messageId) === retainedId,
     );
     retireFromSeq = retained < 0 ? undefined : prompts[retained + 1]?.seqStart;
   }
-  return retireFromSeq !== undefined && retireFromSeq <= intent.targetSeq ? retireFromSeq : null;
+  return retireFromSeq !== undefined && retireFromSeq <= targetSeq ? retireFromSeq : null;
 }
 
 /**

@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { AgentTimelineItem, ConversationRewindCut } from "../agent-sdk-types.js";
 import type { ProviderSubagentDescriptor } from "../provider-subagents/store.js";
 import { limitAgentTimelineItemContent } from "../agent-timeline-content.js";
@@ -846,9 +846,11 @@ describe.each(TIMELINE_CONTRACT_BACKENDS)(
       const published: TimelineRetirementCommit[] = [];
       const intent = await timeline.beginRewind(scope, "b");
       await timeline.recordRewindCut(scope, intent.id, { kind: "at_target" });
+      const readPrompts = vi.spyOn(backend, "promptRows");
       const completion = await timeline.completeRewind(scope, intent.id, {
         publish: (commit) => published.push(commit),
       });
+      expect(readPrompts).not.toHaveBeenCalled();
       await timeline.append(scope, [prompt("c", "t3"), reply("C", "t3")]);
 
       expect(completion).toMatchObject({
