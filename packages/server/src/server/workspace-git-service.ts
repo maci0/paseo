@@ -2885,8 +2885,23 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
     const refreshes = new Map<string, RepoMetadataWorkspaceRefresh>();
     const matchesRepoGitRoot = target.paths.matches;
 
+    const privateDirs: [GitObservationPaths, string][] = [];
+    for (const key of target.workspaceKeys) {
+      const workspace = this.workspaceTargets.get(key);
+      const facts = workspace?.latestFacts;
+      if (
+        workspace?.gitDirPaths &&
+        facts?.isGit &&
+        facts.absoluteGitDir &&
+        !matchesRepoGitRoot(facts.absoluteGitDir)
+      ) {
+        privateDirs.push([workspace.gitDirPaths, key]);
+      }
+    }
+    const privateOwners = GitObservationPaths.indexOwners(privateDirs);
     for (const event of events) {
-      if (!this.routeRepoMetadataEvent(target, event, matchesRepoGitRoot, refreshes)) return null;
+      if (!this.routeRepoMetadataEvent(target, event, matchesRepoGitRoot, privateOwners, refreshes))
+        return null;
     }
 
     return refreshes;
@@ -2903,6 +2918,12 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
         for (const workspaceKey of target.workspaceKeys) workspaceKeys.add(workspaceKey);
         continue;
       }
+      if (
+        commonRelativePath !== undefined &&
+        commonRelativePath !== "config.worktree" &&
+        !commonRelativePath.endsWith("/config.worktree")
+      )
+        continue;
       for (const workspaceKey of target.workspaceKeys) {
         const facts = this.workspaceTargets.get(workspaceKey)?.latestFacts;
         if (
@@ -2950,9 +2971,10 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
     target: RepoGitTarget,
     event: FileChange,
     matchesRepoGitRoot: (candidate: string) => boolean,
+    privateOwners: (candidate: string) => Set<string>,
     refreshes: Map<string, RepoMetadataWorkspaceRefresh>,
   ): boolean {
-    if (this.routePrivateGitDirEvent(target, event, matchesRepoGitRoot, refreshes)) return true;
+    if (this.routePrivateGitDirEvent(event, privateOwners(event.path), refreshes)) return true;
 
     const commonRelativePath = target.paths.relative(event.path);
     const effect = classifyGitMetadataPath("common", commonRelativePath ?? "");
@@ -3004,17 +3026,12 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
   }
 
   private routePrivateGitDirEvent(
-    target: RepoGitTarget,
     event: FileChange,
-    matchesRepoGitRoot: (candidate: string) => boolean,
+    owners: Iterable<string>,
     refreshes: Map<string, RepoMetadataWorkspaceRefresh>,
   ): boolean {
     let matched = false;
-    for (const workspaceKey of target.workspaceKeys) {
-      const facts = this.workspaceTargets.get(workspaceKey)?.latestFacts;
-      if (!facts?.isGit || !facts.absoluteGitDir || matchesRepoGitRoot(facts.absoluteGitDir)) {
-        continue;
-      }
+    for (const workspaceKey of owners) {
       const relativePath = this.workspaceTargets
         .get(workspaceKey)
         ?.gitDirPaths?.relative(event.path);
