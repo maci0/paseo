@@ -101,7 +101,7 @@ import type { TurnDetectionProvider } from "./speech/turn-detection-provider.js"
 import {
   buildConfigOverrides,
   isStoredAgentProviderAvailable,
-  resolveStoredAgentUpdatedAt,
+  resolveStoredAgentUpdatedAtMs,
   toAgentPersistenceHandle,
 } from "./persistence-hooks.js";
 import {
@@ -4265,8 +4265,7 @@ export class Session {
         return candidate;
       }
       const updatedDelta =
-        Date.parse(resolveStoredAgentUpdatedAt(candidate)) -
-        Date.parse(resolveStoredAgentUpdatedAt(latest));
+        resolveStoredAgentUpdatedAtMs(candidate) - resolveStoredAgentUpdatedAtMs(latest);
       if (updatedDelta !== 0) {
         return updatedDelta > 0 ? candidate : latest;
       }
@@ -6587,11 +6586,9 @@ export class Session {
         case "created_at":
           return Date.parse(row.createdAt);
         case "updated_at":
-          return Date.parse(
-            "stored" in candidate
-              ? resolveStoredAgentUpdatedAt(candidate.stored)
-              : candidate.updatedAt,
-          );
+          return "stored" in candidate
+            ? resolveStoredAgentUpdatedAtMs(candidate.stored)
+            : Date.parse(candidate.updatedAt);
         case "title":
           return row.title?.toLocaleLowerCase() ?? "";
       }
