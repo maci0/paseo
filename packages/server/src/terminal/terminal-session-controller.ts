@@ -199,18 +199,20 @@ export class TerminalSessionController {
     const subscriptions = [...this.subscribedDirectories.values()].filter(
       (subscription) => !source || subscription.owner.source === source,
     );
-    if (subscriptions.length === 0) return false;
-    const workspaceRoots = await this.listTerminalWorkspaceRoots();
-    return subscriptions.some((subscription) => {
-      if (
-        subscription.workspaceId !== undefined &&
-        subscription.workspaceId !== input.workspaceId
-      ) {
-        return false;
+    let workspaceRoots: readonly string[] | undefined;
+    for (const subscription of subscriptions) {
+      if (subscription.workspaceId !== undefined) {
+        if (subscription.workspaceId !== input.workspaceId) continue;
+        if (subscription.cwd === undefined || this.isPathWithinRoot(subscription.cwd, input.cwd)) {
+          return true;
+        }
+        continue;
       }
       if (subscription.cwd === undefined) return true;
-      return this.terminalBelongsToRoot(subscription.cwd, input.cwd, workspaceRoots);
-    });
+      workspaceRoots ??= await this.listTerminalWorkspaceRoots();
+      if (this.terminalBelongsToRoot(subscription.cwd, input.cwd, workspaceRoots)) return true;
+    }
+    return false;
   }
 
   dispatch(msg: SessionInboundMessage, ownership: SessionDelivery): Promise<void> | undefined {
@@ -524,6 +526,8 @@ export class TerminalSessionController {
     }
 
     const terminals = await this.terminalManager.getTerminals(cwd, { workspaceId });
+    // Owner-aware clients already disambiguate nested and same-directory workspaces.
+    if (workspaceId !== undefined || terminals.length === 0) return terminals;
     const workspaceRoots = await this.listTerminalWorkspaceRoots();
     if (workspaceRoots.length === 0) {
       return terminals;

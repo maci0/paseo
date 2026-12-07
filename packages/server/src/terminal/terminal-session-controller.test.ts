@@ -674,7 +674,9 @@ describe("terminal-session-controller workspace-scoped subscriptions", () => {
     };
 
     const outboundMessages: SessionOutboundMessage[] = [];
+    const listTerminalWorkspaceRoots = vi.fn(async () => [cwd]);
     const controller = createController({
+      listTerminalWorkspaceRoots,
       terminalManager,
       emit: (message) => outboundMessages.push(message),
       emitBinary: vi.fn(),
@@ -706,6 +708,7 @@ describe("terminal-session-controller workspace-scoped subscriptions", () => {
 
     changedListener?.({ cwd, terminals: [{ id: "a", name: "A", cwd, workspaceId: "ws-a" }] });
     await flushMicrotasks();
+    expect(listTerminalWorkspaceRoots).not.toHaveBeenCalled();
 
     expect(outboundMessages).toEqual([
       {
