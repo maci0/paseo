@@ -1,7 +1,7 @@
 import type { ParsedDiffFile } from "@getpaseo/protocol/messages";
 import { buildDiffTree, type DiffTreeDirNode } from "@/git/diff-tree";
 
-// The Changes tree is the single ordering authority: `sortTree` (diff-tree.ts)
+// The Changes tree is the single ordering authority: `compareTreeChildren` (diff-tree.ts)
 // ranks directories before files within a level, then compares names. Surfaces
 // that render the flat file list — the scrolling diff — derive their order from
 // the tree here instead of reimplementing the rule, so the two cannot disagree.

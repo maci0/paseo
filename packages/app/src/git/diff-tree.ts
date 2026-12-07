@@ -54,21 +54,24 @@ export interface DiffTreeFileRow {
 
 export type DiffTreeRow = DiffTreeFolderRow | DiffTreeFileRow;
 
+function compareTreeChildren(a: DiffTreeNode, b: DiffTreeNode): number {
+  if (a.kind !== b.kind) return a.kind === "dir" ? -1 : 1;
+  // Keep the order independent of the device locale.
+  if (a.name === b.name) return 0;
+  return a.name < b.name ? -1 : 1;
+}
+
 function sortTree(node: DiffTreeDirNode): void {
-  node.children.sort((a, b) => {
-    if (a.kind !== b.kind) {
-      // directories before files within a level
-      return a.kind === "dir" ? -1 : 1;
+  const { children } = node;
+  for (let index = 1; index < children.length; index++) {
+    if (compareTreeChildren(children[index - 1]!, children[index]!) > 0) {
+      children.sort(compareTreeChildren);
+      break;
     }
-    // Plain ASCII, not localeCompare: the order must not shift with the
-    // device locale, and every surface derives from this comparison.
-    if (a.name === b.name) return 0;
-    return a.name < b.name ? -1 : 1;
-  });
-  for (const child of node.children) {
-    if (child.kind === "dir") {
-      sortTree(child);
-    }
+  }
+  for (const child of children) {
+    if (child.kind === "file") break;
+    sortTree(child);
   }
 }
 
@@ -92,12 +95,14 @@ export function buildDiffTree(files: DiffFileHeader[]): DiffTreeDirNode {
     return node;
   }
 
+  let directory = root;
   for (let fileIndex = 0; fileIndex < files.length; fileIndex++) {
     const file = files[fileIndex]!;
     const separator = file.path.lastIndexOf("/");
     const name = file.path.slice(separator + 1);
     const dirPath = separator < 0 ? "" : file.path.slice(0, separator);
-    ensureDir(dirPath).children.push({ kind: "file", file, fileIndex, name });
+    if (dirPath !== directory.dirPath) directory = ensureDir(dirPath);
+    directory.children.push({ kind: "file", file, fileIndex, name });
   }
 
   sortTree(root);
