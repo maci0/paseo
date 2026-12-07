@@ -76,6 +76,8 @@ import {
 import { isSheetTabModified, resolveCompactSheetPolicy } from "@/workspace-tabs/compact-sheet";
 import { panelResourceKey, type CompactSheetPolicy } from "@/panels/panel-manifest";
 import { createValidatedPersistStorage } from "@/storage/validated-persist-storage";
+import { deferWebPersistWrites } from "@/storage/deferred-web-persist-storage";
+import { isWeb } from "@/constants/platform";
 import { panelTargetSupportsHostForWorkspaceKey } from "@/plugins/workspace-panels/locations";
 import {
   syncPaneTabFocusHistory,
@@ -1151,6 +1153,19 @@ export function createWorkspaceLayoutStore(
   ids: WorkspaceLayoutIdSource = defaultWorkspaceLayoutIds,
   storage: StateStorage = AsyncStorage,
 ) {
+  const validatedStorage = createValidatedPersistStorage(
+    storage,
+    WorkspaceLayoutPersistedStateSchema,
+    {
+      skipUnchanged: true,
+      writeSchema: createWorkspaceLayoutWriteSchema(),
+      serialize: createWorkspaceLayoutSerializer(),
+    },
+  );
+  const persistence =
+    isWeb && storage === AsyncStorage && typeof window !== "undefined"
+      ? deferWebPersistWrites(validatedStorage, window)
+      : validatedStorage;
   return create<WorkspaceLayoutStore>()(
     persist(
       (set, get) => ({
@@ -2408,11 +2423,7 @@ export function createWorkspaceLayoutStore(
       {
         name: "workspace-layout-state",
         version: WORKSPACE_LAYOUT_PERSIST_VERSION,
-        storage: createValidatedPersistStorage(storage, WorkspaceLayoutPersistedStateSchema, {
-          skipUnchanged: true,
-          writeSchema: createWorkspaceLayoutWriteSchema(),
-          serialize: createWorkspaceLayoutSerializer(),
-        }),
+        storage: persistence,
         migrate: (persistedState, version) =>
           migrateWorkspaceLayoutPersistedState(persistedState, version, ids),
         partialize: createPersistedStateProjection(),

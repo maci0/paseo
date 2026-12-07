@@ -74,6 +74,11 @@ test("profile populated sidebar interactions", async ({ page }, testInfo) => {
     const initialChat = page.getByTestId(`workspace-tab-agent_${agents[0]!.id}`).first();
     await expect(initialChat).toHaveAttribute("aria-selected", "true", { timeout: 90_000 });
     if (cachedLayouts > 0) {
+      const layoutKey = `${getServerId()}:${workspace.workspaceId}`;
+      await page.waitForFunction((key) => {
+        const stored = localStorage.getItem("workspace-layout-state");
+        return stored && Boolean(JSON.parse(stored).state.layoutByWorkspace[key]);
+      }, layoutKey);
       await page.evaluate(
         ({ count, key }) => {
           const stored = localStorage.getItem("workspace-layout-state");
@@ -87,7 +92,7 @@ test("profile populated sidebar interactions", async ({ page }, testInfo) => {
           }
           localStorage.setItem("workspace-layout-state", JSON.stringify(envelope));
         },
-        { count: cachedLayouts, key: `${getServerId()}:${workspace.workspaceId}` },
+        { count: cachedLayouts, key: layoutKey },
       );
       await page.reload({ waitUntil: "commit" });
       await expect(initialChat).toHaveAttribute("aria-selected", "true", { timeout: 90_000 });
