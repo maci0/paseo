@@ -277,13 +277,21 @@ export class DiffSubscriptions {
     }, 150);
   }
   private async emit(target: Target, frame: DiffFrame): Promise<void> {
+    // Delivery failure is per-listener: a dead socket must not abort the revision for
+    // healthy listeners, nor drive run()'s catch into re-emitting to the same dead
+    // listener and committing a corrupt error state. Drop the failed listener here.
     await Promise.all(
       [...target.listeners]
         .filter((listener) => listener.active)
-        .map((listener) => {
+        .map(async (listener) => {
           const sent = listener.delivery.then(() => listener.emit(frame));
           listener.delivery = sent.catch(() => {});
-          return sent;
+          try {
+            await sent;
+          } catch {
+            listener.active = false;
+            target.listeners.delete(listener);
+          }
         }),
     );
     await setImmediate();
