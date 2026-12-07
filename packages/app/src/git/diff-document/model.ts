@@ -62,30 +62,33 @@ interface FileRowsResult {
 export function buildDiffDocumentModel(input: BuildDiffDocumentModelInput): DiffDocumentModel {
   const rows: DiffRow[] = [];
   const files: DiffFileSection[] = [];
-  const reusableModels = indexReusableModels(input.reuseFrom);
+  let reusableModels: ReusableModelIndex[] | undefined;
+  const collapsedGutterWidth = lineNumberGutterWidth(0, input.typography.size);
   const currentReviewGeometryKey = reviewGeometryKey(input.reviewActions);
   let documentTop = 0;
 
-  for (const [fileIndex, file] of input.files.entries()) {
+  for (let fileIndex = 0; fileIndex < input.files.length; fileIndex++) {
+    const file = input.files[fileIndex]!;
     const fileTop = documentTop;
     const isCollapsed = input.collapsedFilePaths.has(file.path);
     documentTop += FILE_HEADER_HEIGHT;
     const bodyTop = documentTop;
     const rowStart = rows.length;
-    const gutterWidth = lineNumberGutterWidth(maximumLineNumber(file), input.typography.size);
+    let gutterWidth = collapsedGutterWidth;
     let maximumHorizontalOverflow = 0;
 
-    const reusable = findReusableFileRows({
-      indexes: reusableModels,
-      buildInput: input,
-      sourceFile: file,
-      fileTop,
-      bodyTop,
-    });
-    const reusableModel = reusable?.model;
-    const reusableFile = reusable?.file;
-
     if (!isCollapsed) {
+      reusableModels ??= indexReusableModels(input.reuseFrom);
+      const reusable = findReusableFileRows({
+        indexes: reusableModels,
+        buildInput: input,
+        sourceFile: file,
+        fileTop,
+        bodyTop,
+      });
+      const reusableModel = reusable?.model;
+      const reusableFile = reusable?.file;
+      gutterWidth = lineNumberGutterWidth(maximumLineNumber(file), input.typography.size);
       const result =
         reusableModel && reusableFile
           ? appendReusableFileRows({
@@ -152,14 +155,14 @@ function appendReusableFileRows(candidate: {
   bodyTop: number;
   reviewGeometryKey: string;
 }): FileRowsResult {
-  const reusedRows = candidate.model.rows.slice(candidate.file.rowStart, candidate.file.rowEnd);
   const retainsRowGeometry =
     candidate.model.reviewGeometryKey === candidate.reviewGeometryKey &&
     candidate.file.top === candidate.fileTop &&
     candidate.file.fileIndex === candidate.fileIndex &&
     candidate.file.rowStart === candidate.rows.length;
   let top = candidate.bodyTop;
-  for (const reusedRow of reusedRows) {
+  for (let index = candidate.file.rowStart; index < candidate.file.rowEnd; index++) {
+    const reusedRow = candidate.model.rows[index]!;
     let nextRow =
       retainsRowGeometry && reusedRow.top === top
         ? reusedRow
@@ -550,6 +553,7 @@ function indexReusableModels(
     const filesBySource = new Map<BuildDiffDocumentModelInput["files"][number], DiffFileSection>();
     const measuredFiles = new Set<DiffFileSection>();
     for (const file of model.files) {
+      if (file.isCollapsed) continue;
       filesBySource.set(file.file, file);
       if (hasMeasuredFileRows(model, file)) measuredFiles.add(file);
     }
@@ -589,7 +593,6 @@ function canReuseFileRows(candidate: {
   fileTop: number;
   bodyTop: number;
 }): boolean {
-  if (candidate.file.isCollapsed) return false;
   if (candidate.isMeasured) return true;
   return !intersectsMaterializationWindow(
     candidate.buildInput,
