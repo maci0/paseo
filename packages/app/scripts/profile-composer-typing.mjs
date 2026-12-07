@@ -3,17 +3,18 @@ import { performance } from "node:perf_hooks";
 import { chromium } from "playwright";
 
 const baseUrl = process.env.PASEO_PROFILE_APP_URL ?? "http://localhost:19010";
-const cadenceMs = Number(process.env.PASEO_PROFILE_TYPING_CADENCE_MS ?? 16);
+const cadenceMs = positiveFiniteEnv("PASEO_PROFILE_TYPING_CADENCE_MS", 16);
 const scenario = process.env.PASEO_PROFILE_TYPING_SCENARIO ?? "continuous-text";
 if (!["continuous-text", "height-growth"].includes(scenario)) {
   throw new Error(
     `Unknown PASEO_PROFILE_TYPING_SCENARIO: ${scenario}. Use continuous-text or height-growth.`,
   );
 }
-const sampleCount = Number(
-  process.env.PASEO_PROFILE_TYPING_KEYS ?? (scenario === "height-growth" ? 24 : 300),
+const sampleCount = positiveFiniteEnv(
+  "PASEO_PROFILE_TYPING_KEYS",
+  scenario === "height-growth" ? 24 : 300,
 );
-const repeatCount = Number(process.env.PASEO_PROFILE_TYPING_REPEATS ?? 3);
+const repeatCount = positiveFiniteEnv("PASEO_PROFILE_TYPING_REPEATS", 3);
 const workspaceDigit = process.env.PASEO_PROFILE_WORKSPACE_DIGIT ?? "1";
 const headless = process.env.PASEO_PROFILE_HEADLESS !== "0";
 const cpuProfilePath = process.env.PASEO_PROFILE_CPU_PATH;
@@ -26,6 +27,16 @@ const measuredInput = Array.from({ length: sampleCount }, (_, index) => {
   return { key: alphabet[index % alphabet.length], text: alphabet[index % alphabet.length] };
 });
 const measuredText = measuredInput.map((input) => input.text).join("");
+
+// A typo'd env value must refuse the run: NaN counts measured nothing and
+// Infinity/0 counts looped forever or vacuously, none matching the intent.
+function positiveFiniteEnv(name, fallback) {
+  const value = Number(process.env[name] ?? fallback);
+  if (!Number.isFinite(value) || value <= 0) {
+    throw new Error(`${name} must be a positive finite number, got ${process.env[name]}`);
+  }
+  return value;
+}
 
 function round(value) {
   return Math.round(value * 100) / 100;
@@ -54,12 +65,21 @@ function longestRun(values, predicate) {
 }
 
 function summarize(values) {
+  // A missing paint/input timestamp makes that entry NaN; sorting it in
+  // ranked whole NaN at the extremes and Math.max read it as -Infinity
+  // (round → -Inf), i.e. a fast run for keys that never painted. The
+  // dispatch/value checks above already refuse lost input, so refuse here
+  // too instead of summarizing a censored sample set.
+  if (values.some((value) => !Number.isFinite(value))) {
+    throw new Error("Typing benchmark has non-finite latency samples — refusing this run");
+  }
   return {
     p50Ms: round(percentile(values, 0.5)),
     p95Ms: round(percentile(values, 0.95)),
     p99Ms: round(percentile(values, 0.99)),
-    maxMs: round(Math.max(...values)),
-    stdevMs: round(standardDeviation(values)),
+    // Math.max(...[]) is -Infinity, which read as the fastest typing run.
+    maxMs: values.length > 0 ? round(Math.max(...values)) : NaN,
+    stdevMs: values.length > 0 ? round(standardDeviation(values)) : NaN,
     over16Ms: values.filter((value) => value > 16.67).length,
     over24Ms: values.filter((value) => value > 24).length,
     over32Ms: values.filter((value) => value > 32).length,
@@ -558,7 +578,8 @@ async function measureTarget(page, input, target, originalText) {
     ...summarize(latencies),
     inputProcessing: summarize(processing),
     p95DispatchLatenessMs: round(percentile(dispatchLateness, 0.95)),
-    maxDispatchLatenessMs: round(Math.max(...dispatchLateness)),
+    // NaN when nothing was dispatched; Math.max(...[]) was -Infinity.
+    maxDispatchLatenessMs: dispatchLateness.length > 0 ? round(Math.max(...dispatchLateness)) : NaN,
     coalescedFrames: measuredText.length - state.paintedFrames,
     reactCommitCount: rootCommits.length,
     rootReactDurationMs: round(rootCommits.reduce((sum, commit) => sum + commit.rootDurationMs, 0)),

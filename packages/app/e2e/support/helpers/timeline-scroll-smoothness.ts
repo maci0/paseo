@@ -484,6 +484,12 @@ export async function reportScrollJumps(
   frames: ScrollFrame[],
   pages: TimelinePage[],
 ): Promise<void> {
+  // Zero frames passed every check below (no jumps, no gaps) as a perfect
+  // scroll. Refuse before any summary reads frames[-1].
+  expect(
+    frames.length,
+    "scroll traversal recorded no frames; a jump verdict needs observed frames",
+  ).toBeGreaterThan(1);
   const jumps = findScrollJumps(frames);
   const react = await page.evaluate(() => Reflect.get(window, "__PASEO_RENDER_PROFILE__") ?? []);
   const gaps = frames

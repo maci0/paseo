@@ -5,13 +5,31 @@ import { chromium } from "playwright";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
 
+// A typo'd env value must refuse the run: NaN counts measured nothing and
+// Infinity/0 counts looped forever or vacuously, none matching the intent.
+function positiveFiniteEnv(name, fallback) {
+  const value = Number(process.env[name] ?? fallback);
+  if (!Number.isFinite(value) || value <= 0) {
+    throw new Error(`${name} must be a positive finite number, got ${process.env[name]}`);
+  }
+  return value;
+}
+
+function nonNegativeFiniteEnv(name, fallback) {
+  const value = Number(process.env[name] ?? fallback);
+  if (!Number.isFinite(value) || value < 0) {
+    throw new Error(`${name} must be a non-negative finite number, got ${process.env[name]}`);
+  }
+  return value;
+}
+
 const baseUrl = process.env.PASEO_PROFILE_APP_URL ?? "http://localhost:19010";
 const serverId = requiredEnv("PASEO_PROFILE_SERVER_ID");
 const workspaceId = requiredEnv("PASEO_PROFILE_WORKSPACE_ID");
 const agentId = requiredEnv("PASEO_PROFILE_AGENT_ID");
-const switchCount = Number(process.env.PASEO_PROFILE_SWITCH_COUNT ?? 6);
-const switchWaitMs = Number(process.env.PASEO_PROFILE_SWITCH_WAIT_MS ?? 250);
-const idleWaitMs = Number(process.env.PASEO_PROFILE_IDLE_WAIT_MS ?? 0);
+const switchCount = positiveFiniteEnv("PASEO_PROFILE_SWITCH_COUNT", 6);
+const switchWaitMs = positiveFiniteEnv("PASEO_PROFILE_SWITCH_WAIT_MS", 250);
+const idleWaitMs = nonNegativeFiniteEnv("PASEO_PROFILE_IDLE_WAIT_MS", 0);
 const dumpCommits = process.env.PASEO_PROFILE_DUMP_COMMITS === "1";
 
 function requiredEnv(name) {

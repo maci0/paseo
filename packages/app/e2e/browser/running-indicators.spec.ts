@@ -145,6 +145,13 @@ test.describe("Running indicators", () => {
 
       // Nothing but rings is moving, so every frame drawn is a ring's.
       expect.soft(new Set(animating)).toEqual(new Set(["status-ring"]));
+      // Zero drawn frames passes the < budget below on a page that never moved.
+      expect
+        .soft(
+          activity.compositorFramesPerSecond,
+          "compositor drew no frames; the ring cadence checks below could not have run",
+        )
+        .toBeGreaterThan(0);
       expect
         .soft(activity.compositorFramesPerSecond)
         .toBeLessThan(RING_ONLY_FRAMES_PER_SECOND_BUDGET);
@@ -181,6 +188,13 @@ test.describe("Running indicators", () => {
         JSON.stringify({ activity, turnovers }, null, 2),
       );
 
+      // Zero drawn frames passes the < budget below on a page that never moved.
+      expect
+        .soft(
+          activity.compositorFramesPerSecond,
+          "compositor drew no frames; the shimmer turnover checks below could not have run",
+        )
+        .toBeGreaterThan(0);
       expect
         .soft(activity.compositorFramesPerSecond)
         .toBeLessThan(RUNNING_TURN_FRAMES_PER_SECOND_BUDGET);

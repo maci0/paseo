@@ -95,6 +95,7 @@ interface Measurement {
   sustainedNativeShallowScanCount: number | null;
   sustainedMissedPaths: number;
   lateIgnoredTrackedFileCount: number | null;
+  /** NaN in directory-churn mode, where the sampler never runs. */
   peakPendingClassificationCount: number;
   teardownMs: number;
   startupEvents: number;
@@ -542,14 +543,16 @@ async function measureDirectoryChurn(run: number): Promise<Measurement> {
       backend: "production",
       run,
       setupMs,
-      editLatencyMs: 0,
-      editLatencyP50Ms: 0,
-      editLatencyP95Ms: 0,
-      editLatencyP99Ms: 0,
+      // Unmeasured units are NaN, not 0: 0ms edit latency read as the fastest
+      // churn run ever recorded for work this mode never timed.
+      editLatencyMs: NaN,
+      editLatencyP50Ms: NaN,
+      editLatencyP95Ms: NaN,
+      editLatencyP99Ms: NaN,
       burstDurationMs: churnDurationMs,
       burstCpuMs: churnCpuMs,
-      sustainedDurationMs: 0,
-      sustainedCpuMs: 0,
+      sustainedDurationMs: NaN,
+      sustainedCpuMs: NaN,
       sustainedScopedReconciliationCount: null,
       sustainedFullReconciliationCount: null,
       sustainedNativeEventCount: null,
@@ -560,7 +563,8 @@ async function measureDirectoryChurn(run: number): Promise<Measurement> {
       sustainedNativeShallowScanCount: null,
       sustainedMissedPaths: 0,
       lateIgnoredTrackedFileCount: null,
-      peakPendingClassificationCount: 0,
+      // Not sampled in churn mode; NaN refuses a 0 peak read as "no backlog".
+      peakPendingClassificationCount: NaN,
       teardownMs,
       startupEvents,
       deliveredEvents: delivered.length,

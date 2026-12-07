@@ -171,10 +171,12 @@ function summarizeReactCommits(commits: readonly ReactCommit[]) {
   return {
     count: commits.length,
     actualDurationTotalMs: round2(total),
-    actualDurationMeanMs: round2(commits.length > 0 ? total / commits.length : 0),
+    // NaN (not 0) when no commits ran: 0ms read as the fastest measured
+    // stream for work that never happened. Callers gate count>20 first.
+    actualDurationMeanMs: round2(commits.length > 0 ? total / commits.length : NaN),
     actualDurationP50Ms: percentile(durations, 50),
     actualDurationP95Ms: percentile(durations, 95),
-    actualDurationMaxMs: durations.at(-1) ?? 0,
+    actualDurationMaxMs: durations.at(-1) ?? NaN,
   };
 }
 
