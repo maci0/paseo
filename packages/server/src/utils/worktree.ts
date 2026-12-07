@@ -1313,9 +1313,10 @@ interface ParsedWorktreeEntry extends ParsedPaseoWorktreeInfo {
 export async function readGitWorktreeEntries(
   cwd: string,
   run: RunGitCommand = runGitCommand,
+  firstMatch?: (entry: ParsedWorktreeEntry) => boolean,
 ): Promise<{ entries: ParsedWorktreeEntry[]; exact: boolean }> {
   for (const exact of [true, false]) {
-    const reader = createWorktreeEntryReader(!exact);
+    const reader = createWorktreeEntryReader(!exact, firstMatch);
     const result = await run(["worktree", "list", "--porcelain", ...(exact ? ["-z"] : [])], {
       cwd,
       envOverlay: READ_ONLY_GIT_ENV,
@@ -1331,16 +1332,22 @@ export async function readGitWorktreeEntries(
   throw new Error("Git worktree listing failed");
 }
 
-function createWorktreeEntryReader(lineDelimited: boolean) {
+function createWorktreeEntryReader(
+  lineDelimited: boolean,
+  firstMatch: ((entry: ParsedWorktreeEntry) => boolean) | undefined,
+) {
   const entries: ParsedWorktreeEntry[] = [];
   let current: ParsedWorktreeEntry | null = null;
 
+  function keepCurrent() {
+    if (current?.path && (!firstMatch || firstMatch(current))) entries.push(current);
+  }
+
   function readToken(rawToken: string): void {
+    if (firstMatch && entries.length > 0) return;
     const token = lineDelimited ? rawToken.replace(/\r$/, "") : rawToken;
     if (token.startsWith("worktree ")) {
-      if (current?.path) {
-        entries.push(current);
-      }
+      keepCurrent();
       // Preserve trailing spaces in worktree paths even on line-delimited output.
       current = { path: token.slice("worktree ".length) };
       return;
@@ -1361,9 +1368,7 @@ function createWorktreeEntryReader(lineDelimited: boolean) {
     } else if (token.startsWith("prunable")) {
       current.unusable = true;
     } else if ((lineDelimited ? token.trim() : token).length === 0) {
-      if (current.path) {
-        entries.push(current);
-      }
+      keepCurrent();
       current = null;
     }
   }
@@ -1373,7 +1378,7 @@ function createWorktreeEntryReader(lineDelimited: boolean) {
     write: fields.write,
     finish(buffered: string) {
       fields.finish(buffered);
-      if (current?.path) entries.push(current);
+      if (!firstMatch || entries.length === 0) keepCurrent();
       return entries;
     },
   };
@@ -3137,7 +3142,15 @@ async function resolveUniqueLocalBranchName(cwd: string, candidateBranch: string
   }
 }
 
-async function isBranchCheckedOut(cwd: string, branchName: string): Promise<boolean> {
-  const { entries } = await readGitWorktreeEntries(cwd);
-  return entries.some((entry) => entry.branchName === branchName);
+export async function isBranchCheckedOut(
+  cwd: string,
+  branchName: string,
+  run?: RunGitCommand,
+): Promise<boolean> {
+  const { entries } = await readGitWorktreeEntries(
+    cwd,
+    run,
+    (entry) => entry.branchName === branchName,
+  );
+  return entries.length > 0;
 }
