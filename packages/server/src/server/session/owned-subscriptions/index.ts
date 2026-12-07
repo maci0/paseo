@@ -10,7 +10,8 @@ interface Source {
   handshakePending: boolean;
   cancellation: AbortController;
   subscriptions: Map<string, SubscriptionOwner>;
-  legacySlots?: Map<string, Set<SubscriptionOwner>>;
+  legacySlots?: LegacyOwnerIndex;
+  legacyResponseIds?: LegacyOwnerIndex;
   operations: Set<RetainedOwner>;
 }
 interface DeliveryOwner {
@@ -34,7 +35,20 @@ interface RetainedOwner extends DeliveryOwner {
 interface SubscriptionOwner extends RetainedOwner {
   id: string;
   family: string;
-  responseId: string;
+}
+
+type LegacyOwnerIndex = Map<string, Set<SubscriptionOwner>>;
+
+function indexLegacyOwner(index: LegacyOwnerIndex, key: string, owner: SubscriptionOwner): void {
+  const owners = index.get(key);
+  if (owners) owners.add(owner);
+  else index.set(key, new Set([owner]));
+}
+
+function forgetLegacyOwner(index: LegacyOwnerIndex, key: string, owner: SubscriptionOwner): void {
+  const owners = index.get(key);
+  owners?.delete(owner);
+  if (owners?.size === 0) index.delete(key);
 }
 
 export interface OwnedOperation {
@@ -108,6 +122,7 @@ export class SessionDelivery {
       cancellation: new AbortController(),
       subscriptions: new Map(),
       legacySlots: modern ? undefined : new Map(),
+      legacyResponseIds: modern ? undefined : new Map(),
       operations: new Set(),
     });
   }
@@ -301,9 +316,9 @@ export class SessionDelivery {
     }
     const id = randomUUID();
     const responseId = source.modern ? id : requestedId?.trim() || id;
+    const responseAliases = responseId === id ? undefined : source.legacyResponseIds;
     const owner: SubscriptionOwner = {
       id,
-      responseId,
       source,
       family,
       active: true,
@@ -311,17 +326,13 @@ export class SessionDelivery {
       stop: () => stop(id),
       forget: () => {
         source.subscriptions.delete(id);
-        const slot = legacySlots?.get(legacySlot);
-        slot?.delete(owner);
-        if (slot?.size === 0) legacySlots?.delete(legacySlot);
+        if (legacySlots) forgetLegacyOwner(legacySlots, legacySlot, owner);
+        if (responseAliases) forgetLegacyOwner(responseAliases, responseId, owner);
       },
     };
     source.subscriptions.set(id, owner);
-    if (legacySlots) {
-      const slot = legacySlots.get(legacySlot);
-      if (slot) slot.add(owner);
-      else legacySlots.set(legacySlot, new Set([owner]));
-    }
+    if (legacySlots) indexLegacyOwner(legacySlots, legacySlot, owner);
+    if (responseAliases) indexLegacyOwner(responseAliases, responseId, owner);
     const tagForSource = (message: SessionOutboundMessage): SessionOutboundMessage =>
       source.modern || message.type === "fs.file.update" || message.type === "checkout_diff_update"
         ? withSubscriptionId(message, responseId)
@@ -387,10 +398,7 @@ export class SessionDelivery {
   async release(id: string): Promise<void> {
     const source = this.currentRequest?.source;
     const owner =
-      source?.subscriptions.get(id) ??
-      (source && !source.modern
-        ? [...source.subscriptions.values()].find((candidate) => candidate.responseId === id)
-        : undefined);
+      source?.subscriptions.get(id) ?? source?.legacyResponseIds?.get(id)?.values().next().value;
     if (owner) await this.releaseOwner(owner);
   }
 

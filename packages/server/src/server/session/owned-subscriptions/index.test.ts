@@ -267,3 +267,33 @@ test("legacy replacement retains a failed teardown for close to report", async (
   });
   await expect(delivery.close()).rejects.toBe(failure);
 });
+
+test("legacy response aliases release owners in registration order and stay source-local", async () => {
+  const delivery = new SessionDelivery(() => {});
+  const source = {};
+  const otherSource = {};
+  const stopped: string[] = [];
+  const begin = (socket: object, slot: string) =>
+    delivery.request(socket, { type: "ping" }, async () => {
+      delivery.begin(
+        "terminal",
+        "alias",
+        () => {
+          stopped.push(slot);
+        },
+        slot,
+      );
+    });
+  await begin(source, "first");
+  await begin(source, "second");
+  await begin(otherSource, "other");
+  await delivery.request(source, { type: "ping" }, async () => {
+    await delivery.release("alias");
+    expect(stopped).toEqual(["first"]);
+    await delivery.release("alias");
+    await delivery.release("alias");
+    expect(stopped).toEqual(["first", "second"]);
+  });
+  await delivery.close();
+  expect(stopped).toEqual(["first", "second", "other"]);
+});
