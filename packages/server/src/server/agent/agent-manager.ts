@@ -1950,7 +1950,8 @@ export class AgentManager {
     return rows.map((row) => row.item);
   }
 
-  async searchAgentTimeline(id: string, query: string, cursor?: number) {
+  async searchAgentTimeline(id: string, query: string, cursor?: number, signal?: AbortSignal) {
+    signal?.throwIfAborted();
     await this.requireHistory(id);
     const scope = { agentId: id };
     const before = await this.timeline.describe(scope);
@@ -1959,8 +1960,10 @@ export class AgentManager {
       (afterSeq, throughSeq) => this.timeline.searchRows(scope, afterSeq, throughSeq),
       before.seq,
       cursor,
+      signal,
     );
     const result = await searchTimeline({ batches, query });
+    signal?.throwIfAborted();
     const after = await this.timeline.describe(scope);
     if (after?.epoch !== before.epoch || after.retirementCount !== before.retirementCount) {
       throw new Error("History changed; search again");

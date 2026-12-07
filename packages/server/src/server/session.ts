@@ -9437,12 +9437,15 @@ export class Session {
     msg: Extract<SessionInboundMessage, { type: "agent.timeline.search.request" }>,
     source?: object,
   ): Promise<void> {
+    const signal = this.delivery.requestSignal;
     try {
+      signal.throwIfAborted();
       await this.loadAgentHistoryPayload(msg.agentId);
       const { epoch, retirementCount, ...result } = await this.agentManager.searchAgentTimeline(
         msg.agentId,
         msg.query,
         msg.cursor,
+        signal,
       );
       this.emitForSource(
         {
@@ -9458,6 +9461,7 @@ export class Session {
         source,
       );
     } catch (error) {
+      if (signal.aborted) return;
       this.emitForSource(
         {
           type: "agent.timeline.search.response",

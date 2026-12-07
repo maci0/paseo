@@ -24,9 +24,12 @@ export async function* readSearchBatches(
   read: (afterSeq: number, throughSeq: number) => Promise<TimelineSearchPage>,
   maxSeq: number,
   cursor = 0,
+  signal?: AbortSignal,
 ) {
   while (cursor < maxSeq) {
+    signal?.throwIfAborted();
     const page = await read(cursor, maxSeq);
+    signal?.throwIfAborted();
     if (page.endSeq <= cursor) throw new Error("History search did not advance");
     yield page.rows;
     cursor = page.endSeq;

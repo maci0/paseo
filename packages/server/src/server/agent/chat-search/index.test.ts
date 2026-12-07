@@ -194,3 +194,22 @@ it("skips sparse source gaps and projects only searchable rows", async () => {
     database.close();
   }
 });
+
+it("stops reading further pages when the requester disconnects", async () => {
+  const controller = new AbortController();
+  let reads = 0;
+  const batches = readSearchBatches(
+    async (after) => {
+      reads++;
+      controller.abort();
+      return { rows: [], endSeq: after + 512 };
+    },
+    1_000_000,
+    0,
+    controller.signal,
+  );
+  await expect(searchTimeline({ batches, query: "missing" })).rejects.toMatchObject({
+    name: "AbortError",
+  });
+  expect(reads).toBe(1);
+});
