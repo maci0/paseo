@@ -79,6 +79,42 @@ async function sampleSettingsNavigation(
   }
 }
 
+async function sampleProjectWorkspace(
+  page: Page,
+  sample: (action: string, operation: () => Promise<void>) => Promise<void>,
+) {
+  if (statusGrouping) return;
+  const project = page
+    .getByTestId(/^sidebar-project-row-/)
+    .filter({ visible: true })
+    .first();
+  const projectTestId = await project.getAttribute("data-testid");
+  expect(projectTestId).toBeTruthy();
+  const actionTestId = projectTestId!.replace(
+    "sidebar-project-row-",
+    "sidebar-project-new-worktree-",
+  );
+  const action = page.getByTestId(actionTestId).filter({ visible: true }).first();
+  const projectPoint = await point(page, projectTestId!);
+  const outside = await point(page, "sidebar-sessions");
+  for (let index = 0; index < 4; index++) {
+    await page.mouse.move(outside.x, outside.y);
+    await expect(action).toHaveCSS("opacity", "0");
+    await sample("project-new-workspace-reveal", async () => {
+      await page.mouse.move(projectPoint.x, projectPoint.y);
+      await expect(action).toHaveCSS("opacity", "1");
+    });
+  }
+  const target = await point(page, actionTestId);
+  await sample("project-new-workspace-open", async () => {
+    await page.mouse.click(target.x, target.y);
+    await expect(page).toHaveURL(/\/new(?:\?.*)?$/);
+    await expect(page.getByTestId("new-workspace-import-session")).toBeVisible();
+  });
+  await page.goBack({ waitUntil: "commit" });
+  await expect(page).not.toHaveURL(/\/new(?:\?.*)?$/);
+}
+
 async function sampleNewChat(
   page: Page,
   sample: (action: string, operation: () => Promise<void>) => Promise<void>,
@@ -251,6 +287,7 @@ test("profile populated sidebar interactions", async ({ page }, testInfo) => {
 
     await sampleHistoryNavigation(page, agents[0]!.id, sample);
     await sampleSettingsNavigation(page, sample);
+    await sampleProjectWorkspace(page, sample);
     await sampleNewChat(page, sample);
 
     if (collectCpuProfile) {
