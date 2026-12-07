@@ -305,21 +305,33 @@ test("reads workspace scripts only for the selected page", async () => {
   expect(scenario.scriptReads).toEqual([first.entries[0].id, second.entries[0].id]);
 });
 
-test("hydrates only the selected workspace and preserves its aggregated status", async () => {
-  const scenario = new WorkspaceStatus(true);
-  scenario.hasWorktreeWorkspace();
-  scenario.hasRootAgent({ id: "running-agent", status: "running" });
-  const first = await scenario.workspacePage(undefined, "status_priority");
-  expect(first.entries).toHaveLength(1);
-  expect(first.entries[0].status).toBe("running");
-  expect(first.entries[0].workspaceDirectory).toBeTruthy();
-  expect(scenario.descriptorReads).toEqual([first.entries[0].id]);
-  expect(scenario.scriptReads).toEqual(scenario.descriptorReads);
+test.each(["agent", "terminal", "provider subagent"] as const)(
+  "hydrates only the selected workspace and preserves its %s activity",
+  async (source) => {
+    const scenario = new WorkspaceStatus(true);
+    scenario.hasWorktreeWorkspace();
+    const updatedAt = "2026-03-01T12:01:00.000Z";
+    if (source === "agent") {
+      scenario.hasRootAgent({ id: "running-agent", status: "running" });
+    } else if (source === "terminal") {
+      scenario.hasWorkingTerminal(Date.parse(updatedAt));
+    } else {
+      scenario.hasRootAgent({ id: "parent", status: "idle" });
+      scenario.hasProviderSubagent({ parentAgentId: "parent", status: "running", updatedAt });
+    }
+    const first = await scenario.workspacePage(undefined, "status_priority");
+    expect(first.entries).toHaveLength(1);
+    expect(first.entries[0].status).toBe("running");
+    if (source !== "agent") expect(first.entries[0].statusEnteredAt).toBe(updatedAt);
+    expect(first.entries[0].workspaceDirectory).toBeTruthy();
+    expect(scenario.descriptorReads).toEqual([first.entries[0].id]);
+    expect(scenario.scriptReads).toEqual(scenario.descriptorReads);
 
-  const second = await scenario.workspacePage(first.pageInfo.nextCursor!, "status_priority");
-  expect(second.entries[0].status).toBe("done");
-  expect(scenario.descriptorReads).toEqual([first.entries[0].id, second.entries[0].id]);
-});
+    const second = await scenario.workspacePage(first.pageInfo.nextCursor!, "status_priority");
+    expect(second.entries[0].status).toBe("done");
+    expect(scenario.descriptorReads).toEqual([first.entries[0].id, second.entries[0].id]);
+  },
+);
 
 interface AgentState {
   id: string;
