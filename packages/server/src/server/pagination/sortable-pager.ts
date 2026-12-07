@@ -38,8 +38,20 @@ export class SortablePager<TItem, K extends string> {
     return deduped.length > 0 ? deduped : [...this.config.defaultSort];
   }
 
-  sorted(items: readonly TItem[], sort: readonly SortSpec<K>[]): TItem[] {
-    return this.rank(items, sort, false);
+  sorted(
+    items: readonly TItem[],
+    sort: readonly SortSpec<K>[],
+    cursor?: DecodedCursor<K>,
+  ): TItem[] {
+    return this.rank(this.afterCursor(items, sort, cursor), sort, false);
+  }
+
+  private afterCursor(
+    items: readonly TItem[],
+    sort: readonly SortSpec<K>[],
+    cursor?: DecodedCursor<K>,
+  ): readonly TItem[] {
+    return cursor ? items.filter((item) => this.compareWithCursor(item, cursor, sort) > 0) : items;
   }
 
   /** Yield candidates in cursor order when the caller only needs an initial page. */
@@ -47,21 +59,24 @@ export class SortablePager<TItem, K extends string> {
     items: readonly TItem[],
     sort: readonly SortSpec<K>[],
     prefixSize = 0,
+    cursor?: DecodedCursor<K>,
   ): IterableIterator<TItem> {
     const prefix =
       prefixSize > 0 && sort.length === 1 && items.length > 2 * prefixSize
-        ? this.takeSingleKey(items, sort[0]!, prefixSize)
+        ? this.takeSingleKey(items, sort[0]!, prefixSize, cursor)
         : null;
+    const rankEligible = () => this.rank(this.afterCursor(items, sort, cursor), sort, true);
     if (!prefix) {
-      yield* this.rank(items, sort, true);
+      yield* rankEligible();
       return;
     }
-    yield* prefix;
+    yield* prefix.items;
+    if (prefix.complete) return;
     // A caller may reject candidates. Build the remaining order only if it
     // actually exhausts the prefix, and skip the candidates it already saw.
     let skipped = 0;
-    for (const item of this.rank(items, sort, true)) {
-      if (skipped < prefix.length) skipped++;
+    for (const item of rankEligible()) {
+      if (skipped < prefix.items.length) skipped++;
       else yield item;
     }
   }
@@ -70,7 +85,7 @@ export class SortablePager<TItem, K extends string> {
     if (limit <= 0) return [];
     if (sort.length === 1 && items.length > limit * 2) {
       const page = this.takeSingleKey(items, sort[0]!, limit);
-      if (page) return page;
+      if (page) return page.items;
     }
     const page: TItem[] = [];
     for (const item of this.ordered(items, sort)) {
@@ -80,7 +95,12 @@ export class SortablePager<TItem, K extends string> {
     return page;
   }
 
-  private takeSingleKey(items: readonly TItem[], { key, direction }: SortSpec<K>, limit: number) {
+  private takeSingleKey(
+    items: readonly TItem[],
+    { key, direction }: SortSpec<K>,
+    limit: number,
+    cursor?: DecodedCursor<K>,
+  ) {
     const sign = direction === "asc" ? 1 : -1;
     interface Row {
       value: CursorSortValue;
@@ -91,15 +111,18 @@ export class SortablePager<TItem, K extends string> {
     const compare = (left: Row, right: Row) =>
       sign * compareValues(left.value, right.value) || left.id.localeCompare(right.id);
     let boundary: Row | undefined;
+    const cursorValue = cursor?.values[key] ?? null;
     for (const item of items) {
       const value = this.config.getSortValue(item, key);
       // Invalid numeric keys preserve the existing full-sort behavior.
       if (Number.isNaN(value)) return null;
+      const cursorOrder = cursor ? sign * compareValues(value, cursorValue) : 1;
+      if (cursorOrder < 0) continue;
+      const boundaryOrder = boundary ? sign * compareValues(value, boundary.value) : -1;
+      if (boundaryOrder > 0) continue;
       const id = this.config.getId(item);
-      if (boundary) {
-        const order = sign * compareValues(value, boundary.value);
-        if (order > 0 || (order === 0 && id.localeCompare(boundary.id) >= 0)) continue;
-      }
+      if (cursor && cursorOrder === 0 && id.localeCompare(cursor.id) <= 0) continue;
+      if (boundary && boundaryOrder === 0 && id.localeCompare(boundary.id) >= 0) continue;
       rows.push({ value, id, item });
       if (rows.length === 2 * limit) {
         rows.sort(compare);
@@ -107,10 +130,13 @@ export class SortablePager<TItem, K extends string> {
         boundary = rows[limit - 1];
       }
     }
-    return rows
-      .sort(compare)
-      .slice(0, limit)
-      .map(({ item }) => item);
+    return {
+      complete: boundary === undefined && rows.length <= limit,
+      items: rows
+        .sort(compare)
+        .slice(0, limit)
+        .map(({ item }) => item),
+    };
   }
 
   private rank(items: readonly TItem[], sort: readonly SortSpec<K>[], incremental: false): TItem[];

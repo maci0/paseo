@@ -113,6 +113,44 @@ describe("SortablePager.ordered", () => {
     expect(pager.ordered(eligible, sort).next().value).toBe(sorted[41]);
   });
 
+  it("ranks a page after a cursor with one sort-key read per candidate", () => {
+    const rows = Array.from(
+      { length: 1000 },
+      (_, index): Row => ({
+        ...rowA,
+        id: String(index),
+        updated_at: index % 43,
+      }),
+    );
+    let reads = 0;
+    const countingPager = new SortablePager<Row, Key>({
+      validKeys: ["updated_at"],
+      defaultSort: [{ key: "updated_at", direction: "desc" }],
+      label: "test",
+      getId: (row) => row.id,
+      getSortValue: (row) => {
+        reads++;
+        return row.updated_at;
+      },
+    });
+    for (const direction of ["asc", "desc"] as const) {
+      const sort = [{ key: "updated_at", direction }] as const;
+      const sorted = pager.sorted(rows, sort);
+      const cursor = pager.decode(pager.encode(sorted[450]!, sort), sort);
+      reads = 0;
+      const iterator = countingPager.ordered(rows, sort, 25, cursor);
+      const page = Array.from({ length: 25 }, () => iterator.next().value);
+      expect(page).toEqual(sorted.slice(451, 476));
+      expect(reads).toBe(rows.length);
+      expect([...iterator]).toEqual(sorted.slice(476));
+
+      const tailCursor = pager.decode(pager.encode(sorted[990]!, sort), sort);
+      reads = 0;
+      expect([...countingPager.ordered(rows, sort, 25, tailCursor)]).toEqual(sorted.slice(991));
+      expect(reads).toBe(rows.length);
+    }
+  });
+
   it("keeps stable ties and falls back to the full sort for invalid timestamps", () => {
     const sort = pager.normalizeSort(undefined);
     const duplicates = [rowC, rowA, { ...rowA }, rowB];
