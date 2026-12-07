@@ -47,20 +47,6 @@ function getContentType(filePath: string): string {
   return CONTENT_TYPES[ext] ?? "application/octet-stream";
 }
 
-function selectEncoding(acceptEncoding: string | undefined): "br" | "gzip" | null {
-  if (!acceptEncoding) {
-    return null;
-  }
-  const normalized = acceptEncoding.toLowerCase();
-  if (normalized.includes("br")) {
-    return "br";
-  }
-  if (normalized.includes("gzip")) {
-    return "gzip";
-  }
-  return null;
-}
-
 function isHashedAsset(filePath: string): boolean {
   const base = path.basename(filePath);
   // Match content hashes like index-abc123def456.js or main.abc123def456.css.
@@ -130,18 +116,20 @@ interface ContentEncodingResult {
 
 function resolveContentEncoding(
   resolvedFile: string,
-  acceptEncoding: string | undefined,
-): ContentEncodingResult {
-  const encoding = selectEncoding(acceptEncoding);
-  if (!encoding) {
-    return { finalFile: resolvedFile, contentEncoding: null };
+  req: Parameters<RequestHandler>[0],
+): ContentEncodingResult | null {
+  const encodings = ["br", "gzip", "identity"];
+  while (true) {
+    const encoding = req.acceptsEncodings(...encodings);
+    if (!encoding) return null;
+    if (encoding === "identity") return { finalFile: resolvedFile, contentEncoding: null };
+
+    const compressedFile = `${resolvedFile}.${encoding === "br" ? "br" : "gz"}`;
+    if (safeStat(compressedFile)?.isFile()) {
+      return { finalFile: compressedFile, contentEncoding: encoding };
+    }
+    encodings.splice(encodings.indexOf(encoding), 1);
   }
-  const compressedFile = `${resolvedFile}.${encoding === "br" ? "br" : "gz"}`;
-  const compressedStat = safeStat(compressedFile);
-  if (compressedStat?.isFile()) {
-    return { finalFile: compressedFile, contentEncoding: encoding };
-  }
-  return { finalFile: resolvedFile, contentEncoding: null };
 }
 
 function setResponseCacheHeaders(res: Response, isIndexHtml: boolean, resolvedFile: string): void {
@@ -219,14 +207,17 @@ function serveWebUiFile(options: ServeWebUiFileOptions): void {
   }
 
   const { resolvedFile, isIndexHtml } = target;
-  const acceptEncoding = isIndexHtml ? undefined : req.headers["accept-encoding"];
-  const { finalFile, contentEncoding } = resolveContentEncoding(resolvedFile, acceptEncoding);
-
-  res.setHeader("Content-Type", getContentType(resolvedFile));
-  if (contentEncoding) {
-    res.setHeader("Content-Encoding", contentEncoding);
-    res.setHeader("Vary", "Accept-Encoding");
+  if (!isIndexHtml) res.vary("Accept-Encoding");
+  const representation = isIndexHtml
+    ? { finalFile: resolvedFile, contentEncoding: null }
+    : resolveContentEncoding(resolvedFile, req);
+  if (!representation) {
+    res.status(406).end();
+    return;
   }
+  const { finalFile, contentEncoding } = representation;
+  res.setHeader("Content-Type", getContentType(resolvedFile));
+  if (contentEncoding) res.setHeader("Content-Encoding", contentEncoding);
   setResponseCacheHeaders(res, isIndexHtml, resolvedFile);
 
   if (req.method === "HEAD") {

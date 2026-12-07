@@ -12,6 +12,7 @@ import {
   type PluginClientBundle,
   type PluginClientBundleStore,
 } from "./daemon-client";
+import { strictProtocolCodec } from "./daemon-protocol-codec-strict.js";
 import { createHostChannelTransport } from "./hosts/index.js";
 import { CLIENT_CAPS } from "@getpaseo/protocol/client-capabilities";
 import { ChunkedTransport } from "@getpaseo/protocol/chunked-transport";
@@ -915,6 +916,52 @@ test("dedupes in-flight checkout status requests per agentId", async () => {
     requestId: request2.requestId,
     isGit: false,
   });
+});
+
+test("waits for protocol preparation before opening a transport", async () => {
+  const mock = createMockTransport();
+  const transportFactory = vi.fn(() => mock.transport);
+  let ready!: () => void;
+  const preparation = new Promise<void>((resolve) => {
+    ready = resolve;
+  });
+  const client = new DaemonClient({
+    url: "ws://test",
+    clientId: "clsk_unit_test",
+    transportFactory,
+    protocolCodec: { ...strictProtocolCodec, prepare: () => preparation },
+  });
+  clients.push(client);
+
+  const connection = client.connect();
+  expect(transportFactory).not.toHaveBeenCalled();
+  ready();
+  await vi.waitFor(() => expect(transportFactory).toHaveBeenCalledOnce());
+  mock.triggerOpen();
+  await connection;
+});
+
+test("does not open a transport after closing during protocol preparation", async () => {
+  let ready!: () => void;
+  const preparation = new Promise<void>((resolve) => {
+    ready = resolve;
+  });
+  const transportFactory = vi.fn(() => createMockTransport().transport);
+  const client = new DaemonClient({
+    url: "ws://test",
+    clientId: "clsk_unit_test",
+    transportFactory,
+    protocolCodec: { ...strictProtocolCodec, prepare: () => preparation },
+  });
+  clients.push(client);
+
+  const connection = client.connect();
+  const rejected = expect(connection).rejects.toThrow();
+  await client.close();
+  ready();
+  await preparation;
+  await rejected;
+  expect(transportFactory).not.toHaveBeenCalled();
 });
 
 test("passes password as HTTP bearer header and WebSocket subprotocol", async () => {

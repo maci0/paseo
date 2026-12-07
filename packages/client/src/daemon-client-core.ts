@@ -1778,7 +1778,13 @@ export class DaemonClientCore {
 
     try {
       const resolution = resolveConnectionAuth(this.config);
-      const selected = resolution instanceof Promise ? await resolution : resolution;
+      const prepare = this.codec.prepare?.();
+      let selected;
+      if (prepare) {
+        [selected] = await Promise.all([resolution, prepare]);
+      } else {
+        selected = resolution instanceof Promise ? await resolution : resolution;
+      }
       if (this.connectionAttempt !== attempt) return;
       this.helloAuth = selected.helloAuth;
       const baseTransportFactory =

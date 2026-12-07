@@ -249,6 +249,47 @@ describe("daemon web UI route module", () => {
     expect(res.body).toBe("console.log('gzip');");
   });
 
+  test.each([
+    ["br;q=0, gzip", "gzip", "gzip"],
+    ["br;q=0.3, gzip;q=0.8", "gzip", "gzip"],
+    ["abr, gzip;q=0", undefined, "uncompressed"],
+    ["br;q=0, gzip;q=0, identity", undefined, "uncompressed"],
+    ["identity;q=1, br;q=0.2", undefined, "uncompressed"],
+  ])("negotiates the actual encodings in %s", async (acceptEncoding, encoding, body) => {
+    const app = createApp({ enabled: true, distDir, publicDir });
+    const res = await request(app, "GET", "/_expo/static/js/web/index-abc123def4567890.js", {
+      "accept-encoding": acceptEncoding,
+    });
+
+    expect(res.status).toBe(200);
+    expect(res.headers["content-encoding"]).toBe(encoding);
+    expect(res.headers["vary"]).toBe("Accept-Encoding");
+    expect(res.body).toBe(`console.log('${body}');`);
+  });
+
+  test("uses the next acceptable encoding when the preferred variant is missing", async () => {
+    await rm(path.join(distDir, "_expo/static/js/web/index-abc123def4567890.js.br"));
+    const app = createApp({ enabled: true, distDir, publicDir });
+    const res = await request(app, "HEAD", "/_expo/static/js/web/index-abc123def4567890.js", {
+      "accept-encoding": "br, gzip, identity;q=0",
+    });
+
+    expect(res.status).toBe(200);
+    expect(res.headers["content-encoding"]).toBe("gzip");
+    expect(res.headers["vary"]).toBe("Accept-Encoding");
+    expect(res.body).toBe("");
+  });
+
+  test("returns 406 when every representation is excluded", async () => {
+    const app = createApp({ enabled: true, distDir, publicDir });
+    const res = await request(app, "GET", "/_expo/static/js/web/index-abc123def4567890.js", {
+      "accept-encoding": "br;q=0, gzip;q=0, identity;q=0",
+    });
+
+    expect(res.status).toBe(406);
+    expect(res.headers["vary"]).toBe("Accept-Encoding");
+  });
+
   test("falls back to uncompressed asset when no encoding is accepted", async () => {
     const app = createApp({ enabled: true, distDir, publicDir });
 
