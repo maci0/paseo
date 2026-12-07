@@ -256,9 +256,11 @@ export class SqliteTimelineBackend implements AgentTimelineBackend {
     return this.database.write((sql) => {
       const record = requireScope(sql, scope);
       const timestamp = new Date().toISOString();
+      // Only this transaction changes source coverage while the batch is folded.
+      let lastRange = entries.length ? lastSourceRange(sql, record.id) : undefined;
       const rows = entries.map((entry) => {
         const row = buildSourceRow(entry, record.next_seq, timestamp);
-        foldSourceRow(sql, record, row);
+        lastRange = foldSourceRow(sql, record, row, lastRange);
         record.next_seq = row.seq + 1;
         if (record.min_seq === 0) record.min_seq = row.seq;
         return row;
@@ -364,7 +366,7 @@ export class SqliteTimelineBackend implements AgentTimelineBackend {
       const record = requireScope(sql, scope);
       const timestamp = new Date().toISOString();
       const row = buildSourceRow(input.markerEntry, record.next_seq, timestamp);
-      foldSourceRow(sql, record, row);
+      foldSourceRow(sql, record, row, lastSourceRange(sql, record.id));
       record.next_seq = row.seq + 1;
       if (record.min_seq === 0) record.min_seq = row.seq;
       record.provider_switch = input.nextIntent
@@ -802,7 +804,12 @@ function createScope(sql: WriteSql, scope: TimelineScope, seed: TimelineSeed): S
 }
 
 /** Folds one source row into the stored projection, mirroring `TimelineProjection.append`. */
-function foldSourceRow(sql: WriteSql, record: ScopeRecord, row: AgentTimelineRow): void {
+function foldSourceRow(
+  sql: WriteSql,
+  record: ScopeRecord,
+  row: AgentTimelineRow,
+  lastRange: SourceRangeRecord | undefined,
+): SourceRangeRecord {
   const identity = timelineItemIdentity(row.item);
   const identityRecord = identity === null ? undefined : findIdentityRow(sql, record.id, identity);
   if (identityRecord) {
@@ -821,8 +828,7 @@ function foldSourceRow(sql: WriteSql, record: ScopeRecord, row: AgentTimelineRow
         fold.row.seqStart,
         fold.row.seqEnd,
       );
-      coverSourceSeq(sql, record, row.seq, fold.row);
-      return;
+      return coverSourceSeq(sql, record, row.seq, fold.row, lastRange);
     }
   }
   const lastRow = isTextItemType(row.item.type) ? lastActiveTextRow(sql, record.id) : undefined;
@@ -831,8 +837,7 @@ function foldSourceRow(sql: WriteSql, record: ScopeRecord, row: AgentTimelineRow
     // `lastRow` has no text, so the merged text is this chunk alone.
     insertText(sql, record.id, fold.row.seqStart, row.seq, fold.row);
     saveRow(sql, record.id, fold.row);
-    coverSourceSeq(sql, record, row.seq, fold.row);
-    return;
+    return coverSourceSeq(sql, record, row.seq, fold.row, lastRange);
   }
   const steeredAssistant =
     fold.row.item.type === "assistant_message" && fold.row.item.messageId !== undefined
@@ -851,8 +856,7 @@ function foldSourceRow(sql: WriteSql, record: ScopeRecord, row: AgentTimelineRow
       updated.seqStart,
       updated.seqEnd,
     );
-    coverSourceSeq(sql, record, row.seq, updated);
-    return;
+    return coverSourceSeq(sql, record, row.seq, updated, lastRange);
   }
   if (fold.row.item.type === "provider_switch") {
     record.active_segment_start_seq = fold.row.seqStart;
@@ -879,7 +883,7 @@ function foldSourceRow(sql: WriteSql, record: ScopeRecord, row: AgentTimelineRow
     insertText(sql, record.id, fold.row.seqStart, row.seq, fold.row);
   }
   record.active_count += 1;
-  coverSourceSeq(sql, record, row.seq, fold.row);
+  return coverSourceSeq(sql, record, row.seq, fold.row, lastRange);
 }
 
 /** Records that `seq` is covered by `row`, extending the last source range when contiguous. */
@@ -888,9 +892,9 @@ function coverSourceSeq(
   record: ScopeRecord,
   seq: number,
   row: ProjectedTimelineRow,
-): void {
+  last: SourceRangeRecord | undefined,
+): SourceRangeRecord {
   record.active_max_seq_end = Math.max(record.active_max_seq_end, row.seqEnd);
-  const last = lastSourceRange(sql, record.id);
   if (last && last.row_seq_start === row.seqStart && last.end_seq + 1 === seq) {
     sql.run(
       "UPDATE timeline_source_ranges SET end_seq = ? WHERE scope_id = ? AND start_seq = ?",
@@ -898,9 +902,11 @@ function coverSourceSeq(
       record.id,
       last.start_seq,
     );
-    return;
+    last.end_seq = seq;
+    return last;
   }
   insertSourceRange(sql, record.id, seq, seq, row.seqStart);
+  return { start_seq: seq, end_seq: seq, row_seq_start: row.seqStart };
 }
 
 function lastSourceRange(sql: ReadSql, scopeId: number): SourceRangeRecord | undefined {
@@ -1163,14 +1169,14 @@ function findSteeredAssistantRow(
     scopeId,
   );
   if (!candidate || candidate.item_type !== "assistant_message") return undefined;
+  const previous = parseRow({ row: candidate.row });
+  if (!continuesAssistantMessage(previous, entry)) return undefined;
   const coverage = sql.get<{ max_end: number }>(
     `SELECT MAX(seq_end) AS max_end FROM timeline_rows WHERE ${ACTIVE} AND seq_start >= ?`,
     scopeId,
     candidate.seq_start,
   );
-  if (!coverage || coverage.max_end + 1 !== entry.seqStart) return undefined;
-  const previous = parseRow({ row: candidate.row });
-  return continuesAssistantMessage(previous, entry) ? previous : undefined;
+  return coverage && coverage.max_end + 1 === entry.seqStart ? previous : undefined;
 }
 
 function findIdentityRow(sql: ReadSql, scopeId: number, identity: string): RowRecord | undefined {

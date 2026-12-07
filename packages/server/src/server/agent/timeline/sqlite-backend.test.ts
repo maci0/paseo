@@ -533,6 +533,27 @@ describe("SQLite timeline reads", () => {
     database.close();
   });
 
+  it("coalesces source coverage within append batches and across their boundaries", () => {
+    const database = openTestTimelineDatabase();
+    const backend = new SqliteTimelineBackend(database);
+    const target = { agentId: "batched-coverage" };
+    backend.create(target, { epoch: "e" });
+    const chunk = (text: string) => entry({ type: "assistant_message", messageId: "reply", text });
+    backend.append(target, [
+      entry({ type: "user_message", text: "prompt" }),
+      chunk("a"),
+      chunk("b"),
+    ]);
+    backend.append(target, [chunk("c"), entry({ type: "user_message", text: "next" })]);
+    expect(backend.searchRows(target, 2, 5)).toEqual({
+      rows: [
+        { seqEnd: 4, item: { type: "assistant_message", text: "abc" } },
+        { seqEnd: 5, item: { type: "user_message", text: "next" } },
+      ],
+      endSeq: 5,
+    });
+  });
+
   it("reads back streamed text exactly, including a NUL and a pair split across chunks", () => {
     const file = nextTestDatabasePath();
     const chunks = ["before\0after ", "\ud83d", "\ude00 end"];
