@@ -142,8 +142,8 @@ export class DeferredTimelineBackend implements AgentTimelineBackend {
   ): Promise<TimelineBackendCommitProviderSwitchResult> {
     return this.defer(() => this.inner.commitProviderSwitch(scope, input));
   }
-  children(agentId: string): Promise<TimelineChild[]> {
-    return this.defer(() => this.inner.children(agentId));
+  children(agentId: string, ids?: ReadonlySet<string>): Promise<TimelineChild[]> {
+    return this.defer(() => this.inner.children(agentId, ids));
   }
   child(scope: TimelineScope): Promise<TimelineChild | null> {
     return this.defer(() => this.inner.child(scope));
