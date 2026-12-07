@@ -4,7 +4,7 @@ import { test as base, type BrowserContext, type TestInfo } from "@playwright/te
 interface Sample {
   event: string;
   target: string;
-  dispatchMs: number;
+  dispatchMs: number | null;
   nextFrameMs: number | null;
 }
 
@@ -19,13 +19,19 @@ async function measureUiActions(context: BrowserContext, testInfo: TestInfo) {
     const report = Reflect.get(window, reportName) as (batch: Sample[]) => Promise<void>;
     const pending: Array<{ start: number; sample: Sample }> = [];
     const recorded: Sample[] = [];
+    // Playwright may replace the page clock before or after this script runs.
+    const realClock = performance instanceof Performance;
+    const now = performance.now.bind(performance);
+    const eventTime = Object.getOwnPropertyDescriptor(Event.prototype, "timeStamp")!.get!;
+    const requestFrame = realClock ? requestAnimationFrame.bind(window) : undefined;
+    const cancelFrame = cancelAnimationFrame.bind(window);
     let frame = 0;
     function flush(timestamp: number | null) {
-      cancelAnimationFrame(frame);
+      if (frame) cancelFrame(frame);
       frame = 0;
-      const now = performance.now();
+      const time = now();
       for (const { start, sample } of pending) {
-        sample.nextFrameMs = timestamp === null ? null : Math.max(0, now - start);
+        sample.nextFrameMs = timestamp === null ? null : Math.max(0, time - start);
         recorded.push(sample);
       }
       pending.length = 0;
@@ -44,16 +50,20 @@ async function measureUiActions(context: BrowserContext, testInfo: TestInfo) {
       const testId = origin?.closest("[data-testid]")?.getAttribute("data-testid");
       const role = target?.getAttribute("role");
       const fallback = role ? `role:${role}` : (target?.localName ?? "document");
-      pending.push({
-        start: event.timeStamp,
-        sample: {
-          event: event.type,
-          target: testId ? `testid:${testId}` : fallback,
-          dispatchMs: Math.max(0, performance.now() - event.timeStamp),
-          nextFrameMs: null,
-        },
-      });
-      if (!frame) frame = requestAnimationFrame(flush);
+      const start = realClock ? (eventTime.call(event) as number) : null;
+      const sample: Sample = {
+        event: event.type,
+        target: testId ? `testid:${testId}` : fallback,
+        dispatchMs: start === null ? null : Math.max(0, now() - start),
+        nextFrameMs: null,
+      };
+      if (!requestFrame || start === null) {
+        recorded.push(sample);
+        if (recorded.length >= 128) void report(recorded.splice(0));
+        return;
+      }
+      pending.push({ start, sample });
+      if (!frame) frame = requestFrame(flush);
     }
 
     for (const event of [
