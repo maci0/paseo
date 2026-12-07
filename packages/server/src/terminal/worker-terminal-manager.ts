@@ -819,6 +819,11 @@ export function createWorkerTerminalManager(
       options?: { workspaceId?: string },
     ): Promise<TerminalSession[]> {
       assertAbsolutePath(cwd);
+      if (options?.workspaceId !== undefined) {
+        return terminalsByWorkspace
+          .list(options.workspaceId)
+          .filter((session) => isSameOrDescendantPath(cwd, session.cwd));
+      }
 
       // Served from the local mirror, exactly like every other parent read.
       // Terminals are bucketed by exact cwd, but an agent can open a terminal in
@@ -837,12 +842,6 @@ export function createWorkerTerminalManager(
         }
       }
 
-      // When the query carries a workspaceId, two workspaces sharing a cwd must
-      // not see each other's terminals. A missing owner is not workspace
-      // membership; unscoped callers can still list those legacy terminals.
-      if (options?.workspaceId !== undefined) {
-        return sessions.filter((session) => session.workspaceId === options.workspaceId);
-      }
       return sessions;
     },
 
