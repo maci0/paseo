@@ -76,23 +76,20 @@ export function buildProviderLabelMap(
 }
 
 export function aggregateSessionEntries(
-  queries: ReadonlyArray<SessionsQueryResult>,
+  entryPages: ReadonlyArray<readonly FetchRecentProviderSessionEntry[] | undefined>,
 ): FetchRecentProviderSessionEntry[] {
   const seen = new Set<string>();
-  const collected: FetchRecentProviderSessionEntry[] = [];
-  for (const query of queries) {
-    if (!query.data?.response) continue;
-    for (const entry of query.data.response.entries) {
+  const collected: Array<{ entry: FetchRecentProviderSessionEntry; timestamp: number }> = [];
+  for (const page of entryPages) {
+    if (!page) continue;
+    for (const entry of page) {
       const key = `${entry.providerId}:${entry.providerHandleId}`;
       if (seen.has(key)) continue;
       seen.add(key);
-      collected.push(entry);
+      collected.push({ entry, timestamp: Date.parse(entry.lastActivityAt) });
     }
   }
-  collected.sort(
-    (a, b) => new Date(b.lastActivityAt).getTime() - new Date(a.lastActivityAt).getTime(),
-  );
-  return collected;
+  return collected.sort((a, b) => b.timestamp - a.timestamp).map(({ entry }) => entry);
 }
 
 export function sumFilteredAlreadyImportedCount(
