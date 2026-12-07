@@ -6,6 +6,7 @@ import type {
   AgentTimelineFetchOptions,
   AgentTimelineFetchResult,
   AgentTimelineRow,
+  TimelinePromptWindow,
 } from "../../agent-timeline-store-types.js";
 import { continuesAssistantMessage, readLastAssistantMessage } from "../../assistant-message.js";
 import {
@@ -252,17 +253,23 @@ export class SqliteTimelineBackend implements AgentTimelineBackend {
     });
   }
 
-  promptRows(scope: TimelineScope): ProjectedTimelineRow[] {
+  promptRows(scope: TimelineScope, window?: TimelinePromptWindow): ProjectedTimelineRow[] {
     return this.database.read((sql) => {
       const { id } = requireScope(sql, scope);
-      // A prompt's text is in its row; only streamed text rows keep chunks beside it.
-      return sql
-        .all<RowRecord>(
-          `SELECT seq_start, item_type, row FROM timeline_rows WHERE ${ACTIVE} ` +
-            "AND item_type = 'user_message' ORDER BY seq_start",
-          id,
-        )
-        .map(parseRow);
+      const prompts = `SELECT row FROM timeline_rows WHERE ${ACTIVE} AND item_type = 'user_message'`;
+      if (!window) return sql.all<RowRecord>(prompts + " ORDER BY seq_start", id).map(parseRow);
+      const before = window.direction === "before";
+      const rows = sql.all<RowRecord>(
+        prompts +
+          (before
+            ? " AND seq_start < ? ORDER BY seq_start DESC LIMIT ?"
+            : " AND seq_start > ? ORDER BY seq_start LIMIT ?"),
+        id,
+        window.cursorSeq ?? (before ? Number.MAX_SAFE_INTEGER : 0),
+        window.limit,
+      );
+      if (before) rows.reverse();
+      return rows.map(parseRow);
     });
   }
 

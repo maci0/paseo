@@ -111,6 +111,7 @@ import type {
   AgentTimelineFetchOptions,
   AgentTimelineFetchResult,
   AgentTimelineRow,
+  TimelinePromptWindow,
 } from "./agent-timeline-store-types.js";
 import {
   AgentTimeline,
@@ -1954,9 +1955,9 @@ export class AgentManager {
   }
 
   /** The agent's active prompt rows and timeline head, without its replies or tool output. */
-  async getTimelinePrompts(id: string): Promise<TimelinePrompts> {
+  async getTimelinePrompts(id: string, window?: TimelinePromptWindow): Promise<TimelinePrompts> {
     await this.requireHistory(id);
-    return await this.timeline.readPrompts({ agentId: id });
+    return await this.timeline.readPrompts({ agentId: id }, window);
   }
 
   /** The timeline head of a loaded agent, or null when this agent is not loaded. Never loads. */

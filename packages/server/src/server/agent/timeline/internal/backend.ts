@@ -11,6 +11,7 @@ import type {
   AgentTimelineFetchOptions,
   AgentTimelineFetchResult,
   AgentTimelineRow,
+  TimelinePromptWindow,
 } from "../../agent-timeline-store-types.js";
 import type { ProjectedTimelineRow, TimelineRetirement } from "../../timeline-projection.js";
 import type { ProviderSubagentDescriptor } from "../../provider-subagents/store.js";
@@ -159,7 +160,10 @@ export interface AgentTimelineBackend {
   /** Whether a new entry would land on retired history (see `TimelineProjection.isRetired`). */
   isRetired(scope: TimelineScope, entry: TimelineEntry): MaybePromise<boolean>;
   /** Active user prompt rows in display order, read without the rest of the history. */
-  promptRows(scope: TimelineScope): MaybePromise<ProjectedTimelineRow[]>;
+  promptRows(
+    scope: TimelineScope,
+    window?: TimelinePromptWindow,
+  ): MaybePromise<ProjectedTimelineRow[]>;
   setRewind(scope: TimelineScope, rewind: TimelineRewindIntent | null): MaybePromise<TimelineHead>;
   setProviderSwitch(
     scope: TimelineScope,

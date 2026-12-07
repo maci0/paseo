@@ -4,6 +4,7 @@ import type {
   AgentTimelineFetchOptions,
   AgentTimelineFetchResult,
   AgentTimelineRow,
+  TimelinePromptWindow,
 } from "../../agent-timeline-store-types.js";
 import { TimelineProjection, type ProjectedTimelineRow } from "../../timeline-projection.js";
 import type { ProviderSubagentDescriptor } from "../../provider-subagents/store.js";
@@ -145,11 +146,8 @@ export class MemoryTimelineBackend implements AgentTimelineBackend {
     return this.requireState(scope).projection.isRetired(entry);
   }
 
-  promptRows(scope: TimelineScope): ProjectedTimelineRow[] {
-    return this.requireState(scope)
-      .projection.getRows()
-      .filter((row) => row.item.type === "user_message")
-      .map(cloneRow);
+  promptRows(scope: TimelineScope, window?: TimelinePromptWindow): ProjectedTimelineRow[] {
+    return this.requireState(scope).projection.getPromptRows(window).map(cloneRow);
   }
 
   setRewind(scope: TimelineScope, rewind: TimelineRewindIntent | null): TimelineHead {

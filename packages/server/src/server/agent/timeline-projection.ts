@@ -7,7 +7,7 @@ import type {
 } from "./agent-sdk-types.js";
 import { timelineItemIdentity } from "@getpaseo/protocol/timeline-identity";
 
-import type { AgentTimelineRow } from "./agent-timeline-store-types.js";
+import type { AgentTimelineRow, TimelinePromptWindow } from "./agent-timeline-store-types.js";
 import { continuesAssistantMessage, lastAssistantMessageText } from "./assistant-message.js";
 
 export type TimelineProjectionMode = "canonical" | "projected";
@@ -514,6 +514,31 @@ export class TimelineProjection {
 
   getRows(): ProjectedTimelineRow[] {
     return this.rows.map((row) => ({ ...row }));
+  }
+
+  getPromptRows(window?: TimelinePromptWindow): ProjectedTimelineRow[] {
+    if (!window) return this.rows.filter((row) => row.item.type === "user_message");
+    const before = window.direction === "before";
+    const cursor = window.cursorSeq ?? (before ? Number.MAX_SAFE_INTEGER : 0);
+    const rows: ProjectedTimelineRow[] = [];
+    if (before) {
+      for (
+        let i = this.firstRowAnchoredAtOrAfter(cursor) - 1;
+        i >= 0 && rows.length < window.limit;
+        i--
+      ) {
+        if (this.rows[i].item.type === "user_message") rows.push(this.rows[i]);
+      }
+      return rows.toReversed();
+    }
+    for (
+      let i = this.firstRowAnchoredAtOrAfter(cursor + 1);
+      i < this.rows.length && rows.length < window.limit;
+      i++
+    ) {
+      if (this.rows[i].item.type === "user_message") rows.push(this.rows[i]);
+    }
+    return rows;
   }
 
   /**

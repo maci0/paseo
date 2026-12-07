@@ -81,6 +81,13 @@ Client heartbeat reports presence:
 
 Heartbeat is used for notification routing. It must not be used as a correctness gate for `agent_stream` delivery. A stale mobile focus heartbeat may affect whether the user gets notified; it must not make timeline rows disappear from the live stream.
 
+## Prompt outline paging
+
+The web outline initially requests the latest prompt page and uses sequence cursors to move
+between pages. Rewinds invalidate page cursors through the timeline epoch. The daemon seeks
+through the active prompt index so loading a page does not read or serialize preceding turns.
+Older clients and daemons still exchange the complete prompt index through the same RPC.
+
 ## Gap recovery is paged but complete
 
 Large unbounded timeline responses can exceed relay frame limits, so catch-up uses bounded pages. Bounded does not mean partial.

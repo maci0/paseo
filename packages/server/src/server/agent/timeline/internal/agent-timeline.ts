@@ -10,6 +10,7 @@ import type {
   AgentTimelineFetchOptions,
   AgentTimelineFetchResult,
   AgentTimelineRow,
+  TimelinePromptWindow,
 } from "../../agent-timeline-store-types.js";
 import type { ProjectedTimelineRow, TimelineRetirement } from "../../timeline-projection.js";
 import type { ProviderSubagentDescriptor } from "../../provider-subagents/store.js";
@@ -435,10 +436,10 @@ export class AgentTimeline {
   }
 
   /** The active user prompt rows and the head they belong to, without replies or tool output. */
-  readPrompts(scope: TimelineScope): Promise<TimelinePrompts> {
+  readPrompts(scope: TimelineScope, window?: TimelinePromptWindow): Promise<TimelinePrompts> {
     return this.run(scope, async () => ({
       head: await this.requireHead(scope),
-      rows: await this.backendFor(scope).promptRows(scope),
+      rows: await this.backendFor(scope).promptRows(scope, window),
     }));
   }
 

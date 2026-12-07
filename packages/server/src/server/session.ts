@@ -158,7 +158,10 @@ import {
   AgentProviderSwitchStartError,
   AgentRunCancellationError,
 } from "./agent/agent-manager.js";
-import { buildTimelinePromptIndex } from "./agent/timeline-prompt-index.js";
+import {
+  buildTimelinePromptIndex,
+  TIMELINE_PROMPT_PAGE_SIZE,
+} from "./agent/timeline-prompt-index.js";
 import { ProviderSnapshotManager } from "./agent/provider-snapshot-manager.js";
 import type {
   AgentManagerEvent,
@@ -9488,7 +9491,15 @@ export class Session {
   ): Promise<void> {
     try {
       await this.loadAgentHistoryPayload(msg.agentId);
-      const { head, rows } = await this.agentManager.getTimelinePrompts(msg.agentId);
+      const { head, rows } = await this.agentManager.getTimelinePrompts(
+        msg.agentId,
+        msg.page && { ...msg.page, limit: TIMELINE_PROMPT_PAGE_SIZE + 1 },
+      );
+      const more = msg.page && rows.length > TIMELINE_PROMPT_PAGE_SIZE;
+      if (more) {
+        if (msg.page?.direction === "before") rows.shift();
+        else rows.pop();
+      }
       const index = buildTimelinePromptIndex(
         this.wireEpoch(head.epoch, head.retirementCount, source),
         rows,
@@ -9500,6 +9511,7 @@ export class Session {
             requestId: msg.requestId,
             agentId: msg.agentId,
             ...index,
+            ...(more === undefined ? {} : { more }),
             error: null,
           },
         },
