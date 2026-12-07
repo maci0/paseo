@@ -2,8 +2,11 @@ import React from "react";
 import { View } from "react-native";
 import { cleanup, render } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { useProjectIcons } from "@/projects/icons";
 import { CommandCenterResultRow } from "./command-center";
 import type { CommandCenterResult } from "./results";
+
+vi.mock("@/projects/icons", () => ({ useProjectIcons: vi.fn(() => new Map()) }));
 
 const WIDE_CONTAINER_STYLE = { width: 640 };
 const NARROW_CONTAINER_STYLE = { width: 320 };
@@ -58,7 +61,45 @@ function makeActionResult(overrides: {
   };
 }
 
+const iconTarget = {
+  projectViewKey: "project",
+  serverId: "server",
+  projectId: "project",
+  iconWorkingDir: "/repo",
+};
+const workspaceResult: CommandCenterResult = {
+  kind: "workspace",
+  id: "workspace:server:example",
+  serverId: "server",
+  workspaceId: "example",
+  title: "Example",
+  subtitle: "Project",
+  project: { viewKey: "project", name: "Project", iconTarget },
+  changeRequestNumber: null,
+  activityAt: null,
+  agents: [],
+  matchedAgent: null,
+  archived: true,
+  background: false,
+  run: () => {},
+  openAgent: () => {},
+};
+
 describe("CommandCenterResultRow", () => {
+  it("requests the icon for a mounted workspace result", () => {
+    render(
+      <CommandCenterResultRow
+        result={workspaceResult}
+        height={48}
+        query=""
+        active={false}
+        pointerHoverEnabled={false}
+        onSelect={vi.fn()}
+      />,
+    );
+    expect(useProjectIcons).toHaveBeenCalledWith({ projects: [iconTarget] });
+  });
+
   it("places the sub-list chevron next to the title so shortcuts and trailing values stay right-aligned", () => {
     const onSelect = vi.fn();
     const searchFiles = makeActionResult({

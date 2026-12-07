@@ -86,7 +86,7 @@ import {
 import { focusWithRetries } from "@/utils/web-focus";
 import { navigateToAgent } from "@/utils/navigate-to-agent";
 import { projectIconPlaceholderLabelFromDisplayName } from "@/utils/project-display-name";
-import { getProjectSummaryForHostProject } from "@/utils/projects";
+import { getProjectSummaryForHostProject, type ProjectSummary } from "@/utils/projects";
 import {
   COMMAND_CENTER_LINE_HEIGHT,
   COMMAND_CENTER_LIST_METRICS,
@@ -185,6 +185,18 @@ interface WorkspaceRows {
   loading: boolean;
 }
 
+function commandCenterProjectIconTarget(project: ProjectSummary) {
+  for (let index = project.hosts.length - 1; index >= 0; index--) {
+    const host = project.hosts[index]!;
+    const target = createProjectIconTarget({
+      projectViewKey: project.viewKey,
+      placement: { ...host, iconWorkingDir: host.repoRoot },
+    });
+    if (target) return target;
+  }
+  return null;
+}
+
 /**
  * Build every workspace row. Deliberately not keyed on `query`: none of this work depends on
  * what was typed. Ordering belongs to the workspace ranker, which ranks on every keystroke.
@@ -200,23 +212,6 @@ function useWorkspaceRows(
   const hosts = useHosts();
   const workspacesArriving = useWorkspacesArriving(open, hosts);
   const showHost = hosts.length > 1;
-  const iconTargets = useMemo(
-    () =>
-      open
-        ? projects.flatMap((project) =>
-            project.hosts.flatMap((host) => {
-              const target = createProjectIconTarget({
-                projectViewKey: project.viewKey,
-                placement: { ...host, iconWorkingDir: host.repoRoot },
-              });
-              return target ? [target] : [];
-            }),
-          )
-        : [],
-    [open, projects],
-  );
-  const iconDataByProjectViewKey = useProjectIcons({ projects: iconTargets });
-
   const active = useMemo(() => {
     if (!open) {
       previousRows.current.clear();
@@ -241,7 +236,7 @@ function useWorkspaceRows(
       const workspaceProject = {
         viewKey: project.viewKey,
         name: project.projectName,
-        iconDataUri: iconDataByProjectViewKey.get(project.viewKey) ?? null,
+        iconTarget: commandCenterProjectIconTarget(project),
       };
       for (const host of project.hosts) {
         for (const workspace of host.workspaces) {
@@ -275,7 +270,7 @@ function useWorkspaceRows(
     }
     previousRows.current = nextRows;
     return rows;
-  }, [agents, iconDataByProjectViewKey, open, projects, showHost]);
+  }, [agents, open, projects, showHost]);
 
   const archived = useMemo(() => {
     if (!open) return [];
@@ -306,7 +301,7 @@ function useWorkspaceRows(
           project: {
             viewKey: project?.viewKey ?? `archived:${workspace.key}`,
             name: projectName,
-            iconDataUri: project ? (iconDataByProjectViewKey.get(project.viewKey) ?? null) : null,
+            iconTarget: project ? commandCenterProjectIconTarget(project) : null,
           },
           changeRequestNumber: null,
           activityAt: workspace.archivedAt,
@@ -319,7 +314,7 @@ function useWorkspaceRows(
         },
       ];
     });
-  }, [active, archivedWorkspaces, hosts, iconDataByProjectViewKey, open, projects, showHost]);
+  }, [active, archivedWorkspaces, hosts, open, projects, showHost]);
 
   return {
     active,
@@ -797,10 +792,15 @@ function WorkspaceResultIcon({
  */
 function DecorativeProjectIcon({ project }: { project: CommandCenterWorkspaceResult["project"] }) {
   const initial = projectIconPlaceholderLabelFromDisplayName(project.name).charAt(0).toUpperCase();
+  const targets = useMemo(
+    () => (project.iconTarget ? [project.iconTarget] : []),
+    [project.iconTarget],
+  );
+  const icons = useProjectIcons({ projects: targets });
   return (
     <View accessibilityElementsHidden importantForAccessibility="no-hide-descendants" aria-hidden>
       <ProjectIconView
-        iconDataUri={project.iconDataUri}
+        iconDataUri={icons.get(project.viewKey) ?? null}
         initial={initial}
         projectViewKey={project.viewKey}
         size={16}
