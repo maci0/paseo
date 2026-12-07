@@ -1092,6 +1092,15 @@ const PERSISTED_SLICES = [
 // untouched. Reusing the previous projection while every persisted slice is the same
 // reference lets validated storage skip unchanged writes before validation and serialization.
 function createPersistedStateProjection() {
+  const layoutProjections = new WeakMap<WorkspaceLayout, WorkspaceLayout>();
+  const catalogProjections = new WeakMap<
+    WorkspaceLayoutStore["layoutByWorkspace"],
+    Record<string, WorkspaceLayout>
+  >();
+  const pinProjections = new WeakMap<
+    WorkspaceLayoutStore["pinnedAgentIdsByWorkspace"],
+    Record<string, string[]>
+  >();
   let previous: { source: WorkspaceLayoutStore; state: WorkspaceLayoutPersistedState } | null =
     null;
   return (source: WorkspaceLayoutStore): WorkspaceLayoutPersistedState => {
@@ -1099,29 +1108,37 @@ function createPersistedStateProjection() {
     if (last && PERSISTED_SLICES.every((slice) => last.source[slice] === source[slice])) {
       return last.state;
     }
-    let layoutByWorkspace = last?.state.layoutByWorkspace;
-    if (!layoutByWorkspace || last?.source.layoutByWorkspace !== source.layoutByWorkspace) {
-      layoutByWorkspace = {};
-      for (const key in source.layoutByWorkspace) {
-        const layout = source.layoutByWorkspace[key];
-        const previousLayout =
-          last?.source.layoutByWorkspace[key] === layout ? last.state.layoutByWorkspace[key] : null;
-        // Drop ephemeral commit diff tabs before persisting so they cannot restore a rebased SHA.
-        layoutByWorkspace[key] =
-          previousLayout ?? stripEphemeralTabsFromLayout(normalizeLayout(layout));
-      }
-    }
+
+    // The web storage adapter can coalesce snapshots. Only walk a catalog when it is written.
+    const layouts = source.layoutByWorkspace;
+    const pins = source.pinnedAgentIdsByWorkspace;
     const state: WorkspaceLayoutPersistedState = {
-      layoutByWorkspace,
-      pinnedAgentIdsByWorkspace:
-        last && last.source.pinnedAgentIdsByWorkspace === source.pinnedAgentIdsByWorkspace
-          ? last.state.pinnedAgentIdsByWorkspace
-          : Object.fromEntries(
-              Object.entries(source.pinnedAgentIdsByWorkspace).map(([key, agentIds]) => [
-                key,
-                Array.from(agentIds),
-              ]),
-            ),
+      get layoutByWorkspace() {
+        const cached = catalogProjections.get(layouts);
+        if (cached) return cached;
+        const layoutByWorkspace: Record<string, WorkspaceLayout> = {};
+        for (const key in layouts) {
+          const layout = layouts[key];
+          let projection = layoutProjections.get(layout);
+          if (!projection) {
+            // Ephemeral tabs must not restore references such as rebased commit SHAs.
+            projection = stripEphemeralTabsFromLayout(normalizeLayout(layout));
+            layoutProjections.set(layout, projection);
+          }
+          layoutByWorkspace[key] = projection;
+        }
+        catalogProjections.set(layouts, layoutByWorkspace);
+        return layoutByWorkspace;
+      },
+      get pinnedAgentIdsByWorkspace() {
+        const cached = pinProjections.get(pins);
+        if (cached) return cached;
+        const next = Object.fromEntries(
+          Object.entries(pins).map(([key, agentIds]) => [key, Array.from(agentIds)]),
+        );
+        pinProjections.set(pins, next);
+        return next;
+      },
       splitSizesByWorkspace: source.splitSizesByWorkspace,
       explorerSidebarWidthByWorkspace: source.explorerSidebarWidthByWorkspace,
       explorerPaneIdByWorkspace: source.explorerSidebarPaneIdByWorkspace,

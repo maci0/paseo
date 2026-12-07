@@ -5561,6 +5561,27 @@ describe("pending workspace opens", () => {
   });
 });
 
+it("walks the workspace catalog only when the persisted projection is consumed", () => {
+  const store = createWorkspaceLayoutStore(workspaceLayoutIds);
+  const enumerate = vi.fn(Reflect.ownKeys);
+  const catalog = new Proxy<Record<string, ReturnType<typeof createDefaultLayout>>>(
+    { "server:focus": createDefaultLayout() },
+    { ownKeys: enumerate },
+  );
+  const partialize = store.persist.getOptions().partialize!;
+  const state = { ...store.getState(), layoutByWorkspace: catalog };
+  const snapshot = partialize(state);
+  expect(enumerate).not.toHaveBeenCalled();
+
+  expect(snapshot.layoutByWorkspace["server:focus"].focusedPaneId).toBe("main");
+  const withNewWidth = partialize({
+    ...state,
+    explorerSidebarWidthByWorkspace: { "server:focus": 320 },
+  });
+  expect(withNewWidth.layoutByWorkspace).toBe(snapshot.layoutByWorkspace);
+  expect(enumerate).toHaveBeenCalledTimes(1);
+});
+
 it("records repeated deliberate focus even when the selected pane and tab do not change", () => {
   const store = createWorkspaceLayoutStore(workspaceLayoutIds);
   const workspaceKey = "server:focus";
