@@ -237,17 +237,39 @@ function isTextItemType(type: string): type is TextItemType {
   return type === "assistant_message" || type === "reasoning";
 }
 
+interface SearchPageMask {
+  after_seq: number;
+  end_seq: number;
+  bits: Uint8Array;
+}
+
+interface SearchPageWindow {
+  scopeId: number;
+  epoch: string;
+  afterSeq: number;
+  endSeq: number;
+  pages: SearchPageMask[];
+}
+
 /** Durable backend: history lives in the daemon database and survives restarts. */
 export class SqliteTimelineBackend implements AgentTimelineBackend {
   constructor(private readonly database: DaemonDatabase) {}
 
   private searchIndexWritable = true;
+  private readonly searchPageWindows: SearchPageWindow[] = [];
+
+  private rememberSearchPageWindow(window: SearchPageWindow): void {
+    this.searchPageWindows.push(window);
+    if (this.searchPageWindows.length > 8) this.searchPageWindows.shift();
+  }
 
   create(scope: TimelineScope, seed: TimelineSeed): TimelineHead {
+    this.searchPageWindows.length = 0;
     return this.database.write((sql) => describe(createScope(sql, scope, seed)));
   }
 
   delete(scope: TimelineScope): void {
+    this.searchPageWindows.length = 0;
     this.database.write((sql) => {
       if (scope.subagentId === undefined) {
         sql.run("DELETE FROM timeline_scopes WHERE agent_id = ?", scope.agentId);
@@ -596,21 +618,43 @@ export class SqliteTimelineBackend implements AgentTimelineBackend {
       if (indexed) {
         // Appends only move a changed message to a later sequence. Retirements
         // remove matches, and a new scope cascades deletion of its old masks.
-        const cachedPages = sql.iterate<{ after_seq: number; end_seq: number; bits: Uint8Array }>(
-          "SELECT after_seq, end_seq, bits FROM timeline_search_pages WHERE scope_id = ? " +
-            "AND end_seq > ? ORDER BY end_seq LIMIT 64",
-          record.id,
-          afterSeq,
+        const window = this.searchPageWindows.findLast(
+          (candidate) =>
+            candidate.scopeId === record.id &&
+            candidate.epoch === record.epoch &&
+            candidate.afterSeq <= afterSeq &&
+            candidate.endSeq > afterSeq,
         );
+        const cachedPages =
+          window?.pages ??
+          sql.iterate<SearchPageMask>(
+            "SELECT after_seq, end_seq, bits FROM timeline_search_pages WHERE scope_id = ? " +
+              "AND end_seq > ? ORDER BY end_seq LIMIT 64",
+            record.id,
+            afterSeq,
+          );
+        const readMasks: SearchPageMask[] | undefined = window ? undefined : [];
         let progress = afterSeq;
         for (const cached of cachedPages) {
+          if (cached.end_seq <= progress) continue;
           if (cached.after_seq > progress) break;
           const endSeq = Math.min(throughSeq, cached.end_seq);
           if (filter(cached.bits)) {
             return { page: readSearchPage(sql, record.id, progress, endSeq) };
           }
+          readMasks?.push(cached);
           progress = endSeq;
           if (progress === throughSeq) break;
+        }
+        if (readMasks?.length) {
+          // Overlapping searches can reuse these immutable masks without moving BLOBs again.
+          this.rememberSearchPageWindow({
+            scopeId: record.id,
+            epoch: record.epoch,
+            afterSeq,
+            endSeq: progress,
+            pages: readMasks,
+          });
         }
         if (progress > afterSeq) return { page: { rows: [], endSeq: progress } };
       }
