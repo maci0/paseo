@@ -68,12 +68,16 @@ function scoreSubstringMatch(query: string, text: string): MatchScore | null {
 
 function scoreSubsequenceMatch(query: string, text: string): MatchScore | null {
   const first = query[0];
-  if (/\s/u.test(first)) return null;
   let start = text.indexOf(first);
-  while (start !== -1) {
+  if (start === -1) return null;
+  const end = text.lastIndexOf(query[query.length - 1]);
+  // Even a contiguous match needs this many characters before the last possible end.
+  const latestStart = end - query.length + 1;
+  if (start > latestStart || /\s/u.test(first)) return null;
+  while (start !== -1 && start <= latestStart) {
     let queryIndex = 1;
     let index = start + 1;
-    while (queryIndex < query.length && index < text.length) {
+    while (queryIndex < query.length && index <= end) {
       const char = text[index++];
       if (/\s/u.test(char)) break;
       if (char === query[queryIndex]) queryIndex += 1;
