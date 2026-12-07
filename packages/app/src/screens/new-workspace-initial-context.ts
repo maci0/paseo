@@ -1,7 +1,6 @@
 import {
   canCreateWorkspaceForHostProject,
-  filterWorkspaceProjectsForHost,
-  resolveHostProjectCandidate,
+  getHostProjectId,
   type HostProjectListItem,
 } from "@/projects/host-project-model";
 import type { HostRuntimeConnectionStatus } from "@/runtime/host-runtime";
@@ -33,26 +32,21 @@ function canUseProjectForServer(input: {
   serverId: string;
   workspaceMultiplicityByServerId: ReadonlyMap<string, boolean>;
 }) {
-  const allowAllProjects = supportsAllProjects(
-    input.workspaceMultiplicityByServerId,
-    input.serverId,
+  const { project, projects, serverId, workspaceMultiplicityByServerId } = input;
+  const allowAllProjects = supportsAllProjects(workspaceMultiplicityByServerId, serverId);
+  if (canCreateWorkspaceForHostProject({ project, serverId, allowAllProjects })) return true;
+
+  const placementId = getHostProjectId(project, serverId);
+  const projectKey = project.projectKey;
+  if (!placementId && projectKey === null) return false;
+
+  // Any eligible exact or equivalent replacement suffices when choosing the host.
+  return projects.some(
+    (candidate) =>
+      ((projectKey !== null && candidate.projectKey === projectKey) ||
+        (placementId && getHostProjectId(candidate, serverId) === placementId)) &&
+      canCreateWorkspaceForHostProject({ project: candidate, serverId, allowAllProjects }),
   );
-  const selectableProjects = filterWorkspaceProjectsForHost({
-    projects: input.projects,
-    serverId: input.serverId,
-    allowAllProjects,
-  });
-  const project =
-    resolveHostProjectCandidate({
-      candidate: input.project,
-      projects: selectableProjects,
-      serverId: input.serverId,
-    }) ?? input.project;
-  return canCreateWorkspaceForHostProject({
-    project,
-    serverId: input.serverId,
-    allowAllProjects,
-  });
 }
 
 function findLastActiveProjectServerId(input: {

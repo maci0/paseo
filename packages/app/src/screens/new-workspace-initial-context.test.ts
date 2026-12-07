@@ -118,6 +118,25 @@ describe("resolveNewWorkspaceInitialServerId", () => {
     ).toBe("host-b");
   });
 
+  it("uses a selectable replacement for an unsupported remembered project", () => {
+    const remembered = projectFor("host-b", "remembered");
+    remembered.hosts[0] = { ...remembered.hosts[0]!, worktreeSupport: "unsupported" };
+    const replacement = {
+      ...projectFor("host-b", "replacement"),
+      projectKey: remembered.projectKey,
+    };
+    expect(
+      resolveNewWorkspaceInitialServerId({
+        allServerIds: ["host-a", "host-b"],
+        routeServerId: null,
+        lastActiveProject: remembered,
+        projects: [projectFor("host-a"), replacement],
+        hostConnectionStatusByServerId: statuses({ "host-a": "online", "host-b": "online" }),
+        workspaceMultiplicityByServerId: multiplicity(),
+      }),
+    ).toBe("host-b");
+  });
+
   it("falls back to the only online host even before projects have hydrated", () => {
     expect(
       resolveNewWorkspaceInitialServerId({
