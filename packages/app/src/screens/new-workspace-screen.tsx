@@ -1066,11 +1066,16 @@ export function NewWorkspaceScreen({
     routeProjectContextViewKey,
     lastActiveProject,
     allowAllProjects: supportsWorkspaceMultiplicity,
+    pickerOpen: projectPickerOpen,
   });
-  const projectIconTargets = useMemo(
-    () => buildNewWorkspaceProjectIconTargets(projects, selectedServerId),
-    [projects, selectedServerId],
-  );
+  const iconProjects = projectPickerOpen ? projects : selectedProject;
+  const projectIconTargets = useMemo(() => {
+    if (Array.isArray(iconProjects)) {
+      return buildNewWorkspaceProjectIconTargets(iconProjects, selectedServerId);
+    }
+    const targets = iconProjects ? [iconProjects] : [];
+    return buildNewWorkspaceProjectIconTargets(targets, selectedServerId);
+  }, [iconProjects, selectedServerId]);
 
   const projectIconDataByProjectViewKey = useProjectIcons({
     projects: projectIconTargets,
