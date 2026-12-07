@@ -198,19 +198,26 @@ export function flattenDiffTree(
   return rows;
 }
 
-/** Every directory path in the (compressed) tree — used for "collapse all folders". */
-export function collectDirPaths(root: DiffTreeDirNode): string[] {
+/** Each compressed folder's descendants occupy a contiguous span in pre-order. */
+export function indexDiffFolderPaths(root: DiffTreeDirNode) {
   const paths: string[] = [];
-  function walk(node: DiffTreeDirNode): void {
+  const ranges = new Map<string, { start: number; end: number }>();
+
+  function indexChildren(node: DiffTreeDirNode): void {
     for (const child of node.children) {
-      if (child.kind === "dir") {
-        paths.push(child.dirPath);
-        walk(child);
-      }
+      if (child.kind !== "dir") continue;
+      const start = paths.length;
+      paths.push(child.dirPath);
+      indexChildren(child);
+      ranges.set(child.dirPath, { start, end: paths.length });
     }
   }
-  walk(root);
-  return paths;
+  indexChildren(root);
+
+  return (folderPath: string): string[] => {
+    const range = ranges.get(folderPath);
+    return range ? paths.slice(range.start, range.end) : [];
+  };
 }
 
 /** Stale collapse paths can outlive a diff refresh, so check current file paths. */

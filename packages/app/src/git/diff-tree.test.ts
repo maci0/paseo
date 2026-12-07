@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   areAllDiffFilesCollapsed,
   buildDiffTree,
-  collectDirPaths,
+  indexDiffFolderPaths,
   computeDirStats,
   compressSingleChildChains,
   flattenDiffTree,
@@ -153,11 +153,24 @@ describe("flattenDiffTree", () => {
   });
 });
 
-describe("collectDirPaths", () => {
-  it("returns every logical directory path in the compressed tree", () => {
-    const root = compressed(["packages/app/a.ts", "packages/server/b.ts"]);
-    expect(collectDirPaths(root).sort()).toEqual(["packages", "packages/app", "packages/server"]);
-  });
+it("finds compressed folder subtrees without including similarly named siblings", () => {
+  const root = compressed([
+    "packages/app/a.ts",
+    "packages/app/first/deep/b.ts",
+    "packages/application/c.ts",
+    "packages/server/d.ts",
+  ]);
+  const folderPaths = indexDiffFolderPaths(root);
+  expect(folderPaths("packages/app")).toEqual(["packages/app", "packages/app/first/deep"]);
+  expect(folderPaths("packages/application")).toEqual(["packages/application"]);
+  expect(folderPaths("packages/app/first")).toEqual([]);
+  expect(folderPaths("packages")).toEqual([
+    "packages",
+    "packages/app",
+    "packages/app/first/deep",
+    "packages/application",
+    "packages/server",
+  ]);
 });
 
 it("requires the current file paths to be collapsed even with stale entries", () => {
