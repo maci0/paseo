@@ -180,6 +180,16 @@ describe("daemon web UI route module", () => {
     expect(res.body).not.toContain("evil.test</script>");
   });
 
+  test.each(["/_expo/static/js/web/index-stale0000000000.js", "/missing-icon.png"])(
+    "returns 404 instead of index.html for missing file %s",
+    async (requestPath) => {
+      const app = createApp({ enabled: true, distDir, publicDir });
+      const res = await request(app, "GET", requestPath);
+      expect(res.status).toBe(404);
+      expect(res.body).toBe("");
+    },
+  );
+
   test("falls back to index.html for SPA deep links", async () => {
     const app = createApp({ enabled: true, distDir, publicDir });
 
@@ -368,12 +378,36 @@ describe("daemon web UI route module", () => {
     expect(res.headers["cache-control"]).toBe("public, max-age=31536000, immutable");
   });
 
+  test("sets immutable caching for dot-hash assets at end of stem", async () => {
+    await writeFile(path.join(distDir, "main.abc123def456.css"), "body{}");
+    const app = createApp({ enabled: true, distDir, publicDir });
+
+    const res = await request(app, "GET", "/main.abc123def456.css");
+
+    expect(res.status).toBe(200);
+    expect(res.headers["cache-control"]).toBe("public, max-age=31536000, immutable");
+  });
+
   test("sets no-cache for unhashed static assets", async () => {
     const app = createApp({ enabled: true, distDir, publicDir });
 
     const res = await request(app, "GET", "/styles.css");
 
     expect(res.headers["cache-control"]).toBe("no-cache");
+  });
+
+  test("sets immutable caching for the hashed mermaid runtime", async () => {
+    await writeFile(
+      path.join(distDir, "mermaid-runtime-df62ba4d40af467a.html"),
+      "<html>runtime</html>",
+    );
+    const app = createApp({ enabled: true, distDir, publicDir });
+
+    const res = await request(app, "GET", "/mermaid-runtime-df62ba4d40af467a.html");
+
+    expect(res.status).toBe(200);
+    expect(res.headers["cache-control"]).toBe("public, max-age=31536000, immutable");
+    expect(res.headers["vary"]).toContain("Accept-Encoding");
   });
 
   test("answers 304 for If-None-Match on static assets", async () => {

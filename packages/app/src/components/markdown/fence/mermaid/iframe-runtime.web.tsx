@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { DiagramColorScheme, MermaidRenderRequest } from "./render-model";
 import { parseMermaidRuntimeMessage, type MermaidRuntimeRenderMessage } from "./runtime/messages";
 import { MermaidRuntimeRequestDriver } from "./runtime/request-driver";
+import { mermaidRuntimeFileName } from "./runtime/html.gen";
 
 export interface MermaidRenderedMessage {
   revision: number;
@@ -49,8 +50,8 @@ export function MermaidIframeRuntime({
     let mounted = true;
     async function loadRuntime() {
       try {
-        const { mermaidRuntimeHtml } = await import("./runtime/html.gen");
-        if (mounted) setRuntimeHtml(mermaidRuntimeHtml);
+        const html = await loadMermaidRuntimeHtml();
+        if (mounted) setRuntimeHtml(html);
       } catch {
         if (mounted) setRuntimeHtml(null);
       }
@@ -102,6 +103,30 @@ export function MermaidIframeRuntime({
       style={iframeStyle}
     />
   );
+}
+
+// Served as a static file (see build-runtime.mjs): Metro's web export does not
+// code-split dynamic imports, so importing html.gen here put the 3.4 MB
+// runtime string in the entry bundle every visitor downloads. Every diagram on
+// screen shares one request. The filename is content-hashed by the build, so
+// web-ui.ts serves it `immutable` and repeat visits pay zero bytes instead of
+// revalidating 3.4 MB (952 KB gzip, measured) before painting anything.
+let runtimeHtmlPromise: Promise<string> | null = null;
+
+export function loadMermaidRuntimeHtml(): Promise<string> {
+  runtimeHtmlPromise ??= (async () => {
+    const res = await fetch(`/${mermaidRuntimeFileName}`, {
+      credentials: "same-origin",
+    });
+    if (!res.ok) throw new Error(`mermaid runtime ${res.status}`);
+    return res.text();
+  })();
+  return runtimeHtmlPromise;
+}
+
+/** Test-only: drop the cached runtime so a test can observe a fresh fetch. */
+export function resetMermaidRuntimeHtmlForTest(): void {
+  runtimeHtmlPromise = null;
 }
 
 const iframeStyle: React.CSSProperties = {
