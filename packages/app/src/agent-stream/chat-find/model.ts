@@ -83,6 +83,8 @@ export class ChatFindModel {
   /** The latest rewind when the current result set's search started; undefined until a search starts. */
   private searchedRewindSeq: number | null | undefined = undefined;
   private locations: Location[] = [];
+  private orderedLocations = true;
+  private totalCount = 0;
   private nextCursor: number | undefined;
   private resolved = new Map<Location, Target>();
   private current = -1;
@@ -114,6 +116,8 @@ export class ChatFindModel {
   };
   readonly close = () => {
     this.cancel();
+    this.locations = [];
+    this.resolved.clear();
     this.publish({
       open: false,
       phase: "idle",
@@ -126,6 +130,8 @@ export class ChatFindModel {
   readonly setQuery = (query: string) => {
     this.cancel();
     this.locations = [];
+    this.orderedLocations = true;
+    this.totalCount = 0;
     this.nextCursor = undefined;
     this.resultEpoch = null;
     this.searchedRewindSeq = undefined;
@@ -171,14 +177,14 @@ export class ChatFindModel {
       throw new ChatFindFailureError("connection");
     }
     this.resultEpoch = result.epoch;
-    this.locations.push(
-      ...result.locations.map((location) => ({
-        seq: location.seq,
-        role: location.role,
-        // COMPAT(timelineSearchCount): hosts before v0.9.0 send no count; remove after 2027-09-22.
-        count: location.count ?? 1,
-      })),
-    );
+    for (const { seq, role, count: estimatedCount } of result.locations) {
+      // Hosts before v0.9.0 send no count.
+      const count = estimatedCount ?? 1;
+      const previous = this.locations[this.locations.length - 1];
+      if (previous && previous.seq > seq) this.orderedLocations = false;
+      this.locations.push({ seq, role, count });
+      this.totalCount += count;
+    }
     this.nextCursor = result.nextCursor ?? undefined;
   }
 
@@ -271,14 +277,27 @@ export class ChatFindModel {
       this.resolved.set(location, target);
       // Multiple source hits may belong to the same displayed message. Resolve that
       // here, using loaded client rows, without changing the timeline's data model.
-      this.locations = this.locations.filter(
-        (candidate) =>
-          candidate === location ||
-          candidate.role !== location.role ||
-          candidate.seq <= target.before ||
-          candidate.seq > target.seq,
-      );
-      index = this.locations.indexOf(location);
+      const previous = this.locations[index - 1];
+      const next = this.locations[index + 1];
+      if (
+        !this.orderedLocations ||
+        (previous && previous.seq > target.before) ||
+        (next && next.seq <= target.seq)
+      ) {
+        this.locations = this.locations.filter((candidate) => {
+          if (
+            candidate === location ||
+            candidate.role !== location.role ||
+            candidate.seq <= target.before ||
+            candidate.seq > target.seq
+          )
+            return true;
+          this.totalCount -= candidate.count;
+          this.resolved.delete(candidate);
+          return false;
+        });
+        index = this.locations.indexOf(location);
+      }
       this.publish({ selectedItemId: target.id });
       const result = await tagged(
         "reveal",
@@ -291,6 +310,8 @@ export class ChatFindModel {
         return;
       }
       this.locations.splice(index, 1);
+      this.totalCount -= location.count;
+      this.resolved.delete(location);
       if (direction === -1) index--;
     }
     this.operations.clear();
@@ -298,16 +319,18 @@ export class ChatFindModel {
   }
   private position(location: Location, revealed: { occurrence: number; count: number }) {
     this.inMessage = revealed;
+    this.totalCount += revealed.count - location.count;
     location.count = revealed.count;
     let before = 0;
-    let total = 0;
-    for (const candidate of this.locations) {
-      if (candidate === location) before = total;
-      total += candidate.count;
+    if (this.current < this.locations.length / 2) {
+      for (let i = 0; i < this.current; i++) before += this.locations[i]!.count;
+    } else {
+      before = this.totalCount;
+      for (let i = this.current; i < this.locations.length; i++) before -= this.locations[i]!.count;
     }
     return {
       occurrence: before + revealed.occurrence,
-      count: total,
+      count: this.totalCount,
       hasMore: this.nextCursor !== undefined,
     };
   }
