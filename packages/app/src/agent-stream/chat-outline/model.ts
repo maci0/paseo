@@ -34,17 +34,22 @@ export function resolveActivePromptSeq(
   prompts: readonly ChatOutlinePrompt[],
   anchorSeq: number | null,
 ): number | null {
-  if (anchorSeq === null) {
+  if (anchorSeq === null || prompts.length === 0) {
     return null;
   }
-  let activeSeq: number | null = null;
-  for (const prompt of prompts) {
-    if (prompt.seq > anchorSeq) {
-      break;
+  // Prompts come from the daemon index ordered by seq. This runs on every scroll frame,
+  // so binary-search the last prompt at or before the anchor instead of scanning from 0.
+  let low = 0;
+  let high = prompts.length;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    if (prompts[mid].seq <= anchorSeq) {
+      low = mid + 1;
+    } else {
+      high = mid;
     }
-    activeSeq = prompt.seq;
   }
-  return activeSeq;
+  return low === 0 ? null : prompts[low - 1].seq;
 }
 
 export interface ActivePromptSource {

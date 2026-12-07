@@ -162,15 +162,7 @@ function resolveColor(
   return fallback;
 }
 
-function cellFlags(cell: TerminalCell): number {
-  let flags = 0;
-  if (cell.bold) flags |= PASEO_TERMINAL_STYLE_FLAGS.bold;
-  if (cell.italic) flags |= PASEO_TERMINAL_STYLE_FLAGS.italic;
-  if (cell.underline) flags |= PASEO_TERMINAL_STYLE_FLAGS.underline;
-  if (cell.strikethrough) flags |= PASEO_TERMINAL_STYLE_FLAGS.strikethrough;
-  if (cell.dim) flags |= PASEO_TERMINAL_STYLE_FLAGS.dim;
-  return flags;
-}
+// cellFlags inlined into resolve(): the frame builder calls resolve once per cell.
 
 export function createTerminalCellStyleResolver(theme: ITheme): TerminalCellStyleResolver {
   const palette = build256Palette(theme);
@@ -190,12 +182,23 @@ export function createTerminalCellStyleResolver(theme: ITheme): TerminalCellStyl
     resolve(cell: TerminalCell, into?: ResolvedCellStyle): ResolvedCellStyle {
       const foreground = resolveColor(cell.fg, cell.fgMode, foregroundColor, palette);
       const background = resolveColor(cell.bg, cell.bgMode, backgroundColor, palette);
-      const resolvedForeground = cell.inverse ? background : foreground;
-      const resolvedBackground = cell.inverse ? foreground : background;
       const style = into ?? { foreground: 0, background: 0, flags: 0 };
-      style.foreground = cell.dim ? withDimAlpha(resolvedForeground) : resolvedForeground;
-      style.background = resolvedBackground === backgroundColor ? 0 : resolvedBackground;
-      style.flags = cellFlags(cell);
+      // cellFlags reads only the attribute fields; inline it here so the per-cell
+      // path pays no extra call when the caller reuses one style record.
+      let flags = 0;
+      if (cell.bold) flags |= PASEO_TERMINAL_STYLE_FLAGS.bold;
+      if (cell.italic) flags |= PASEO_TERMINAL_STYLE_FLAGS.italic;
+      if (cell.underline) flags |= PASEO_TERMINAL_STYLE_FLAGS.underline;
+      if (cell.strikethrough) flags |= PASEO_TERMINAL_STYLE_FLAGS.strikethrough;
+      if (cell.dim) flags |= PASEO_TERMINAL_STYLE_FLAGS.dim;
+      if (cell.inverse) {
+        style.foreground = cell.dim ? withDimAlpha(background) : background;
+        style.background = foreground === backgroundColor ? 0 : foreground;
+      } else {
+        style.foreground = cell.dim ? withDimAlpha(foreground) : foreground;
+        style.background = background === backgroundColor ? 0 : background;
+      }
+      style.flags = flags;
       return style;
     },
   };
