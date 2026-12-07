@@ -135,8 +135,12 @@ export async function searchTimeline(input: SearchInput) {
         lastYield = performance.now();
       }
       if (!candidate) continue;
-      const blocks = item.type === "assistant_message" ? searchableBlocks(raw) : [raw];
-      const count = blocks.reduce((sum, block) => sum + countMatches(block, pattern), 0);
+      // Single-line letters, digits, and spaces cannot introduce markup, and
+      // stripping an indented code block's leading spaces cannot change a trimmed query.
+      const count =
+        item.type === "assistant_message" && /[^a-zA-Z0-9 ]/.test(raw)
+          ? searchableBlocks(raw).reduce((sum, block) => sum + countMatches(block, pattern), 0)
+          : countMatches(raw, pattern);
       if (!count) continue;
       if (locations.length === PAGE_SIZE) {
         return { locations, nextCursor: locations[PAGE_SIZE - 1]!.seq };

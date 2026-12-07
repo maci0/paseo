@@ -242,3 +242,14 @@ it("keeps escaped prompt text and joins assistant chunks in source order", () =>
     database.close();
   }
 });
+
+it("counts repeated matches in a plain single-line assistant reply", async () => {
+  const result = await searchTimeline({
+    rows: rows([{ type: "assistant_message", text: "    Second  FIRST second first " }]),
+    query: "second first",
+  });
+  expect(result).toEqual({
+    locations: [{ seq: 1, role: "assistant", count: 2 }],
+    nextCursor: null,
+  });
+});
