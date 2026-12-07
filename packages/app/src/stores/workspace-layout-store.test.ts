@@ -949,6 +949,10 @@ describe("workspace-layout-store actions", () => {
       target: { kind: "working_diff" },
       intent: "new",
     });
+    const firstRow = collectAllTabs(
+      workspaceLayoutStore.getState().layoutByWorkspace[workspaceKey].root,
+    ).find((tab) => tab.tabId === first);
+    expect(firstRow).toBeDefined();
     const second = store.openTab({
       workspaceKey: workspaceKey,
       target: { kind: "working_diff" },
@@ -956,11 +960,11 @@ describe("workspace-layout-store actions", () => {
     });
 
     expect(first).not.toBe(second);
-    expect(
-      collectAllTabs(workspaceLayoutStore.getState().layoutByWorkspace[workspaceKey].root).filter(
-        (tab) => tab.target.kind === "working_diff",
-      ),
-    ).toHaveLength(2);
+    const rows = collectAllTabs(
+      workspaceLayoutStore.getState().layoutByWorkspace[workspaceKey].root,
+    ).filter((tab) => tab.target.kind === "working_diff");
+    expect(rows).toHaveLength(2);
+    expect(rows.find((tab) => tab.tabId === first)).toBe(firstRow);
 
     expect(
       store.openTab({

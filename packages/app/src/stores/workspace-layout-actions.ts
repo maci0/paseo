@@ -408,16 +408,21 @@ function normalizeWorkspaceTab(value: unknown): WorkspaceTab | null {
   };
 }
 
+// Layout updates replace tab arrays. Only arrays produced by normalization may be reused.
+const normalizedTabLists = new WeakSet<WorkspaceTab[]>();
+
 function normalizeWorkspaceTabs(input: unknown): WorkspaceTab[] {
   if (!Array.isArray(input)) {
     return [];
   }
+  if (normalizedTabLists.has(input)) return input;
   // Preserve colliding entries until the whole layout can assign each an identity.
   const next: WorkspaceTab[] = [];
   for (const value of input) {
     const tab = normalizeWorkspaceTab(value);
     if (tab) next.push(tab);
   }
+  normalizedTabLists.add(next);
   return next;
 }
 
@@ -862,19 +867,30 @@ function insertTabIntoPane(
   invariant(panePath, `Pane not found: ${input.paneId}`);
   return replaceNodeAtPath(root, panePath, (node) => {
     invariant(node.kind === "pane", "Expected pane while inserting tab");
-    const existingIndex = node.pane.tabs.findIndex((tab) => tab.tabId === input.tab.tabId);
+    const knownTabs = normalizedTabLists.has(node.pane.tabs);
+    const normalizedTab = knownTabs ? normalizeWorkspaceTab(input.tab) : null;
+    const tab = normalizedTab ?? input.tab;
+    const existingIndex = knownTabs
+      ? node.pane.tabIds.indexOf(input.tab.tabId)
+      : node.pane.tabs.findIndex((existing) => existing.tabId === input.tab.tabId);
     let nextTabs: WorkspaceTab[];
     if (input.tab.target.kind !== "new_tab" && isSoleNewTabPane(node.pane)) {
-      nextTabs = [input.tab];
+      nextTabs = [tab];
     } else if (existingIndex >= 0) {
-      nextTabs = node.pane.tabs.map((tab, index) => (index === existingIndex ? input.tab : tab));
+      nextTabs = node.pane.tabs.slice();
+      nextTabs[existingIndex] = tab;
     } else {
-      nextTabs = [...node.pane.tabs];
+      nextTabs = node.pane.tabs.slice();
       const afterTabId = input.insertionPosition?.afterTabId;
       const afterIndex =
-        afterTabId === undefined ? -1 : nextTabs.findIndex((tab) => tab.tabId === afterTabId);
-      nextTabs.splice(afterIndex >= 0 ? afterIndex + 1 : nextTabs.length, 0, input.tab);
+        afterTabId === undefined ? -1 : nextTabs.findIndex((entry) => entry.tabId === afterTabId);
+      if (afterIndex < 0) {
+        nextTabs.push(tab);
+      } else {
+        nextTabs.splice(afterIndex + 1, 0, tab);
+      }
     }
+    if (normalizedTab) normalizedTabLists.add(nextTabs);
     return {
       kind: "pane",
       pane: normalizePaneAfterTabChange({
