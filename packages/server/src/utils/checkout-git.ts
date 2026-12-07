@@ -3317,7 +3317,10 @@ function getOrLoadCheckoutShortstat(
       return shortstat;
     })
     .finally(() => {
-      shortstatInFlight.delete(cacheKey);
+      // A force reload may have replaced this entry while this load ran.
+      if (shortstatInFlight.get(cacheKey) === load) {
+        shortstatInFlight.delete(cacheKey);
+      }
     });
 
   shortstatInFlight.set(cacheKey, load);
@@ -4877,7 +4880,10 @@ export async function getPullRequestStatus(
       throw error;
     })
     .finally(() => {
-      pullRequestStatusInFlight.delete(cacheKey);
+      // A force reload may have replaced this entry while this lookup ran.
+      if (pullRequestStatusInFlight.get(cacheKey) === lookup) {
+        pullRequestStatusInFlight.delete(cacheKey);
+      }
     });
 
   pullRequestStatusInFlight.set(cacheKey, lookup);
