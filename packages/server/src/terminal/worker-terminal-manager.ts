@@ -399,6 +399,7 @@ export function createWorkerTerminalManager(
         }
         emitTerminalsChanged({
           cwd: record.info.cwd,
+          workspaceId: record.info.workspaceId,
           terminals: listTerminalItemsForCwd(record.info.cwd),
         });
       },
@@ -484,6 +485,7 @@ export function createWorkerTerminalManager(
     }
     emitTerminalsChanged({
       cwd: record.info.cwd,
+      workspaceId: record.info.workspaceId,
       terminals: listTerminalItemsForCwd(record.info.cwd),
     });
   }
@@ -511,6 +513,7 @@ export function createWorkerTerminalManager(
     }
     emitTerminalsChanged({
       cwd: record.info.cwd,
+      workspaceId: record.info.workspaceId,
       terminals: listTerminalItemsForCwd(record.info.cwd),
     });
   }
@@ -562,6 +565,7 @@ export function createWorkerTerminalManager(
     }
     emitTerminalsChanged({
       cwd: record.info.cwd,
+      workspaceId: record.info.workspaceId,
       terminals: listTerminalItemsForCwd(record.info.cwd),
     });
   }
@@ -579,6 +583,7 @@ export function createWorkerTerminalManager(
         }
         emitTerminalsChanged({
           cwd: message.terminal.cwd,
+          workspaceId: message.terminal.workspaceId,
           terminals: listTerminalItemsForCwd(message.terminal.cwd),
         });
         return;
