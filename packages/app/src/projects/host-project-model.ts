@@ -164,20 +164,26 @@ export function resolveExactHostProjectCandidate(input: {
   projects: readonly HostProjectListItem[];
   serverId: string;
 }): HostProjectListItem | null {
-  const candidatePlacement = getHostProjectId(input.candidate, input.serverId);
-  if (candidatePlacement) {
-    const exactPlacement = input.projects.find(
-      (project) => getHostProjectId(project, input.serverId) === candidatePlacement,
-    );
-    if (exactPlacement) return exactPlacement;
+  const { candidate, projects, serverId } = input;
+  const candidatePlacement = getHostProjectId(candidate, serverId);
+  if (candidate.projectKey === null) {
+    return candidatePlacement
+      ? (projects.find((project) => getHostProjectId(project, serverId) === candidatePlacement) ??
+          null)
+      : null;
   }
 
-  const exactView = input.projects.find((project) => project.viewKey === input.candidate.viewKey);
-  if (input.candidate.projectKey !== null && exactView?.projectKey === input.candidate.projectKey) {
-    return exactView;
+  let exactView: HostProjectListItem | undefined;
+  for (const project of projects) {
+    if (candidatePlacement && getHostProjectId(project, serverId) === candidatePlacement) {
+      return project;
+    }
+    if (!exactView && project.viewKey === candidate.viewKey) {
+      exactView = project;
+      if (!candidatePlacement) break;
+    }
   }
-
-  return null;
+  return exactView?.projectKey === candidate.projectKey ? exactView : null;
 }
 
 export function resolveEquivalentHostProjectCandidate(input: {
