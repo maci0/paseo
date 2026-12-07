@@ -3,22 +3,34 @@ import {
   materializeDiffFile,
   type DiffBegin,
   type DiffBody,
+  type DiffBodies,
+  type DiffEnd,
   type DiffFrame,
+  type DiffManifest,
 } from "@getpaseo/protocol/binary-frames/diff";
 import type { ParsedDiffFile } from "@getpaseo/protocol/messages";
 import type { DiffState } from "./index.js";
 
+interface PendingDiff {
+  begin: DiffBegin;
+  bodies: Map<string, DiffBody>;
+  bodyPaths?: Set<string>;
+  entryPaths?: Set<string>;
+  omitted?: Set<string>;
+}
+
 /** Owns revision assembly. End, rather than a local body count, commits the snapshot. */
 export class DiffStream {
-  private pending: { begin: DiffBegin; bodies: Map<string, DiffBody> } | null = null;
+  private pending: PendingDiff | null = null;
   private committed: Extract<DiffState, { phase: "ready" }> | null = null;
   constructor(private publish: (state: DiffState) => void) {}
   receive(frame: DiffFrame): void {
     if (frame.opcode === DiffOpcode.Begin) {
       if (frame.baseRevision !== 0 && frame.baseRevision !== this.committed?.revision)
         throw new Error("Unknown diff base revision");
-      if (new Set(frame.entries.map((entry) => entry.path)).size !== frame.entries.length)
-        throw new Error("Duplicate diff entry");
+      const paths = new Set<string>();
+      for (const entry of frame.entries) paths.add(entry.path);
+      if (paths.size !== frame.entries.length) throw new Error("Duplicate diff entry");
       this.pending = { begin: frame, bodies: new Map() };
       if (!this.committed)
         this.publish({
@@ -30,43 +42,75 @@ export class DiffStream {
     }
     const pending = this.pending;
     if (!pending || frame.revision !== pending.begin.revision) return;
-    if (frame.opcode === DiffOpcode.Bodies) {
-      for (const body of frame.files) {
-        if (pending.bodies.has(body.path)) throw new Error("Duplicate diff body");
-        const entry = pending.begin.entries.find((candidate) => candidate.path === body.path);
-        if (!entry?.body) throw new Error("Unexpected diff body");
-        pending.bodies.set(body.path, body);
-      }
-      return;
-    }
+    if (frame.opcode === DiffOpcode.Manifest) return this.appendManifest(pending, frame);
+    if (frame.opcode === DiffOpcode.Bodies) return this.appendBodies(pending, frame);
     this.pending = null;
+    this.complete(pending, frame);
+  }
+
+  private appendManifest(pending: PendingDiff, frame: DiffManifest): void {
+    if (frame.entries.length > 0) {
+      if (pending.bodyPaths || pending.omitted) throw new Error("Unexpected diff entry chunk");
+      if (!pending.entryPaths) {
+        pending.begin = { ...pending.begin, entries: [...pending.begin.entries] };
+        pending.entryPaths = new Set(pending.begin.entries.map((entry) => entry.path));
+      }
+      for (const entry of frame.entries) {
+        if (pending.entryPaths.has(entry.path)) throw new Error("Duplicate diff entry");
+        pending.entryPaths.add(entry.path);
+        pending.begin.entries.push(entry);
+      }
+    }
+    if (frame.omitted.length > 0) {
+      pending.omitted ??= new Set();
+      for (const path of frame.omitted) pending.omitted.add(path);
+    }
+  }
+
+  private appendBodies(pending: PendingDiff, frame: DiffBodies): void {
+    pending.entryPaths = undefined;
+    if (!pending.bodyPaths) {
+      pending.bodyPaths = new Set();
+      for (const entry of pending.begin.entries) {
+        if (entry.body) pending.bodyPaths.add(entry.path);
+      }
+    }
+    for (const body of frame.files) {
+      if (pending.bodies.has(body.path)) throw new Error("Duplicate diff body");
+      if (!pending.bodyPaths.has(body.path)) throw new Error("Unexpected diff body");
+      pending.bodies.set(body.path, body);
+    }
+  }
+
+  private complete(pending: PendingDiff, frame: DiffEnd): void {
     if (frame.error) {
       this.committed = null;
       this.publish({ phase: "error", revision: frame.revision, error: frame.error });
       return;
     }
     const previous = new Map(this.committed?.files.map((file) => [file.path, file]));
-    const omitted = new Set(frame.omitted);
-    for (const path of omitted)
-      if (!pending.begin.entries.some((entry) => entry.path === path))
-        throw new Error("Unknown omitted diff path");
+    pending.entryPaths = undefined;
+    const omitted = pending.omitted ?? new Set();
+    for (const path of frame.omitted) omitted.add(path);
     const files = pending.begin.entries.map((entry) => {
       const old = previous.get(entry.path);
       const body = pending.bodies.get(entry.path);
-      if (entry.content === "text" && !omitted.has(entry.path) && entry.body && !body)
+      const isOmitted = omitted.delete(entry.path);
+      if (entry.content === "text" && !isOmitted && entry.body && !body)
         throw new Error(`Missing diff body: ${entry.path}`);
       if (
         entry.content === "text" &&
         !entry.body &&
-        !omitted.has(entry.path) &&
+        !isOmitted &&
         (!old || pending.begin.baseRevision === 0)
       )
         throw new Error(`Missing inherited diff: ${entry.path}`);
-      let file = materializeDiffFile(entry, body ?? null, omitted.has(entry.path));
-      if (entry.content === "text" && !entry.body && !omitted.has(entry.path) && old)
+      let file = materializeDiffFile(entry, body ?? null, isOmitted);
+      if (entry.content === "text" && !entry.body && !isOmitted && old)
         file = { ...file, hunks: old.hunks, status: old.status };
       return old && sameFile(old, file) ? old : file;
     });
+    if (omitted.size > 0) throw new Error("Unknown omitted diff path");
     const { revision, baseSha, headSha, mergeBaseSha } = pending.begin;
     this.committed = {
       phase: "ready",

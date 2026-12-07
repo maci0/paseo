@@ -1776,7 +1776,7 @@ export class DaemonClientCore {
     modern: (compare) =>
       this.observe(
         "diff.subscribe.response",
-        { type: "diff.subscribe.request", ...compare },
+        { type: "diff.subscribe.request", ...compare, chunkedManifest: true },
         {
           validateSnapshot: (payload) => {
             if (payload.error) throw new DiffSubscriptionError(payload.error);

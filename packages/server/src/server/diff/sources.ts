@@ -16,15 +16,13 @@ interface HighlightContext {
 
 // Keep one bounded page of source text; bodies are still highlighted only when requested.
 export class HighlightSources {
-  private indices: Map<string, number>;
   private page = -1;
   private pending: Promise<Map<string, string | null> | null> | null = null;
-  constructor(private options: SourceOptions) {
-    this.indices = new Map(options.files.map((file, index) => [file.entry.path, index]));
-  }
+  constructor(private options: SourceOptions) {}
+
   async read(file: ListedFile): Promise<HighlightContext> {
-    const index = this.indices.get(file.entry.path);
-    if (index === undefined) throw new Error("Unknown comparison file");
+    const index = this.findIndex(file);
+    if (index < 0) throw new Error("Unknown comparison file");
     const page = Math.floor(index / 64) * 64;
     if (this.pending === null || this.page !== page) {
       this.page = page;
@@ -44,6 +42,23 @@ export class HighlightSources {
     }
     return { oldFileContent, newFileContent };
   }
+  private findIndex(file: ListedFile): number {
+    const { files } = this.options;
+    let low = 0;
+    let high = files.length;
+    while (low < high) {
+      const middle = low + Math.floor((high - low) / 2);
+      if (files[middle]!.entry.path.localeCompare(file.entry.path) < 0) low = middle + 1;
+      else high = middle;
+    }
+    for (let index = low; index < files.length; index++) {
+      const path = files[index]!.entry.path;
+      if (path === file.entry.path) return index;
+      if (path.localeCompare(file.entry.path) !== 0) break;
+    }
+    return -1;
+  }
+
   private async load(start: number): Promise<Map<string, string | null> | null> {
     const specs: string[] = [];
     for (const file of this.options.files.slice(start, start + 64)) {

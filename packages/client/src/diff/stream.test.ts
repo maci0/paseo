@@ -1,6 +1,11 @@
 import { expect, test } from "vitest";
 import { DiffStream } from "./stream.js";
-import { DiffOpcode, type DiffBegin } from "@getpaseo/protocol/binary-frames/index";
+import {
+  decodeDiffFrame,
+  DiffOpcode,
+  encodeDiffFrameChunks,
+  type DiffBegin,
+} from "@getpaseo/protocol/binary-frames/index";
 import type { DiffState } from "./index.js";
 const entry = {
   path: "a.ts",
@@ -30,6 +35,32 @@ const end = (revision: number) =>
     omitted: [],
     error: null,
   }) as const;
+
+test("commits large manifests after the last omission chunk", () => {
+  const states: DiffState[] = [];
+  const stream = new DiffStream((state) => states.push(state));
+  const entries = Array.from({ length: 9_000 }, (_, index) => ({
+    ...entry,
+    path: `file-${index}`,
+  }));
+  const frames = [
+    ...encodeDiffFrameChunks({ ...begin(1), entries }),
+    ...encodeDiffFrameChunks({
+      ...end(1),
+      diffTooLarge: true,
+      omitted: entries.map((file) => file.path),
+    }),
+  ];
+  expect(frames.length).toBeGreaterThan(2);
+  for (const bytes of frames.slice(0, -1)) stream.receive(decodeDiffFrame(bytes));
+  expect(states.map((state) => state.phase)).toEqual(["loading"]);
+  stream.receive(decodeDiffFrame(frames.at(-1)!));
+  const ready = states.at(-1);
+  expect(ready?.phase).toBe("ready");
+  if (ready?.phase !== "ready") throw new Error("Expected a committed diff");
+  expect(ready.files).toHaveLength(entries.length);
+  expect(ready.files.at(-1)).toMatchObject({ path: entries.at(-1)?.path, status: "too_large" });
+});
 test("publishes the initial tree, commits on End and buffers refreshes with stable equal files", () => {
   const states: DiffState[] = [];
   const stream = new DiffStream((state) => states.push(state));
