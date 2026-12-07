@@ -3,6 +3,8 @@ import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import type { Task, TaskStore, CreateTaskOptions } from "./types.js";
 import {
+  buildChildrenMap,
+  buildTaskMap,
   isBlockedTask,
   isReadyTask,
   loadScopedTaskGraph,
@@ -88,33 +90,25 @@ export class FileTaskStore implements TaskStore {
   }
 
   async getDepTree(id: string): Promise<Task[]> {
-    const root = await this.get(id);
+    const taskMap = buildTaskMap(await this.list());
+    const root = taskMap.get(id);
     if (!root) {
       throw new Error(`Task not found: ${id}`);
     }
 
-    const visited = new Set<string>();
+    const visited = new Set<string>([id]);
     const result: Task[] = [];
-
-    const traverse = async (taskId: string): Promise<void> => {
-      if (visited.has(taskId)) return;
-      visited.add(taskId);
-
-      const task = await this.get(taskId);
-      if (!task) return;
-
-      for (const depId of task.deps) {
-        if (!visited.has(depId)) {
-          const dep = await this.get(depId);
-          if (dep) {
-            result.push(dep);
-            await traverse(depId);
-          }
-        }
+    const traverse = (taskId: string): void => {
+      for (const depId of taskMap.get(taskId)?.deps ?? []) {
+        if (visited.has(depId)) continue;
+        visited.add(depId);
+        const dep = taskMap.get(depId);
+        if (!dep) continue;
+        result.push(dep);
+        traverse(depId);
       }
     };
-
-    await traverse(id);
+    traverse(id);
     return result;
   }
 
@@ -143,15 +137,19 @@ export class FileTaskStore implements TaskStore {
   }
 
   async getDescendants(id: string): Promise<Task[]> {
+    const childrenMap = buildChildrenMap(await this.list());
+    for (const children of childrenMap.values()) children.sort(sortByPriorityThenCreated);
     const result: Task[] = [];
-    const traverse = async (parentId: string): Promise<void> => {
-      const children = await this.getChildren(parentId);
-      for (const child of children) {
+    const visited = new Set<string>([id]);
+    const traverse = (parentId: string): void => {
+      for (const child of childrenMap.get(parentId) ?? []) {
+        if (visited.has(child.id)) continue;
+        visited.add(child.id);
         result.push(child);
-        await traverse(child.id);
+        traverse(child.id);
       }
     };
-    await traverse(id);
+    traverse(id);
     return result;
   }
 

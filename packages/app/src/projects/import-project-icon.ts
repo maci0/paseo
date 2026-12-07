@@ -37,8 +37,17 @@ async function readBytes(response: Response, maxBytes: number): Promise<Buffer> 
   return bytes;
 }
 
+const TAG_ATTRIBUTE_PATTERNS = new Map<string, RegExp>(
+  ["rel", "href", "type"].map((name) => [
+    name,
+    new RegExp(`\\b${name}\\s*=\\s*["']([^"']+)["']`, "i"),
+  ]),
+);
+
 function parseTagAttribute(tag: string, name: string): string | null {
-  const match = tag.match(new RegExp(`\\b${name}\\s*=\\s*["']([^"']+)["']`, "i"));
+  const pattern =
+    TAG_ATTRIBUTE_PATTERNS.get(name) ?? new RegExp(`\\b${name}\\s*=\\s*["']([^"']+)["']`, "i");
+  const match = tag.match(pattern);
   return match?.[1]?.trim() || null;
 }
 
