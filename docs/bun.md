@@ -13,7 +13,7 @@ not provide this AOT command. Builds target the current host; Linux x64 is the
 validated distribution. `bun upgrade --canary` installs Bun's experimental build.
 
 ```sh
-git clone --branch paseo-bun https://github.com/maci0/paseo.git
+git clone --branch 0.19.2-bun https://github.com/maci0/paseo.git
 cd paseo
 npm ci --ignore-scripts --no-audit --no-fund
 npm run postinstall
