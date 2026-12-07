@@ -48,6 +48,11 @@ import {
   isPaseoWorktreePath,
   isDescendantPath,
   warmCheckoutShortstatInBackground,
+  prepareAllChangesIndex,
+  parseCheckoutFileChanges,
+  createTrackedCheckoutFields,
+  addUntrackedCheckoutFiles,
+  sortAndDeduplicateCheckoutChanges,
 } from "./checkout-git.js";
 import { startGitCommandMetrics, stopGitCommandMetrics } from "./run-git-command.js";
 import { resolveRepositoryDefaultBranch } from "./worktree-base-ref.js";
@@ -64,6 +69,32 @@ import {
   type CreateWorktreeOptions,
   type WorktreeConfig,
 } from "./worktree.js";
+
+it("deduplicates Git change paths while keeping tracked status and exact path spelling", () => {
+  const path = "moved\nfile ";
+  const changes = parseCheckoutFileChanges(
+    ["R100", "old\tfile", path, "A", "new", "D", "removed", "M", path, ""].join("\0"),
+  );
+  addUntrackedCheckoutFiles(changes, [path, "untracked", "untracked"].join("\0"));
+  expect(sortAndDeduplicateCheckoutChanges(changes)).toEqual([
+    { path, oldPath: "old\tfile", status: "R100", isNew: false, isDeleted: false },
+    { path: "new", status: "A", isNew: true, isDeleted: false },
+    { path: "removed", status: "D", isNew: false, isDeleted: true },
+    { path: "untracked", status: "U", isNew: true, isDeleted: false, isUntracked: true },
+  ]);
+});
+
+it("keeps rename fields and UTF-8 paths across arbitrary Git chunks", () => {
+  const changes: ReturnType<typeof parseCheckoutFileChanges> = [];
+  const fields = createTrackedCheckoutFields(changes);
+  const output = Buffer.from("R100\0old\nname\0新name \0M\0modified");
+  for (const byte of output) fields.write(Buffer.from([byte]));
+  fields.finish();
+  expect(changes).toEqual([
+    { path: "新name ", oldPath: "old\nname", status: "R100", isNew: false, isDeleted: false },
+    { path: "modified", status: "M", isNew: false, isDeleted: false },
+  ]);
+});
 
 interface LegacyCreateWorktreeTestOptions {
   branchName: string;
@@ -2153,6 +2184,30 @@ const x = 1;
       );
     },
   );
+
+  it("looks up restored base files across multiple pathspec batches", async () => {
+    const git = (args: string[], env = process.env) =>
+      execFileSync("git", args, { cwd: repoDir, env, encoding: "utf8" });
+    const restored = "zzz [literal].txt";
+    writeFileSync(join(repoDir, restored), "base\n");
+    git(["add", "--", restored]);
+    git(["-c", "commit.gpgsign=false", "commit", "-qm", "base"]);
+    git(["rm", "--", restored]);
+    writeFileSync(join(repoDir, restored), "restored\n");
+    for (let i = 0; i < 100; i++) {
+      writeFileSync(join(repoDir, `untracked-${i}-${"x".repeat(130)}`), "");
+    }
+    const snapshot = await prepareAllChangesIndex(repoDir, "HEAD");
+    expect(snapshot).not.toBeNull();
+    try {
+      expect(git(["ls-files", "--", restored])).toBe("");
+      expect(
+        git(["ls-files", "--", restored], { ...process.env, GIT_INDEX_FILE: snapshot!.indexFile }),
+      ).toBe(`${restored}\n`);
+    } finally {
+      await snapshot?.cleanup();
+    }
+  });
 
   it("compares all changes as one net patch including untracked files", async () => {
     execFileSync("git", ["checkout", "-b", "feature"], { cwd: repoDir });
