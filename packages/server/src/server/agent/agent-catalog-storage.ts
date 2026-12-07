@@ -13,6 +13,10 @@ const VISIBLE_PROMPT = `${PROMPT_TIME} > ''
   AND coalesce(json_extract(record, '$.internal'), 0) = 0
   AND coalesce(json_extract(record, '$.background'), 0) = 0`;
 
+const DAEMON_OWNER = "json_extract(record, '$.owner.kind') = 'daemon'";
+const OWNER_DAEMON = "json_extract(record, '$.owner.daemonId')";
+const OWNER_EXECUTION = "json_extract(record, '$.owner.executionId')";
+
 export const agentCatalogSchema: SchemaModule = {
   name: "agent_catalog",
   migrations: [
@@ -94,6 +98,11 @@ export const agentCatalogSchema: SchemaModule = {
             END;
         `),
     },
+    {
+      up: (sql) =>
+        sql.exec(`CREATE INDEX agent_catalog_daemon_execution ON agent_catalog_records
+          (${OWNER_DAEMON}, ${OWNER_EXECUTION}, position DESC) WHERE ${DAEMON_OWNER}`),
+    },
   ],
 };
 
@@ -135,6 +144,19 @@ export class SqliteAgentCatalog {
       (sql) =>
         sql.get<{ record: string }>("SELECT record FROM agent_catalog_records WHERE id = ?", id)
           ?.record,
+    );
+  }
+
+  findDaemonExecution(daemonId: string, executionId: string): string | undefined {
+    return this.database.read(
+      (sql) =>
+        sql.get<{ record: string }>(
+          `SELECT record FROM agent_catalog_records WHERE ${DAEMON_OWNER}
+            AND ${OWNER_DAEMON} = ? AND ${OWNER_EXECUTION} = ?
+            ORDER BY position DESC LIMIT 1`,
+          daemonId,
+          executionId,
+        )?.record,
     );
   }
 
