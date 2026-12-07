@@ -346,6 +346,42 @@ describe("system managed process table", () => {
   });
 });
 
+describe("managed process registry concurrent reap", () => {
+  test("does not terminate a helper recorded after the reap snapshot was read", async () => {
+    tempHome = await mkdtemp(path.join(tmpdir(), "paseo-managed-processes-"));
+    const processTable = new FakeProcessTable([
+      {
+        pid: 4201,
+        commandLine: "opencode serve --port 4201",
+        startedAt: "process-start-token",
+      },
+    ]);
+    const terminator = new FakeProcessTerminator();
+    const registry = createManagedProcessRegistry({
+      paseoHome: tempHome,
+      processTable,
+      terminateProcess: terminator.terminate,
+      logger: createTestLogger(),
+    });
+    const recorded = await registry.record({
+      owner: { provider: "opencode", kind: "helper-server" },
+      pid: 4201,
+      command: "opencode",
+      args: ["serve", "--port", "4201"],
+    });
+
+    // Startup reconcile reads entries, then awaits inspection; a helper
+    // recorded in that window must survive the reap.
+    const reap = registry.reapStale();
+    await registry.remove(recorded.id);
+    const result = await reap;
+
+    expect(result.terminated).toBe(0);
+    expect(terminator.terminatedPids).toEqual([]);
+    expect(await registry.list()).toEqual([]);
+  });
+});
+
 describe("windowsPowerShellPath", () => {
   test("names Windows PowerShell under SystemRoot, whatever PATH holds", () => {
     expect(windowsPowerShellPath({ SystemRoot: "D:\\Win", PATH: "" })).toBe(

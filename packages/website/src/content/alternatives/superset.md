@@ -11,7 +11,7 @@ Superset is a source-available desktop workspace for running CLI coding agents i
 
 Paseo orchestrates coding agents from desktop, mobile, web, and the CLI. Open source under Apache-2.0.
 
-![Paseo desktop and mobile app](/hero-mockup.png)
+![Paseo desktop and mobile app](/hero-mockup.webp)
 
 ## The main difference
 

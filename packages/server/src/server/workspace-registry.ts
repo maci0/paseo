@@ -216,6 +216,7 @@ class FileBackedRegistry<TRecord extends RegistryRecord> {
   private readonly getId: (record: TRecord) => string;
   private readonly activeIds = new Set<string>();
   private loaded = false;
+  private loadPromise: Promise<void> | null = null;
   private readonly cache = new Map<string, TRecord>();
   private mutationQueue: Promise<void> = Promise.resolve();
   private mutationsBlockedUntilRestart = false;
@@ -312,7 +313,13 @@ class FileBackedRegistry<TRecord extends RegistryRecord> {
     if (this.loaded) {
       return;
     }
+    // Share one in-flight load: a second concurrent load must not clear() the
+    // cache (or re-read the file) after a mutation has already committed.
+    this.loadPromise ??= this.doLoad();
+    return this.loadPromise;
+  }
 
+  private async doLoad(): Promise<void> {
     this.cache.clear();
     try {
       const raw = await fs.readFile(this.filePath, "utf8");

@@ -70,6 +70,11 @@ class EnrichedMarkdown(
   var codeBlockStreamingMode: CodeBlockStreamingMode = CodeBlockStreamingMode.PROGRESSIVE
   private var renderPending: Boolean = false
 
+  // Test/diagnostic switch: run renders synchronously on the caller thread
+  // instead of the single-thread executor. Default false (first mounts parse
+  // on the worker). Mirrors the populated-view inline path.
+  var renderInline: Boolean = false
+
   var currentMarkdown: String = ""
     private set
 
@@ -406,7 +411,7 @@ class EnrichedMarkdown(
     val codeLinkRegex = inlineCodeLinkRegex
     val renderId = ++currentRenderId
 
-    dispatchMarkdownRender(segmentViews.isNotEmpty(), executor) {
+    dispatchMarkdownRender(segmentViews.isNotEmpty(), executor, renderInline) {
       try {
         val filtered =
           if (isStreaming) {

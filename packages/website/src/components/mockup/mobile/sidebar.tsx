@@ -78,7 +78,7 @@ function WorkspaceGlyph({ running, white }: { running?: boolean; white?: boolean
 function BlankPageGlyph({ running }: { running?: boolean }) {
   return (
     <span className="relative flex size-[18px] items-center justify-center">
-      <img src="/blank-page.svg" alt="" className="size-[18px]" />
+      <img src="/blank-page.svg" alt="" width={18} height={18} className="size-[18px]" />
       {running ? (
         <span className="absolute -right-[1px] -bottom-[1px] size-[7px] rounded-full border-[1.5px] border-mock-surface0 bg-mock-dot-running" />
       ) : null}

@@ -340,9 +340,11 @@ export class TerminalSessionController {
       (subscription) =>
         subscription.cwd === undefined || this.isPathWithinRoot(subscription.cwd, event.cwd),
     );
-    for (const subscription of matchingSubscriptions) {
-      await this.emitTerminalsSnapshotForSubscription(subscription);
-    }
+    await Promise.all(
+      matchingSubscriptions.map((subscription) =>
+        this.emitTerminalsSnapshotForSubscription(subscription),
+      ),
+    );
   }
 
   private async handleSubscribeTerminalsRequest(

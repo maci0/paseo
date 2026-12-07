@@ -44,12 +44,14 @@ function closeTurn(turn: OpenTurn, into: Map<string, TurnTiming>): void {
     completedAt: turn.lastItemAt,
     durationMs: turn.userAt ? Math.max(0, turn.lastItemAt.getTime() - turn.userAt.getTime()) : null,
   };
-  let footerIds = turn.assistantIds;
-  if (footerIds.length === 0 && turn.previousItem?.kind === "tool_call") {
-    footerIds = [turn.previousItem.id];
+  if (turn.assistantIds.length > 0) {
+    for (const id of turn.assistantIds) {
+      into.set(id, timing);
+    }
+    return;
   }
-  for (const id of footerIds) {
-    into.set(id, timing);
+  if (turn.previousItem?.kind === "tool_call") {
+    into.set(turn.previousItem.id, timing);
   }
 }
 
@@ -60,22 +62,34 @@ function walkTurns(
 ): OpenTurn {
   let userAt = from.userAt;
   let lastItemAt = from.lastItemAt;
-  let assistantIds = [...from.assistantIds];
+  // The carried ids are read, never extended: the walk only needs them visible
+  // to a close, and the returned open turn holds just this walk's own ids.
+  let carriedIds: readonly string[] | null = from.assistantIds;
+  let ownIds: string[] | null = null;
   let previousItem = from.previousItem;
+  const openTurn = (): OpenTurn => ({
+    userAt,
+    lastItemAt,
+    assistantIds: ownIds ?? carriedIds ?? [],
+    previousItem,
+  });
   for (const item of items) {
     if (startsNewTurn(item, previousItem)) {
-      closeTurn({ userAt, lastItemAt, assistantIds, previousItem }, into);
+      closeTurn(openTurn(), into);
       userAt = isTurnTrigger(item) ? item.timestamp : null;
       lastItemAt = null;
-      assistantIds = [];
+      carriedIds = null;
+      ownIds = [];
     }
     lastItemAt = item.timestamp;
     if (getAssistantReply(item)) {
-      assistantIds.push(item.id);
+      ownIds ??= [];
+      ownIds.push(item.id);
+      carriedIds = null;
     }
     previousItem = item;
   }
-  return { userAt, lastItemAt, assistantIds, previousItem };
+  return openTurn();
 }
 
 function areTimingsEqual(a: Map<string, TurnTiming>, b: Map<string, TurnTiming>): boolean {

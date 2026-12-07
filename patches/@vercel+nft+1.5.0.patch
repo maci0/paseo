@@ -1,0 +1,61 @@
+diff --git a/node_modules/@vercel/nft/out/analyze.js b/node_modules/@vercel/nft/out/analyze.js
+--- a/node_modules/@vercel/nft/out/analyze.js
++++ b/node_modules/@vercel/nft/out/analyze.js
+@@ -270,6 +270,30 @@
+         }
+     }
+ }
++// Share filesystem reads and identical wildcard queries within one trace.
++const globCaches = new WeakMap();
++function globWithJobCache(job, directory, wildcard, dot = false) {
++    let cache = globCaches.get(job);
++    if (!cache) {
++        cache = { scurry: undefined, queries: new Map() };
++        globCaches.set(job, cache);
++    }
++    const key = JSON.stringify([directory, wildcard, dot]);
++    let files = cache.queries.get(key);
++    if (!files) {
++        const glob = new glob_1.Glob(directory + wildcard, {
++            mark: true,
++            ignore: directory + '/**/node_modules/**/*',
++            dot,
++            nodir: true,
++            scurry: cache.scurry,
++        });
++        cache.scurry = glob.scurry;
++        files = glob.walk();
++        cache.queries.set(key, files);
++    }
++    return files;
++}
+ async function analyze(id, code, job) {
+     const assets = new Set();
+     const deps = new Set();
+@@ -299,12 +323,7 @@
+         assetEmissionPromises = assetEmissionPromises.then(async () => {
+             if (job.log)
+                 console.log('Globbing ' + assetDirPath + wildcardPattern);
+-            const files = await (0, glob_1.glob)(assetDirPath + wildcardPattern, {
+-                mark: true,
+-                ignore: assetDirPath + '/**/node_modules/**/*',
+-                dot: true,
+-                nodir: true,
+-            });
++            const files = await globWithJobCache(job, assetDirPath, wildcardPattern, true);
+             files
+                 .filter((name) => !excludeAssetExtensions.has(path_1.default.extname(name)) &&
+                 !excludeAssetFiles.has(path_1.default.basename(name)))
+@@ -476,11 +495,7 @@
+         assetEmissionPromises = assetEmissionPromises.then(async () => {
+             if (job.log)
+                 console.log('Globbing ' + wildcardDirPath + wildcardPattern);
+-            const files = await (0, glob_1.glob)(wildcardDirPath + wildcardPattern, {
+-                mark: true,
+-                ignore: wildcardDirPath + '/**/node_modules/**/*',
+-                nodir: true,
+-            });
++            const files = await globWithJobCache(job, wildcardDirPath, wildcardPattern);
+             files
+                 .filter((name) => !excludeAssetExtensions.has(path_1.default.extname(name)) &&
+                 !excludeAssetFiles.has(path_1.default.basename(name)))

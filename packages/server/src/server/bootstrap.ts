@@ -899,7 +899,18 @@ async function assemblePaseoDaemon({
   app.use(express.json());
 
   // Serve static files from public directory
-  app.use("/public", express.static(staticDir));
+  app.use(
+    "/public",
+    express.static(staticDir, {
+      etag: true,
+      lastModified: true,
+      setHeaders: (res) => {
+        // Unhashed public files revalidate in one round trip (304) instead
+        // of re-sending the body; never `immutable` here — names can change.
+        res.setHeader("Cache-Control", "public, no-cache");
+      },
+    }),
+  );
 
   // Health check endpoint
   app.get("/api/health", (_req, res) => {

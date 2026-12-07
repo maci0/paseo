@@ -108,3 +108,30 @@ test("returns null for non-object payloads and ignores empty credit strings", ()
     balances: [],
   });
 });
+
+test("clamps percents, drops an out-of-range reset epoch, and rejects non-decimal balances", () => {
+  expect(
+    readCodexRateLimitUsage({
+      primary: { usedPercent: 150, windowDurationMins: 300, resetsAt: 1e18 },
+      individualLimit: { usedPercent: 150, resetsAt: 1e18 },
+      credits: { balance: "0x10" },
+    }),
+  ).toEqual({
+    planLabel: undefined,
+    windows: [
+      expect.objectContaining({ usedPct: 100, remainingPct: 0, resetsAt: null, tone: "danger" }),
+      expect.objectContaining({
+        id: "individual_limit",
+        usedPct: 100,
+        remainingPct: 0,
+        resetsAt: null,
+      }),
+    ],
+    balances: [],
+  });
+  expect(readCodexRateLimitUsage({ individualLimit: { remainingPercent: -5 } })).toEqual(
+    expect.objectContaining({
+      windows: [expect.objectContaining({ id: "individual_limit", usedPct: 100, remainingPct: 0 })],
+    }),
+  );
+});

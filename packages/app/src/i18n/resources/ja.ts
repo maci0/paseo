@@ -695,6 +695,8 @@ export const ja: TranslationResources = {
         subtitle: "組み込みブラウザを使用するには、このワークスペースをElectronで開いてください。",
       },
       session: "ブラウザセッション{{browserId}}",
+      localOnly:
+        "localhost の URL を入力するとここでプレビューできます。その他のサイトはブラウザーで開きます。",
       profiles: {
         default: "デフォルト",
         label: "ブラウザープロファイル: {{profile}}",

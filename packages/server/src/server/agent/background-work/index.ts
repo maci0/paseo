@@ -33,6 +33,9 @@ interface DaemonBackgroundWork {
   item: AgentBackgroundWorkItem;
   countsAsRunning: boolean;
   stop: DaemonBackgroundWorkInput["stop"];
+  // Set synchronously on first stop admission, so concurrent stops sharing a
+  // token cannot both await the same stop callback across the suspension.
+  stopping?: Promise<void>;
 }
 
 const HEARTBEAT_ID_PREFIX = "heartbeat:";
@@ -98,13 +101,18 @@ export class AgentBackgroundWorkStore {
     const id = daemonItemId(input);
     const items = this.daemonItems.get(agentId) ?? new Map<string, DaemonBackgroundWork>();
     const previous = items.get(id);
+    // A replacement during an in-flight stop is a new item, not a continuation:
+    // keep the old stopToken only when no stop is in flight.
+    const stopToken = previous?.stopping
+      ? randomUUID()
+      : (previous?.item.stopToken ?? randomUUID());
     const item: AgentBackgroundWorkItem = {
       id,
       kind,
       description,
       startedAt,
       canStop: true,
-      stopToken: previous?.item.stopToken ?? randomUUID(),
+      stopToken,
     };
     items.set(id, { item, countsAsRunning, stop });
     this.daemonItems.set(agentId, items);
@@ -123,10 +131,13 @@ export class AgentBackgroundWorkStore {
 
   async stopDaemon(agentId: string, itemId: string, stopToken: string): Promise<void> {
     const work = this.daemonItems.get(agentId)?.get(itemId);
-    if (!work || work.item.stopToken !== stopToken) {
+    if (!work || work.item.stopToken !== stopToken || work.stopping) {
       throw new Error("Background work is no longer available to stop");
     }
-    await work.stop();
+    // Claim before any await: a concurrent stop with the same token must not
+    // pass the check above and enter the callback a second time.
+    work.stopping = work.stop();
+    await work.stopping;
   }
 
   authorizeProviderStop(agentId: string, itemId: string, stopToken: string): string {

@@ -22,13 +22,22 @@ function createScheduler(): PiUsagePollScheduler {
   };
 }
 
+/** Provider counts are untrusted: a 1e999 JSON number parses to Infinity, and NaN would defeat the zero check and dedup below. */
+function finiteCount(value: number | null | undefined): number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0;
+}
+
+function finiteContextCount(value: number | null | undefined): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
 function toAgentUsage(stats: PiSessionStats): AgentUsage | undefined {
-  const inputTokens = stats.tokens?.input ?? 0;
-  const cachedInputTokens = stats.tokens?.cacheRead ?? 0;
-  const outputTokens = stats.tokens?.output ?? 0;
-  const totalCostUsd = stats.cost ?? 0;
-  const contextWindowMaxTokens = stats.contextUsage?.contextWindow ?? undefined;
-  const contextWindowUsedTokens = stats.contextUsage?.tokens ?? undefined;
+  const inputTokens = finiteCount(stats.tokens?.input);
+  const cachedInputTokens = finiteCount(stats.tokens?.cacheRead);
+  const outputTokens = finiteCount(stats.tokens?.output);
+  const totalCostUsd = finiteCount(stats.cost);
+  const contextWindowMaxTokens = finiteContextCount(stats.contextUsage?.contextWindow);
+  const contextWindowUsedTokens = finiteContextCount(stats.contextUsage?.tokens);
 
   if (
     inputTokens === 0 &&

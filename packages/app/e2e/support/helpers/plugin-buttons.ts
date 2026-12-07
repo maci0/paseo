@@ -628,6 +628,7 @@ export async function withButtonShowcase(
             "Header status",
             "Open deployment logs",
             "Production locked",
+            "New browser tab",
             "Copy workspace path",
           ]);
           await expect(workspaceMenuRow(page, "Production locked")).toBeDisabled();

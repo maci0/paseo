@@ -6,6 +6,12 @@ export class Pcm16MonoResampler {
   private carrySample: number | null;
 
   constructor(params: { inputRate: number; outputRate: number }) {
+    if (!Number.isFinite(params.inputRate) || params.inputRate <= 0) {
+      throw new Error(`PCM resampler inputRate must be positive finite, got ${params.inputRate}`);
+    }
+    if (!Number.isFinite(params.outputRate) || params.outputRate <= 0) {
+      throw new Error(`PCM resampler outputRate must be positive finite, got ${params.outputRate}`);
+    }
     this.inputRate = params.inputRate;
     this.outputRate = params.outputRate;
     this.step = this.inputRate / this.outputRate;
@@ -54,8 +60,10 @@ export class Pcm16MonoResampler {
       const s0 = src[i];
       const s1 = src[i + 1];
       const sample = s0 + (s1 - s0) * frac;
-      const clamped = Math.max(-1, Math.min(1, sample));
-      const int16 = Math.round(clamped * 32767);
+      const safe = Number.isFinite(sample) ? sample : 0;
+      const clamped = Math.max(-1, Math.min(1, safe));
+      const scaled = Math.round(clamped * 32768);
+      const int16 = scaled === 32768 ? 32767 : scaled;
       out.push(int16);
       this.pos += this.step;
     }

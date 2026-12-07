@@ -208,7 +208,9 @@ export async function measureHeapAfterGc(page: Page): Promise<number> {
     const memory = performance as Performance & {
       memory?: { usedJSHeapSize: number };
     };
-    return memory.memory?.usedJSHeapSize ?? 0;
+    // No memory API is an unknown heap, not an empty one: 0 read as a real
+    // measurement in the attached report.
+    return memory.memory?.usedJSHeapSize ?? NaN;
   });
 }
 

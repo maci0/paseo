@@ -128,6 +128,12 @@ describe("WebSocketRuntimeMetricsWindow", () => {
     ]);
   });
 
+  it("reports null bufferedAmount for an empty window instead of 0", () => {
+    const { metrics } = createMetricsWindow();
+    const snapshot = metrics.snapshotAndReset();
+    expect(snapshot.bufferedAmount).toEqual({ p95: null, max: null });
+  });
+
   it("records bufferedAmount p95 and max from samples taken after send", () => {
     const { metrics } = createMetricsWindow();
 

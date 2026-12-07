@@ -106,7 +106,9 @@ export function MoAvatar({
   const px = AVATAR_PX[size];
   return (
     <img
-      src="/9viSwGkz_400x400.jpg"
+      src="/mo-avatar-96.webp"
+      srcSet="/mo-avatar-48.webp 48w, /mo-avatar-96.webp 96w, /mo-avatar-144.webp 144w"
+      sizes="36px"
       alt=""
       width={px}
       height={px}

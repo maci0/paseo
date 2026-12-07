@@ -45,7 +45,16 @@ const RateLimitSnapshotSchema = z.object({
 type RateLimitSnapshot = z.infer<typeof RateLimitSnapshotSchema>;
 
 function epochSecondsToIso(seconds: number | null | undefined): string | null {
-  return seconds != null ? new Date(seconds * 1000).toISOString() : null;
+  if (seconds == null) return null;
+  // A finite but out-of-range epoch (e.g. 1e18) would make toISOString() throw RangeError
+  // and abort the whole usage observation; drop the timestamp instead.
+  const ms = seconds * 1000;
+  const date = new Date(ms);
+  return Number.isFinite(ms) && Number.isFinite(date.getTime()) ? date.toISOString() : null;
+}
+
+function clampPct(value: number): number {
+  return Math.max(0, Math.min(100, value));
 }
 
 function readSlotWindows(
@@ -64,6 +73,7 @@ function readSlotWindows(
     const isPrimary = slot === "primary";
     const durationSeconds =
       parsed.data.windowDurationMins != null ? parsed.data.windowDurationMins * 60 : null;
+    const usedPct = clampPct(parsed.data.usedPercent);
     windows.push(
       windowFromReportedDuration({
         durationSeconds,
@@ -74,9 +84,9 @@ function readSlotWindows(
         },
         scope,
         summary,
-        utilizationPct: parsed.data.usedPercent,
+        utilizationPct: usedPct,
         resetsAt: epochSecondsToIso(parsed.data.resetsAt),
-        tone: toneFromUsedPct(parsed.data.usedPercent),
+        tone: toneFromUsedPct(usedPct),
       }),
     );
   }
@@ -86,13 +96,15 @@ function readSlotWindows(
 function readIndividualLimitWindow(raw: unknown): UsageWindow | null {
   const parsed = IndividualLimitSchema.safeParse(raw);
   if (!parsed.success) return null;
-  const usedPct =
-    parsed.data.usedPercent ??
-    (parsed.data.remainingPercent != null
-      ? Math.max(0, Math.min(100, 100 - parsed.data.remainingPercent))
-      : undefined);
+  let usedPct: number | undefined;
+  if (parsed.data.usedPercent != null) {
+    usedPct = clampPct(parsed.data.usedPercent);
+  } else if (parsed.data.remainingPercent != null) {
+    usedPct = clampPct(100 - clampPct(parsed.data.remainingPercent));
+  }
   if (usedPct === undefined) return null;
-  const remainingPct = parsed.data.remainingPercent ?? Math.max(0, 100 - usedPct);
+  const remainingPct =
+    parsed.data.remainingPercent != null ? clampPct(parsed.data.remainingPercent) : 100 - usedPct;
   return {
     id: "individual_limit",
     label: "Individual spend limit",
@@ -113,7 +125,8 @@ function readCreditsBalance(raw: unknown): UsageBalance | null {
   } else {
     const trimmed = parsed.data.balance.trim();
     if (trimmed.length === 0) return null;
-    balance = Number(trimmed);
+    // Decimal only: Number("0x10") and Number("1e3") would silently rescale a credit balance.
+    balance = /^-?\d+(?:\.\d+)?$/u.test(trimmed) ? Number(trimmed) : NaN;
   }
   if (!Number.isFinite(balance)) return null;
   return {

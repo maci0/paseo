@@ -503,6 +503,25 @@ describe("AgentStorage", () => {
     expect(persisted?.title).toBe("Fix Login Bug");
   });
 
+  test("concurrent setTitle and snapshot do not lose either change", async () => {
+    const agentId = "agent-concurrent";
+    await storage.applySnapshot(createManagedAgent({ id: agentId, currentModeId: "plan" }));
+    await Promise.all([
+      storage.setTitle(agentId, "Concurrent Title"),
+      storage.applySnapshot(
+        createManagedAgent({
+          id: agentId,
+          lifecycle: "running",
+          currentModeId: "build",
+          updatedAt: new Date("2025-01-02T00:00:00.000Z"),
+        }),
+      ),
+    ]);
+    const record = await storage.get(agentId);
+    expect(record?.title).toBe("Concurrent Title");
+    expect(record?.lastModeId).toBe("build");
+  });
+
   test("setTitle throws when the agent record does not exist", async () => {
     await expect(storage.setTitle("missing-agent", "Impossible")).rejects.toThrow(
       "Agent missing-agent not found",

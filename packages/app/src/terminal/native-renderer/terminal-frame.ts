@@ -20,11 +20,11 @@ export function buildTerminalFrame(input: {
   selection: TerminalSelectionRange | null;
 }): PaseoTerminalFrame {
   const grid = input.state.grid as NativeTerminalCell[][];
+  const columns = input.columns;
+  const resolver = input.resolver;
   return {
-    columns: input.columns,
-    rows: grid.map((cells) =>
-      buildRow({ cells, columns: input.columns, resolver: input.resolver }),
-    ),
+    columns,
+    rows: grid.map((cells) => buildRow({ cells, columns, resolver })),
     cursor: input.state.cursor.hidden
       ? null
       : { row: input.state.cursor.row, col: input.state.cursor.col },
@@ -32,6 +32,23 @@ export function buildTerminalFrame(input: {
       ? toFrameSelection({ range: input.selection, firstRow: input.state.firstRow })
       : null,
   };
+}
+
+/** Space with default colors and no attributes: its style entry never changes across a run. */
+function isBlankFiller(cell: NativeTerminalCell, cellText: string): boolean {
+  return (
+    cellText === " " &&
+    cell.fg === undefined &&
+    cell.fgMode === undefined &&
+    cell.bg === undefined &&
+    cell.bgMode === undefined &&
+    !cell.bold &&
+    !cell.italic &&
+    !cell.underline &&
+    !cell.strikethrough &&
+    !cell.dim &&
+    !cell.inverse
+  );
 }
 
 function buildRow(input: {
@@ -42,10 +59,17 @@ function buildRow(input: {
   let text = "";
   const cells: number[] = [];
   const styles: number[] = [];
-  const lastColumn = Math.min(input.columns, input.cells.length);
+  const style = { foreground: 0, background: 0, flags: 0 };
+  const cellsRow = input.cells;
+  const resolve = input.resolver.resolve;
+  const lastColumn = Math.min(input.columns, cellsRow.length);
+  // Runs of blank filler recur across the whole row. Once a run's entry is in
+  // `styles`, later cells in it only extend that entry instead of paying a
+  // per-cell resolve; the first cell was resolved.
+  let lastWasBlank = false;
 
   for (let col = 0; col < lastColumn; col += 1) {
-    const cell = input.cells[col];
+    const cell = cellsRow[col];
     const span = cell.width ?? 1;
     if (span <= 0) {
       continue;
@@ -54,7 +78,15 @@ function buildRow(input: {
     text += cellText;
     cells.push(cellText.length, span);
 
-    const style = input.resolver.resolve(cell);
+    const blank = isBlankFiller(cell, cellText);
+    if (lastWasBlank && blank) {
+      const previous = styles.length - 4;
+      styles[previous] += span;
+      continue;
+    }
+
+    resolve(cell, style);
+    lastWasBlank = blank;
     const previous = styles.length - 4;
     if (
       previous >= 0 &&

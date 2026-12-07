@@ -630,7 +630,7 @@ function tokenFromMatch(match: RegExpExecArray): Token | undefined {
     return { kind: "literal", value };
   }
   if (numberLiteral !== undefined) {
-    return { kind: "literal", value: Number(numberLiteral) };
+    return { kind: "literal", value: parseNumberLiteral(numberLiteral) };
   }
   if (stringLiteral !== undefined) {
     return { kind: "literal", value: parseStringLiteral(stringLiteral) };
@@ -672,6 +672,14 @@ function tokenFromMatch(match: RegExpExecArray): Token | undefined {
     return undefined;
   }
   throw new ExpressionSyntaxError("unexpected token");
+}
+
+function parseNumberLiteral(value: string): number {
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed)) {
+    throw new ExpressionSyntaxError(`number literal out of range: ${value}`);
+  }
+  return parsed;
 }
 
 function parseStringLiteral(value: string): string {

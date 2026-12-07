@@ -66,23 +66,31 @@ export interface TimelineRetirement {
   retireFromSeq: number;
 }
 
-function appendSeqToRanges(ranges: TimelineSeqRange[], seq: number): TimelineSeqRange[] {
+function appendRangeToRanges(
+  ranges: TimelineSeqRange[],
+  startSeq: number,
+  endSeq: number,
+): TimelineSeqRange[] {
+  // An inverted range expands to no seqs, so it appends nothing.
+  if (startSeq > endSeq) {
+    return ranges;
+  }
   if (ranges.length === 0) {
-    return [{ startSeq: seq, endSeq: seq }];
+    return [{ startSeq, endSeq }];
   }
 
   const next = [...ranges];
   const last = next[next.length - 1];
   if (!last) {
-    return [{ startSeq: seq, endSeq: seq }];
+    return [{ startSeq, endSeq }];
   }
 
-  if (seq <= last.endSeq + 1) {
-    next[next.length - 1] = { ...last, endSeq: Math.max(last.endSeq, seq) };
+  if (startSeq <= last.endSeq + 1) {
+    next[next.length - 1] = { startSeq: last.startSeq, endSeq: Math.max(last.endSeq, endSeq) };
     return next;
   }
 
-  next.push({ startSeq: seq, endSeq: seq });
+  next.push({ startSeq, endSeq });
   return next;
 }
 
@@ -92,9 +100,7 @@ function mergeSeqRanges(
 ): TimelineSeqRange[] {
   let merged = [...existing];
   for (const range of incoming) {
-    for (let seq = range.startSeq; seq <= range.endSeq; seq += 1) {
-      merged = appendSeqToRanges(merged, seq);
-    }
+    merged = appendRangeToRanges(merged, range.startSeq, range.endSeq);
   }
   return merged;
 }

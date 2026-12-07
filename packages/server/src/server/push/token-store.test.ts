@@ -72,6 +72,42 @@ describe.skipIf(process.platform === "win32")("PushTokenStore file permissions",
 });
 
 describe("PushTokenStore persistence", () => {
+  test("a revocation committed during a renewal persist is not lost", () => {
+    let persisted = "";
+    let armed = false;
+    let revokedDuringPersist = false;
+    let store: PushTokenStore;
+    store = new PushTokenStore(
+      createLogger(),
+      path.join(tmpdir(), `missing-push-token-store-${process.pid}`, "push-tokens.json"),
+      () => Date.parse("2026-08-10T00:00:00.000Z"),
+      48 * 60 * 60 * 1000,
+      (_filePath, payload) => {
+        persisted = String(payload);
+        // Simulate a reentrant revocation landing while the renewal write
+        // is in flight: the store's own persist callback is synchronous, so
+        // a nested mutation here models an observer reacting to the write.
+        if (armed && !revokedDuringPersist && persisted.includes("ExponentPushToken[other]")) {
+          revokedDuringPersist = true;
+          store.revokeToken("ExponentPushToken[revoked]");
+        }
+      },
+    );
+
+    store.renewToken("ExponentPushToken[revoked]");
+    expect(store.getActiveTokens()).toEqual(["ExponentPushToken[revoked]"]);
+
+    // The second renewal overlaps the nested revocation in flight.
+    armed = true;
+    store.renewToken("ExponentPushToken[other]", undefined);
+    expect(revokedDuringPersist).toBe(true);
+
+    expect(store.getActiveTokens()).toEqual(["ExponentPushToken[other]"]);
+    expect(
+      JSON.parse(persisted).subscriptions.map((entry: { token: string }) => entry.token),
+    ).toEqual(["ExponentPushToken[other]"]);
+  });
+
   test("does not apply a revocation until the updated subscriptions are durable", () => {
     let rejectWrites = false;
     let persisted = "";

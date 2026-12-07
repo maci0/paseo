@@ -731,6 +731,10 @@ export async function createTerminal(
   // chunks that their join always contains at least the last
   // TERMINAL_EXIT_OUTPUT_CHAR_LIMIT chars; the exact tail is sliced at exit.
   const recentOutputChunks: string[] = [];
+  // Index of the first live chunk. Dropping chunks only advances this index;
+  // the array is compacted once the dead prefix dominates it. `shift()` would
+  // copy every retained chunk on each PTY data event.
+  let recentOutputStart = 0;
   let recentOutputLength = 0;
   let title: string | undefined;
   let titleMode = resolveInitialTitleMode(presetTitle);
@@ -966,7 +970,10 @@ export async function createTerminal(
         lastOutputLines.length > 0
           ? lastOutputLines
           : extractLastOutputLinesFromText(
-              recentOutputChunks.join("").slice(-TERMINAL_EXIT_OUTPUT_CHAR_LIMIT),
+              recentOutputChunks
+                .slice(recentOutputStart)
+                .join("")
+                .slice(-TERMINAL_EXIT_OUTPUT_CHAR_LIMIT),
               TERMINAL_EXIT_OUTPUT_LINE_LIMIT,
             ),
     };
@@ -996,6 +1003,7 @@ export async function createTerminal(
     activityTracker.clear();
     pendingInput = "";
     recentOutputChunks.length = 0;
+    recentOutputStart = 0;
     recentOutputLength = 0;
     inputModeTracker.reset();
     if (inputFlushImmediate) {
@@ -1038,17 +1046,25 @@ export async function createTerminal(
     // Drop whole leading chunks while the rest still covers the char limit, so
     // the retained join always contains at least the last limit chars.
     while (
-      recentOutputChunks.length > 1 &&
-      recentOutputLength - recentOutputChunks[0].length >= TERMINAL_EXIT_OUTPUT_CHAR_LIMIT
+      recentOutputChunks.length - recentOutputStart > 1 &&
+      recentOutputLength - recentOutputChunks[recentOutputStart].length >=
+        TERMINAL_EXIT_OUTPUT_CHAR_LIMIT
     ) {
-      recentOutputLength -= recentOutputChunks[0].length;
-      recentOutputChunks.shift();
+      recentOutputLength -= recentOutputChunks[recentOutputStart].length;
+      recentOutputStart += 1;
+    }
+    if (recentOutputStart > 1024 && recentOutputStart * 2 >= recentOutputChunks.length) {
+      recentOutputChunks.splice(0, recentOutputStart);
+      recentOutputStart = 0;
     }
     // We never drop the last chunk, so a single chunk larger than the cap would
     // grow the buffer unbounded; slice its tail to keep the cap hard.
-    if (recentOutputChunks.length === 1 && recentOutputLength > TERMINAL_EXIT_OUTPUT_CHAR_LIMIT) {
-      const tail = recentOutputChunks[0].slice(-TERMINAL_EXIT_OUTPUT_CHAR_LIMIT);
-      recentOutputChunks[0] = tail;
+    if (
+      recentOutputChunks.length - recentOutputStart === 1 &&
+      recentOutputLength > TERMINAL_EXIT_OUTPUT_CHAR_LIMIT
+    ) {
+      const tail = recentOutputChunks[recentOutputStart].slice(-TERMINAL_EXIT_OUTPUT_CHAR_LIMIT);
+      recentOutputChunks[recentOutputStart] = tail;
       recentOutputLength = tail.length;
     }
     writeOutputToHeadless(data);

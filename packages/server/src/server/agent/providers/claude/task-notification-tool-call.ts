@@ -139,9 +139,24 @@ function extractUserContentText(content: unknown): string | null {
   return parts.join("\n\n");
 }
 
+const TAG_PATTERNS = new Map(
+  ["tool-use-id", "tool_use_id", "status", "summary", "output-file", "output_file"].map((tag) => [
+    tag,
+    new RegExp(
+      `<${tag.replace(TAG_NAME_PATTERN, "\\$&")}>\\s*([\\s\\S]*?)\\s*</${tag.replace(TAG_NAME_PATTERN, "\\$&")}>`,
+      "i",
+    ),
+  ]),
+);
+
 function readTaskNotificationTagValue(input: ReadTaskNotificationTagInput): string | null {
-  const escapedTagName = input.tagName.replace(TAG_NAME_PATTERN, "\\$&");
-  const pattern = new RegExp(`<${escapedTagName}>\\s*([\\s\\S]*?)\\s*</${escapedTagName}>`, "i");
+  let pattern = TAG_PATTERNS.get(input.tagName);
+  if (!pattern) {
+    const escaped = input.tagName.replace(TAG_NAME_PATTERN, "\\$&");
+    pattern = new RegExp(`<${escaped}>\\s*([\\s\\S]*?)\\s*</${escaped}>`, "i");
+    if (TAG_PATTERNS.size >= 128) TAG_PATTERNS.clear();
+    TAG_PATTERNS.set(input.tagName, pattern);
+  }
   const match = input.text.match(pattern);
   if (!match) {
     return null;

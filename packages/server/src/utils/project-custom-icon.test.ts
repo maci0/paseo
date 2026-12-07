@@ -128,6 +128,17 @@ describe("project custom icon", () => {
     await expect(target.readAdvertised()).resolves.toEqual(advertised.icon);
   });
 
+  it("does not serve a cached snapshot after the project revision changes", async () => {
+    const target = await project();
+    await target.set({ type: "upload", data: PNG_1X1.toString("base64") });
+    const first = await target.read();
+    expect(first).not.toBeNull();
+
+    await target.set({ type: "automatic" });
+
+    await expect(target.read()).resolves.toBeNull();
+  });
+
   it("drops the stored image when the project goes back to automatic", async () => {
     const target = await project();
     await target.set({ type: "upload", data: PNG_1X1.toString("base64") });

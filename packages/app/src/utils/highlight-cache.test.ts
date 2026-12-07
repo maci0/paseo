@@ -49,6 +49,12 @@ describe("highlightToKeyedLines", () => {
     expect(keyed?.[0].tokens[0].key).toBe("0-0");
   });
 
+  it("serves a cached result on repeat calls (identity-stable)", () => {
+    const first = highlightToKeyedLines("const cachedKeyed = true;", "ts");
+    const second = highlightToKeyedLines("const cachedKeyed = true;", "ts");
+    expect(first).toBe(second);
+  });
+
   it("returns null when highlighting is unavailable", () => {
     expect(highlightToKeyedLines("text", null)).toBeNull();
   });

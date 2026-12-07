@@ -96,7 +96,7 @@ Pod::Spec.new do |s|
 
   # The RaTeX XCFramework bundles its own module.modulemap and headers; never let the
   # broad ios/**/*.h and ios/**/*.swift globs treat its internals as pod sources.
-  exclude = ["ios/vendor/RaTeX.xcframework/**/*"]
+  exclude = ["ios/vendor/RaTeX.xcframework/**/*", "ios/utils/ENRMAsyncRenderCoordinatorTests.m"]
   # ios/math holds the RaTeX bridge; ios/vendor/*.swift are RaTeX's vendored core Swift
   # sources. Both compile into this pod's module only when math is enabled.
   exclude += ["ios/math/**/*.swift", "ios/vendor/*.swift"] unless enable_math
