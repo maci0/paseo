@@ -11,7 +11,7 @@ OpenChamber is an MIT-licensed workspace built around OpenCode, with desktop, we
 
 Paseo orchestrates many coding-agent harnesses from desktop, mobile, web, and the CLI. Open source under Apache-2.0.
 
-![Paseo desktop and mobile app](/hero-mockup.png)
+![Paseo desktop and mobile app](/hero-mockup.webp)
 
 ## The main difference
 
