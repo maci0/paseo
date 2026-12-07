@@ -79,7 +79,7 @@ function samePin(a: UsagePin, b: UsagePin): boolean {
   return a.sourceId === b.sourceId && a.windowId === b.windowId;
 }
 
-export function usagePinKey(sourceId: string, windowId: string): string {
+function usagePinKey(sourceId: string, windowId: string): string {
   return JSON.stringify([sourceId, windowId]);
 }
 
@@ -110,10 +110,17 @@ export function effectiveUsagePins(
 export function indexUsagePins(
   preferences: UsagePreferences,
   reports: readonly UsageReportEntry[],
-): Set<string> {
-  return new Set(
-    effectiveUsagePins(preferences, reports).map((pin) => usagePinKey(pin.sourceId, pin.windowId)),
-  );
+): Map<string, Set<string>> {
+  const index = new Map<string, Set<string>>();
+  for (const pin of effectiveUsagePins(preferences, reports)) {
+    let windows = index.get(pin.sourceId);
+    if (!windows) {
+      windows = new Set();
+      index.set(pin.sourceId, windows);
+    }
+    windows.add(pin.windowId);
+  }
+  return index;
 }
 
 export function isUsagePinned(
@@ -186,8 +193,9 @@ export function usageReportsOn(
   reports: readonly UsageReportEntry[],
   preferences: UsagePreferences,
 ): UsageReportEntry[] {
-  return arrangeUsageReports(reports, preferences).filter((entry) =>
-    isUsageCardOn(preferences, entry),
+  return arrangeUsageReports(
+    reports.filter((entry) => isUsageCardOn(preferences, entry)),
+    preferences,
   );
 }
 

@@ -7,7 +7,7 @@ import {
   formatUsageAccountName,
 } from "./format";
 import { displayPercent, resolveUsageSnapshot } from "./model";
-import { indexUsagePins, usagePinKey, usageReportsOn, type UsagePreferences } from "./preferences";
+import { indexUsagePins, usageReportsOn, type UsagePreferences } from "./preferences";
 import { windowTone } from "./tone";
 import type { UsageReportEntry, UsageTone } from "./types";
 
@@ -114,30 +114,28 @@ export function resolvePinnedUsage(
 ): PinnedUsageSource[] {
   const pins = indexUsagePins(preferences, reports);
   if (pins.size === 0) return [];
-  return usageReportsOn(reports, preferences).flatMap((entry) => {
+  const candidates = reports.filter((entry) => pins.has(entry.sourceId));
+  return usageReportsOn(candidates, preferences).flatMap((entry) => {
     const snapshot = resolveUsageSnapshot(entry);
-    if (!snapshot) return [];
-    const windows = snapshot.report.windows
-      .filter(
-        (window) =>
-          displayPercent(window, preferences.displayAs) !== null &&
-          pins.has(usagePinKey(entry.sourceId, window.id)),
-      )
-      .map((window) => {
-        const percent = displayPercent(window, preferences.displayAs) ?? 0;
-        const percentText = formatPct(percent);
-        const shortLabel =
-          window.shortLabel ?? formatProviderUsageLabel(window.id, window.label, t);
-        return {
-          key: `${entry.id}/${window.id}`,
-          label: `${describe(entry, formatProviderUsageLabel(window.id, window.label, t))} ${formatDisplayPct(percent, preferences.displayAs, undefined, t)}`,
-          shortLabel,
-          compactLabel: compactShortLabel(shortLabel),
-          percent,
-          percentText,
-          tone: windowTone(window),
-        };
+    const selected = pins.get(entry.sourceId);
+    if (!snapshot || !selected) return [];
+    const windows: PinnedUsageWindow[] = [];
+    for (const window of snapshot.report.windows) {
+      if (!selected.has(window.id)) continue;
+      const percent = displayPercent(window, preferences.displayAs);
+      if (percent === null) continue;
+      const windowLabel = formatProviderUsageLabel(window.id, window.label, t);
+      const shortLabel = window.shortLabel ?? windowLabel;
+      windows.push({
+        key: `${entry.id}/${window.id}`,
+        label: `${describe(entry, windowLabel)} ${formatDisplayPct(percent, preferences.displayAs, undefined, t)}`,
+        shortLabel,
+        compactLabel: compactShortLabel(shortLabel),
+        percent,
+        percentText: formatPct(percent),
+        tone: windowTone(window),
       });
+    }
     if (windows.length === 0) return [];
     return [
       {
