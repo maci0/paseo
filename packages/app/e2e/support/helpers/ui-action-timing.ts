@@ -25,6 +25,8 @@ async function measureUiActions(context: BrowserContext, testInfo: TestInfo) {
     const eventTime = Object.getOwnPropertyDescriptor(Event.prototype, "timeStamp")!.get!;
     const requestFrame = realClock ? requestAnimationFrame.bind(window) : undefined;
     const cancelFrame = cancelAnimationFrame.bind(window);
+    const setTimer = setTimeout.bind(window);
+    const clearTimer = clearTimeout.bind(window);
     let frame = 0;
     function flush(timestamp: number | null) {
       if (frame) cancelFrame(frame);
@@ -104,7 +106,19 @@ async function measureUiActions(context: BrowserContext, testInfo: TestInfo) {
       window.addEventListener(event, capture, { capture: true, passive: true });
     }
     window.addEventListener("pagehide", () => flush(null));
-    Reflect.set(window, "__paseoFlushUiActions", () => flush(null));
+    Reflect.set(window, "__paseoFlushUiActions", async () => {
+      if (pending.length && requestFrame && document.visibilityState === "visible") {
+        await new Promise<void>((resolve) => {
+          // Hidden or throttled frames may not paint before teardown.
+          const timeout = setTimer(resolve, 100);
+          requestFrame(() => {
+            clearTimer(timeout);
+            resolve();
+          });
+        });
+      }
+      return flush(null);
+    });
   }, binding);
 
   return async () => {
