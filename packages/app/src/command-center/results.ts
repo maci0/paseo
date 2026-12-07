@@ -1,6 +1,7 @@
 import { type MatchClass, scoreMatch, tokenizeQuery } from "@getpaseo/protocol/search/text-match";
 import type { CommandCenterContribution } from "./contributions";
 import type { CommandCenterListMetrics } from "./list-metrics";
+import type { ProjectIconTarget } from "@/projects/icon-target";
 
 /** Sections pinned above every contribution section. */
 export const LEADING_SECTION_BAND = -1;
@@ -60,7 +61,7 @@ export function compareCommandCenterScores(
 export interface CommandCenterWorkspaceProject {
   viewKey: string;
   name: string;
-  iconDataUri: string | null;
+  iconTarget: ProjectIconTarget | null;
 }
 
 /** An agent a workspace can be found by. Agents are never results of their own. */

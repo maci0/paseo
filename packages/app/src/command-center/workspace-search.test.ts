@@ -18,7 +18,7 @@ function workspace(input: {
     id: input.id,
     title: input.title ?? input.id,
     subtitle: input.subtitle ?? "",
-    project: { viewKey: "project", name: "project", iconDataUri: null },
+    project: { viewKey: "project", name: "project", iconTarget: null },
     changeRequestNumber: input.changeRequestNumber ?? null,
     activityAt: input.activityAt ?? null,
     agents: input.agents ?? [],
