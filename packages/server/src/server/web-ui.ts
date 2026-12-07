@@ -50,8 +50,10 @@ function getContentType(filePath: string): string {
 
 function isHashedAsset(filePath: string): boolean {
   const base = path.basename(filePath);
-  // Match content hashes like index-abc123def456.js or main.abc123def456.css.
-  return /[-.][0-9a-f]{16,}[-.]/i.test(base);
+  // Match content hashes: index-<hash>.js (hash at end of stem) and
+  // main.<hash>.css. Expo/Metro emits 32-hex hashes; accept 12+ hex so short
+  // numeric suffixes and dates stay out of the immutable bucket.
+  return /[-.][0-9a-f]{12,}(?:[-.][^.]+)?$/i.test(base);
 }
 
 function isInsideDir(targetPath: string, dirPath: string): boolean {

@@ -368,6 +368,16 @@ describe("daemon web UI route module", () => {
     expect(res.headers["cache-control"]).toBe("public, max-age=31536000, immutable");
   });
 
+  test("sets immutable caching for dot-hash assets at end of stem", async () => {
+    await writeFile(path.join(distDir, "main.abc123def456.css"), "body{}");
+    const app = createApp({ enabled: true, distDir, publicDir });
+
+    const res = await request(app, "GET", "/main.abc123def456.css");
+
+    expect(res.status).toBe(200);
+    expect(res.headers["cache-control"]).toBe("public, max-age=31536000, immutable");
+  });
+
   test("sets no-cache for unhashed static assets", async () => {
     const app = createApp({ enabled: true, distDir, publicDir });
 

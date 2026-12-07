@@ -71,6 +71,14 @@ function DocsPre({
 const HERO_MOCKUP_SRCSET =
   "/hero-mockup-800.webp 800w, /hero-mockup-1200.webp 1200w, /hero-mockup-1600.webp 1600w, /hero-mockup.webp 2048w";
 
+/**
+ * Hero screenshot is first content image on alternatives pages, near the top
+ * of the article. Lazy loading defers it behind scroll checks and low
+ * priority, so LCP waits. Eager + high priority fetches it with the document
+ * instead; below-fold images keep lazy.
+ */
+const HERO_MOCKUP_LOADING = { loading: "eager", fetchPriority: "high" } as const;
+
 /** Links to other site pages stay in the reader's language; files and external URLs are unchanged. */
 function markdownComponents(locale: Locale): Components {
   return {
@@ -78,8 +86,8 @@ function markdownComponents(locale: Locale): Components {
       props.src === "/hero-mockup.webp" ? (
         <img
           decoding="async"
-          loading="lazy"
           {...props}
+          {...HERO_MOCKUP_LOADING}
           srcSet={HERO_MOCKUP_SRCSET}
           sizes="(max-width: 768px) 100vw, 1152px"
           width={2048}
