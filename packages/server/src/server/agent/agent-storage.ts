@@ -214,7 +214,7 @@ export class AgentStorage {
   private readonly idsByWorkspace = new Map<string, Set<string>>();
   private readonly activeIds = new Set<string>();
   private readonly unassignedIds = new Set<string>();
-  private readonly promptTimes = new Map<string, string>();
+  private readonly promptTimes = new Map<string, { at: string; count: number }>();
   private loaded = false;
   private baseDir: string;
   private loadPromise: Promise<void> | null = null;
@@ -274,27 +274,36 @@ export class AgentStorage {
     await this.load();
     const times = new Map<string, string>();
     const excluded = new Set(options?.excludeAgentIds);
-    const affected = new Set(Array.from(excluded, (id) => this.cache.get(id)?.workspaceId));
-    for (const id of workspaceIds ?? this.promptTimes.keys()) {
-      let at = this.promptTimes.get(id);
-      if (affected.has(id)) {
-        at = undefined;
-        for (const agentId of this.idsByWorkspace.get(id) ?? []) {
-          const record = this.cache.get(agentId)!;
-          if (
-            !excluded.has(agentId) &&
-            !record.internal &&
-            !record.background &&
-            record.lastUserMessageAt &&
-            record.lastUserMessageAt > (at ?? "")
-          ) {
-            at = record.lastUserMessageAt;
-          }
-        }
+    const excludedLatest = new Map<string, number>();
+    for (const id of excluded) {
+      const record = this.cache.get(id);
+      const workspaceId = record?.workspaceId;
+      const time = workspacePromptTime(record);
+      if (workspaceId && time && this.promptTimes.get(workspaceId)?.at === time) {
+        excludedLatest.set(workspaceId, (excludedLatest.get(workspaceId) ?? 0) + 1);
       }
+    }
+    for (const id of workspaceIds ?? this.promptTimes.keys()) {
+      const latest = this.promptTimes.get(id);
+      if (!latest) continue;
+      const at =
+        excludedLatest.get(id) === latest.count ? this.latestPromptExcept(id, excluded) : latest.at;
       if (at) times.set(id, at);
     }
     return times;
+  }
+
+  private latestPromptExcept(
+    workspaceId: string,
+    excluded: ReadonlySet<string>,
+  ): string | undefined {
+    let at: string | undefined;
+    for (const id of this.idsByWorkspace.get(workspaceId) ?? []) {
+      if (excluded.has(id)) continue;
+      const time = workspacePromptTime(this.cache.get(id));
+      if (time && time > (at ?? "")) at = time;
+    }
+    return at;
   }
 
   private indexWorkspace(record: StoredAgentRecord, prior: StoredAgentRecord | undefined): void {
@@ -319,36 +328,39 @@ export class AgentStorage {
     const nextTime = workspacePromptTime(record);
     if (previous === record.workspaceId && previousTime === nextTime) return;
     if (
-      previous &&
-      previousTime &&
-      this.promptTimes.get(previous) === previousTime &&
-      (previous !== record.workspaceId || !nextTime || nextTime < previousTime)
-    ) {
-      this.refreshPromptTime(previous);
-    }
-    if (
       record.workspaceId &&
       nextTime &&
-      nextTime > (this.promptTimes.get(record.workspaceId) ?? "")
+      nextTime > (this.promptTimes.get(record.workspaceId)?.at ?? "")
     ) {
-      this.promptTimes.set(record.workspaceId, nextTime);
+      this.promptTimes.set(record.workspaceId, { at: nextTime, count: 1 });
+      if (previous === record.workspaceId) return;
+      if (previous && previousTime) this.removePromptTime(previous, previousTime);
+      return;
+    }
+    if (previous && previousTime) {
+      const refreshed = this.removePromptTime(previous, previousTime);
+      if (refreshed && previous === record.workspaceId) return;
+    }
+    if (record.workspaceId && nextTime) {
+      this.addPromptTime(record.workspaceId, nextTime);
     }
   }
 
-  private refreshPromptTime(workspaceId: string): void {
+  private addPromptTime(workspaceId: string, at: string): void {
+    const latest = this.promptTimes.get(workspaceId);
+    if (!latest || at > latest.at) this.promptTimes.set(workspaceId, { at, count: 1 });
+    else if (at === latest.at) latest.count++;
+  }
+
+  private removePromptTime(workspaceId: string, at: string): boolean {
+    const latest = this.promptTimes.get(workspaceId);
+    if (!latest || latest.at !== at || --latest.count > 0) return false;
     this.promptTimes.delete(workspaceId);
-    let latest = "";
     for (const id of this.idsByWorkspace.get(workspaceId) ?? []) {
-      const record = this.cache.get(id)!;
-      if (
-        !record.internal &&
-        !record.background &&
-        record.lastUserMessageAt &&
-        record.lastUserMessageAt > latest
-      )
-        latest = record.lastUserMessageAt;
+      const time = workspacePromptTime(this.cache.get(id));
+      if (time) this.addPromptTime(workspaceId, time);
     }
-    if (latest) this.promptTimes.set(workspaceId, latest);
+    return true;
   }
 
   async get(agentId: string): Promise<StoredAgentRecord | null> {
@@ -485,9 +497,7 @@ export class AgentStorage {
     if (workspaceId) {
       this.idsByWorkspace.get(workspaceId)?.delete(agentId);
       const time = workspacePromptTime(record);
-      if (time && this.promptTimes.get(workspaceId) === time) {
-        this.refreshPromptTime(workspaceId);
-      }
+      if (time) this.removePromptTime(workspaceId, time);
     }
     this.cache.delete(agentId);
     this.removeOwnerIndex(agentId);
