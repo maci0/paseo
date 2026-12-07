@@ -1,5 +1,10 @@
 import { selectionRectangles } from "./hit-testing";
-import { DIFF_BODY_BORDER_HEIGHT, expandedBodyBorderTop, visibleRowRange } from "./model";
+import {
+  DIFF_BODY_BORDER_HEIGHT,
+  expandedBodyBorderTop,
+  visibleFileRange,
+  visibleRowRange,
+} from "./model";
 import { codeLineNumberTone, codeTextColor } from "./palette";
 import {
   DIFF_FILE_HEADER_CONTENT_HEIGHT,
@@ -84,7 +89,12 @@ export function paintWebViewport(input: PaintWebViewportInput): void {
   context.fillStyle = input.palette.border;
   const paintDocumentTop = input.scrollTop + paintTop;
   const paintDocumentBottom = paintDocumentTop + paintHeight;
-  for (const file of input.model.files) {
+  // Files are ordered by top/bottom, so binary-search the visible range;
+  // scanning every file per frame charged large diffs for off-screen files.
+  const fileRange = visibleFileRange(input.model.files, paintDocumentTop, paintHeight);
+  for (let fileIndex = fileRange.start; fileIndex < fileRange.end; fileIndex += 1) {
+    const file = input.model.files[fileIndex];
+    if (!file) continue;
     const borderTop = expandedBodyBorderTop(file);
     const isVisible =
       borderTop !== null &&
@@ -94,12 +104,10 @@ export function paintWebViewport(input: PaintWebViewportInput): void {
     context.fillRect(0, borderTop - input.scrollTop, input.viewportWidth, DIFF_BODY_BORDER_HEIGHT);
   }
 
-  for (const file of input.model.files) {
-    if (
-      file.headerHeight <= 0 ||
-      file.top + file.headerHeight <= paintDocumentTop ||
-      file.top >= paintDocumentBottom
-    ) {
+  for (let fileIndex = fileRange.start; fileIndex < fileRange.end; fileIndex += 1) {
+    const file = input.model.files[fileIndex];
+    if (!file) continue;
+    if (file.headerHeight <= 0 || file.top + file.headerHeight <= paintDocumentTop) {
       continue;
     }
     paintWebFileHeader({

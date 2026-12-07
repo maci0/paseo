@@ -11,6 +11,7 @@ import {
   resolveScrollAnchor,
   resolveRelayoutScrollTop,
   shouldApplyRelayoutScroll,
+  visibleFileRange,
 } from "./model";
 import type { BuildDiffDocumentModelInput, DiffCell, TextMeasurer } from "./types";
 
@@ -71,6 +72,20 @@ function input(overrides: Partial<BuildDiffDocumentModelInput> = {}): BuildDiffD
     ...overrides,
   };
 }
+
+describe("visibleFileRange", () => {
+  const section = (top: number, bottom: number) => ({ top, bottom }) as never;
+
+  it("matches a linear visibility scan at boundaries", () => {
+    const files = [section(0, 30), section(30, 60), section(65, 100)];
+    expect(visibleFileRange(files, 0, 30)).toEqual({ start: 0, end: 1 });
+    expect(visibleFileRange(files, 30, 35)).toEqual({ start: 1, end: 2 });
+    expect(visibleFileRange(files, 60, 5)).toEqual({ start: 2, end: 2 });
+    expect(visibleFileRange(files, 99, 40)).toEqual({ start: 2, end: 3 });
+    expect(visibleFileRange(files, 200, 40)).toEqual({ start: 3, end: 3 });
+    expect(visibleFileRange([], 0, 40)).toEqual({ start: 0, end: 0 });
+  });
+});
 
 describe("diff document model", () => {
   it("uses only whole graphemes and preserves displayed tabs in source ranges", () => {
