@@ -1258,17 +1258,23 @@ export async function readWorktreeRegistration(
   return session.readWorktrees(repository, async () => {
     const { entries } = await readGitWorktreeEntries(cwd, run);
     const registeredPaths = new Set(entries.map((entry) => resolve(entry.path)));
+    const compareAsWindows = process.platform === "win32";
+    const registeredMatcher = createPathContainmentMatcher({
+      roots: registeredPaths,
+      compareAsWindows,
+    });
     const resolvedPaths = new Map<string, Promise<string[]>>();
     return {
       entries,
       async contains(candidate) {
+        if (registeredMatcher.matchesExact(candidate)) return true;
+        const candidateVariants = await ownershipPathVariants(candidate);
+        if (candidateVariants.some((variant) => registeredMatcher.matchesExact(variant)))
+          return true;
         const matcher = createPathContainmentMatcher({
-          roots: await ownershipPathVariants(candidate),
-          compareAsWindows: process.platform === "win32",
+          roots: candidateVariants,
+          compareAsWindows,
         });
-        for (const registered of registeredPaths) {
-          if (matcher.matchesExact(registered)) return true;
-        }
         for (const registered of registeredPaths) {
           let variants = resolvedPaths.get(registered);
           if (!variants) {

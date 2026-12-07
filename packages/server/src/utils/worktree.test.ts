@@ -4,6 +4,7 @@ import {
   deriveWorktreeProjectHash,
   deletePaseoWorktree,
   readWorktreeHead,
+  readWorktreeRegistration,
   isPaseoOwnedWorktreeCwd,
   listPaseoWorktrees,
   mapWorkspaceCwdToWorktree,
@@ -28,6 +29,7 @@ import { join } from "path";
 import { createServer, type AddressInfo, type Socket } from "net";
 import { tmpdir } from "os";
 import { createRealpathAwarePathMatcher } from "./path";
+import { CheckoutReadSession } from "./checkout-read-session";
 
 interface LegacyCreateWorktreeTestOptions {
   branchName: string;
@@ -97,6 +99,25 @@ describe("paseo worktree manager", () => {
   afterEach(async () => {
     await rm(tempDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
+
+  it.skipIf(process.platform === "win32")(
+    "recognizes registered worktree paths and their symlink aliases",
+    async () => {
+      const checkout = join(tempDir, "checkout");
+      const alias = join(tempDir, "alias");
+      execFileSync("git", ["worktree", "add", "--detach", checkout], { cwd: repoDir });
+      symlinkSync(checkout, alias, "dir");
+      const registration = await readWorktreeRegistration(
+        checkout,
+        join(repoDir, ".git"),
+        new CheckoutReadSession(),
+      );
+
+      expect(await registration.contains(checkout)).toBe(true);
+      expect(await registration.contains(alias)).toBe(true);
+      expect(await registration.contains(join(alias, "unregistered"))).toBe(false);
+    },
+  );
 
   function cloneBareRepository(): string {
     const bareRepo = join(tempDir, "bare.git");
