@@ -129,6 +129,7 @@ function startMetro(port: number, buffer: ReturnType<typeof createLineBuffer>): 
   const appDir = path.resolve(__dirname, "../..");
   const expoCli = require.resolve("expo/bin/cli");
   const flags = process.env.E2E_METRO_PRODUCTION === "1" ? ["--no-dev", "--minify"] : [];
+  if (process.env.E2E_METRO_WORKERS) flags.push("--max-workers", process.env.E2E_METRO_WORKERS);
   // Spawns Node directly to bypass Windows .cmd shim execution restrictions without shell: true.
   const child = spawn(
     process.execPath,
