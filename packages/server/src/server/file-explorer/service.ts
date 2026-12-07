@@ -189,10 +189,11 @@ export async function listDirectoryEntries({
   );
   const entries = entriesWithNulls.filter((entry): entry is FileExplorerEntry => entry !== null);
 
+  // modifiedAt values are ISO-8601 UTC strings from `toISOString()`, so
+  // lexicographic order matches chronological order; no Date parsing needed.
   entries.sort((a, b) => {
-    const modifiedComparison = new Date(b.modifiedAt).getTime() - new Date(a.modifiedAt).getTime();
-    if (modifiedComparison !== 0) {
-      return modifiedComparison;
+    if (a.modifiedAt !== b.modifiedAt) {
+      return a.modifiedAt < b.modifiedAt ? 1 : -1;
     }
     return a.name.localeCompare(b.name);
   });

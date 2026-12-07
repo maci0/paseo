@@ -21,6 +21,7 @@ import { useDOMImperativeHandle, type DOMImperativeFactory } from "expo/dom";
 import "@xterm/xterm/css/xterm.css";
 import type { ITheme } from "@xterm/xterm";
 import type { TerminalInputModeState } from "@getpaseo/protocol/terminal-input-mode";
+import { emitTerminalStage } from "@getpaseo/client/internal/terminal-probe";
 import type { PendingTerminalModifiers } from "../utils/terminal-keys";
 import {
   TerminalEmulatorRuntime,
@@ -251,7 +252,10 @@ export default function TerminalEmulator({
     (): DOMImperativeFactory => ({
       writeOutput: (...args) => {
         const data = args[0];
-        if (data instanceof Uint8Array) runtimeRef.current?.write({ data });
+        if (data instanceof Uint8Array) {
+          emitTerminalStage("terminal-emulator-write-output");
+          runtimeRef.current?.write({ data });
+        }
       },
       replay: (event) => {
         if (!event || typeof event !== "object" || Array.isArray(event)) return;
@@ -297,6 +301,7 @@ export default function TerminalEmulator({
         clear: () => runtimeRef.current?.find.clear(),
       },
       writeOutput: (data: TerminalOutputData) => {
+        emitTerminalStage("terminal-emulator-write-output");
         runtimeRef.current?.write({ data });
       },
       replay: (event) => runtimeRef.current?.replay(event),

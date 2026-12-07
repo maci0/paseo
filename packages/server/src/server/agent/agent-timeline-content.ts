@@ -39,8 +39,13 @@ function retainTextPrefix(text: string, length: number): string {
 
 function formatSize(units: number): string {
   if (units < 1024) return `${units} B`;
-  if (units < 1024 * 1024) return `${(units / 1024).toFixed(1)} KB`;
-  return `${(units / (1024 * 1024)).toFixed(1)} MB`;
+  // Values are binary (1024-based), so label them KiB/MiB; advance when the
+  // one-decimal display would reach 1024.0 of the current unit.
+  if (units < 1024 * 1024) {
+    const kib = units / 1024;
+    return Math.round(kib * 10) / 10 >= 1024 ? "1.0 MiB" : `${kib.toFixed(1)} KiB`;
+  }
+  return `${(units / (1024 * 1024)).toFixed(1)} MiB`;
 }
 
 function truncatedMarker(units: number): string {

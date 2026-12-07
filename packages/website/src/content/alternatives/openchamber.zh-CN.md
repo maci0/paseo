@@ -11,7 +11,7 @@ OpenChamber 是一个以 MIT 许可发布、围绕 OpenCode 构建的工作区�
 
 Paseo 可以从桌面端、移动端、Web 和 CLI 编排多种编码 Agent harness。它以 Apache-2.0 许可开源。
 
-![Paseo 桌面端和移动端应用](/hero-mockup.png)
+![Paseo 桌面端和移动端应用](/hero-mockup.webp)
 
 ## 主要区别 {#the-main-difference}
 

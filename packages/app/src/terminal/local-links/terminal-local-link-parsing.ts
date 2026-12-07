@@ -102,8 +102,8 @@ const winLocalLinkClause = `(?:(?:(?:${winDrivePrefix}|${RegexPathConstants.WinO
 
 export function detectTerminalLocalLinks(line: string): TerminalParsedLink[] {
   const results = detectLinksViaSuffix(line);
-  insertNonConflicting(results, detectPathsNoSuffix(line, unixLocalLinkClause));
-  insertNonConflicting(results, detectPathsNoSuffix(line, winLocalLinkClause));
+  insertNonConflicting(results, detectPathsNoSuffix(line, unixLocalLinkRegex));
+  insertNonConflicting(results, detectPathsNoSuffix(line, winLocalLinkRegex));
   return results;
 }
 
@@ -206,9 +206,12 @@ function getTrimPrefixAmount(prefixText: string, suffix: TerminalLinkSuffix): nu
   return 0;
 }
 
-function detectPathsNoSuffix(line: string, clause: string): TerminalParsedLink[] {
+const unixLocalLinkRegex = new RegExp(unixLocalLinkClause, "g");
+const winLocalLinkRegex = new RegExp(winLocalLinkClause, "g");
+
+function detectPathsNoSuffix(line: string, regex: RegExp): TerminalParsedLink[] {
   const results: TerminalParsedLink[] = [];
-  const regex = new RegExp(clause, "g");
+  regex.lastIndex = 0;
   let match: RegExpExecArray | null;
   while ((match = regex.exec(line)) !== null) {
     let text = match[0];

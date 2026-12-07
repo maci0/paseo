@@ -1588,6 +1588,17 @@ function matchPayloadField(actual: JsonValue | undefined, expected: JsonValue): 
   return JSON.stringify(actual) === JSON.stringify(expected);
 }
 
+const patternCacheStore = new Map<string, RegExp>();
+function patternCache(source: string): RegExp {
+  let re = patternCacheStore.get(source);
+  if (!re) {
+    re = new RegExp(source, "u");
+    if (patternCacheStore.size >= 128) patternCacheStore.clear();
+    patternCacheStore.set(source, re);
+  }
+  return re;
+}
+
 function matchSingleFilter(
   event: NormalizedIntegrationEvent,
   key: string,
@@ -1605,7 +1616,7 @@ function matchSingleFilter(
     return !extractEventText(event).includes(expected);
   }
   if (key === "pattern" && typeof expected === "string") {
-    return new RegExp(expected, "u").test(extractEventText(event));
+    return patternCache(expected).test(extractEventText(event));
   }
   return matchPayloadField(event.payload[key], expected);
 }

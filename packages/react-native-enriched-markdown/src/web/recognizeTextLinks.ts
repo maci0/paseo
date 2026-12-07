@@ -22,15 +22,30 @@ function flagsOf(regex: RegExp, extra: string): string {
   return flags;
 }
 
+// recognizeTextLinks runs per message render (streaming reveals re-render
+// often); recompiling the same source+flags each time is wasted work. Key by
+// source+flags+wholeSpan so distinct patterns stay distinct; clear at cap
+// like the other pattern caches in this repo.
+const COMPILE_CACHE_MAX = 128;
+const compileCache = new Map<string, RegExp | null>();
 function compile(regex: RegExp | undefined, wholeSpan: boolean) {
   if (!regex || regex.source.length === 0) return null;
-  try {
-    return wholeSpan
-      ? new RegExp(`^(?:${regex.source})$`, flagsOf(regex, ''))
-      : new RegExp(regex.source, flagsOf(regex, 'g'));
-  } catch {
-    return null;
+  const flags = wholeSpan ? flagsOf(regex, '') : flagsOf(regex, 'g');
+  const key = `${wholeSpan ? 'w' : 'g'}:${flags}:${regex.source}`;
+  let compiled = compileCache.get(key);
+  if (compiled === undefined) {
+    try {
+      compiled = new RegExp(
+        wholeSpan ? `^(?:${regex.source})$` : regex.source,
+        flags
+      );
+    } catch {
+      compiled = null;
+    }
+    if (compileCache.size >= COMPILE_CACHE_MAX) compileCache.clear();
+    compileCache.set(key, compiled);
   }
+  return compiled;
 }
 
 function recognizedLink(child: ASTNode, url: string): ASTNode {

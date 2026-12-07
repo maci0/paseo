@@ -280,6 +280,18 @@ describe("trailing fragments from arrival boundaries", () => {
 describe("a closing fence still being typed", () => {
   const code = "Intro\n\n```ts\nconst a = 1;\n";
 
+  it("keeps each reveal's fence answer when two streaming rows alternate", () => {
+    const first = beginTextReveal(`${code}\``);
+    const second = beginTextReveal("plain prose, no fence");
+    for (let frame = 0; frame < 3; frame += 1) {
+      expect(visibleRevealedText(first, { streaming: true })).toBe(code);
+      expect(visibleRevealedText(second, { streaming: true })).toBe("plain prose, no fence");
+    }
+    expect(first.fenceMemo?.text).toBe(`${code}\``);
+    expect(second.fenceMemo?.text).toBe("plain prose, no fence");
+    expect(first.fenceMemo).not.toBe(second.fenceMemo);
+  });
+
   it("holds back one or two backticks that can only become the closing fence", () => {
     expect(withholdPartialClosingFence(`${code}\``)).toBe(code);
     expect(withholdPartialClosingFence(`${code}\`\``)).toBe(code);

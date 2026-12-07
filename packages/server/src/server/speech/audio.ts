@@ -89,11 +89,14 @@ export function pcm16leToFloat32(pcm16le: Buffer, gain: number = 1): Float32Arra
   if (pcm16le.length % 2 !== 0) {
     throw new Error(`PCM16 chunk byteLength must be even, got ${pcm16le.length}`);
   }
+  // A non-finite gain (NaN/Infinity from a peak computation) would poison every sample;
+  // fall back to unity and let the clamp below bound the result.
+  const safeGain = Number.isFinite(gain) ? gain : 1;
   const int16 = new Int16Array(pcm16le.buffer, pcm16le.byteOffset, pcm16le.byteLength / 2);
   const out = new Float32Array(int16.length);
   for (let i = 0; i < int16.length; i += 1) {
-    const v = (int16[i] / 32768.0) * gain;
-    out[i] = Math.max(-1, Math.min(1, v));
+    const v = (int16[i] / 32768.0) * safeGain;
+    out[i] = Number.isFinite(v) ? Math.max(-1, Math.min(1, v)) : 0;
   }
   return out;
 }
@@ -101,14 +104,19 @@ export function pcm16leToFloat32(pcm16le: Buffer, gain: number = 1): Float32Arra
 export function float32ToPcm16le(samples: Float32Array): Buffer {
   const out = new Int16Array(samples.length);
   for (let i = 0; i < samples.length; i += 1) {
-    const clamped = Math.max(-1, Math.min(1, samples[i]));
-    out[i] = Math.round(clamped * 32767);
+    const v = Number.isFinite(samples[i]) ? samples[i] : 0;
+    const clamped = Math.max(-1, Math.min(1, v));
+    // 32768 scale (same as pcm16leToFloat32 inverse) so -1 maps to -32768,
+    // preserving the full-range asymmetry of signed 16-bit PCM.
+    out[i] = Math.round(clamped * 32768) === 32768 ? 32767 : Math.round(clamped * 32768);
   }
   return Buffer.from(out.buffer, out.byteOffset, out.byteLength);
 }
 
 export function chunkBuffer(buffer: Buffer, chunkBytes: number): Buffer[] {
-  if (chunkBytes <= 0) {
+  // Fractional/NaN sizes make subarray offsets drift (2.5 splits 5 bytes as 2+3, NaN never
+  // advances); only a positive integer is a usable chunk size.
+  if (!Number.isSafeInteger(chunkBytes) || chunkBytes <= 0) {
     return [buffer];
   }
   const out: Buffer[] = [];

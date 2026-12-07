@@ -801,11 +801,12 @@ async function getTrackedDiffTexts(input: {
   );
   const files = new Map<string, { path: string; text: string; truncated: boolean }>();
   if (!result.truncated) {
+    const requestedPaths = new Set(input.paths);
     for (const text of result.stdout.split(/(?=^diff --git )/m).filter(Boolean)) {
       // Only identify the file here. Oversized bodies must not reach the parser.
       const hunkStart = text.indexOf("\n@@ ");
       const file = parseDiff(hunkStart < 0 ? text : text.slice(0, hunkStart))[0];
-      if (!file || !input.paths.includes(file.path)) break;
+      if (!file || !requestedPaths.has(file.path)) break;
       files.set(file.path, {
         path: file.path,
         text,
@@ -3085,7 +3086,11 @@ function parseCheckoutShortstat(text: string): CheckoutShortstat | null {
     deletions = Number.parseInt(delMatch[1], 10);
   }
 
-  if (additions === 0 && deletions === 0) {
+  if (
+    !Number.isSafeInteger(additions) ||
+    !Number.isSafeInteger(deletions) ||
+    (additions === 0 && deletions === 0)
+  ) {
     return null;
   }
 
@@ -3093,6 +3098,9 @@ function parseCheckoutShortstat(text: string): CheckoutShortstat | null {
 }
 
 const UNTRACKED_SHORTSTAT_MAX_FILES = 500;
+// 500 files run stat+sniff+read sequentially before; bound concurrency so a
+// large untracked tree cannot open hundreds of handles at once.
+const UNTRACKED_ADDITIONS_CONCURRENCY = 16;
 
 async function countUntrackedAdditions(
   cwd: string,
@@ -3107,23 +3115,30 @@ async function countUntrackedAdditions(
         envOverlay: READ_ONLY_GIT_ENV,
       },
     );
-    const files = stdout.split("\0").filter(Boolean);
+    const files = stdout.split("\0").filter(Boolean).slice(0, UNTRACKED_SHORTSTAT_MAX_FILES);
 
     let additions = 0;
-    for (const file of files.slice(0, UNTRACKED_SHORTSTAT_MAX_FILES)) {
-      const absolutePath = resolve(cwd, file);
-      try {
-        const metadata = await statFile(absolutePath);
-        if (metadata.size > PER_FILE_DIFF_MAX_BYTES) continue;
-        if (await isLikelyBinaryFile(absolutePath)) continue;
-        const content = await readFile(absolutePath, "utf-8");
-        if (content.length === 0) continue;
-        const normalized = content.replace(/\r\n/g, "\n");
-        const lineCount = normalized.split("\n").length;
-        additions += normalized.endsWith("\n") ? lineCount - 1 : lineCount;
-      } catch {
-        // Skip unreadable files.
-      }
+    for (let start = 0; start < files.length; start += UNTRACKED_ADDITIONS_CONCURRENCY) {
+      const batch = files.slice(start, start + UNTRACKED_ADDITIONS_CONCURRENCY);
+      const counts = await Promise.all(
+        batch.map(async (file) => {
+          const absolutePath = resolve(cwd, file);
+          try {
+            const metadata = await statFile(absolutePath);
+            if (metadata.size > PER_FILE_DIFF_MAX_BYTES) return 0;
+            if (await isLikelyBinaryFile(absolutePath)) return 0;
+            const content = await readFile(absolutePath, "utf-8");
+            if (content.length === 0) return 0;
+            const normalized = content.replace(/\r\n/g, "\n");
+            const lineCount = normalized.split("\n").length;
+            return normalized.endsWith("\n") ? lineCount - 1 : lineCount;
+          } catch {
+            // Skip unreadable files.
+            return 0;
+          }
+        }),
+      );
+      for (const count of counts) additions += count;
     }
     return additions;
   } catch (error) {
@@ -3267,7 +3282,10 @@ function getOrLoadCheckoutShortstat(
       return shortstat;
     })
     .finally(() => {
-      shortstatInFlight.delete(cacheKey);
+      // A force reload may have replaced this entry while this load ran.
+      if (shortstatInFlight.get(cacheKey) === load) {
+        shortstatInFlight.delete(cacheKey);
+      }
     });
 
   shortstatInFlight.set(cacheKey, load);
@@ -4832,7 +4850,10 @@ export async function getPullRequestStatus(
       throw error;
     })
     .finally(() => {
-      pullRequestStatusInFlight.delete(cacheKey);
+      // A force reload may have replaced this entry while this lookup ran.
+      if (pullRequestStatusInFlight.get(cacheKey) === lookup) {
+        pullRequestStatusInFlight.delete(cacheKey);
+      }
     });
 
   pullRequestStatusInFlight.set(cacheKey, lookup);

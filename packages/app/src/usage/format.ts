@@ -32,6 +32,8 @@ export function formatProviderUsageLabel(id: string, label: string, t: TFunction
 }
 
 export function clampPct(value: number): number {
+  // NaN has no share; infinities saturate to the ends instead of reading as empty.
+  if (Number.isNaN(value)) return 0;
   return Math.max(0, Math.min(100, value));
 }
 
@@ -209,6 +211,7 @@ export function formatAmount(
   unit: UsageBalanceUnit,
   locale: string | undefined = i18n.resolvedLanguage,
 ): string {
+  if (!Number.isFinite(value)) value = 0;
   switch (unit) {
     case "usd":
       return new Intl.NumberFormat(locale, {

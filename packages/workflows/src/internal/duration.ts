@@ -15,7 +15,11 @@ export function parseDurationMs(value: DurationInput, fieldName = "duration"): n
     if (!Number.isFinite(value) || value <= 0) {
       throw new Error(`${fieldName} must be a positive finite number of milliseconds`);
     }
-    return Math.trunc(value);
+    const total = Math.trunc(value);
+    if (!Number.isSafeInteger(total) || total <= 0) {
+      throw new Error(`${fieldName} is out of range: ${JSON.stringify(value)}`);
+    }
+    return total;
   }
   const trimmed = value.trim();
   const match = DURATION_PATTERN.exec(trimmed);

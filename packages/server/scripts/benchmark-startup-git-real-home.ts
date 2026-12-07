@@ -1,3 +1,7 @@
+// Startup Git benchmark over a frozen copy of a real PASEO_HOME.
+// A run where some workspaces never publish checkout_status_update, or that
+// runs zero Git commands, exits non-zero instead of printing a result line:
+// a truncated or empty run is a refusal, not a fast startup time.
 import {
   copyFileSync,
   existsSync,
@@ -167,6 +171,21 @@ async function main(): Promise<void> {
     await new Promise((resolve) => setTimeout(resolve, 500));
 
     metrics = stopGitCommandMetrics();
+
+    // Refuse truncated or empty runs instead of printing a fast verdict for
+    // work that never happened: the old code waited out the 30s deadline,
+    // then reported the partial elapsedMs with no refusal.
+    const unseen = workspaceCwds.filter((cwd) => !seen.has(cwd));
+    if (unseen.length > 0) {
+      throw new Error(
+        `Startup benchmark incomplete: ${unseen.length}/${workspaceCwds.length} workspaces never published checkout_status_update within 30s — refusing this run's verdict`,
+      );
+    }
+    if (metrics.total === 0) {
+      throw new Error(
+        "Startup benchmark ran zero Git commands — refusing this run's verdict (empty frozen home or metrics never started)",
+      );
+    }
     const elapsedMs = Math.round(performance.now() - startedAt);
     const cpu = process.cpuUsage(cpuBefore);
     const memoryAfter = process.memoryUsage();

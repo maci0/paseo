@@ -77,7 +77,11 @@ try {
     });
     const parseStart = performance.now();
     const validation = validateWSOutboundMessage(JSON.parse(legacy));
-    if (!validation.success) throw validation.error;
+    if (!validation.success) {
+      throw new Error(
+        `Legacy checkout_diff_update failed validation (unknownVariant=${validation.unknownVariant}): ${validation.error.message.slice(0, 500)}`,
+      );
+    }
     const jsonParseValidationMs = performance.now() - parseStart;
     const begin = frames.find((frame) => frame.opcode === DiffOpcode.Begin);
     const end = frames.findLast((frame) => frame.opcode === DiffOpcode.End);

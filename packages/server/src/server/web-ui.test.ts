@@ -20,7 +20,9 @@ interface ResponseSnapshot {
 async function readResponseBody(res: http.IncomingMessage): Promise<string> {
   let body = "";
   res.on("data", (chunk: Buffer) => {
-    body += chunk.toString("utf-8");
+    // Byte-preserving decode so compressed bodies survive the round trip;
+    // ASCII fixtures are unaffected.
+    body += chunk.toString("binary");
   });
   await once(res, "end");
   return body;
@@ -65,6 +67,7 @@ async function request(
       body,
     };
   } finally {
+    server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 }
@@ -177,6 +180,16 @@ describe("daemon web UI route module", () => {
     expect(res.body).not.toContain("evil.test</script>");
   });
 
+  test.each(["/_expo/static/js/web/index-stale0000000000.js", "/missing-icon.png"])(
+    "returns 404 instead of index.html for missing file %s",
+    async (requestPath) => {
+      const app = createApp({ enabled: true, distDir, publicDir });
+      const res = await request(app, "GET", requestPath);
+      expect(res.status).toBe(404);
+      expect(res.body).toBe("");
+    },
+  );
+
   test("falls back to index.html for SPA deep links", async () => {
     const app = createApp({ enabled: true, distDir, publicDir });
 
@@ -249,6 +262,47 @@ describe("daemon web UI route module", () => {
     expect(res.body).toBe("console.log('gzip');");
   });
 
+  test.each([
+    ["br;q=0, gzip", "gzip", "gzip"],
+    ["br;q=0.3, gzip;q=0.8", "gzip", "gzip"],
+    ["abr, gzip;q=0", undefined, "uncompressed"],
+    ["br;q=0, gzip;q=0, identity", undefined, "uncompressed"],
+    ["identity;q=1, br;q=0.2", undefined, "uncompressed"],
+  ])("negotiates the actual encodings in %s", async (acceptEncoding, encoding, body) => {
+    const app = createApp({ enabled: true, distDir, publicDir });
+    const res = await request(app, "GET", "/_expo/static/js/web/index-abc123def4567890.js", {
+      "accept-encoding": acceptEncoding,
+    });
+
+    expect(res.status).toBe(200);
+    expect(res.headers["content-encoding"]).toBe(encoding);
+    expect(res.headers["vary"]).toBe("Accept-Encoding");
+    expect(res.body).toBe(`console.log('${body}');`);
+  });
+
+  test("uses the next acceptable encoding when the preferred variant is missing", async () => {
+    await rm(path.join(distDir, "_expo/static/js/web/index-abc123def4567890.js.br"));
+    const app = createApp({ enabled: true, distDir, publicDir });
+    const res = await request(app, "HEAD", "/_expo/static/js/web/index-abc123def4567890.js", {
+      "accept-encoding": "br, gzip, identity;q=0",
+    });
+
+    expect(res.status).toBe(200);
+    expect(res.headers["content-encoding"]).toBe("gzip");
+    expect(res.headers["vary"]).toBe("Accept-Encoding");
+    expect(res.body).toBe("");
+  });
+
+  test("returns 406 when every representation is excluded", async () => {
+    const app = createApp({ enabled: true, distDir, publicDir });
+    const res = await request(app, "GET", "/_expo/static/js/web/index-abc123def4567890.js", {
+      "accept-encoding": "br;q=0, gzip;q=0, identity;q=0",
+    });
+
+    expect(res.status).toBe(406);
+    expect(res.headers["vary"]).toBe("Accept-Encoding");
+  });
+
   test("falls back to uncompressed asset when no encoding is accepted", async () => {
     const app = createApp({ enabled: true, distDir, publicDir });
 
@@ -257,6 +311,26 @@ describe("daemon web UI route module", () => {
     expect(res.status).toBe(200);
     expect(res.headers["content-encoding"]).toBeUndefined();
     expect(res.body).toBe("console.log('uncompressed');");
+  });
+
+  test("serves index.html compressed when brotli is accepted", async () => {
+    const { brotliDecompressSync } = await import("node:zlib");
+    const app = createApp({ enabled: true, distDir, publicDir });
+    const res = await request(app, "GET", "/", { "accept-encoding": "br, gzip" });
+    expect(res.status).toBe(200);
+    expect(res.headers["content-encoding"]).toBe("br");
+    expect(res.headers["vary"]).toBe("Accept-Encoding");
+    expect(brotliDecompressSync(Buffer.from(res.body, "binary")).toString("utf-8")).toContain(
+      "window.__PASEO_INITIAL_DAEMON_CONNECTION__",
+    );
+  });
+
+  test("serves index.html uncompressed when no encoding accepted", async () => {
+    const app = createApp({ enabled: true, distDir, publicDir });
+    const res = await request(app, "GET", "/");
+    expect(res.status).toBe(200);
+    expect(res.headers["content-encoding"]).toBeUndefined();
+    expect(res.body).toContain("window.__PASEO_INITIAL_DAEMON_CONNECTION__");
   });
 
   test("does not catch /api/* paths", async () => {
@@ -304,12 +378,83 @@ describe("daemon web UI route module", () => {
     expect(res.headers["cache-control"]).toBe("public, max-age=31536000, immutable");
   });
 
+  test("sets immutable caching for dot-hash assets at end of stem", async () => {
+    await writeFile(path.join(distDir, "main.abc123def456.css"), "body{}");
+    const app = createApp({ enabled: true, distDir, publicDir });
+
+    const res = await request(app, "GET", "/main.abc123def456.css");
+
+    expect(res.status).toBe(200);
+    expect(res.headers["cache-control"]).toBe("public, max-age=31536000, immutable");
+  });
+
   test("sets no-cache for unhashed static assets", async () => {
     const app = createApp({ enabled: true, distDir, publicDir });
 
     const res = await request(app, "GET", "/styles.css");
 
     expect(res.headers["cache-control"]).toBe("no-cache");
+  });
+
+  test("sets immutable caching for the hashed mermaid runtime", async () => {
+    await writeFile(
+      path.join(distDir, "mermaid-runtime-df62ba4d40af467a.html"),
+      "<html>runtime</html>",
+    );
+    const app = createApp({ enabled: true, distDir, publicDir });
+
+    const res = await request(app, "GET", "/mermaid-runtime-df62ba4d40af467a.html");
+
+    expect(res.status).toBe(200);
+    expect(res.headers["cache-control"]).toBe("public, max-age=31536000, immutable");
+    expect(res.headers["vary"]).toContain("Accept-Encoding");
+  });
+
+  test("answers 304 for If-None-Match on static assets", async () => {
+    const app = createApp({ enabled: true, distDir, publicDir });
+
+    const first = await request(app, "GET", "/styles.css");
+    expect(first.status).toBe(200);
+    expect(first.headers["content-length"]).toBe(String(first.body.length));
+    expect(first.headers["etag"]).toBeTruthy();
+    expect(first.headers["last-modified"]).toBeTruthy();
+
+    const res = await request(app, "GET", "/styles.css", {
+      "if-none-match": first.headers["etag"] as string,
+    });
+    expect(res.status).toBe(304);
+    expect(res.body).toBe("");
+  });
+
+  test("answers 304 for If-Modified-Since on static assets", async () => {
+    const app = createApp({ enabled: true, distDir, publicDir });
+    const first = await request(app, "GET", "/styles.css");
+
+    const res = await request(app, "GET", "/styles.css", {
+      "if-modified-since": first.headers["last-modified"] as string,
+    });
+    expect(res.status).toBe(304);
+    expect(res.body).toBe("");
+  });
+
+  test("re-sends the body for a stale ETag on static assets", async () => {
+    const app = createApp({ enabled: true, distDir, publicDir });
+
+    const res = await request(app, "GET", "/styles.css", {
+      "if-none-match": '"stale"',
+    });
+    expect(res.status).toBe(200);
+    expect(res.body).toBe("body { color: red; }");
+  });
+
+  test("sets Content-Length on HEAD for static assets", async () => {
+    const app = createApp({ enabled: true, distDir, publicDir });
+
+    const res = await request(app, "HEAD", "/styles.css");
+
+    expect(res.status).toBe(200);
+    expect(res.headers["content-length"]).toBe(String("body { color: red; }".length));
+    expect(res.headers["etag"]).toBeTruthy();
   });
 
   test("only handles GET and HEAD requests", async () => {

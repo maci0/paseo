@@ -14,6 +14,9 @@
     "README.md"
   ],
   "type": "module",
+  "browser": {
+    "./dist/daemon-outbound-validator.js": "./dist/daemon-outbound-validator.browser.js"
+  },
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
@@ -34,6 +37,10 @@
     "./internal/daemon-client-websocket-transport": {
       "types": "./dist/daemon-client-websocket-transport.d.ts",
       "default": "./dist/daemon-client-websocket-transport.js"
+    },
+    "./internal/terminal-probe": {
+      "types": "./dist/terminal-probe.d.ts",
+      "default": "./dist/terminal-probe.js"
     },
     "./node": {
       "types": "./dist/node/index.d.ts",

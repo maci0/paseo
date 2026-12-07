@@ -94,6 +94,16 @@ export function clampToSafeRevealBoundary(text: string, index: number): number {
     return text.length;
   }
 
+  // Two ASCII code units always sit on a grapheme boundary, except CR x LF,
+  // which is one cluster. Every other pair falls through to the segmenter, so
+  // a cut inside code or prose returns `index` for two charCodeAt reads
+  // instead of a segmenter lookup on every 60Hz reveal frame.
+  const before = text.charCodeAt(index - 1);
+  const at = text.charCodeAt(index);
+  if (before < 0x80 && at < 0x80 && !(before === 0x0d && at === 0x0a)) {
+    return index;
+  }
+
   const segment = graphemeSegmenter?.segment(text).containing(index);
   return segment?.index ?? 0;
 }
@@ -127,6 +137,13 @@ export interface TextRevealState {
   readonly target: string;
   /** How much of it has been released. Monotonic within a message. */
   readonly revealed: number;
+  /** Per-caller fence memo slot; carried across state versions of one reveal. */
+  fenceMemo?: FenceMemo;
+}
+
+interface FenceMemo {
+  text: string;
+  result: string;
 }
 
 /**
@@ -146,7 +163,11 @@ export function retargetTextReveal(state: TextRevealState, text: string): TextRe
   }
   // A shorter string means this slot is showing a different message than the one
   // the reveal position belongs to.
-  return { target: text, revealed: Math.min(state.revealed, text.length) };
+  return {
+    target: text,
+    revealed: Math.min(state.revealed, text.length),
+    fenceMemo: state.fenceMemo,
+  };
 }
 
 /** Release one frame's worth of characters. */
@@ -163,7 +184,11 @@ export function advanceTextReveal(
   if (step <= 0) {
     return state;
   }
-  return { target: state.target, revealed: Math.min(state.target.length, state.revealed + step) };
+  return {
+    target: state.target,
+    revealed: Math.min(state.target.length, state.revealed + step),
+    fenceMemo: state.fenceMemo,
+  };
 }
 
 /** Release everything, for when the turn ends and nothing may be held back. */
@@ -171,7 +196,7 @@ export function completeTextReveal(state: TextRevealState): TextRevealState {
   if (state.revealed >= state.target.length) {
     return state;
   }
-  return { target: state.target, revealed: state.target.length };
+  return { target: state.target, revealed: state.target.length, fenceMemo: state.fenceMemo };
 }
 
 export function isTextRevealSettled(state: TextRevealState): boolean {
@@ -223,14 +248,37 @@ const fenceParser = createMarkdownParser({ linkify: false }).disable("inline");
  * at a time, and an arrival boundary can end on one too. The line waits until it
  * either closes the block or turns out to be code.
  */
-export function withholdPartialClosingFence(text: string): string {
+export function withholdPartialClosingFence(text: string, memo?: FenceMemo): string {
+  // One bounded memo slot per reveal: while a frame holds the fence line,
+  // every frame re-asks with the same prefix and re-parsing the whole message
+  // each time made the check cost grow with the reply. The key is the whole
+  // text, so a hit returns exactly what a parse would; the next different text
+  // replaces the slot. Callers that alternate (two streaming rows) each keep
+  // their own slot on their reveal state instead of evicting each other from
+  // one shared slot every frame. The caller that needs the answer longer
+  // copies only the returned slice, never the memo.
+  const slot = memo ?? fenceMemo;
+  if (text === slot.text) return slot.result;
+  const result = withholdPartialClosingFenceUncached(text);
+  slot.text = text;
+  slot.result = result;
+  return result;
+}
+
+let fenceMemo: FenceMemo = { text: "", result: "" };
+
+function withholdPartialClosingFenceUncached(text: string): string {
   const lineStart = text.lastIndexOf("\n") + 1;
   if (lineStart === 0) return text;
   const run = UNFINISHED_FENCE_RUN.exec(text.slice(lineStart))?.[1];
   if (!run) return text;
   // Source maps include container boundaries: a list closer must not become a
   // new top-level opener, and a fence-looking line in indented code is not one.
-  const lastLine = text.split("\n").length - 1;
+  // Counted without materializing every line: the reveal runs this per frame.
+  let lastLine = 0;
+  for (let at = text.indexOf("\n"); at !== -1; at = text.indexOf("\n", at + 1)) {
+    lastLine += 1;
+  }
   const open = fenceParser
     .parse(text, {})
     .findLast(
@@ -270,13 +318,15 @@ export function visibleRevealedText(
   state: TextRevealState,
   options?: { streaming?: boolean },
 ): string {
+  state.fenceMemo ??= { text: "", result: "" };
   if (state.revealed >= state.target.length) {
     return options?.streaming
-      ? withholdPartialClosingFence(trimIncompleteTrailingCluster(state.target))
+      ? withholdPartialClosingFence(trimIncompleteTrailingCluster(state.target), state.fenceMemo)
       : state.target;
   }
   // More text is already here, so a partial fence at the cut is certainly unfinished.
   return withholdPartialClosingFence(
     state.target.slice(0, clampToSafeRevealBoundary(state.target, state.revealed)),
+    state.fenceMemo,
   );
 }

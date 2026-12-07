@@ -27,6 +27,7 @@ export type RestartRequestedStatusPayload = z.infer<typeof RestartRequestedStatu
 export type ShutdownRequestedStatusPayload = z.infer<typeof ShutdownRequestedStatusPayloadSchema>;
 
 export interface DaemonProtocolCodec {
+  prepare?(): Promise<void> | undefined;
   validateOutbound(input: unknown): OutboundValidationResult;
   parseInbound(message: unknown): SessionInboundMessage;
   parseServerInfo(payload: unknown): ServerInfoStatusPayload | null;

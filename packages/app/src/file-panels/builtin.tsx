@@ -8,7 +8,7 @@ import { useSessionStore } from "@/stores/session-store";
 import { FileHtmlPreview } from "./html-preview";
 import { FilePanelLoading } from "./loading";
 import { FileMarkdownPreview } from "./markdown-preview";
-import { TextFilePanel, type TextFilePreviewProps } from "./source/panel";
+import { TextFilePanel, type TextFilePreviewProps } from "./source/panel-entry";
 import type { RenderingFilePanel, SourceFilePanel } from "./catalog";
 
 /** Source: the text file panel with no Preview, for text files no other built-in panel claims. */

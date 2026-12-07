@@ -125,6 +125,8 @@ function sumAll(values: readonly (number | null | undefined)[]): number | null {
   for (const value of values) {
     if (value === null || value === undefined || !Number.isFinite(value) || value < 0) return null;
     total += value;
+    // Finite inputs can still sum past the finite range (1e308 + 1e308).
+    if (!Number.isFinite(total)) return null;
   }
   return total;
 }

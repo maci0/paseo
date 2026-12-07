@@ -16,4 +16,15 @@ describe("formatLatency", () => {
     expect(formatLatency(1234)).toBe("1.2s");
     expect(formatLatency(10_040)).toBe("10s");
   });
+
+  it("rolls 999.5ms up to 1s instead of showing 1000ms", () => {
+    expect(formatLatency(999.5)).toBe("1s");
+    expect(formatLatency(999.9)).toBe("1s");
+  });
+
+  it("treats non-finite and negative latency as missing", () => {
+    expect(formatLatency(Number.NaN)).toBe("\u2014");
+    expect(formatLatency(Number.POSITIVE_INFINITY)).toBe("\u2014");
+    expect(formatLatency(-1)).toBe("\u2014");
+  });
 });

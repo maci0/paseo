@@ -189,6 +189,7 @@ import type {
   MutableDaemonConfigPatch,
 } from "@getpaseo/protocol/messages";
 import { isRelayClientWebSocketUrl } from "@getpaseo/protocol/daemon-endpoints";
+import { emitTerminalStage } from "./terminal-probe.js";
 import {
   asUint8Array,
   decodeTerminalStreamFrame,
@@ -1962,7 +1963,13 @@ export class DaemonClientCore {
         skipLocalCredential: this.localCredentialFallbackUsed,
         rejectedLocalCredentials: this.rejectedLocalCredentials,
       });
-      const selected = resolution instanceof Promise ? await resolution : resolution;
+      const prepare = this.codec.prepare?.();
+      let selected;
+      if (prepare) {
+        [selected] = await Promise.all([resolution, prepare]);
+      } else {
+        selected = resolution instanceof Promise ? await resolution : resolution;
+      }
       if (this.connectionAttempt !== attempt) return;
       this.helloAuth = selected.helloAuth;
       const baseTransportFactory =
@@ -8645,6 +8652,8 @@ export class DaemonClientCore {
     if (!frame) {
       return false;
     }
+    emitTerminalStage("daemon-client-binary-received");
+    emitTerminalStage("daemon-client-frame-decoded");
     this.traceInstant("paseo.ws.message.inbound", {
       envelopeType: "binary",
       messageType: "terminal",
