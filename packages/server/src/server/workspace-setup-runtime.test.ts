@@ -55,6 +55,37 @@ describe("WorkspaceSetupRuntime", () => {
     expect(seen).toEqual([true]);
   });
 
+  it("stop waits for a run started while stop was awaiting the aborted run", async () => {
+    const runtime = new WorkspaceSetupRuntime();
+    const order: string[] = [];
+    const gateA = deferred();
+    const gateB = deferred();
+    runtime.start("ws-1", async () => {
+      order.push("first-start");
+      await gateA.promise;
+      order.push("first-end");
+    });
+    await waitFor(() => order.includes("first-start"));
+    let stopResolved = false;
+    const stopping = runtime.stop("ws-1").then(() => {
+      stopResolved = true;
+      order.push("stop-resolved");
+      return undefined;
+    });
+    runtime.start("ws-1", async () => {
+      order.push("second-start");
+      await gateB.promise;
+      order.push("second-end");
+    });
+    gateA.resolve();
+    gateB.resolve();
+    await stopping;
+    expect(stopResolved).toBe(true);
+    // The replacement installed during stop is aborted before it starts, so
+    // stop never resolves with a setup still live.
+    expect(order).toEqual(["first-start", "first-end", "stop-resolved"]);
+  });
+
   it("does not run a superseded operation that was aborted before starting", async () => {
     const runtime = new WorkspaceSetupRuntime();
     const gate = deferred();

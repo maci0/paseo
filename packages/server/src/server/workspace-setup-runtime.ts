@@ -32,11 +32,15 @@ export class WorkspaceSetupRuntime {
   }
 
   async stop(workspaceId: string): Promise<void> {
-    const run = this.runs.get(workspaceId);
-    if (!run) {
-      return;
+    // A stop must settle the run it aborted, not whichever run replaced it
+    // afterwards: a concurrent start() installs its run synchronously, and
+    // its operation begins as soon as the aborted run settles. Waiting only
+    // for the aborted run would resolve while the replacement setup is live
+    // (e.g. archive deleting the worktree under it).
+    while (this.runs.has(workspaceId)) {
+      const run = this.runs.get(workspaceId)!;
+      run.controller.abort();
+      await run.completion;
     }
-    run.controller.abort();
-    await run.completion;
   }
 }
