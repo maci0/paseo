@@ -197,6 +197,12 @@ function mergeStoredAgentSnapshot(
   return record;
 }
 
+function workspacePromptTime(record: StoredAgentRecord | undefined): string | undefined {
+  return record && !record.internal && !record.background
+    ? (record.lastUserMessageAt ?? undefined)
+    : undefined;
+}
+
 export class AgentStorage {
   private cache: Map<string, StoredAgentRecord> = new Map();
   private pathById: Map<string, string> = new Map();
@@ -206,9 +212,8 @@ export class AgentStorage {
   private daemonAgentIdsByExecution: Map<string, string> = new Map();
   private daemonExecutionKeysByAgentId: Map<string, string> = new Map();
   private readonly idsByWorkspace = new Map<string, Set<string>>();
-  private readonly workspaceById = new Map<string, string>();
   private readonly activeIds = new Set<string>();
-  private readonly promptTimeByAgent = new Map<string, string>();
+  private readonly unassignedIds = new Set<string>();
   private readonly promptTimes = new Map<string, string>();
   private loaded = false;
   private baseDir: string;
@@ -224,9 +229,19 @@ export class AgentStorage {
     await this.load();
   }
 
+  async count(): Promise<number> {
+    await this.load();
+    return this.cache.size;
+  }
+
   async listAll(): Promise<StoredAgentRecord[]> {
     await this.load();
     return Array.from(this.cache.values());
+  }
+
+  async listWithoutWorkspace(): Promise<StoredAgentRecord[]> {
+    await this.load();
+    return Array.from(this.unassignedIds, (id) => this.cache.get(id)!);
   }
 
   async listActive(options?: { includeArchived?: boolean }): Promise<StoredAgentRecord[]> {
@@ -259,7 +274,7 @@ export class AgentStorage {
     await this.load();
     const times = new Map<string, string>();
     const excluded = new Set(options?.excludeAgentIds);
-    const affected = new Set(Array.from(excluded, (id) => this.workspaceById.get(id)));
+    const affected = new Set(Array.from(excluded, (id) => this.cache.get(id)?.workspaceId));
     for (const id of workspaceIds ?? this.promptTimes.keys()) {
       let at = this.promptTimes.get(id);
       if (affected.has(id)) {
@@ -282,27 +297,26 @@ export class AgentStorage {
     return times;
   }
 
-  private indexWorkspace(record: StoredAgentRecord): void {
-    const previous = this.workspaceById.get(record.id);
+  private indexWorkspace(record: StoredAgentRecord, prior: StoredAgentRecord | undefined): void {
+    const previous = prior?.workspaceId;
     if (previous) this.idsByWorkspace.get(previous)?.delete(record.id);
-    this.workspaceById.delete(record.id);
     this.activeIds.delete(record.id);
     if (!record.archivedAt) this.activeIds.add(record.id);
     if (record.workspaceId) {
+      this.unassignedIds.delete(record.id);
       const ids = this.idsByWorkspace.get(record.workspaceId) ?? new Set<string>();
       ids.add(record.id);
       this.idsByWorkspace.set(record.workspaceId, ids);
-      this.workspaceById.set(record.id, record.workspaceId);
+    } else {
+      this.unassignedIds.add(record.id);
     }
-    this.indexPromptTime(record, previous);
+    this.indexPromptTime(record, prior);
   }
 
-  private indexPromptTime(record: StoredAgentRecord, previous: string | undefined): void {
-    const previousTime = this.promptTimeByAgent.get(record.id);
-    const nextTime =
-      !record.internal && !record.background ? (record.lastUserMessageAt ?? undefined) : undefined;
-    if (nextTime) this.promptTimeByAgent.set(record.id, nextTime);
-    else this.promptTimeByAgent.delete(record.id);
+  private indexPromptTime(record: StoredAgentRecord, prior: StoredAgentRecord | undefined): void {
+    const previous = prior?.workspaceId;
+    const previousTime = workspacePromptTime(prior);
+    const nextTime = workspacePromptTime(record);
     if (previous === record.workspaceId && previousTime === nextTime) return;
     if (
       previous &&
@@ -428,8 +442,7 @@ export class AgentStorage {
       this.removeDuplicatePath(agentId, previousPath);
     }
 
-    this.cache.set(agentId, record);
-    this.indexOwner(record);
+    this.cacheRecord(record);
     this.pathById.set(agentId, nextPath);
   }
 
@@ -465,13 +478,16 @@ export class AgentStorage {
       }),
     );
 
-    const workspaceId = this.workspaceById.get(agentId);
-    this.workspaceById.delete(agentId);
-    this.promptTimeByAgent.delete(agentId);
+    const record = this.cache.get(agentId);
+    const workspaceId = record?.workspaceId;
     this.activeIds.delete(agentId);
+    this.unassignedIds.delete(agentId);
     if (workspaceId) {
       this.idsByWorkspace.get(workspaceId)?.delete(agentId);
-      this.refreshPromptTime(workspaceId);
+      const time = workspacePromptTime(record);
+      if (time && this.promptTimes.get(workspaceId) === time) {
+        this.refreshPromptTime(workspaceId);
+      }
     }
     this.cache.delete(agentId);
     this.removeOwnerIndex(agentId);
@@ -585,8 +601,7 @@ export class AgentStorage {
       for (const [index, record] of records.entries()) {
         if (!record) continue;
         const filePath = paths[index]!;
-        this.cache.set(record.id, record);
-        this.indexOwner(record);
+        this.cacheRecord(record);
         const previousPath = this.pathById.get(record.id);
         if (previousPath && previousPath !== filePath) {
           const duplicates = this.duplicatePathsById.get(record.id) ?? new Set<string>();
@@ -625,8 +640,10 @@ export class AgentStorage {
     }
   }
 
-  private indexOwner(record: StoredAgentRecord): void {
-    this.indexWorkspace(record);
+  private cacheRecord(record: StoredAgentRecord): void {
+    const prior = this.cache.get(record.id);
+    this.cache.set(record.id, record);
+    this.indexWorkspace(record, prior);
     this.removeOwnerIndex(record.id);
     if (record.owner?.kind === "daemon") {
       const key = daemonExecutionKey(record.owner);
