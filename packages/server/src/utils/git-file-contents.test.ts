@@ -3,7 +3,10 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, test } from "vitest";
-import { readGitFileContents } from "@server/utils/git-file-contents.js";
+import {
+  readGitFileContents,
+  readGitFileContentsWithinBudget,
+} from "@server/utils/git-file-contents.js";
 import { runGitCommand, runGitCommandBytes } from "@server/utils/run-git-command.js";
 
 let cwd: string;
@@ -50,4 +53,25 @@ test("oversized output stays bounded and requests the existing per-file path", a
 
 test("newline paths do not become extra batch requests", async () => {
   expect(await readGitFileContents(cwd, ["HEAD:with\nnewline"])).toBeNull();
+});
+
+test("size preflight keeps small source and skips the oversized Git blob", async () => {
+  const oid = (content: string) =>
+    execFileSync("git", ["hash-object", "-w", "--stdin"], { cwd, input: content })
+      .toString()
+      .trim();
+  const small = oid("const x = 1;\n");
+  const big = oid("a".repeat(8192));
+  const empty = oid("");
+  expect(
+    await readGitFileContentsWithinBudget(cwd, [big, small, "HEAD:missing", empty], 64),
+  ).toEqual(
+    new Map([
+      [big, null],
+      [small, "const x = 1;\n"],
+      ["HEAD:missing", null],
+      [empty, ""],
+    ]),
+  );
+  expect(await readGitFileContentsWithinBudget(cwd, ["HEAD:with\nnewline"], 64)).toBeNull();
 });
