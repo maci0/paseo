@@ -14,6 +14,7 @@ import { StyleSheet, useUnistyles } from "react-native-unistyles";
 import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 import { useIsCompactFormFactor } from "@/constants/layout";
+import { isWeb } from "@/constants/platform";
 import { useTimeAgo } from "@/hooks/use-time-ago";
 import { type AggregatedAgent } from "@/hooks/use-aggregated-agents";
 import { useSessionStore } from "@/stores/session-store";
@@ -206,6 +207,14 @@ function SessionRow({
     [isSelected],
   );
 
+  const rowStyle = useMemo(
+    () =>
+      isWeb
+        ? [styles.row, isSelected && styles.rowSelected, styles.rowWebInteraction]
+        : pressableStyle,
+    [isSelected, pressableStyle],
+  );
+
   const handlePress = useCallback(() => onPress(agent), [onPress, agent]);
   const handleLongPress = useCallback(() => onLongPress(agent), [onLongPress, agent]);
 
@@ -229,7 +238,7 @@ function SessionRow({
 
   return (
     <Pressable
-      style={pressableStyle}
+      style={rowStyle}
       onPress={handlePress}
       onLongPress={handleLongPress}
       accessibilityRole="button"
@@ -624,6 +633,12 @@ const styles = StyleSheet.create((theme) => ({
   },
   rowSelected: {
     backgroundColor: theme.colors.surfaceSelected,
+  },
+  rowWebInteraction: {
+    _web: {
+      _hover: { backgroundColor: theme.colors.surfaceHover },
+      _active: { backgroundColor: theme.colors.surfaceSelected },
+    },
   },
   rowHovered: {
     backgroundColor: theme.colors.surfaceHover,

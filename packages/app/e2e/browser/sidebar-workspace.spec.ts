@@ -557,6 +557,8 @@ test.describe("Sidebar workspace list", () => {
 
       await movePointerAwayFromWorkspaceHoverCard(page);
       await expectWorkspaceHoverCardClosed(page);
+      const topRow = page.getByTestId(getWorkspaceRowTestId(top.workspaceId));
+      const idleBackground = await topRow.evaluate((row) => getComputedStyle(row).backgroundColor);
       const now = Date.now();
       await page.clock.install({ time: now });
       await page.clock.pauseAt(now + 1_000);
@@ -564,6 +566,7 @@ test.describe("Sidebar workspace list", () => {
         page,
         rowsTopToBottom.map((workspace) => workspace.workspaceId).toReversed(),
       );
+      await expect(topRow).not.toHaveCSS("background-color", idleBackground);
       expect(await page.getByTestId("workspace-hover-card").count()).toBe(0);
       await page.clock.runFor(160);
       await expectOnlyWorkspaceHoverCardFor(page, top.workspaceName);
