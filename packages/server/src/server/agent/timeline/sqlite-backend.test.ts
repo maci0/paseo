@@ -399,6 +399,27 @@ describe("SQLite timeline write failures", () => {
   });
 });
 
+it("rejects late output only for turns that lost every active row", () => {
+  const database = openTestTimelineDatabase();
+  try {
+    const backend = new SqliteTimelineBackend(database);
+    backend.create(scope, {
+      entries: [
+        entry({ type: "user_message", text: "one" }, { turnId: "partial" }),
+        entry({ type: "assistant_message", text: "reply" }, { turnId: "partial" }),
+        entry({ type: "user_message", text: "two" }, { turnId: "removed" }),
+        entry({ type: "assistant_message", text: "reply" }, { turnId: "removed" }),
+      ],
+    });
+    backend.retire(scope, { retireFromSeq: 2, selectChildren: () => [] });
+    const reply = { type: "assistant_message", text: "late" } as const;
+    expect(backend.isRetired(scope, entry(reply, { turnId: "partial" }))).toBe(false);
+    expect(backend.isRetired(scope, entry(reply, { turnId: "removed" }))).toBe(true);
+  } finally {
+    database.close();
+  }
+});
+
 describe("SQLite timeline reads", () => {
   function longHistory(): { database: CountingDatabase; backend: SqliteTimelineBackend } {
     const database = new CountingDatabase(openTestTimelineDatabase());

@@ -350,13 +350,20 @@ export class SqliteTimelineBackend implements AgentTimelineBackend {
         if (row.item.type === "tool_call") {
           addRetiredKey(sql, record.id, "identity", row.item.callId);
         }
-        if (
-          row.turnId !== undefined &&
-          !hasActiveTurn(sql, record.id, row.turnId, record.active_segment_start_seq)
-        ) {
-          addRetiredKey(sql, record.id, "turn", row.turnId);
-        }
       }
+      sql.run(
+        "INSERT OR IGNORE INTO timeline_retired_keys (scope_id, kind, key) " +
+          "SELECT ?, 'turn', retired.turn_id FROM (" +
+          "SELECT DISTINCT turn_id FROM timeline_rows WHERE scope_id = ? AND retired_by = ? " +
+          "AND turn_id IS NOT NULL) AS retired WHERE NOT EXISTS (" +
+          "SELECT 1 FROM timeline_rows AS active WHERE active.scope_id = ? " +
+          "AND active.retired_by IS NULL AND active.turn_id = retired.turn_id AND active.seq_start > ?)",
+        record.id,
+        record.id,
+        retirement.seq,
+        record.id,
+        record.active_segment_start_seq,
+      );
       // Ranges of the retired rows stay covered, without a row. They start at or after their row.
       sql.run(
         "UPDATE timeline_source_ranges SET row_seq_start = NULL " +
@@ -1112,22 +1119,6 @@ function findSubmittedPromptRecord(
       "ORDER BY seq_start LIMIT 1",
     scopeId,
     clientMessageId,
-  );
-}
-
-function hasActiveTurn(
-  sql: ReadSql,
-  scopeId: number,
-  turnId: string,
-  activeSegmentStartSeq: number,
-): boolean {
-  return (
-    sql.get(
-      `SELECT 1 FROM timeline_rows WHERE ${ACTIVE} AND seq_start > ? AND turn_id = ? LIMIT 1`,
-      scopeId,
-      activeSegmentStartSeq,
-      turnId,
-    ) !== undefined
   );
 }
 
