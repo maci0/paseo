@@ -466,6 +466,71 @@ async function findRenameCandidates(
   return scan(before, after);
 }
 
+interface BoundedRenamePairing {
+  candidates: ReadonlySet<string>;
+  sources: ReadonlyMap<string, string | null>;
+}
+
+const pendingBoundedRenames = new Map<string, Promise<BoundedRenamePairing | null>>();
+
+function readBoundedRenamePairing(
+  compare: Compare,
+  parent: string,
+  head: string,
+): Promise<BoundedRenamePairing | null> {
+  const key = JSON.stringify([compare.cwd, parent, head]);
+  const existing = pendingBoundedRenames.get(key);
+  if (existing) return existing;
+  const pending = computeBoundedRenamePairing(compare, parent, head).finally(() => {
+    pendingBoundedRenames.delete(key);
+  });
+  pendingBoundedRenames.set(key, pending);
+  return pending;
+}
+
+async function computeBoundedRenamePairing(
+  compare: Compare,
+  parent: string,
+  head: string,
+): Promise<BoundedRenamePairing | null> {
+  const candidates = await findRenameCandidates(compare.cwd, parent, head);
+  if (!candidates) return null;
+  const { added, deleted } = candidates;
+  const paths = [...deleted, ...added];
+  // Bound the argument payload, including Windows command-line quoting.
+  const bytes = paths.reduce(
+    (total, candidate) => total + 2 * (Buffer.byteLength(candidate) + 16),
+    0,
+  );
+  if (bytes > (process.platform === "win32" ? 24_000 : 64_000)) return null;
+  const sources = new Map<string, string | null>();
+  if (added.length === 0 || deleted.length === 0) {
+    for (const candidate of paths) sources.set(candidate, null);
+  } else {
+    await readRenamePairs(compare, parent, head, paths, (candidate, oldPath) => {
+      sources.set(candidate, oldPath);
+    });
+  }
+  return { candidates: new Set(paths), sources };
+}
+
+function readRenamePairs(
+  compare: Compare,
+  parent: string,
+  head: string,
+  paths: string[],
+  visit: (candidate: string, oldPath: string | null) => void,
+): Promise<void> {
+  const pathspec = paths.length
+    ? ["--", ...paths.map((candidate) => `:(literal)${candidate}`)]
+    : [];
+  return readFields(
+    [...diffArguments(compare, parent, head), "--diff-filter=ACDRT", "--raw", "-z", ...pathspec],
+    { cwd: compare.cwd, envOverlay: { GIT_OPTIONAL_LOCKS: "0" } },
+    rawReader((candidate, _header, oldPath) => visit(candidate, oldPath)),
+  );
+}
+
 /** The caller has resolved the commit and parent OIDs with Git. */
 export async function listCommitPathComparison(
   cwd: string,
@@ -485,39 +550,13 @@ export async function listCommitPathComparison(
   const file = scoped.files.find((candidate) => candidate.entry.path === path);
   // A path-only diff cannot see rename partners outside its pathspec.
   if (!parent || !file || file.identity.split(" ", 5)[4]?.startsWith("M")) return scoped;
-  // Rename detection only needs additions and deletions. Keep all candidates
-  // so Git can resolve competing sources and destinations in its usual order.
-  const candidates = await findRenameCandidates(cwd, parent, head);
-  const paths = candidates && [...candidates.deleted, ...candidates.added];
-  let pairingScope: string[] = [];
-  if (candidates && paths?.includes(path)) {
-    const { added, deleted } = candidates;
-    if (added.length === 0 || deleted.length === 0) return scoped;
-    // Bound the argument payload, including Windows command-line quoting.
-    const bytes = paths.reduce(
-      (total, candidate) => total + 2 * (Buffer.byteLength(candidate) + 16),
-      0,
-    );
-    if (bytes <= (process.platform === "win32" ? 24_000 : 64_000)) {
-      pairingScope = ["--", ...paths.map((candidate) => `:(literal)${candidate}`)];
-    }
-  }
-  // Use raw statuses for pairing. Numstat, attributes, and patch work only
-  // need to run for the requested file and its eventual partner.
-  let target: string | null | undefined;
-  await readFields(
-    [
-      ...diffArguments(compare, parent, head),
-      "--diff-filter=ACDRT",
-      "--raw",
-      "-z",
-      ...pairingScope,
-    ],
-    { cwd, envOverlay: { GIT_OPTIONAL_LOCKS: "0" } },
-    rawReader((candidate, _header, oldPath) => {
+  const pairing = await readBoundedRenamePairing(compare, parent, head);
+  let target = pairing?.sources.get(path);
+  if (!pairing?.candidates.has(path)) {
+    await readRenamePairs(compare, parent, head, [], (candidate, oldPath) => {
       if (candidate === path) target = oldPath;
-    }),
-  );
+    });
+  }
   if (target === null) return scoped;
   await scoped.close();
   if (target === undefined) return { ...scoped, files: [] };
@@ -551,32 +590,11 @@ async function readComparisonList(
     for (const [path, input] of untracked.worktreeInputs) worktreeInputs.set(path, input);
   }
   files.sort((a, b) => a.entry.path.localeCompare(b.entry.path));
-  const hashedPaths = new Set(
-    [...worktreeInputs].filter(([, input]) => input.hashed).map(([path]) => path),
-  );
-  const literalContent = new Map(
-    [...worktreeInputs].flatMap(([path, input]) =>
-      input.literal === null ? [] : [[path, input.literal] as const],
-    ),
-  );
-  const gitInputs = await readGitInputs({
-    paths: [...tracked.interpretationPaths].sort(),
-    hashedPaths,
-    options,
-    literalContent,
-  });
-  for (const file of files) {
-    const identity = gitInputs.identityFor(file.entry.path);
-    const oldIdentity =
-      file.entry.oldPath === null ? identity : gitInputs.identityFor(file.entry.oldPath);
-    if (compare.head.kind === "worktree") {
-      const input = worktreeInputs.get(file.entry.path);
-      if (!input) throw new Error(`Missing worktree identity for ${file.entry.path}`);
-      file.identity = JSON.stringify([input.oldMode, input.oldBlob, identity, oldIdentity]);
-      continue;
-    }
-    file.identity += JSON.stringify([identity, oldIdentity]);
-  }
+  // One-shot commit reads always ask Git for the patch and never reuse
+  // file identities or poll interpretation changes.
+  const gitInputs = compare.commitPaths
+    ? null
+    : await readComparisonInputs(compare, tracked, worktreeInputs, files, options);
   const metrics = { highlightCalls: 0 };
   const patches = new Patches(args, options, files);
   const sources = new HighlightSources({
@@ -592,7 +610,7 @@ async function readComparisonList(
     files,
     metrics,
     selectBodies: (paths) => patches.select(paths),
-    hasInterpretationChanged: gitInputs.hasInterpretationChanged,
+    hasInterpretationChanged: gitInputs?.hasInterpretationChanged ?? (async () => false),
     close: async () => {
       await privateIndex?.cleanup();
     },
@@ -663,6 +681,42 @@ async function readComparisonList(
       return { kind: "ready", body: { path: file.entry.path, hunks }, bytes };
     },
   };
+}
+
+async function readComparisonInputs(
+  compare: Compare,
+  { interpretationPaths }: { interpretationPaths: Set<string> },
+  worktreeInputs: Map<string, WorktreeInput>,
+  files: ListedFile[],
+  options: GitCommandOptions,
+) {
+  const hashedPaths = new Set(
+    [...worktreeInputs].filter(([, input]) => input.hashed).map(([path]) => path),
+  );
+  const literalContent = new Map(
+    [...worktreeInputs].flatMap(([path, input]) =>
+      input.literal === null ? [] : [[path, input.literal] as const],
+    ),
+  );
+  const gitInputs = await readGitInputs({
+    paths: [...interpretationPaths].sort(),
+    hashedPaths,
+    options,
+    literalContent,
+  });
+  for (const file of files) {
+    const identity = gitInputs.identityFor(file.entry.path);
+    const oldIdentity =
+      file.entry.oldPath === null ? identity : gitInputs.identityFor(file.entry.oldPath);
+    if (compare.head.kind === "worktree") {
+      const input = worktreeInputs.get(file.entry.path);
+      if (!input) throw new Error(`Missing worktree identity for ${file.entry.path}`);
+      file.identity = JSON.stringify([input.oldMode, input.oldBlob, identity, oldIdentity]);
+      continue;
+    }
+    file.identity += JSON.stringify([identity, oldIdentity]);
+  }
+  return gitInputs;
 }
 
 const diffMetadataIo = pLimit(4);

@@ -943,11 +943,18 @@ test("scopes modified commit files while preserving cross-directory renames", as
       base: { kind: "rev", rev: twoSources },
       head: { kind: "rev", rev: twoDestinations },
     });
-    for (const file of full.files) {
-      const one = await listCommitPathComparison(cwd, twoDestinations, twoSources, file.entry.path);
-      expect(one.files.map((candidate) => candidate.entry)).toEqual([file.entry]);
-      await one.close();
-    }
+    await Promise.all(
+      full.files.map(async (file) => {
+        const one = await listCommitPathComparison(
+          cwd,
+          twoDestinations,
+          twoSources,
+          file.entry.path,
+        );
+        expect(one.files.map((candidate) => candidate.entry)).toEqual([file.entry]);
+        await one.close();
+      }),
+    );
     await full.close();
   } finally {
     await rm(cwd, { recursive: true, force: true });

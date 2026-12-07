@@ -75,6 +75,10 @@ export interface DiffSubscription {
 }
 export class DiffSubscriptions {
   private targets = new Map<string, Target>();
+  private pendingCommitRevisions = new Map<
+    string,
+    Promise<{ cwd: string; head: string; parent: string | undefined }>
+  >();
   private dependencies: DiffDependencyObserver;
   private computations = 0;
   private highlightCalls = 0;
@@ -95,15 +99,27 @@ export class DiffSubscriptions {
       metadataObservers: this.dependencies.getObservationCount(),
     };
   }
+  private resolveCommitRevision(input: CommitFileRead) {
+    const key = JSON.stringify([input.cwd, input.sha]);
+    const existing = this.pendingCommitRevisions.get(key);
+    if (existing) return existing;
+    const pending = (async () => {
+      const cwd = await worktreeRoot(expandTilde(input.cwd));
+      const result = await runGitCommand(
+        ["rev-list", "--parents", "--max-count=1", "--end-of-options", input.sha],
+        { cwd },
+      );
+      const [head, parent] = result.stdout.trim().split(" ");
+      if (!head) throw new DiffReadError("REF_NOT_FOUND", `Revision not found: ${input.sha}`);
+      return { cwd, head, parent };
+    })().finally(() => this.pendingCommitRevisions.delete(key));
+    this.pendingCommitRevisions.set(key, pending);
+    return pending;
+  }
   async readCommitFile(input: CommitFileRead): Promise<ParsedDiffFile | null> {
     input.signal?.throwIfAborted();
-    const cwd = await worktreeRoot(expandTilde(input.cwd));
-    const result = await runGitCommand(
-      ["rev-list", "--parents", "--max-count=1", "--end-of-options", input.sha],
-      { cwd },
-    );
-    const [head, parent] = result.stdout.trim().split(" ");
-    if (!head) throw new DiffReadError("REF_NOT_FOUND", `Revision not found: ${input.sha}`);
+    const { cwd, head, parent } = await this.resolveCommitRevision(input);
+    input.signal?.throwIfAborted();
     const comparison = await listCommitPathComparison(cwd, head, parent, input.path);
     try {
       input.signal?.throwIfAborted();
