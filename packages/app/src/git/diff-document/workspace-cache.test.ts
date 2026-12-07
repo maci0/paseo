@@ -195,9 +195,9 @@ describe("diff document workspace cache", () => {
     const input = modelInput([diffFile()], measureText, { collapsedFilePaths: paths });
     const first = cache.buildModel(input);
     expect(cache.buildModel(input)).toBe(first);
-    expect(
-      cache.buildModel({ ...input, materializationWindow: { top: 100, height: 100 } }),
-    ).not.toBe(first);
+    expect(cache.buildModel({ ...input, materializationWindow: { top: 100, height: 100 } })).toBe(
+      first,
+    );
 
     const regularCache = createDiffDocumentWorkspaceCache();
     const regular = regularCache.buildModel({
@@ -212,6 +212,28 @@ describe("diff document workspace cache", () => {
       collapsedFilePaths: new Set(["src/c.ts", "src/b.ts"]),
     });
     expect(swapped.files[0]?.isCollapsed).toBe(false);
+  });
+
+  it("reuses collapsed header geometry until a file opens or changes", () => {
+    const { measureText } = countingMeasurer();
+    const cache = createDiffDocumentWorkspaceCache();
+    const files = [diffFile()];
+    const input = modelInput(files, measureText, {
+      collapsedFilePaths: new Set([files[0]!.path]),
+      materializationWindow: { top: 0, height: 100 },
+    });
+    const collapsed = cache.buildModel(input);
+    const scrolled = { ...input, materializationWindow: { top: 500, height: 100 } };
+    expect(cache.buildModel(scrolled)).toBe(collapsed);
+
+    const replacement = { ...files[0]!, additions: 2 };
+    const changed = cache.buildModel({ ...scrolled, files: [replacement] });
+    expect(changed.files[0]?.file).toBe(replacement);
+    expect(changed.rows).toHaveLength(0);
+
+    const expanded = cache.buildModel({ ...scrolled, collapsedFilePaths: new Set() });
+    expect(expanded.files[0]?.isCollapsed).toBe(false);
+    expect(expanded.rows.length).toBeGreaterThan(0);
   });
 
   it("bounds retained geometry variants for one diff payload", () => {
