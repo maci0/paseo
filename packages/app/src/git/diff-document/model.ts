@@ -358,11 +358,12 @@ export function retainReusableModels(
   previous: readonly DiffDocumentModel[] | undefined,
   next: DiffDocumentModel,
 ): DiffDocumentModel[] {
+  if (!previous?.length) return [next];
   const sources = new Set(next.files.map((file) => file.file));
-  const compatible = previous?.filter((model) =>
+  const compatible = previous.filter((model) =>
     model.files.every((file) => sources.has(file.file)),
   );
-  const fullest = [...(compatible ?? []), next].reduce((best, candidate) =>
+  const fullest = [...compatible, next].reduce((best, candidate) =>
     measuredFileCount(candidate) > measuredFileCount(best) ? candidate : best,
   );
   return fullest === next ? [next] : [fullest, next];
@@ -533,10 +534,12 @@ function intersectsMaterializationWindow(
 
 function hasMeasuredFileRows(model: DiffDocumentModel, file: DiffFileSection): boolean {
   if (file.isCollapsed) return false;
-  return model.rows.slice(file.rowStart, file.rowEnd).some((row) => {
+  for (let index = file.rowStart; index < file.rowEnd; index++) {
+    const row = model.rows[index]!;
     if (row.kind !== "line") return true;
-    return row.cells.some((cell) => cell && cell.fragments.length > 0);
-  });
+    if (row.cells.some((cell) => cell && cell.fragments.length > 0)) return true;
+  }
+  return false;
 }
 
 function indexReusableModels(
