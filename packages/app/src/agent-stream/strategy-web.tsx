@@ -733,16 +733,18 @@ function WebStreamViewport(props: StreamRenderInput & { isMobileBreakpoint: bool
 
   const measureVirtualizedRows = useStableEvent(() => {
     const container = scrollContainerRef.current;
+    const rows = contentRef.current?.querySelectorAll<HTMLElement>(
+      "[data-history-row-id][data-index]",
+    );
     if (
       !container ||
+      !rows?.length ||
       (!hasLayoutBox(container) && container.offsetWidth === 0 && container.offsetHeight === 0)
     ) {
       return false;
     }
     let resized = false;
-    for (const element of contentRef.current?.querySelectorAll<HTMLElement>(
-      "[data-history-row-id][data-index]",
-    ) ?? []) {
+    for (const element of rows) {
       const index = Number(element.dataset.index);
       const measurement = rowVirtualizer.measurementsCache[index];
       if (!measurement) continue;
