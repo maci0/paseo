@@ -32,7 +32,7 @@
 <p align="center">Claude Code、Codex、Copilot、OpenCode、Pi のエージェントを、ひとつのインターフェースで。</p>
 
 <p align="center">
-  <img src="https://paseo.sh/hero-mockup.png" alt="Paseo アプリのスクリーンショット" width="100%">
+  <img src="https://paseo.sh/hero-mockup.webp" alt="Paseo アプリのスクリーンショット" width="100%">
 </p>
 
 <p align="center">

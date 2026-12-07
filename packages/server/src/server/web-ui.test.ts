@@ -396,6 +396,20 @@ describe("daemon web UI route module", () => {
     expect(res.headers["cache-control"]).toBe("no-cache");
   });
 
+  test("sets immutable caching for the hashed mermaid runtime", async () => {
+    await writeFile(
+      path.join(distDir, "mermaid-runtime-df62ba4d40af467a.html"),
+      "<html>runtime</html>",
+    );
+    const app = createApp({ enabled: true, distDir, publicDir });
+
+    const res = await request(app, "GET", "/mermaid-runtime-df62ba4d40af467a.html");
+
+    expect(res.status).toBe(200);
+    expect(res.headers["cache-control"]).toBe("public, max-age=31536000, immutable");
+    expect(res.headers["vary"]).toContain("Accept-Encoding");
+  });
+
   test("answers 304 for If-None-Match on static assets", async () => {
     const app = createApp({ enabled: true, distDir, publicDir });
 

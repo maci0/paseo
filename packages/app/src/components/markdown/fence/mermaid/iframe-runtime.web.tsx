@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { DiagramColorScheme, MermaidRenderRequest } from "./render-model";
 import { parseMermaidRuntimeMessage, type MermaidRuntimeRenderMessage } from "./runtime/messages";
 import { MermaidRuntimeRequestDriver } from "./runtime/request-driver";
+import { mermaidRuntimeFileName } from "./runtime/html.gen";
 
 export interface MermaidRenderedMessage {
   revision: number;
@@ -107,14 +108,14 @@ export function MermaidIframeRuntime({
 // Served as a static file (see build-runtime.mjs): Metro's web export does not
 // code-split dynamic imports, so importing html.gen here put the 3.4 MB
 // runtime string in the entry bundle every visitor downloads. Every diagram on
-// screen shares one request: the daemon serves it `no-cache` (web-ui.ts), so
-// each mount otherwise re-downloaded 3.4 MB (952 KB gzip, measured) before
-// painting anything, and a chat with N diagrams paid it N times in parallel.
+// screen shares one request. The filename is content-hashed by the build, so
+// web-ui.ts serves it `immutable` and repeat visits pay zero bytes instead of
+// revalidating 3.4 MB (952 KB gzip, measured) before painting anything.
 let runtimeHtmlPromise: Promise<string> | null = null;
 
 export function loadMermaidRuntimeHtml(): Promise<string> {
   runtimeHtmlPromise ??= (async () => {
-    const res = await fetch("/mermaid-runtime.html", {
+    const res = await fetch(`/${mermaidRuntimeFileName}`, {
       credentials: "same-origin",
     });
     if (!res.ok) throw new Error(`mermaid runtime ${res.status}`);

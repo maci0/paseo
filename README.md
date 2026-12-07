@@ -34,7 +34,7 @@ This branch carries the Paseo source and performance changes for [Paseo Bun](htt
 <p align="center">One interface for Claude Code, Codex, Copilot, OpenCode, Pi, Antigravity, and Muse Code agents.</p>
 
 <p align="center">
-  <img src="https://paseo.sh/hero-mockup.png" alt="Paseo app screenshot" width="100%">
+  <img src="https://paseo.sh/hero-mockup.webp" alt="Paseo app screenshot" width="100%">
 </p>
 
 <p align="center">

@@ -35,7 +35,7 @@ describe("MermaidIframeRuntime runtime fetch", () => {
     vi.unstubAllGlobals();
   });
 
-  it("fetches mermaid-runtime.html once for concurrent diagrams", async () => {
+  it("fetches the hashed mermaid runtime once for concurrent diagrams", async () => {
     const fetchMock = stubFetchOk();
     const onRendered = vi.fn();
     const onRenderFailed = vi.fn();
@@ -50,7 +50,7 @@ describe("MermaidIframeRuntime runtime fetch", () => {
     });
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(fetchMock).toHaveBeenCalledWith("/mermaid-runtime.html", {
+    expect(fetchMock).toHaveBeenCalledWith("/mermaid-runtime-df62ba4d40af467a.html", {
       credentials: "same-origin",
     });
     const frames = container.querySelectorAll("iframe");
