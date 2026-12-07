@@ -445,6 +445,18 @@ describe("notes", () => {
       "Third note",
     ]);
   });
+
+  it("does not lose concurrent notes or updates", async () => {
+    const task = await store.create("Task");
+    await Promise.all([
+      store.addNote(task.id, "A"),
+      store.addNote(task.id, "B"),
+      store.update(task.id, { title: "Renamed" }),
+    ]);
+    const updated = await store.get(task.id);
+    expect(updated?.notes.map((n) => n.content).sort()).toEqual(["A", "B"]);
+    expect(updated?.title).toBe("Renamed");
+  });
 });
 
 describe("getReady", () => {
