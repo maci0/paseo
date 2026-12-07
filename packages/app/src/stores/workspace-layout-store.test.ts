@@ -5540,6 +5540,28 @@ it("records repeated deliberate focus even when the selected pane and tab do not
   }
 });
 
+it("keeps the pane's tab collection when selecting an existing chat", () => {
+  const store = createWorkspaceLayoutStore(workspaceLayoutIds);
+  const workspaceKey = "server:focus-stable-tabs";
+  const open = (agentId: string) =>
+    store
+      .getState()
+      .openTab({ workspaceKey, target: { kind: "agent", agentId }, intent: "reveal" });
+  const first = open("first")!;
+  open("second");
+  const before = store.getState().layoutByWorkspace[workspaceKey]!;
+  const paneBefore = findPaneById(before.root, before.focusedPaneId)!;
+
+  store.getState().focusTab(workspaceKey, first);
+
+  const after = store.getState().layoutByWorkspace[workspaceKey]!;
+  const paneAfter = findPaneById(after.root, after.focusedPaneId)!;
+  expect(paneAfter.focusedTabId).toBe(first);
+  expect(paneAfter.tabIds).toBe(paneBefore.tabIds);
+  const previousTabs = collectAllTabs(before.root);
+  collectAllTabs(after.root).forEach((tab, index) => expect(tab).toBe(previousTabs[index]));
+});
+
 it("reentering a workspace restores its suspended pane without choosing another tab", () => {
   const store = createWorkspaceLayoutStore(workspaceLayoutIds);
   const workspaceKey = "server:resume";

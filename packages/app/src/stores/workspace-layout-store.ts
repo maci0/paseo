@@ -757,10 +757,10 @@ function withUpdatedWorkspaceLayout(
     renamedTab,
   });
   return {
-    layoutByWorkspace: {
-      ...state.layoutByWorkspace,
-      [workspaceKey]: nextLayout,
-    },
+    layoutByWorkspace:
+      nextLayout === previousLayout
+        ? state.layoutByWorkspace
+        : { ...state.layoutByWorkspace, [workspaceKey]: nextLayout },
     paneTabFocusHistoryByWorkspace:
       nextHistory === previousHistory
         ? state.paneTabFocusHistoryByWorkspace
@@ -1589,7 +1589,8 @@ export function createWorkspaceLayoutStore(
           }
 
           set((state) => {
-            const layout = getWorkspaceLayout(state.layoutByWorkspace, normalizedWorkspaceKey);
+            const layout = state.layoutByWorkspace[normalizedWorkspaceKey];
+            if (!layout) return state;
             const explorerSidebarPaneId = resolveExplorerSidebarPaneId(
               layout,
               state.explorerSidebarPaneIdByWorkspace[normalizedWorkspaceKey],
@@ -1633,7 +1634,8 @@ export function createWorkspaceLayoutStore(
             return;
           }
           set((state) => {
-            const layout = getWorkspaceLayout(state.layoutByWorkspace, normalizedWorkspaceKey);
+            const layout = state.layoutByWorkspace[normalizedWorkspaceKey];
+            if (!layout) return state;
             const nextLayout = selectTabInPaneInLayout({
               layout,
               paneId: normalizedPaneId,
@@ -2089,7 +2091,9 @@ export function createWorkspaceLayoutStore(
           }
 
           set((state) => {
-            const layout = getWorkspaceLayout(state.layoutByWorkspace, normalizedWorkspaceKey);
+            const layout =
+              state.layoutByWorkspace[normalizedWorkspaceKey] ??
+              createWorkspaceLayoutWithExplorerSidebar();
             const explorerSidebarPaneId = resolveExplorerSidebarPaneId(
               layout,
               state.explorerSidebarPaneIdByWorkspace[normalizedWorkspaceKey],

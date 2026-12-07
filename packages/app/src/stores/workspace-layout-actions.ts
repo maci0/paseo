@@ -892,11 +892,11 @@ function focusTabInPane(root: SplitNodeInternal, paneId: string, tabId: string):
     invariant(node.kind === "pane", "Expected pane while focusing tab");
     return {
       kind: "pane",
-      pane: normalizePaneAfterTabChange({
+      pane: {
         ...node.pane,
         focusedTabId: tabId,
         hidden: undefined,
-      }),
+      },
     };
   });
 }
@@ -2404,6 +2404,7 @@ function normalizeParentTabMap(input: {
 }
 
 function normalizeLayoutParentTabMap(layout: WorkspaceLayout): Record<string, string> | undefined {
+  if (!layout.parentTabIdByTabId) return undefined;
   return normalizeParentTabMap({
     raw: layout.parentTabIdByTabId,
     openTabIds: new Set(collectAllTabs(layout.root).map((tab) => tab.tabId)),
