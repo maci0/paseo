@@ -116,10 +116,18 @@ const LONG_PICKER_OPTIONS = Array.from({ length: 24 }, (_, index) => ({
   label: `feature/branch-${index}`,
 }));
 
-function LongOptionsComboboxSurface() {
+function LongOptionsComboboxSurface({
+  options = LONG_PICKER_OPTIONS,
+  initialValue = "branch-0",
+  virtualize = false,
+}: {
+  options?: typeof LONG_PICKER_OPTIONS;
+  initialValue?: string;
+  virtualize?: boolean;
+} = {}) {
   const anchorRef = useRef<View | null>(null);
   const [open, setOpen] = useState(false);
-  const [selected, setSelected] = useState("branch-0");
+  const [selected, setSelected] = useState(initialValue);
   const handleToggle = useCallback(() => setOpen((prev) => !prev), []);
   const renderOption = useCallback(
     ({
@@ -147,10 +155,11 @@ function LongOptionsComboboxSurface() {
   return (
     <View ref={anchorRef}>
       <Button testID="long-picker-trigger" onPress={handleToggle}>
-        Branch
+        Branch {selected}
       </Button>
       <Combobox
-        options={LONG_PICKER_OPTIONS}
+        options={options}
+        virtualizeDesktopOptions={virtualize}
         value={selected}
         onSelect={setSelected}
         open={open}
@@ -212,6 +221,42 @@ function findScrollableAncestor(element: HTMLElement | null): HTMLElement | null
 describe("Combobox WAI-ARIA and active-row scrolling", () => {
   afterEach(() => {
     cleanup();
+  });
+
+  it("windows a large option list while keeping an offscreen selection keyboard reachable", async () => {
+    const options = Array.from({ length: 10_000 }, (_, index) => ({
+      id: `branch-${index}`,
+      label: `feature/branch-${index}`,
+    }));
+    const { getByTestId } = render(
+      <CoreRegistriesProvider>
+        <LongOptionsComboboxSurface options={options} initialValue="branch-9000" virtualize />
+      </CoreRegistriesProvider>,
+    );
+
+    await userEvent.click(getByTestId("long-picker-trigger"));
+    const selectedRow = () => getByTestId("long-opt-branch-9000");
+    await expect
+      .poll(() => {
+        const row = selectedRow();
+        const scroller = findScrollableAncestor(row);
+        if (!scroller) return false;
+        const bounds = row.getBoundingClientRect();
+        const viewport = scroller.getBoundingClientRect();
+        return bounds.top >= viewport.top - 1 && bounds.bottom <= viewport.bottom + 1;
+      })
+      .toBe(true);
+    const mountedCount = document.querySelectorAll('[data-testid^="long-opt-"]').length;
+    expect(mountedCount).toBeLessThan(50);
+
+    const search = document.activeElement;
+    expect(search?.getAttribute("aria-activedescendant")).toBe(selectedRow().id);
+    await userEvent.keyboard("{ArrowDown}");
+    await expect
+      .poll(() => search?.getAttribute("aria-activedescendant"))
+      .toBe(getByTestId("long-opt-branch-9001").id);
+    await userEvent.keyboard("{Enter}");
+    expect(getByTestId("long-picker-trigger").textContent).toContain("branch-9001");
   });
 
   it("keeps non-searchable SelectField Combobox options out of Tab order and updates aria-activedescendant without stuck row-0 outlines", async () => {
