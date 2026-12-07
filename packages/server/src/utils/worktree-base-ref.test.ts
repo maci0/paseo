@@ -9,6 +9,8 @@ import { runGitCommand } from "./run-git-command.js";
 import {
   refreshRemoteBaseRef,
   resolveBaseRefInput,
+  resolveCheckoutBase,
+  resolveRepositoryDefaultBranch,
   resolveRepositoryDefaultBaseRef,
 } from "./worktree-base-ref.js";
 
@@ -87,9 +89,37 @@ describe("worktree base refs", () => {
     ).toBe("refs/heads/main");
     expect(listed).toEqual([
       "--count=1",
-      "--format=%(upstream)%00%(upstream:remoteref)",
+      "--format=%(refname)%00%(upstream)%00%(upstream:remoteref)",
       "refs/heads/main",
     ]);
+  });
+
+  it("uses the tracked branch ahead of origin HEAD without enumerating refs", async () => {
+    for (const remote of ["origin", "company"]) {
+      git(repo, "remote", "add", remote, repo);
+      git(repo, "update-ref", `refs/remotes/${remote}/main`, "HEAD");
+    }
+    git(repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main");
+    git(repo, "branch", "--set-upstream-to=company/main", "main");
+    const listPatterns: string[] = [];
+    const runner: typeof runGitCommand = (args, options) => {
+      if (args[0] === "for-each-ref") listPatterns.push(args.at(-1)!);
+      return runGitCommand(args, options);
+    };
+    expect(await resolveRepositoryDefaultBaseRef(repo, runner)).toBe("refs/remotes/company/main");
+    expect(await resolveRepositoryDefaultBranch(repo, runner)).toBe("main");
+    expect(
+      await resolveCheckoutBase(
+        repo,
+        { storedBaseRef: "refs/remotes/company/main", currentBranch: "main" },
+        runner,
+      ),
+    ).toEqual({
+      defaultBaseRef: "refs/remotes/company/main",
+      baseRef: "refs/remotes/company/main",
+      baseRefBranch: { remote: "company", branch: "main", isCurrent: true },
+    });
+    expect(listPatterns).toEqual(Array(4).fill("refs/heads/main"));
   });
 
   it("requires a base instead of choosing one", async () => {

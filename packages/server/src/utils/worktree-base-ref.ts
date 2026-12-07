@@ -117,7 +117,9 @@ export async function resolveRepositoryDefaultBaseRef(
   cwd: string,
   git: RunGitCommand = runGitCommand,
 ): Promise<string | null> {
-  return defaultRef(cwd, await readRefs(cwd, git), git);
+  return (
+    (await resolveOriginDefaultRef(cwd, git)) ?? defaultRef(cwd, await readRefs(cwd, git), git)
+  );
 }
 function isInvalidBaseInput(input: string): boolean {
   return (
@@ -137,6 +139,46 @@ async function hasExactRef(cwd: string, ref: string, git: RunGitCommand): Promis
   return result.exitCode === 0;
 }
 
+async function readTrackedRemoteRef(
+  cwd: string,
+  local: string,
+  git: RunGitCommand,
+): Promise<string | null> {
+  const { stdout } = await git(
+    [
+      "for-each-ref",
+      "--count=1",
+      "--format=%(refname)%00%(upstream)%00%(upstream:remoteref)",
+      local,
+    ],
+    { cwd },
+  );
+  const [ref, upstream, source] = stdout.trim().split("\0");
+  return ref === local &&
+    source === local &&
+    upstream.startsWith("refs/remotes/") &&
+    (await hasExactRef(cwd, upstream, git))
+    ? upstream
+    : null;
+}
+
+async function resolveOriginDefaultRef(cwd: string, git: RunGitCommand): Promise<string | null> {
+  const { stdout, exitCode } = await git(["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"], {
+    cwd,
+    acceptExitCodes: [0, 1, 128],
+  });
+  const target = stdout.trim();
+  if (
+    exitCode !== 0 ||
+    !target.startsWith("refs/remotes/") ||
+    !(await hasExactRef(cwd, target, git))
+  ) {
+    return null;
+  }
+  const branch = target.slice("refs/remotes/origin/".length);
+  return (await readTrackedRemoteRef(cwd, `refs/heads/${branch}`, git)) ?? target;
+}
+
 async function resolveNamedBranch(
   cwd: string,
   name: string,
@@ -152,17 +194,8 @@ async function resolveNamedBranch(
     if (await hasExactRef(cwd, ref, git)) return ref;
   }
   if (hasLocal) {
-    const { stdout } = await git(
-      ["for-each-ref", "--count=1", "--format=%(upstream)%00%(upstream:remoteref)", local],
-      { cwd },
-    );
-    const [upstream, source] = stdout.trim().split("\0");
-    if (
-      source === local &&
-      upstream.startsWith("refs/remotes/") &&
-      (await hasExactRef(cwd, upstream, git))
-    )
-      return upstream;
+    const upstream = await readTrackedRemoteRef(cwd, local, git);
+    if (upstream) return upstream;
   }
   const origin = `refs/remotes/origin/${name}`;
   if (await hasExactRef(cwd, origin, git)) return origin;
@@ -261,10 +294,8 @@ export async function resolveBaseRefBranch(
 
 // A cached tracking ref whose remote is no longer configured still names its branch after the
 // remote's segment.
-function defaultBranchName(s: Snapshot, defaultBaseRef: string): string {
-  return (
-    branchOfQualifiedRef(s.remotes, defaultBaseRef)?.branch ?? branchNameFromRef(defaultBaseRef)
-  );
+function defaultBranchName(remotes: string[], defaultBaseRef: string): string {
+  return branchOfQualifiedRef(remotes, defaultBaseRef)?.branch ?? branchNameFromRef(defaultBaseRef);
 }
 
 /** The name of the branch the repository's default base ref stands for. */
@@ -272,9 +303,11 @@ export async function resolveRepositoryDefaultBranch(
   cwd: string,
   git: RunGitCommand = runGitCommand,
 ): Promise<string | null> {
+  const origin = await resolveOriginDefaultRef(cwd, git);
+  if (origin) return defaultBranchName(await readRemotes(cwd, git), origin);
   const s = await readRefs(cwd, git);
   const ref = await defaultRef(cwd, s, git);
-  return ref ? defaultBranchName(s, ref) : null;
+  return ref ? defaultBranchName(s.remotes, ref) : null;
 }
 
 /** The branch a checkout's base stands for, and whether the checkout is on it. */
@@ -302,26 +335,29 @@ function isCommitBaseRef(ref: string): boolean {
   return ref.startsWith("refs/tags/") || /^[0-9a-f]{40,64}$/i.test(ref);
 }
 
-function checkoutBaseBranch(
-  s: Snapshot,
+async function checkoutBaseBranch(
+  remotes: string[],
   baseRef: string,
   checkedOut: string | null,
-): CheckoutBaseBranch | null {
+  getTrackedRef: (branch: string) => string | null | undefined | Promise<string | null>,
+): Promise<CheckoutBaseBranch | null> {
   if (isCommitBaseRef(baseRef)) return null;
   // Legacy metadata and the default name a bare branch, which stands for the local branch.
   const branch = baseRef.startsWith("refs/")
-    ? branchOfQualifiedRef(s.remotes, baseRef)
+    ? branchOfQualifiedRef(remotes, baseRef)
     : { remote: null, branch: baseRef };
   if (!branch) return null;
   const isCurrent =
     checkedOut !== null &&
-    (branch.remote === null ? branch.branch === checkedOut : tracked(s, checkedOut) === baseRef);
+    (branch.remote === null
+      ? branch.branch === checkedOut
+      : (await getTrackedRef(checkedOut)) === baseRef);
   return { ...branch, isCurrent };
 }
 
 /**
- * Resolves the base a checkout reports in one read of the refs: the repository default and the
- * branch the checkout's base stands for. `git` runs the reads, so a background refresh keeps them in
+ * Resolves the repository default and the branch the checkout's base stands for.
+ * `git` runs the reads, so a background refresh keeps them in
  * its lane.
  */
 export async function resolveCheckoutBase(
@@ -329,14 +365,22 @@ export async function resolveCheckoutBase(
   checkout: { storedBaseRef: string | null; currentBranch: string | null },
   git: RunGitCommand = runGitCommand,
 ): Promise<CheckoutBase> {
-  const s = await readRefs(cwd, git);
-  const defaultBaseRef = await defaultRef(cwd, s, git);
+  const origin = await resolveOriginDefaultRef(cwd, git);
+  const snapshot = origin ? null : await readRefs(cwd, git);
+  const defaultBaseRef = snapshot ? await defaultRef(cwd, snapshot, git) : origin;
+  const remotes = snapshot?.remotes ?? (await readRemotes(cwd, git));
   const baseRef =
-    checkout.storedBaseRef ?? (defaultBaseRef ? defaultBranchName(s, defaultBaseRef) : null);
+    checkout.storedBaseRef ?? (defaultBaseRef ? defaultBranchName(remotes, defaultBaseRef) : null);
   return {
     defaultBaseRef,
     baseRef,
-    baseRefBranch: baseRef ? checkoutBaseBranch(s, baseRef, checkout.currentBranch) : null,
+    baseRefBranch: baseRef
+      ? await checkoutBaseBranch(remotes, baseRef, checkout.currentBranch, (branch) =>
+          snapshot
+            ? tracked(snapshot, branch)
+            : readTrackedRemoteRef(cwd, `refs/heads/${branch}`, git),
+        )
+      : null,
   };
 }
 
