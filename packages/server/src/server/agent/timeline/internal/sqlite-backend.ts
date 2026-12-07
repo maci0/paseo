@@ -29,6 +29,7 @@ import type { DaemonDatabase, ReadSql, SchemaModule, WriteSql } from "../../../d
 import type {
   AgentTimelineBackend,
   RetiredChildSelector,
+  RetiredToolCall,
   TimelineBackendAppendResult,
   TimelineBackendCommitProviderSwitchResult,
   TimelineBackendRetireResult,
@@ -338,18 +339,27 @@ export class SqliteTimelineBackend implements AgentTimelineBackend {
         seq: record.next_seq,
         retireFromSeq: input.retireFromSeq,
       };
-      const retiredRows = readActiveRows(sql, record.id, { fromSeq: input.retireFromSeq });
-      sql.run(
+      const retiredToolCalls: RetiredToolCall[] = sql
+        .all<{ call_id: string; provider: string | null }>(
+          "SELECT row -> '$.item.callId' AS call_id, row -> '$.provider' AS provider " +
+            `FROM timeline_rows WHERE ${ACTIVE} AND item_type = 'tool_call' AND seq_start >= ? ORDER BY seq_start`,
+          record.id,
+          input.retireFromSeq,
+        )
+        .map(({ call_id, provider }) => ({
+          callId: JSON.parse(call_id) as string,
+          provider:
+            provider === null ? undefined : (JSON.parse(provider) as RetiredToolCall["provider"]),
+        }));
+      const { changes: retiredCount } = sql.run(
         "UPDATE timeline_rows SET retired_by = ?, identity_live = 0 " +
           `WHERE ${ACTIVE} AND seq_start >= ?`,
         retirement.seq,
         record.id,
         input.retireFromSeq,
       );
-      for (const row of retiredRows) {
-        if (row.item.type === "tool_call") {
-          addRetiredKey(sql, record.id, "identity", row.item.callId);
-        }
+      for (const { callId } of retiredToolCalls) {
+        addRetiredKey(sql, record.id, "identity", callId);
       }
       sql.run(
         "INSERT OR IGNORE INTO timeline_retired_keys (scope_id, kind, key) " +
@@ -386,7 +396,7 @@ export class SqliteTimelineBackend implements AgentTimelineBackend {
         retirement.retireFromSeq,
       );
       const retiredChildIds = [
-        ...input.selectChildren(retiredRows, listChildren(sql, scope.agentId)),
+        ...input.selectChildren(retiredToolCalls, listChildren(sql, scope.agentId)),
       ];
       for (const subagentId of retiredChildIds) {
         sql.run(
@@ -398,12 +408,12 @@ export class SqliteTimelineBackend implements AgentTimelineBackend {
       record.next_seq = retirement.seq + 1;
       if (record.min_seq === 0) record.min_seq = retirement.seq;
       record.retirement_count += 1;
-      record.active_count -= retiredRows.length;
+      record.active_count -= retiredCount;
       record.active_max_seq_end = activeMaxSeqEnd(sql, record.id);
       record.rewind = null;
       saveScopeCounters(sql, record);
       sql.run("UPDATE timeline_scopes SET rewind = NULL WHERE id = ?", record.id);
-      return { retirement, retiredRows, retiredChildIds, head: describe(record) };
+      return { retirement, retiredChildIds, head: describe(record) };
     });
   }
 

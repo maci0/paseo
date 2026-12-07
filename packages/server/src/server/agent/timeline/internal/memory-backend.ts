@@ -17,6 +17,7 @@ import type {
   TimelineBackendAppendResult,
   TimelineBackendCommitProviderSwitchResult,
   RetiredChildSelector,
+  RetiredToolCall,
   TimelineBackendRetireResult,
   TimelineChild,
   TimelineEntry,
@@ -195,19 +196,26 @@ export class MemoryTimelineBackend implements AgentTimelineBackend {
     const state = this.requireState(scope);
     const retirement = { seq: state.nextSeq, retireFromSeq: input.retireFromSeq };
     const retiredRows = state.projection.retire(retirement);
-    const retiredChildIds = [...input.selectChildren(retiredRows, this.children(scope.agentId))];
+    const retiredToolCalls: RetiredToolCall[] = [];
+    for (const row of retiredRows) {
+      if (row.item.type === "tool_call") {
+        retiredToolCalls.push({ callId: row.item.callId, provider: row.provider });
+      }
+    }
+    const retiredChildIds = [
+      ...input.selectChildren(retiredToolCalls, this.children(scope.agentId)),
+    ];
     for (const subagentId of retiredChildIds) {
       const child = this.states.get(scopeKey({ agentId: scope.agentId, subagentId }));
       if (child) child.childRetired = true;
     }
-    state.retired.push(...retiredRows);
+    for (const row of retiredRows) state.retired.push(row);
     state.nextSeq = retirement.seq + 1;
     if (state.minSeq === 0) state.minSeq = retirement.seq;
     state.retirementCount += 1;
     state.rewind = null;
     return {
       retirement,
-      retiredRows: retiredRows.map(cloneRow),
       retiredChildIds,
       head: this.describe(state),
     };

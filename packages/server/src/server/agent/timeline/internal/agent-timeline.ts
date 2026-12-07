@@ -20,6 +20,7 @@ import type {
 import type { ProviderSubagentDescriptor } from "../../provider-subagents/store.js";
 import type {
   AgentTimelineBackend,
+  RetiredToolCall,
   TimelineChild,
   TimelineEntry,
   TimelineHead,
@@ -58,8 +59,6 @@ export interface TimelineCommit {
 
 export interface TimelineRetirementCommit {
   retirement: TimelineRetirement;
-  /** The rows that left the active conversation. They stay stored. */
-  retiredRows: ProjectedTimelineRow[];
   /** The provider children the retired rows spawned, and their descendants. They stay stored. */
   retiredChildIds: string[];
   epoch: string;
@@ -675,7 +674,6 @@ export class AgentTimeline {
       this.track(scope, result.head);
       const commit: TimelineRetirementCommit = {
         retirement: result.retirement,
-        retiredRows: result.retiredRows,
         retiredChildIds: result.retiredChildIds,
         epoch: result.head.epoch,
         retirementCount: result.head.retirementCount,
@@ -862,15 +860,9 @@ function activeSegmentPrompts(
 
 /** The listed children that retired tool calls spawned, and their descendants. */
 function childrenSpawnedBy(
-  retiredRows: readonly ProjectedTimelineRow[],
+  retiredToolCalls: readonly RetiredToolCall[],
   children: readonly TimelineChild[],
 ): string[] {
-  const retiredToolCalls: Array<{ callId: string; provider: string | undefined }> = [];
-  for (const row of retiredRows) {
-    if (row.item.type === "tool_call") {
-      retiredToolCalls.push({ callId: row.item.callId, provider: row.provider });
-    }
-  }
   const listed = children.flatMap((child) =>
     !child.retired && child.descriptor ? [child.descriptor] : [],
   );

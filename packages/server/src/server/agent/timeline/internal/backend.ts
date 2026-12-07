@@ -118,9 +118,14 @@ export interface TimelineChild {
   retired: boolean;
 }
 
-/** Picks the children a retirement takes with it, from the rows it retires. */
+export interface RetiredToolCall {
+  callId: string;
+  provider?: AgentProvider;
+}
+
+/** Picks the children spawned by the tools whose calls a retirement removed. */
 export type RetiredChildSelector = (
-  retiredRows: readonly ProjectedTimelineRow[],
+  retiredToolCalls: readonly RetiredToolCall[],
   children: readonly TimelineChild[],
 ) => readonly string[];
 
@@ -131,8 +136,6 @@ export interface TimelineBackendAppendResult {
 
 export interface TimelineBackendRetireResult {
   retirement: TimelineRetirement;
-  /** The rows that left the active conversation. They stay stored. */
-  retiredRows: ProjectedTimelineRow[];
   /** The children the retirement marked retired. */
   retiredChildIds: string[];
   head: TimelineHead;

@@ -857,9 +857,7 @@ describe.each(TIMELINE_CONTRACT_BACKENDS)(
         epoch: "e",
         retirementCount: 1,
       });
-      expect(published.map((commit) => texts(commit.retiredRows))).toEqual([
-        ["b", "tool_call", "B"],
-      ]);
+      expect(published.map((commit) => commit.retirement)).toEqual([{ seq: 6, retireFromSeq: 3 }]);
       expect(texts(await timeline.readRows(scope))).toEqual(["a", "A", "c", "C"]);
       expect(texts(backend.retiredRows(scope))).toEqual(["b", "tool_call", "B"]);
       expect(await timeline.describe(scope)).toEqual({

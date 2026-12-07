@@ -441,6 +441,29 @@ describe("SQLite timeline reads", () => {
     return { database, backend };
   }
 
+  it("reads only retired tool metadata when rewinding a large history", () => {
+    const { database, backend } = longHistory();
+    try {
+      database.rowsRead = 0;
+      const result = backend.retire(scope, {
+        retireFromSeq: 201,
+        selectChildren(calls) {
+          expect(calls).toHaveLength(450);
+          expect(calls[0]?.callId).toBe("t50-call");
+          return [];
+        },
+      });
+      expect(result.head.size).toBe(150);
+      expect(database.rowsRead).toBeLessThan(460);
+      expect(backend.retiredRows(scope).at(-1)?.item).toMatchObject({
+        type: "assistant_message",
+        text: "ab",
+      });
+    } finally {
+      database.close();
+    }
+  });
+
   it("reads a bounded slice of a long history for a page", () => {
     const { database, backend } = longHistory();
     expect(backend.head(scope)).toMatchObject({ seq: 2000, size: 1500 });
