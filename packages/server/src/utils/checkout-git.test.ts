@@ -50,6 +50,9 @@ import {
   isDescendantPath,
   warmCheckoutShortstatInBackground,
   prepareAllChangesIndex,
+  parseCheckoutFileChanges,
+  addUntrackedCheckoutFiles,
+  sortAndDeduplicateCheckoutChanges,
 } from "./checkout-git.js";
 import { startGitCommandMetrics, stopGitCommandMetrics } from "./run-git-command.js";
 import { createForgeResolver } from "../services/forge-resolver.js";
@@ -65,6 +68,20 @@ import {
   type CreateWorktreeOptions,
   type WorktreeConfig,
 } from "./worktree.js";
+
+it("deduplicates Git change paths while keeping tracked status and exact path spelling", () => {
+  const path = "moved\nfile ";
+  const changes = parseCheckoutFileChanges(
+    ["R100", "old\tfile", path, "A", "new", "D", "removed", "M", path, ""].join("\0"),
+  );
+  addUntrackedCheckoutFiles(changes, [path, "untracked", "untracked"].join("\0"));
+  expect(sortAndDeduplicateCheckoutChanges(changes)).toEqual([
+    { path, oldPath: "old\tfile", status: "R100", isNew: false, isDeleted: false },
+    { path: "new", status: "A", isNew: true, isDeleted: false },
+    { path: "removed", status: "D", isNew: false, isDeleted: true },
+    { path: "untracked", status: "U", isNew: true, isDeleted: false, isUntracked: true },
+  ]);
+});
 
 interface LegacyCreateWorktreeTestOptions {
   branchName: string;

@@ -550,8 +550,6 @@ async function listCheckoutFileChanges(
   refs: CheckoutDiffRefs,
   ignoreWhitespace = false,
 ): Promise<CheckoutFileChange[]> {
-  const changes: CheckoutFileChange[] = [];
-
   const { stdout: nameStatusOut } = await runGitCommand(
     buildGitDiffArgs({
       ignoreWhitespace,
@@ -559,37 +557,7 @@ async function listCheckoutFileChanges(
     }),
     { cwd, envOverlay: { ...READ_ONLY_GIT_ENV, ...refs.indexEnv } },
   );
-  const nameStatusFields = nameStatusOut.split("\0");
-  for (let index = 0; index < nameStatusFields.length; ) {
-    const rawStatus = nameStatusFields[index++];
-    if (!rawStatus) continue;
-
-    if (rawStatus.startsWith("R") || rawStatus.startsWith("C")) {
-      const oldPath = nameStatusFields[index++];
-      const newPath = nameStatusFields[index++];
-      if (newPath) {
-        changes.push({
-          path: newPath,
-          ...(oldPath ? { oldPath } : {}),
-          status: rawStatus,
-          isNew: false,
-          isDeleted: false,
-        });
-      }
-      continue;
-    }
-
-    const path = nameStatusFields[index++];
-    if (!path) continue;
-    const code = rawStatus[0];
-    changes.push({
-      path,
-      status: rawStatus,
-      isNew: code === "A",
-      isDeleted: code === "D",
-    });
-  }
-
+  const changes = parseCheckoutFileChanges(nameStatusOut);
   if (refs.includeUntracked) {
     const { stdout: untrackedOut } = await runGitCommand(
       ["ls-files", "-z", "--others", "--exclude-standard"],
@@ -598,30 +566,66 @@ async function listCheckoutFileChanges(
         envOverlay: { ...READ_ONLY_GIT_ENV, ...refs.indexEnv },
       },
     );
-    for (const file of untrackedOut.split("\0").filter(Boolean)) {
-      changes.push({
-        path: file,
-        status: "U",
-        isNew: true,
-        isDeleted: false,
-        isUntracked: true,
-      });
-    }
+    addUntrackedCheckoutFiles(changes, untrackedOut);
   }
+  return sortAndDeduplicateCheckoutChanges(changes);
+}
 
-  // Deduplicate by path (prefer tracked status over untracked marker if both appear).
-  const byPath = new Map<string, CheckoutFileChange>();
-  for (const change of changes) {
-    const existing = byPath.get(change.path);
-    if (!existing) {
-      byPath.set(change.path, change);
-      continue;
-    }
-    if (existing.isUntracked && !change.isUntracked) {
-      byPath.set(change.path, change);
-    }
+/** Reads NUL-delimited Git output without allocating an array of path and status tokens. */
+function checkoutChangeFields(output: string): () => string | undefined {
+  let start = 0;
+  return () => {
+    if (start >= output.length) return undefined;
+    const delimiter = output.indexOf("\0", start);
+    const end = delimiter === -1 ? output.length : delimiter;
+    const field = output.slice(start, end);
+    start = end + 1;
+    return field;
+  };
+}
+
+export function parseCheckoutFileChanges(nameStatus: string): CheckoutFileChange[] {
+  const changes: CheckoutFileChange[] = [];
+  const fields = checkoutChangeFields(nameStatus);
+  for (let status = fields(); status !== undefined; status = fields()) {
+    if (!status) continue;
+    const code = status[0];
+    const renamedOrCopied = code === "R" || code === "C";
+    const oldPath = renamedOrCopied ? fields() : undefined;
+    const path = fields();
+    if (!path) continue;
+    changes.push({
+      path,
+      ...(oldPath ? { oldPath } : {}),
+      status,
+      isNew: code === "A",
+      isDeleted: code === "D",
+    });
   }
-  return Array.from(byPath.values());
+  return changes;
+}
+
+export function addUntrackedCheckoutFiles(changes: CheckoutFileChange[], output: string): void {
+  const fields = checkoutChangeFields(output);
+  for (let path = fields(); path !== undefined; path = fields()) {
+    if (path) changes.push({ path, status: "U", isNew: true, isDeleted: false, isUntracked: true });
+  }
+}
+
+export function sortAndDeduplicateCheckoutChanges(
+  changes: CheckoutFileChange[],
+): CheckoutFileChange[] {
+  changes.sort((a, b) => {
+    if (a.path === b.path) return 0;
+    return a.path < b.path ? -1 : 1;
+  });
+  // Git's tracked changes were appended first, and the stable sort keeps them first on ties.
+  let unique = 0;
+  for (const change of changes) {
+    if (unique === 0 || changes[unique - 1]!.path !== change.path) changes[unique++] = change;
+  }
+  changes.length = unique;
+  return changes;
 }
 
 async function tryResolveMergeBase(cwd: string, baseRef: string): Promise<string | null> {
@@ -3998,11 +4002,6 @@ async function readCheckoutDiff(
     effectiveRefsForDiff = { ...refsForDiff, baseRef: EMPTY_TREE_OBJECT_ID };
     changes = await listCheckoutFileChanges(cwd, effectiveRefsForDiff, ignoreWhitespace);
   }
-  changes.sort((a, b) => {
-    if (a.path === b.path) return 0;
-    return a.path < b.path ? -1 : 1;
-  });
-
   const structured = createStructuredDiffAccumulator();
   let diffText = "";
   let diffBytes = 0;
