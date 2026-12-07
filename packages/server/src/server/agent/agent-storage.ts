@@ -302,23 +302,53 @@ export class AgentStorage {
     options?: { includeArchived?: boolean },
   ): Promise<StoredAgentRecord[]> {
     await this.initialize();
+    const requested = workspaceIds instanceof Set ? workspaceIds : new Set(workspaceIds);
     const catalog = this.unloadedCatalog;
     if (catalog) {
+      if (
+        !options?.includeArchived &&
+        requested.size > 64 &&
+        catalog.hasAtMostActive(Math.min(4096, Math.floor(requested.size / 4)))
+      ) {
+        return this.readSparseWorkspaceAgents(catalog, requested);
+      }
       const records: StoredAgentRecord[] = [];
       const collect = (value: unknown) => records.push(parseStoredAgentRecord(value));
-      for (const id of new Set(workspaceIds)) {
+      for (const id of requested) {
         if (id) catalog.readWorkspace(collect, id, options?.includeArchived === true);
       }
       return records;
     }
     const records: StoredAgentRecord[] = [];
     const index = options?.includeArchived ? this.idsByWorkspace : this.activeIdsByWorkspace;
-    for (const workspaceId of new Set(workspaceIds)) {
+    for (const workspaceId of requested) {
       for (const id of index.get(workspaceId) ?? []) {
         records.push(this.cache.get(id)!);
       }
     }
     return records;
+  }
+
+  private readSparseWorkspaceAgents(
+    catalog: SqliteAgentCatalog,
+    requested: ReadonlySet<string>,
+  ): StoredAgentRecord[] {
+    const byWorkspace = new Map<string, StoredAgentRecord[]>();
+    catalog.readActive((value) => {
+      const record = parseStoredAgentRecord(value);
+      const id = record.workspaceId;
+      if (!id || !requested.has(id)) return;
+      const group = byWorkspace.get(id);
+      if (group) group.push(record);
+      else byWorkspace.set(id, [record]);
+    });
+    const result: StoredAgentRecord[] = [];
+    if (byWorkspace.size === 0) return result;
+    for (const id of requested) {
+      for (const record of byWorkspace.get(id) ?? []) result.push(record);
+      if (byWorkspace.delete(id) && byWorkspace.size === 0) break;
+    }
+    return result;
   }
 
   async lastUserMessageAtByWorkspace(

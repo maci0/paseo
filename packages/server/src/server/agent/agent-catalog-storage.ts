@@ -146,6 +146,13 @@ export class SqliteAgentCatalog {
     this.readWhere(visit, ACTIVE);
   }
 
+  hasAtMostActive(limit: number): boolean {
+    return this.database.read(
+      (sql) =>
+        !sql.get(`SELECT 1 FROM agent_catalog_records WHERE ${ACTIVE} LIMIT 1 OFFSET ?`, limit),
+    );
+  }
+
   readRestartCandidates(visit: (value: unknown) => void): void {
     this.readWhere(visit, RESTART);
   }

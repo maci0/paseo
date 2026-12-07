@@ -326,3 +326,49 @@ test("indexes current and previous provider handles across migration and older w
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+test("active reads with many empty workspaces rank candidates in requested workspace order", async () => {
+  const home = mkdtempSync(join(tmpdir(), "agent-catalog-sparse-workspaces-"));
+  const logger = createTestLogger();
+  const db = openDaemonDatabase({
+    path: join(home, "paseo.db"),
+    logger,
+    modules: [timelineSchema, agentCatalogSchema],
+  });
+  try {
+    const stamp = "2026-01-01T00:00:00Z";
+    const base = parseStoredAgentRecord({
+      id: "first",
+      cwd: home,
+      workspaceId: "a",
+      provider: "codex",
+      createdAt: stamp,
+      updatedAt: stamp,
+    });
+    const catalog = new SqliteAgentCatalog(db);
+    catalog.importSnapshot([
+      base,
+      { ...base, id: "second", workspaceId: "b" },
+      { ...base, id: "archived", workspaceId: "b", archivedAt: stamp },
+      { ...base, id: "third" },
+      { ...base, id: "unrequested", workspaceId: "other" },
+    ]);
+    const lookup = vi.spyOn(catalog, "readWorkspace");
+    const storage = new AgentStorage(home, logger, catalog);
+    const requested = new Set([...Array.from({ length: 100 }, (_, i) => String(i)), "b", "a"]);
+    expect((await storage.listByWorkspaces(requested)).map((record) => record.id)).toEqual([
+      "second",
+      "first",
+      "third",
+    ]);
+    expect(lookup).not.toHaveBeenCalled();
+    expect(
+      (await storage.listByWorkspaces(requested, { includeArchived: true })).map(
+        (record) => record.id,
+      ),
+    ).toEqual(["second", "archived", "first", "third"]);
+  } finally {
+    db.close();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
