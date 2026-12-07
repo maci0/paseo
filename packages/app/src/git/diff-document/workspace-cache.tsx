@@ -15,7 +15,7 @@ const MAX_TYPOGRAPHY_RESOURCES = 4;
 interface ModelVariant {
   measureText: TextMeasurer;
   key: string;
-  exactKey: string;
+  windowKey: string;
   model: DiffDocumentModel;
   files: BuildDiffDocumentModelInput["files"];
   collapsedFilePaths: ReadonlySet<string>;
@@ -47,13 +47,16 @@ export function createDiffDocumentWorkspaceCache(): DiffDocumentWorkspaceCache {
   return {
     buildModel(input) {
       const key = modelVariantKey(input);
-      const exactKey = exactModelKey(input);
+      const windowKey = materializationKey(input);
+      const reviewGeometry = reviewGeometryKey(input.reviewActions);
       const variantIndex = variants.findIndex(
         (candidate) => candidate.key === key && candidate.measureText === input.measureText,
       );
       const variant = variantIndex === -1 ? undefined : variants[variantIndex];
       if (
-        variant?.exactKey === exactKey &&
+        variant &&
+        variant.model.reviewGeometryKey === reviewGeometry &&
+        (variant.model.rows.length === 0 || variant.windowKey === windowKey) &&
         samePaths(variant.collapsedFilePaths, input.collapsedFilePaths) &&
         (variant.files === input.files ||
           (variant.files.length === input.files.length &&
@@ -69,7 +72,7 @@ export function createDiffDocumentWorkspaceCache(): DiffDocumentWorkspaceCache {
       const nextVariant = {
         measureText: input.measureText,
         key,
-        exactKey,
+        windowKey,
         model,
         files: input.files,
         collapsedFilePaths: input.collapsedFilePaths,
@@ -139,14 +142,13 @@ function samePaths(left: ReadonlySet<string>, right: ReadonlySet<string>): boole
   return true;
 }
 
-function exactModelKey(input: Omit<BuildDiffDocumentModelInput, "reuseFrom">): string {
-  const reviewGeometry = reviewGeometryKey(input.reviewActions);
+function materializationKey(input: Omit<BuildDiffDocumentModelInput, "reuseFrom">): string {
   const materializationWindow = input.materializationWindow
     ? [input.materializationWindow.top, input.materializationWindow.height]
     : null;
   const anchor = input.materializationAnchor;
   const anchoredRow = anchor?.kind === "text" ? [anchor.path, anchor.sourceIdentity] : null;
-  return JSON.stringify([reviewGeometry, materializationWindow, anchoredRow]);
+  return JSON.stringify([materializationWindow, anchoredRow]);
 }
 
 function typographyKey(typography: DiffTypography): string {
