@@ -107,6 +107,8 @@ export function MediaGallery({ name, media }: { name: string; media: string[] })
             key={viewing}
             src={item.url}
             alt={item.label}
+            width={1600}
+            height={900}
             decoding="async"
             className={VIEW_CLASS}
           />
@@ -226,6 +228,8 @@ function MediaTile({
         <img
           src={url}
           alt={label}
+          width={1600}
+          height={900}
           loading="lazy"
           decoding="async"
           className="h-full w-full object-cover object-top"

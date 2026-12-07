@@ -31,7 +31,11 @@ const components: Components = {
   a: ({ href, children }) => <PluginContentLink href={href}>{children}</PluginContentLink>,
   img: ({ src, alt }) => {
     const source = pluginOverviewUrl(typeof src === "string" ? src : undefined);
-    return source ? <img src={source} alt={alt ?? ""} loading="lazy" decoding="async" /> : alt;
+    return source ? (
+      <img src={source} alt={alt ?? ""} width={1600} height={900} loading="lazy" decoding="async" />
+    ) : (
+      alt
+    );
   },
   // GFM alignment otherwise becomes an inline style in react-markdown.
   th: ({ children }) => <th>{children}</th>,
