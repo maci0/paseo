@@ -73,6 +73,8 @@ describe("scoreMatch", () => {
     expect(scoreMatch("confg", "check configuration")?.offset).toBe(6);
     expect(scoreMatch("abc", "aa\u00a0a-b-c")).toEqual({ tier: 5, offset: 3, spread: 5 });
     expect(scoreMatch(" a", " -a")).toBeNull();
+    expect(scoreMatch("abc", "c-a-b")).toBeNull();
+    expect(scoreMatch("abc", "a-c")).toBeNull();
   });
 
   it("returns null when query is not found", () => {
