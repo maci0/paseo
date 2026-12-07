@@ -156,16 +156,19 @@ async function readFields(
   fields.finish(result.stdout);
 }
 
-async function readStats(args: string[], options: GitCommandOptions, pathspec: string[]) {
-  const stats = new Map<string, { additions: number; deletions: number; binary: boolean }>();
-  let rename:
-    | { counts: { additions: number; deletions: number; binary: boolean }; old: boolean }
-    | undefined;
-  await readFields([...args, "--numstat", "-z", ...pathspec], options, (field) => {
+interface DiffCounts {
+  additions: number;
+  deletions: number;
+  binary: boolean;
+}
+
+function numstatReader(onRecord: (path: string, counts: DiffCounts) => void) {
+  let rename: { counts: DiffCounts; old: boolean } | undefined;
+  return (field: string) => {
     if (rename) {
       if (rename.old) rename.old = false;
       else {
-        stats.set(field, rename.counts);
+        onRecord(field, rename.counts);
         rename = undefined;
       }
       return;
@@ -180,10 +183,113 @@ async function readStats(args: string[], options: GitCommandOptions, pathspec: s
       deletions: parseDiffStatCount(del),
       binary: add === "-",
     };
-    if (path) stats.set(path, counts);
+    if (path) onRecord(path, counts);
     else rename = { counts, old: true };
-  });
+  };
+}
+
+async function readStats(args: string[], options: GitCommandOptions, pathspec: string[]) {
+  const stats = new Map<string, DiffCounts>();
+  await readFields(
+    [...args, "--numstat", "-z", ...pathspec],
+    options,
+    numstatReader((path, counts) => stats.set(path, counts)),
+  );
   return stats;
+}
+
+interface RawHeader {
+  text: string;
+  fields: string[];
+}
+
+function rawReader(onRecord: (path: string, header: RawHeader, oldPath: string | null) => void) {
+  let header: RawHeader | undefined;
+  let previousHeader: RawHeader | undefined;
+  let renameFrom: string | null = null;
+  return (field: string): boolean => {
+    if (!header) {
+      if (!field.startsWith(":")) return false;
+      if (previousHeader?.text !== field) {
+        previousHeader = { text: field, fields: field.split(" ") };
+      }
+      header = previousHeader;
+    } else {
+      const code = header.fields[4]?.[0];
+      if ((code === "R" || code === "C") && renameFrom === null) {
+        renameFrom = field;
+      } else {
+        onRecord(field, header, renameFrom);
+        header = undefined;
+        renameFrom = null;
+      }
+    }
+    return true;
+  };
+}
+
+function trackedFile(
+  path: string,
+  header: RawHeader,
+  oldPath: string | null,
+  counts?: DiffCounts,
+): ListedFile {
+  const code = header.fields[4]?.[0];
+  let change: DiffEntry["change"] = "modified";
+  if (code === "A") change = "added";
+  else if (code === "D") change = "deleted";
+  else if (oldPath !== null) change = "renamed";
+  return {
+    entry: {
+      path,
+      oldPath,
+      change,
+      content: counts?.binary ? "binary" : "text",
+      additions: counts?.additions ?? 0,
+      deletions: counts?.deletions ?? 0,
+      body: !counts?.binary,
+    },
+    identity: header.text,
+    source: { kind: "tracked" },
+  };
+}
+
+async function readRevisionFiles(args: string[], options: GitCommandOptions, pathspec: string[]) {
+  const files: ListedFile[] = [];
+  const interpretationPaths = new Set<string>();
+  let invalid = false;
+  let readingStats = false;
+  let statIndex = 0;
+  const raw = rawReader((path, header, oldPath) => {
+    files.push(trackedFile(path, header, oldPath));
+    interpretationPaths.add(path);
+    if (oldPath !== null) interpretationPaths.add(oldPath);
+  });
+  const stats = numstatReader((path, counts) => {
+    const entry = files[statIndex++]?.entry;
+    if (!entry || entry.path !== path) {
+      invalid = true;
+      return;
+    }
+    entry.content = counts.binary ? "binary" : "text";
+    entry.body = !counts.binary;
+    entry.additions = counts.additions;
+    entry.deletions = counts.deletions;
+  });
+  // Git prints the raw queue first and then numstat in the same order. Retain the
+  // path check so unusual layouts can fall back to matching statistics by name.
+  await readFields(
+    [...args, "--raw", "--numstat", "--no-abbrev", "-z", ...pathspec],
+    options,
+    (field) => {
+      if (invalid) return;
+      if (!readingStats && raw(field)) return;
+      readingStats = true;
+      stats(field);
+    },
+  );
+  if (invalid || statIndex !== files.length) return null;
+  return { files, interpretationPaths, worktreeInputs: new Map<string, WorktreeInput>() };
 }
 
 export async function listComparison(
@@ -390,16 +496,16 @@ async function readTrackedFiles(
   worktreeInputs: Map<string, WorktreeInput>;
   interpretationPaths: Set<string>;
 }> {
-  let readyStats: Awaited<ReturnType<typeof readStats>> | undefined;
-  interface Header {
-    text: string;
-    fields: string[];
-  }
-  const pending: Array<{ path: string; header: Header; oldPath: string | null }> = [];
   const pathspec =
     compare.base.kind === "empty" && compare.head.kind === "rev" && compare.rootCommitPath
       ? ["--", `:(literal)${compare.rootCommitPath}`]
       : [];
+  if (compare.head.kind === "rev" && !compare.ignoreWhitespace) {
+    const revision = await readRevisionFiles(args, options, pathspec);
+    if (revision) return revision;
+  }
+  let readyStats: Awaited<ReturnType<typeof readStats>> | undefined;
+  const pending: Array<{ path: string; header: RawHeader; oldPath: string | null }> = [];
   const statsRead = readStats(args, options, pathspec).then((result) => {
     readyStats = result;
     for (const record of pending)
@@ -411,33 +517,18 @@ async function readTrackedFiles(
   const worktreeInputs = new Map<string, WorktreeInput>();
   const interpretationPaths = new Set<string>();
   const metadata: Array<() => Promise<void>> = [];
-  let rawHeader: Header | undefined;
-  let previousHeader: Header | undefined;
-  let renameFrom: string | null = null;
   const rawRead = readFields(
     [...args.filter((arg) => arg !== "-w"), "--raw", "--no-abbrev", "-z", ...pathspec],
     options,
-    (path) => {
-      if (!rawHeader) {
-        if (previousHeader?.text !== path) previousHeader = { text: path, fields: path.split(" ") };
-        rawHeader = previousHeader;
-        return;
-      }
-      const code = rawHeader.fields[4]?.[0];
-      if ((code === "R" || code === "C") && renameFrom === null) {
-        renameFrom = path;
-        return;
-      }
-      if (readyStats) addTrackedFile(path, rawHeader, renameFrom, readyStats);
-      else pending.push({ path, header: rawHeader, oldPath: renameFrom });
-      rawHeader = undefined;
-      renameFrom = null;
-    },
+    rawReader((path, header, oldPath) => {
+      if (readyStats) addTrackedFile(path, header, oldPath, readyStats);
+      else pending.push({ path, header, oldPath });
+    }),
   );
 
   function addTrackedFile(
     path: string,
-    header: Header,
+    header: RawHeader,
     oldPath: string | null,
     stats: Awaited<ReturnType<typeof readStats>>,
   ) {
@@ -448,11 +539,7 @@ async function readTrackedFiles(
     // With -w, a raw metadata entry need not have a numstat record.
     if (!counts && compare.ignoreWhitespace) return;
     if (!counts) throw new Error(`Missing diff statistics for ${path}`);
-    let change: DiffEntry["change"] = "modified";
-    if (code === "A") change = "added";
-    else if (code === "D") change = "deleted";
-    else if (oldPath !== null) change = "renamed";
-    let identity = header.text;
+    const file = trackedFile(path, header, oldPath, counts);
     if (compare.head.kind === "worktree") {
       const input: WorktreeInput = {
         oldMode: code === "A" ? null : header.fields[0],
@@ -475,22 +562,10 @@ async function readTrackedFiles(
         );
       }
       worktreeInputs.set(path, input);
-      identity = "";
+      file.identity = "";
     }
 
-    files.push({
-      entry: {
-        path,
-        oldPath,
-        change,
-        content: counts.binary ? "binary" : "text",
-        additions: counts.additions,
-        deletions: counts.deletions,
-        body: !counts.binary,
-      },
-      identity,
-      source: { kind: "tracked" },
-    });
+    files.push(file);
   }
   const [statsResult, rawResult] = await Promise.allSettled([statsRead, rawRead]);
   if (statsResult.status === "rejected") throw statsResult.reason;

@@ -371,6 +371,8 @@ test.each(["worktree", "index", "rev"] as const)(
       await writeFile(join(cwd, "z.txt"), "original line\n".repeat(16) + "renamed line\n");
       await mkdir(join(cwd, "a.txt"));
       await writeFile(join(cwd, "a.txt", "child.txt"), "replacement line\n");
+      const binaryPath = ":binary\tfile\n.bin";
+      await writeFile(join(cwd, binaryPath), Buffer.from([0, 42]));
       git("add", ".");
       if (headKind === "rev") git("-c", "commit.gpgsign=false", "commit", "-m", "rename");
       const head = headKind === "rev" ? { kind: "rev" as const, rev: "HEAD" } : { kind: headKind };
@@ -383,6 +385,15 @@ test.each(["worktree", "index", "rev"] as const)(
       try {
         const file = comparison.files.find((candidate) => candidate.entry.path === "z.txt");
         if (!file) throw new Error("Missing rename");
+        expect(
+          comparison.files.find(({ entry }) => entry.path === binaryPath)?.entry,
+        ).toMatchObject({
+          content: "binary",
+          additions: 0,
+          deletions: 0,
+          body: false,
+        });
+        expect(file.entry.additions).toBe(1);
         expect(file.entry.oldPath).toBe("a.txt");
         const record = await comparison.read(file);
         if (record.kind !== "ready") throw new Error("Expected readable rename");
