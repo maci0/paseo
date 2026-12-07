@@ -99,3 +99,10 @@ app.json
 
 # Project-local Serena configuration and memories.
 .serena/
+
+# Local compiler probes
+.scratch/
+
+# Native Tauri desktop build output
+/packages/desktop-bun/src-tauri/target/
+/packages/desktop-bun/src-tauri/gen/

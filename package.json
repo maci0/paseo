@@ -34,7 +34,8 @@
     "packages/relay",
     "packages/website",
     "packages/desktop",
-    "packages/cli"
+    "packages/cli",
+    "packages/desktop-bun"
   ],
   "scripts": {
     "dev": "npm run dev:server",
@@ -65,7 +66,7 @@
     "build:workflows:clean": "npm run build:clean --workspace=@getpaseo/workflows",
     "build:client": "npm run build --workspace=@getpaseo/client",
     "build:client:clean": "npm run build:protocol:clean && npm run build:clean --workspace=@getpaseo/client",
-    "build:server-deps": "npm run build:client && concurrently --kill-others-on-fail --names highlight,plugin,relay --prefix-colors yellow,green,blue \"npm run build:highlight\" \"npm run build:plugin\" \"npm run build:relay\"",
+    "build:server-deps": "npm run build:client && npm run build:highlight && npm run build:plugin",
     "build:server-deps:clean": "npm run build:client:clean && npm run build:highlight:clean && npm run build:plugin:clean && npm run build:relay:clean",
     "build:server": "npm run build:server-deps && npm run build --workspace=@getpaseo/server && npm run build --workspace=@getpaseo/cli",
     "build:server:clean": "npm run build:server-deps:clean && npm run build:clean --workspace=@getpaseo/server && npm run build:clean --workspace=@getpaseo/cli",
@@ -129,7 +130,10 @@
     "release:push": "node scripts/push-current-release-tag.mjs",
     "release:ship": "npm run release:push",
     "release:ship:beta": "npm run release:push",
-    "release:reconcile": "node scripts/reconcile-release.mjs"
+    "release:reconcile": "node scripts/reconcile-release.mjs",
+    "build:bun": "bun scripts/build-bun.ts",
+    "test:bun": "bun scripts/test-bun.ts",
+    "build:desktop:bun": "bun scripts/build-desktop-bun.ts"
   },
   "devDependencies": {
     "@types/ws": "^8.5.14",
