@@ -213,16 +213,20 @@ export function useIsolatedBottomSheetVisibility({
   visible,
   isEnabled,
   onClose,
+  onPresented,
   onBack,
 }: {
   visible: boolean;
   isEnabled?: boolean;
   onClose: () => void;
+  onPresented?: () => void;
   /** Offered Android Back before it closes the sheet; returns true when it handled the press. */
   onBack?: () => boolean;
 }) {
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const onPresentedRef = useRef(onPresented);
+  onPresentedRef.current = onPresented;
   const onBackRef = useRef(onBack);
   onBackRef.current = onBack;
 
@@ -230,6 +234,7 @@ export function useIsolatedBottomSheetVisibility({
     () =>
       createBottomSheetVisibilityTracker({
         onClose: () => onCloseRef.current(),
+        onPresented: () => onPresentedRef.current?.(),
         backPress: systemBackPress,
         onBack: () => onBackRef.current?.() ?? false,
       }),
