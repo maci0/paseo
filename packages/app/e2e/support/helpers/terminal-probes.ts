@@ -388,10 +388,12 @@ export async function installTerminalKeystrokeStressProbe(page: Page): Promise<v
       const round2 = (value: number) => Math.round(value * 100) / 100;
       return {
         count: values.length,
-        minMs: round2(sorted[0] ?? 0),
+        // NaN, not 0: guarded by length above, but 0 here would read as the
+        // fastest latency if that guard ever moves.
+        minMs: round2(sorted[0] ?? NaN),
         p50Ms: round2(percentile(50)),
         p95Ms: round2(percentile(95)),
-        maxMs: round2(sorted[sorted.length - 1] ?? 0),
+        maxMs: round2(sorted[sorted.length - 1] ?? NaN),
         avgMs: round2(total / values.length),
       };
     }

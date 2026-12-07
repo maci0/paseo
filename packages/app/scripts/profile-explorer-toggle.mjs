@@ -52,7 +52,12 @@ function round(value) {
 }
 
 function percentile(values, fraction) {
-  if (values.length === 0) return null;
+  // NaN, not null/0: a missing stamp makes the duration NaN, which sorted
+  // in and read as the fastest toggle; JSON wrote null over it silently.
+  if (values.length === 0) return NaN;
+  if (values.some((value) => !Number.isFinite(value))) {
+    throw new Error("Explorer-toggle scenario has non-finite durations — refusing this run");
+  }
   const sorted = [...values].sort((left, right) => left - right);
   return round(sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * fraction))]);
 }
@@ -60,10 +65,10 @@ function percentile(values, fraction) {
 function summarizeDurations(values) {
   return {
     count: values.length,
-    minMs: values.length > 0 ? round(Math.min(...values)) : null,
+    minMs: values.length > 0 ? round(Math.min(...values)) : NaN,
     medianMs: percentile(values, 0.5),
     p95Ms: percentile(values, 0.95),
-    maxMs: values.length > 0 ? round(Math.max(...values)) : null,
+    maxMs: values.length > 0 ? round(Math.max(...values)) : NaN,
   };
 }
 
