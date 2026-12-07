@@ -699,11 +699,15 @@ export async function expectInstallOpensGuide(page: Page, guideUrl: string): Pro
       body: "<title>Install guide</title>",
     }),
   );
-  const guide = page.waitForEvent("popup");
-  await installation.getByRole("button", { name: "Install", exact: true }).click();
-  const opened = await guide;
-  expect(opened.url()).toBe(guideUrl);
-  await opened.close();
+  const [opened] = await Promise.all([
+    page.context().waitForEvent("page", { timeout: 10_000 }),
+    installation.getByRole("button", { name: "Install", exact: true }).click(),
+  ]);
+  try {
+    await opened.waitForURL(guideUrl, { timeout: 10_000 });
+  } finally {
+    await opened.close();
+  }
 }
 
 export async function leaveProviderDetail(page: Page): Promise<void> {
