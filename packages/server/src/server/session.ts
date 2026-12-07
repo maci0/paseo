@@ -6455,7 +6455,7 @@ export class Session {
   }
 
   private async collectFetchAgentsEntries(params: {
-    candidates: AgentDirectoryCandidate[];
+    candidates: Iterable<AgentDirectoryCandidate>;
     limit: number;
     getPlacement: (workspaceId: string | undefined) => Promise<ProjectPlacementPayload | null>;
     filter: AgentUpdatesFilter | undefined;
@@ -6463,13 +6463,15 @@ export class Session {
   }): Promise<FetchAgentsResponseEntry[]> {
     const { candidates, limit, getPlacement, filter, search } = params;
     const matchedEntries: FetchAgentsResponseEntry[] = [];
-    const batchSize = 25;
-    for (
-      let start = 0;
-      start < candidates.length && matchedEntries.length <= limit;
-      start += batchSize
-    ) {
-      const batch = candidates.slice(start, start + batchSize);
+    const iterator = candidates[Symbol.iterator]();
+    while (matchedEntries.length <= limit) {
+      const batch: AgentDirectoryCandidate[] = [];
+      while (batch.length < 25) {
+        const next = iterator.next();
+        if (next.done) break;
+        batch.push(next.value);
+      }
+      if (batch.length === 0) break;
       const batchEntries = await Promise.all(
         batch.map(async (candidate) => {
           const row = "stored" in candidate ? candidate.stored : candidate;
@@ -6578,7 +6580,10 @@ export class Session {
     const limit = request.page?.limit ?? 200;
 
     const matchedEntries = await this.collectFetchAgentsEntries({
-      candidates: this.agentsPager.sorted(agents, sort),
+      candidates:
+        !search && agents.length > (limit + 1) * 4
+          ? this.agentsPager.ordered(agents, sort)
+          : this.agentsPager.sorted(agents, sort),
       limit,
       getPlacement,
       filter,

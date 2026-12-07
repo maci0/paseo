@@ -3325,13 +3325,15 @@ test("fetch_agent_history_request skips rows whose workspace project record is m
     [stableWorkspace, orphanWorkspace].find((workspace) => workspace.workspaceId === workspaceId) ??
     null;
   session.agentDirectory.listCandidates = async () => [
-    makeAgent({
-      id: "history-orphan",
-      cwd: orphanCwd,
-      workspaceId: orphanWorkspace.workspaceId,
-      status: "idle",
-      updatedAt: "2026-03-01T12:01:00.000Z",
-    }),
+    ...Array.from({ length: 50 }, (_, index) =>
+      makeAgent({
+        id: `history-orphan-${index}`,
+        cwd: orphanCwd,
+        workspaceId: orphanWorkspace.workspaceId,
+        status: "idle",
+        updatedAt: "2026-03-01T12:01:00.000Z",
+      }),
+    ),
     makeAgent({
       id: "history-stable",
       cwd: stableCwd,
@@ -3344,7 +3346,7 @@ test("fetch_agent_history_request skips rows whose workspace project record is m
   await session.handleMessage({
     type: "fetch_agent_history_request",
     requestId: "req-history-orphan",
-    page: { limit: 25 },
+    page: { limit: 1 },
   });
 
   expect(emitted).toEqual([

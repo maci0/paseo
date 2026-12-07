@@ -39,30 +39,61 @@ export class SortablePager<TItem, K extends string> {
   }
 
   sorted(items: readonly TItem[], sort: readonly SortSpec<K>[]): TItem[] {
-    // Date parsing and status projection are paid once per row for the entire sort.
+    return this.rank(items, sort, false);
+  }
+
+  /** Yield candidates in cursor order when the caller only needs an initial page. */
+  *ordered(items: readonly TItem[], sort: readonly SortSpec<K>[]): IterableIterator<TItem> {
+    yield* this.rank(items, sort, true);
+  }
+
+  private rank(items: readonly TItem[], sort: readonly SortSpec<K>[], incremental: false): TItem[];
+  private rank(
+    items: readonly TItem[],
+    sort: readonly SortSpec<K>[],
+    incremental: true,
+  ): Iterable<TItem>;
+  private rank(
+    items: readonly TItem[],
+    sort: readonly SortSpec<K>[],
+    incremental: boolean,
+  ): Iterable<TItem> {
+    // Date parsing and status projection are paid once per candidate.
+    let hasInvalidNumber = false;
+    const readValue = (item: TItem, key: K) => {
+      const value = this.config.getSortValue(item, key);
+      if (typeof value === "number" && Number.isNaN(value)) hasInvalidNumber = true;
+      return value;
+    };
+    const tieBreak = (left: TItem, right: TItem) =>
+      this.config.getId(left).localeCompare(this.config.getId(right));
     if (sort.length === 1) {
       const { key, direction } = sort[0]!;
       const sign = direction === "asc" ? 1 : -1;
-      const rows = items.map((item) => ({ item, value: this.config.getSortValue(item, key) }));
-      rows.sort(
+      const rows = items.map((item, index) => ({ item, index, value: readValue(item, key) }));
+      return rankRows(
+        rows,
         (left, right) =>
-          sign * compareValues(left.value, right.value) ||
-          this.config.getId(left.item).localeCompare(this.config.getId(right.item)),
+          sign * compareValues(left.value, right.value) || tieBreak(left.item, right.item),
+        incremental && !hasInvalidNumber,
       );
-      return rows.map(({ item }) => item);
     }
-    const rows = items.map((item) => ({
+    const rows = items.map((item, index) => ({
       item,
-      values: sort.map(({ key }) => this.config.getSortValue(item, key)),
+      index,
+      values: sort.map(({ key }) => readValue(item, key)),
     }));
-    rows.sort((left, right) => {
-      for (let i = 0; i < sort.length; i++) {
-        const order = compareValues(left.values[i]!, right.values[i]!);
-        if (order !== 0) return sort[i]!.direction === "asc" ? order : -order;
-      }
-      return this.config.getId(left.item).localeCompare(this.config.getId(right.item));
-    });
-    return rows.map(({ item }) => item);
+    return rankRows(
+      rows,
+      (left, right) => {
+        for (let i = 0; i < sort.length; i++) {
+          const order = compareValues(left.values[i]!, right.values[i]!);
+          if (order !== 0) return sort[i]!.direction === "asc" ? order : -order;
+        }
+        return tieBreak(left.item, right.item);
+      },
+      incremental && !hasInvalidNumber,
+    );
   }
 
   compareWithCursor(item: TItem, cursor: DecodedCursor<K>, sort: readonly SortSpec<K>[]): number {
@@ -85,6 +116,42 @@ export class SortablePager<TItem, K extends string> {
   decode(token: string, sort: readonly SortSpec<K>[]): DecodedCursor<K> {
     return decodeCursor(token, sort, this.config.validKeys, this.config.label);
   }
+}
+
+function rankRows<T, Row extends { item: T; index: number }>(
+  rows: Row[],
+  compare: (left: Row, right: Row) => number,
+  incremental: boolean,
+): Iterable<T> {
+  if (!incremental) return rows.sort(compare).map(({ item }) => item);
+  return heapOrder(rows, (left, right) => compare(left, right) || left.index - right.index);
+}
+
+function* heapOrder<T, Row extends { item: T }>(
+  rows: Row[],
+  compare: (left: Row, right: Row) => number,
+): IterableIterator<T> {
+  function siftDown(index: number, row: Row): void {
+    for (let child = 2 * index + 1; child < rows.length; child = 2 * index + 1) {
+      if (child + 1 < rows.length && compare(rows[child + 1]!, rows[child]!) < 0) child++;
+      if (compare(row, rows[child]!) <= 0) break;
+      rows[index] = rows[child]!;
+      index = child;
+    }
+    rows[index] = row;
+  }
+  for (let index = Math.floor(rows.length / 2) - 1; index >= 0; index--) {
+    siftDown(index, rows[index]!);
+  }
+  // If a caller rejects many candidates, finish with the engine's full-array sort.
+  const remaining = rows.length - Math.ceil(rows.length / 8);
+  while (rows.length > remaining) {
+    const first = rows[0]!;
+    const last = rows.pop()!;
+    if (rows.length > 0) siftDown(0, last);
+    yield first.item;
+  }
+  for (const row of rows.sort(compare)) yield row.item;
 }
 
 export { CursorError };
