@@ -100,7 +100,28 @@ export function createNativeTerminalScreenModel(
     );
     const nextMode = nextFirstRow >= bottomViewport.firstRow ? "following" : "scrolled";
     scrollState = { mode: nextMode, firstRow: nextFirstRow };
-    return render(input);
+    // Render directly from the bounds already read: re-entering render()
+    // re-read bounds and re-resolved the viewport for the same frame.
+    const viewport = options.terminal.getViewportState({
+      firstRow: nextFirstRow,
+      rowCount: visibleRows,
+    });
+    return {
+      viewport,
+      scroll: {
+        mode: nextMode,
+        firstRow: nextFirstRow,
+        visibleRows,
+        oldestRow: bounds.oldestRow,
+        newestRow: bounds.newestRow,
+        currentViewport: rowRange({
+          firstRow: nextFirstRow,
+          visibleRows,
+          newestRow: bounds.newestRow,
+        }),
+        bottomViewport,
+      },
+    };
   }
 
   return {
