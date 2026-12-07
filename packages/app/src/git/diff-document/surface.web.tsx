@@ -181,6 +181,9 @@ export function DiffSurface(props: DiffSurfaceProps) {
   const measurement =
     readyTypographyResource === typographyResource ? typographyResource.measureText : null;
   const reviewActions = props.mode.kind === "working" ? props.mode.reviewActions : undefined;
+  // A wider window skips rebuilds within tall files while keeping per-file controls bounded.
+  const tallFileWindowViewports = props.displayPreferences.wrapLines ? 32 : 20;
+  const windowViewports = props.files.length <= 4 ? tallFileWindowViewports : 2;
   const model = useMemo(() => {
     if (!loadedTypography || !measurement) {
       return emptyDiffDocumentModel({
@@ -204,7 +207,11 @@ export function DiffSurface(props: DiffSurfaceProps) {
         binary: t("workspace.git.diff.binaryFile"),
         tooLarge: t("workspace.git.diff.tooLarge"),
       },
-      materializationWindow: diffMaterializationWindow(fileWindowTop, viewport.height),
+      materializationWindow: diffMaterializationWindow(
+        fileWindowTop,
+        viewport.height,
+        windowViewports,
+      ),
       materializationAnchor: previousModelRef.current
         ? captureScrollAnchor(previousModelRef.current, scrollTopRef.current)
         : null,
@@ -224,6 +231,7 @@ export function DiffSurface(props: DiffSurfaceProps) {
     loadedTypography,
     viewport.width,
     viewport.height,
+    windowViewports,
     workspaceCache,
   ]);
   modelRef.current = model;
@@ -232,10 +240,10 @@ export function DiffSurface(props: DiffSurfaceProps) {
       resolveVisibleFileSections({
         files: model.files,
         scrollTop: fileWindowTop,
-        viewportHeight: viewport.height,
+        viewportHeight: viewport.height * (windowViewports - 1),
         overscan: viewport.height * 2,
       }).files,
-    [fileWindowTop, model.files, viewport.height],
+    [fileWindowTop, model.files, viewport.height, windowViewports],
   );
 
   const paintStickyHeaderPool = useCallback(
@@ -474,12 +482,12 @@ export function DiffSurface(props: DiffSurfaceProps) {
   }, [props.files]);
   const updateFileWindow = useCallback(
     (scrollTop: number) => {
-      const windowTop = diffInteractionWindowTop(scrollTop, viewport.height);
+      const windowTop = diffInteractionWindowTop(scrollTop, viewport.height, windowViewports);
       if (requestedFileWindowTopRef.current === windowTop) return;
       requestedFileWindowTopRef.current = windowTop;
       setFileWindowTop(windowTop);
     },
-    [viewport.height],
+    [viewport.height, windowViewports],
   );
   useLayoutEffect(() => {
     schedulePaint();
