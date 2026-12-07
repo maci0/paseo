@@ -1,5 +1,5 @@
 import type { JsonValue } from "@getpaseo/protocol/agent-types";
-import { findMountedWindowStart } from "@/agent-stream/history-window";
+import { continuesTurn } from "@/agent-stream/turn-membership";
 import { z } from "zod";
 import {
   AgentBackgroundWorkSummarySchema,
@@ -77,6 +77,11 @@ export interface CachedTimeline {
   hasOlder: boolean;
   /** Set when these messages were captured while a turn was open and not yet caught up. */
   unsettledTurn?: UnsettledTurn;
+}
+
+export interface TimelineCacheUpdate extends CachedTimeline {
+  /** Live items captured separately so persistence can read the tail without copying history. */
+  liveHead?: readonly StreamItem[];
 }
 
 const PERSIST_DELAY_MS = 1_000;
@@ -420,7 +425,7 @@ type StructuredReplicaUpsert =
   | { serverId: string; kind: "agent"; id: string; value: Agent }
   | { serverId: string; kind: "workspace"; id: string; value: WorkspaceDescriptor }
   | { serverId: string; kind: "project"; id: string; value: ProjectDescriptor }
-  | { serverId: string; kind: "timeline"; id: string; value: CachedTimeline }
+  | { serverId: string; kind: "timeline"; id: string; value: TimelineCacheUpdate }
   | { serverId: string; kind: "checkpoint"; id: string; value: DirectoryCheckpoint };
 
 const DirectoryCursorSchema = z.strictObject({
@@ -910,32 +915,45 @@ function isTimelineItemStoredLosslessly(item: StreamItem): boolean {
   }
 }
 
-function serializeTimeline(timeline: CachedTimeline): StoredTimeline | null {
-  const canonicalItems = timeline.items.filter(
-    (item) => item.kind !== "user_message" || !isUnreconciledLocalUserMessage(item),
-  );
-  const start = findMountedWindowStart({
-    items: canonicalItems,
-    minMountedCount: MAX_TIMELINE_ITEMS,
-  });
-  const items = canonicalItems
-    .slice(start)
-    .map(serializeTimelineItem)
+function canonicalTimelineTail({ items: history, liveHead }: TimelineCacheUpdate) {
+  const canonicalItems: StreamItem[] = [];
+  let omittedHistory = false;
+  // Walk only the retained tail, then extend it back to a whole turn.
+  for (let index = history.length + (liveHead?.length ?? 0) - 1; index >= 0; index--) {
+    const item = index < history.length ? history[index]! : liveHead![index - history.length]!;
+    if (item.kind === "user_message" && isUnreconciledLocalUserMessage(item)) continue;
+    if (
+      canonicalItems.length >= MAX_TIMELINE_ITEMS &&
+      !continuesTurn(item, canonicalItems[canonicalItems.length - 1]!)
+    ) {
+      omittedHistory = true;
+      break;
+    }
+    canonicalItems.push(item);
+  }
+  return { newestFirst: canonicalItems, omittedHistory };
+}
+
+function serializeTimeline(timeline: TimelineCacheUpdate): StoredTimeline | null {
+  const { newestFirst, omittedHistory } = canonicalTimelineTail(timeline);
+  const items = newestFirst
+    .map((_, index) => serializeTimelineItem(newestFirst[newestFirst.length - index - 1]!))
     .filter((item) => item !== null);
   const range = timeline.range;
   const canPersistCoverage =
     range !== null &&
     range.retainedRanges === undefined &&
-    canonicalItems.length <= MAX_TIMELINE_ITEMS &&
-    items.length === canonicalItems.length &&
-    canonicalItems.every(
+    !omittedHistory &&
+    newestFirst.length <= MAX_TIMELINE_ITEMS &&
+    items.length === newestFirst.length &&
+    newestFirst.every(
       (item) =>
         isTimelineItemStoredLosslessly(item) &&
         item.timelineCursor?.epoch === range.epoch &&
         item.timelineCursor.seq >= range.startSeq &&
         item.timelineCursor.seq <= range.endSeq,
     ) &&
-    canonicalItems.some((item) => item.timelineCursor?.seq === range.endSeq);
+    newestFirst.some((item) => item.timelineCursor?.seq === range.endSeq);
   return {
     agentId: timeline.agentId,
     items,
@@ -1353,7 +1371,7 @@ export class ReplicaCache {
     this.schedulePersist();
   }
 
-  commitTimeline(serverId: string, agentId: string, timeline: CachedTimeline): void {
+  commitTimeline(serverId: string, agentId: string, timeline: TimelineCacheUpdate): void {
     if (!this.activeServerIds.has(serverId)) return;
     if (timeline.agentId !== agentId) throw new Error("Timeline cache key does not match payload");
     this.queueUpsert({ serverId, kind: "timeline", id: agentId, value: timeline });
