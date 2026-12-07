@@ -344,6 +344,95 @@ export async function listComparison(
   }
 }
 
+interface RenameCandidates {
+  added?: string;
+  deleted?: string;
+}
+
+interface ChangedTree {
+  path: string;
+  before: string;
+  after: string;
+}
+
+async function readShallowRenameCandidates(
+  cwd: string,
+  before: string,
+  after: string,
+): Promise<{ paths: RenameCandidates; trees: ChangedTree[] } | null> {
+  const paths: RenameCandidates = {};
+  const trees: ChangedTree[] = [];
+  let ambiguous = false;
+  const output = createGitOutputFields(
+    "\0",
+    rawReader((path, { fields }) => {
+      const [oldMode, newMode, oldOid, newOid, status] = fields;
+      if (oldMode === ":040000" && newMode === "040000" && status === "M") {
+        trees.push({ path, before: oldOid, after: newOid });
+      } else if (oldMode === ":040000" || newMode === "040000" || status === "T") {
+        ambiguous = true;
+      } else if (status === "A" || status === "D") {
+        const key = status === "A" ? "added" : "deleted";
+        if (paths[key] !== undefined) ambiguous = true;
+        paths[key] = path;
+      }
+    }),
+  );
+  const result = await runGitCommand(
+    [
+      "diff-tree",
+      "--no-commit-id",
+      ...GIT_PATCH_FORMAT_ARGS,
+      "--raw",
+      "--no-abbrev",
+      "--no-renames",
+      "-z",
+      before,
+      after,
+    ],
+    {
+      cwd,
+      envOverlay: { GIT_OPTIONAL_LOCKS: "0" },
+      maxOutputBytes: 8 * 1024 * 1024,
+      onStdout: output.write,
+    },
+  );
+  if (result.truncated) return null;
+  output.finish(result.stdout);
+  return ambiguous ? null : { paths, trees };
+}
+
+async function findSingleRenamePair(
+  cwd: string,
+  before: string,
+  after: string,
+): Promise<RenameCandidates | null> {
+  const memo = new Map<string, RenameCandidates>();
+  let reads = 0;
+  async function scan(oldTree: string, newTree: string): Promise<RenameCandidates | null> {
+    const key = `${oldTree}:${newTree}`;
+    const cached = memo.get(key);
+    if (cached) return cached;
+    // shortcut: defer to Git after 16 distinct subtree pairs, increase only if wide commits benefit.
+    if (++reads > 16) return null;
+    const shallow = await readShallowRenameCandidates(cwd, oldTree, newTree);
+    if (!shallow) return null;
+    const paths = shallow.paths;
+    for (const tree of shallow.trees) {
+      const children = await scan(tree.before, tree.after);
+      if (!children) return null;
+      for (const kind of ["added", "deleted"] as const) {
+        if (children[kind] === undefined) continue;
+        if (paths[kind] !== undefined) return null;
+        paths[kind] = `${tree.path}/${children[kind]}`;
+      }
+    }
+    memo.set(key, paths);
+    return paths;
+  }
+  return scan(before, after);
+}
+
 /** The caller has resolved the commit and parent OIDs with Git. */
 export async function listCommitPathComparison(
   cwd: string,
@@ -363,6 +452,25 @@ export async function listCommitPathComparison(
   const file = scoped.files.find((candidate) => candidate.entry.path === path);
   // A path-only diff cannot see rename partners outside its pathspec.
   if (!parent || !file || file.identity.split(" ", 5)[4]?.startsWith("M")) return scoped;
+  // With at most one source and destination, Git can resolve the same
+  // pairing using just those paths. Reuse identical subtree comparisons.
+  const singlePair = await findSingleRenamePair(cwd, parent, head);
+  if (singlePair) {
+    const { added, deleted } = singlePair;
+    if (!added || !deleted) return scoped;
+    if (path === added || path === deleted) {
+      await scoped.close();
+      const paired = await readComparisonList(
+        { ...compare, commitPaths: [deleted, added] },
+        resolved,
+        null,
+      );
+      return {
+        ...paired,
+        files: paired.files.filter((candidate) => candidate.entry.path === path),
+      };
+    }
+  }
   // Ask Git for the global pairing without generating line counts or loading
   // attributes and highlight inputs for unrelated paths.
   let target: string | null | undefined;
