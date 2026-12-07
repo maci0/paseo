@@ -51,6 +51,7 @@ import {
   previousPageLimit,
   type ProviderErrorRow,
   type SessionsListing,
+  type SessionsQueryResult,
   resolveImportTarget,
   resolveProvidersToFetch,
   requiresImportSessionsHostUpgrade,
@@ -103,6 +104,19 @@ function buildSessionsQueryKey(input: {
     input.limit,
     ...(input.provider === undefined ? [] : [input.provider]),
   ];
+}
+
+function combineSessionsQueries(queries: readonly SessionsQueryResult[]) {
+  return {
+    queries: queries.map(({ data, isFetching, isLoading, isPending, isPlaceholderData }) => ({
+      data,
+      isFetching,
+      isLoading,
+      isPending,
+      isPlaceholderData,
+    })),
+    entryPages: queries.map((query) => query.data?.response?.entries),
+  };
 }
 
 function buildSessionsQueriesConfig(args: {
@@ -586,9 +600,12 @@ export function ImportSessionSheet({
     [queryClient, providersToFetch, visible, client, serverId, scopeCwd, query, pageLimit, t],
   );
 
-  const queries = useQueries({ queries: queriesConfig });
+  const { queries, entryPages } = useQueries({
+    queries: queriesConfig,
+    combine: combineSessionsQueries,
+  });
 
-  const aggregatedEntries = useMemo(() => aggregateSessionEntries(queries), [queries]);
+  const aggregatedEntries = useMemo(() => aggregateSessionEntries(entryPages), [entryPages]);
   const totalAlreadyImportedCount = useMemo(
     () => sumFilteredAlreadyImportedCount(queries),
     [queries],

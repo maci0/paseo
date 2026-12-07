@@ -124,34 +124,26 @@ describe("buildProviderLabelMap", () => {
 
 describe("aggregateSessionEntries", () => {
   it("returns an empty array when no queries have data", () => {
-    expect(aggregateSessionEntries([settled(undefined)])).toEqual([]);
+    expect(aggregateSessionEntries([undefined])).toEqual([]);
   });
 
   it("dedupes by providerId+providerHandleId across query results", () => {
     const result = aggregateSessionEntries([
-      settled({
-        entries: [
-          entry({ providerHandleId: "thread-1", lastActivityAt: "2026-04-30T10:00:00.000Z" }),
-        ],
-      }),
-      settled({
-        entries: [
-          entry({ providerHandleId: "thread-1", lastActivityAt: "2026-04-30T11:00:00.000Z" }),
-          entry({ providerHandleId: "thread-2", lastActivityAt: "2026-04-30T09:00:00.000Z" }),
-        ],
-      }),
+      [entry({ providerHandleId: "thread-1", lastActivityAt: "2026-04-30T10:00:00.000Z" })],
+      [
+        entry({ providerHandleId: "thread-1", lastActivityAt: "2026-04-30T11:00:00.000Z" }),
+        entry({ providerHandleId: "thread-2", lastActivityAt: "2026-04-30T09:00:00.000Z" }),
+      ],
     ]);
     expect(result.map((e) => e.providerHandleId)).toEqual(["thread-1", "thread-2"]);
   });
 
   it("sorts collected entries by lastActivityAt descending", () => {
     const result = aggregateSessionEntries([
-      settled({
-        entries: [
-          entry({ providerHandleId: "old", lastActivityAt: "2026-04-29T10:00:00.000Z" }),
-          entry({ providerHandleId: "new", lastActivityAt: "2026-04-30T10:00:00.000Z" }),
-        ],
-      }),
+      [
+        entry({ providerHandleId: "old", lastActivityAt: "2026-04-29T10:00:00.000Z" }),
+        entry({ providerHandleId: "new", lastActivityAt: "2026-04-30T10:00:00.000Z" }),
+      ],
     ]);
     expect(result.map((e) => e.providerHandleId)).toEqual(["new", "old"]);
   });
