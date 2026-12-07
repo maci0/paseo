@@ -371,6 +371,8 @@ test.each(["worktree", "index", "rev"] as const)(
       await writeFile(join(cwd, "z.txt"), "original line\n".repeat(16) + "renamed line\n");
       await mkdir(join(cwd, "a.txt"));
       await writeFile(join(cwd, "a.txt", "child.txt"), "replacement line\n");
+      const binaryPath = ":binary\tfile\n.bin";
+      await writeFile(join(cwd, binaryPath), Buffer.from([0, 42]));
       git("add", ".");
       if (headKind === "rev") git("-c", "commit.gpgsign=false", "commit", "-m", "rename");
       const head = headKind === "rev" ? { kind: "rev" as const, rev: "HEAD" } : { kind: headKind };
@@ -383,6 +385,15 @@ test.each(["worktree", "index", "rev"] as const)(
       try {
         const file = comparison.files.find((candidate) => candidate.entry.path === "z.txt");
         if (!file) throw new Error("Missing rename");
+        expect(
+          comparison.files.find(({ entry }) => entry.path === binaryPath)?.entry,
+        ).toMatchObject({
+          content: "binary",
+          additions: 0,
+          deletions: 0,
+          body: false,
+        });
+        expect(file.entry.additions).toBe(1);
         expect(file.entry.oldPath).toBe("a.txt");
         const record = await comparison.read(file);
         if (record.kind !== "ready") throw new Error("Expected readable rename");
@@ -435,6 +446,48 @@ test.skipIf(process.platform === "win32")(
     }
   },
 );
+
+test("lists full line counts for short and long untracked text and omits binary bodies", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "diff-untracked-text-"));
+  const git = (...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" });
+  try {
+    git("init", "-b", "main");
+    git(
+      "-c",
+      "user.name=Test",
+      "-c",
+      "user.email=test@example.com",
+      "-c",
+      "commit.gpgsign=false",
+      "commit",
+      "--allow-empty",
+      "-m",
+      "base",
+    );
+    await writeFile(join(cwd, "short.txt"), "é\nlast");
+    await writeFile(join(cwd, "long.txt"), "line\n".repeat(5000));
+    await writeFile(join(cwd, "binary.bin"), Buffer.from([12, 0, 42]));
+    const comparison = await listComparison({
+      cwd,
+      base: { kind: "rev", rev: "HEAD" },
+      head: { kind: "worktree" },
+      highlight: false,
+    });
+    try {
+      expect(
+        comparison.files.map(({ entry }) => [entry.path, entry.additions, entry.body]),
+      ).toEqual([
+        ["binary.bin", 0, false],
+        ["long.txt", 5000, true],
+        ["short.txt", 2, true],
+      ]);
+    } finally {
+      await comparison.close();
+    }
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
 
 test("untracked nested repositories do not hide tracked edits", async () => {
   const cwd = await mkdtemp(join(tmpdir(), "diff-nested-repository-"));

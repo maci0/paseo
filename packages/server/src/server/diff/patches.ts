@@ -16,20 +16,31 @@ export class Patches {
     private options: GitCommandOptions,
     files: ListedFile[],
   ) {
-    this.files = files.filter((file) => file.source.kind === "tracked" && file.entry.body);
+    this.files = files;
   }
   select(paths: ReadonlySet<string>): void {
-    this.files = this.files.filter((file) => paths.has(file.entry.path));
+    this.files = this.files.filter(
+      (file) => paths.has(file.entry.path) && file.source.kind === "tracked" && file.entry.body,
+    );
   }
   async read(file: ListedFile, maxBytes: number): Promise<Patch> {
     const existing = this.pending.get(file.entry.path);
     if (existing) return (await existing).get(file.entry.path) ?? { stdout: "", truncated: false };
     const renamed = file.entry.oldPath !== null;
-    const candidates = this.files.filter(
-      (candidate) => (candidate.entry.oldPath !== null) === renamed,
-    );
-    const index = candidates.indexOf(file);
-    const page = renamed || index < 0 ? [file] : candidates.slice(index, index + 64);
+    const index = this.files.indexOf(file);
+    const page: ListedFile[] = [file];
+    if (!renamed && index >= 0 && file.source.kind === "tracked" && file.entry.body) {
+      for (let next = index + 1; next < this.files.length && page.length < 64; next++) {
+        const candidate = this.files[next]!;
+        if (
+          candidate.source.kind === "tracked" &&
+          candidate.entry.body &&
+          candidate.entry.oldPath === null
+        ) {
+          page.push(candidate);
+        }
+      }
+    }
     this.pending.clear();
     const reading = this.load(page, maxBytes);
     for (const candidate of page) this.pending.set(candidate.entry.path, reading);
