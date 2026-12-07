@@ -1358,9 +1358,9 @@ class AcpRuntime {
       // Let the ACP SDK flush the cancel response on the wire before closing the session/stream.
       await new Promise<void>((resolve) => setImmediate(resolve));
     }
-    if (this.nativeSessionId) {
+    if (this.nativeSessionId && this.agentCapabilities.sessionCapabilities?.close) {
       await withTimeout(
-        this.call(this.connection.closeSession({ sessionId: this.nativeSessionId })),
+        this.call(this.connection.unstable_closeSession({ sessionId: this.nativeSessionId })),
         1_000,
         `ACP session ${this.nativeSessionId} did not close`,
       ).catch(() => undefined);
@@ -1904,11 +1904,20 @@ class AcpRuntime {
       return;
     }
     if (update.sessionUpdate === "usage_update") {
+      // The vendor reports this cost; a non-finite or negative amount is not a
+      // cost. JSON would serialize NaN/Infinity as null, corrupting the usage
+      // the wire schema declares as a number, so drop it like an absent cost.
+      const reportedCost =
+        update.cost?.currency === "USD" &&
+        Number.isFinite(update.cost.amount) &&
+        update.cost.amount >= 0
+          ? update.cost.amount
+          : undefined;
       this.lastUsage = {
         ...this.lastUsage,
         contextWindowUsedTokens: update.used,
         contextWindowMaxTokens: update.size,
-        totalCostUsd: update.cost?.currency === "USD" ? update.cost.amount : undefined,
+        totalCostUsd: reportedCost,
       };
       this.emit({
         type: "session.usage",

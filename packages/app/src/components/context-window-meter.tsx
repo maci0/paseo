@@ -60,6 +60,11 @@ function formatSessionCost(value: number): string | null {
   if (!Number.isFinite(value) || value <= 0) {
     return null;
   }
+  // Sub-cent costs would round to "$0.0000" (free) at four decimals; say so
+  // instead, matching the "<$0.001" convention in the server metrics formatter.
+  if (value < 0.0005) {
+    return "<$0.001";
+  }
   if (value < 0.01) {
     return `$${value.toFixed(4)}`;
   }
