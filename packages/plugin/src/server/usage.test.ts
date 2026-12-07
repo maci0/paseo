@@ -92,7 +92,9 @@ test.each([
   [7200, "7200s", "2-hour", "2h"],
   [86400, "86400s", "1-day", "1d"],
   [90, "90s", "90-second", "90s"],
+  [3661, "3661s", "3661-second", "3661s"],
   [null, "primary", "Primary limit", ""],
+  [1.5, "primary", "Primary limit", ""],
 ])(
   "duration %s owns the window's identity and both names",
   (durationSeconds, id, label, shortLabel) => {
@@ -102,6 +104,10 @@ test.each([
       utilizationPct: 11,
     });
     expect(window).toMatchObject({ id, label, shortLabel, usedPct: 11 });
-    expect(window.durationSeconds).toBe(durationSeconds ?? undefined);
+    const expectedDuration =
+      durationSeconds !== null && Number.isSafeInteger(durationSeconds) && durationSeconds > 0
+        ? durationSeconds
+        : undefined;
+    expect(window.durationSeconds).toBe(expectedDuration);
   },
 );

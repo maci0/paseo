@@ -130,6 +130,13 @@ async function resolveEndpoint(
   }
   throw new DiffReadError("REF_NOT_FOUND", `Revision not found: ${ref}`);
 }
+
+function parseDiffStatCount(value: string): number {
+  if (!/^\d+$/.test(value)) return 0;
+  const parsed = Number(value);
+  return Number.isSafeInteger(parsed) ? parsed : 0;
+}
+
 function parseStats(
   text: string,
 ): Map<string, { additions: number; deletions: number; binary: boolean }> {
@@ -147,8 +154,8 @@ function parseStats(
       path = fields[++index];
     }
     stats.set(path, {
-      additions: Number(add) || 0,
-      deletions: Number(del) || 0,
+      additions: parseDiffStatCount(add),
+      deletions: parseDiffStatCount(del),
       binary: add === "-",
     });
   }

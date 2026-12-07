@@ -1,8 +1,9 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FileTaskStore } from "./task-store.js";
+import { readTaskDocument } from "./task-document.js";
 
 const cryptoState = vi.hoisted(() => ({ collideBudget: 0 }));
 vi.mock("node:crypto", async (importOriginal) => {
@@ -53,6 +54,21 @@ describe("create", () => {
 
     expect(task.priority).toBe(1);
   });
+
+  it.each(["NaN", "high", "9999999999999999999999"])(
+    "treats non-integer persisted priority %s as absent",
+    async (priority) => {
+      const filePath = join(tempDir, "bad-priority.md");
+      await writeFile(
+        filePath,
+        `---\nid: abcdef12\ntitle: Bad\nstatus: open\ndeps: []\ncreated: 2024-01-01T00:00:00.000Z\npriority: ${priority}\n---\n\nBody\n`,
+      );
+
+      const task = await readTaskDocument(filePath);
+
+      expect(task.priority).toBeUndefined();
+    },
+  );
 
   it("creates a task with custom status", async () => {
     const task = await store.create("Draft task", { status: "draft" });

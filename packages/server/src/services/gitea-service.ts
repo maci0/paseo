@@ -428,11 +428,11 @@ export function parseGiteaHostFromRemoteUrl(url: string): string | null {
  * missing/non-numeric value so callers can decide on a fallback.
  */
 function parseGiteaInt(value: string | undefined): number | null {
-  if (value === undefined || value.trim() === "") {
+  if (value === undefined || !/^-?\d+$/.test(value.trim())) {
     return null;
   }
-  const parsed = Number.parseInt(value, 10);
-  return Number.isFinite(parsed) ? parsed : null;
+  const parsed = Number(value.trim());
+  return Number.isSafeInteger(parsed) ? parsed : null;
 }
 
 function parseGiteaBool(value: string | undefined): boolean {
