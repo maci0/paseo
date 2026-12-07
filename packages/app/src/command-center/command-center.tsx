@@ -590,11 +590,7 @@ function useCommandCenterState(
   useEffect(() => {
     const wasOpen = previousOpenRef.current;
     previousOpenRef.current = open;
-    if (open) {
-      const timer = setTimeout(() => getInputHandle()?.focus(), 0);
-      return () => clearTimeout(timer);
-    }
-    if (!wasOpen) return;
+    if (open || !wasOpen) return;
     const element = takeCommandCenterFocusRestoreElement();
     if (!element) return;
     const cancel = focusWithRetries({
@@ -603,7 +599,7 @@ function useCommandCenterState(
       onTimeout: () => actionRegistry.dispatch("paseo/message-input.focus"),
     });
     return cancel;
-  }, [actionRegistry, getInputHandle, open]);
+  }, [actionRegistry, open]);
 
   return {
     open,
@@ -1086,6 +1082,10 @@ export function CommandCenter() {
     visible: state.open,
     isEnabled: showBottomSheet,
     onClose: state.close,
+    onPresented: () => {
+      const input = bottomSheetInputRef.current;
+      if (input && !input.isFocused()) input.focus();
+    },
   });
 
   const handleListLayout = useCallback(
@@ -1100,11 +1100,6 @@ export function CommandCenter() {
     },
     [interaction],
   );
-  useEffect(() => {
-    if (!showBottomSheet || !state.open) return;
-    const timer = setTimeout(() => bottomSheetInputRef.current?.focus(), 300);
-    return () => clearTimeout(timer);
-  }, [showBottomSheet, state.open]);
 
   const renderItem = useCallback(
     ({ item }: ListRenderItemInfo<CommandCenterListRow>) =>
