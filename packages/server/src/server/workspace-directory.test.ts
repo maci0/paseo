@@ -81,6 +81,7 @@ class WorkspaceStatus {
   }> = [];
   readonly scriptReads: string[] = [];
   readonly descriptorReads: string[] = [];
+  readonly nameReads: string[] = [];
   private readonly directory: WorkspaceDirectory;
 
   constructor(preview = false) {
@@ -107,7 +108,10 @@ class WorkspaceStatus {
       listProviderSubagentActivity: async () => this.providerSubagents,
       listTerminalActivityContributions: async () => this.terminals,
       isProviderVisibleToClient: () => true,
-      resolveWorkspaceName: (workspace) => resolveWorkspaceDisplayName(workspace),
+      resolveWorkspaceName: (workspace) => {
+        this.nameReads.push(workspace.workspaceId);
+        return resolveWorkspaceDisplayName(workspace);
+      },
       workspaceScriptsSnapshot: async (workspace) => {
         this.scriptReads.push(workspace.workspaceId);
         return [];
@@ -270,11 +274,12 @@ class WorkspaceStatus {
     });
   }
 
-  workspacePage(cursor?: string, key: "name" | "status_priority" = "name") {
+  workspacePage(cursor?: string, key: "name" | "status_priority" = "name", query?: string) {
     return this.directory.listFetchEntries({
       type: "fetch_workspaces_request",
       requestId: "workspace-page",
       sort: [{ key, direction: "asc" }],
+      ...(query === undefined ? {} : { filter: { query } }),
       page: { limit: 1, cursor },
     });
   }
@@ -322,6 +327,8 @@ test.each(["agent", "terminal", "provider subagent"] as const)(
     const first = await scenario.workspacePage(undefined, "status_priority");
     expect(first.entries).toHaveLength(1);
     expect(first.entries[0].status).toBe("running");
+    expect(first.entries[0].name).toBe("main");
+    expect(scenario.nameReads).toEqual([]);
     if (source !== "agent") expect(first.entries[0].statusEnteredAt).toBe(updatedAt);
     expect(first.entries[0].workspaceDirectory).toBeTruthy();
     expect(scenario.descriptorReads).toEqual([first.entries[0].id]);
@@ -332,6 +339,17 @@ test.each(["agent", "terminal", "provider subagent"] as const)(
     expect(scenario.descriptorReads).toEqual([first.entries[0].id, second.entries[0].id]);
   },
 );
+
+test("uses workspace names for ordering, cursors, and query matches", async () => {
+  const scenario = new WorkspaceStatus(true);
+  scenario.hasWorktreeWorkspace();
+  const first = await scenario.workspacePage();
+  expect(first.entries[0].name).toBe("feature");
+  const second = await scenario.workspacePage(first.pageInfo.nextCursor!);
+  expect(second.entries[0].name).toBe("main");
+  const filtered = await scenario.workspacePage(undefined, "status_priority", "feature");
+  expect(filtered.entries.map(({ name }) => name)).toEqual(["feature"]);
+});
 
 interface AgentState {
   id: string;

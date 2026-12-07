@@ -77,7 +77,6 @@ type WorkspacePageFields = Pick<
   WorkspaceDescriptorPayload,
   | "id"
   | "projectId"
-  | "name"
   | "status"
   | "activityAt"
   | "background"
@@ -85,7 +84,7 @@ type WorkspacePageFields = Pick<
   | "lastUserMessageAt"
   | "archivingAt"
   | "statusEnteredAt"
->;
+> & { name?: string };
 
 type WorkspaceStatusLookup = (id: string) => Pick<WorkspacePageFields, "status"> | undefined;
 
@@ -279,7 +278,7 @@ export class WorkspaceDirectory {
         case "activity_at":
           return workspace.activityAt ? Date.parse(workspace.activityAt) : null;
         case "name":
-          return workspace.name.toLocaleLowerCase();
+          return workspace.name?.toLocaleLowerCase() ?? null;
         case "project_id":
           return workspace.projectId.toLocaleLowerCase();
         default:
@@ -450,6 +449,7 @@ export class WorkspaceDirectory {
     records: PersistedWorkspaceRecord[],
     persistedProjects: PersistedProjectRecord[],
     requestedIds: Set<string> | undefined,
+    resolveNames: boolean,
   ): Promise<WorkspacePagePreview[]> {
     const activity = await this.readWorkspaceActivity(requestedIds);
     const projects = activeProjectsById(persistedProjects);
@@ -469,7 +469,9 @@ export class WorkspaceDirectory {
       const preview: WorkspacePagePreview = {
         id,
         projectId: record.projectId,
-        name: this.deps.resolveWorkspaceName(record, { includeGitData: true }),
+        name: resolveNames
+          ? this.deps.resolveWorkspaceName(record, { includeGitData: true })
+          : undefined,
         background: record.background,
         status: (hasStatuses ? statuses.get(id)?.status : undefined) ?? "done",
         activityAt: null,
@@ -820,7 +822,7 @@ export class WorkspaceDirectory {
       id: workspace.id,
       projectId: workspace.projectId,
       background: workspace.background === true,
-      getName: () => workspace.name,
+      getName: () => workspace.name ?? "",
       filter,
     });
   }
@@ -831,22 +833,32 @@ export class WorkspaceDirectory {
     filter: FetchWorkspacesRequestFilter | undefined;
     deferScripts: boolean;
     preview: boolean;
+    sort: readonly FetchWorkspacesRequestSort[];
   }): Promise<WorkspacePageCandidate[]> {
-    const { activeRecords, persistedProjects, filter, deferScripts, preview } = input;
+    const { activeRecords, persistedProjects, filter, deferScripts, preview, sort } = input;
     const candidateRecords = activeRecords.filter((workspace) =>
       this.matchesRecordFilter({ workspace, filter }),
     );
     if (candidateRecords.length === 0) {
       return [];
     }
+    const hasQuery = Boolean(filter?.query?.trim());
     const isScoped =
       Boolean(filter?.projectId?.trim()) ||
-      Boolean(filter?.query?.trim()) ||
+      hasQuery ||
       candidateRecords.length < activeRecords.length;
     const requestedIds = isScoped
       ? new Set(candidateRecords.map((workspace) => workspace.workspaceId))
       : undefined;
-    if (preview) return this.buildPagePreviews(candidateRecords, persistedProjects, requestedIds);
+    if (preview) {
+      const resolveNames = hasQuery || sort.some(({ key }) => key === "name");
+      return this.buildPagePreviews(
+        candidateRecords,
+        persistedProjects,
+        requestedIds,
+        resolveNames,
+      );
+    }
     return Array.from(
       (
         await this.buildDescriptorsForRecords({
@@ -893,15 +905,13 @@ export class WorkspaceDirectory {
     return Promise.all(
       page.map(async (candidate) => {
         if (!("record" in candidate)) return candidate;
-        const { record, projectRecord, ...fields } = candidate;
-        return {
-          ...(await this.deps.buildWorkspaceDescriptor({
-            workspace: record,
-            projectRecord,
-            includeGitData: true,
-          })),
-          ...fields,
-        };
+        const { record, projectRecord, name, ...fields } = candidate;
+        const descriptor = await this.deps.buildWorkspaceDescriptor({
+          workspace: record,
+          projectRecord,
+          includeGitData: true,
+        });
+        return { ...descriptor, ...fields, name: name ?? descriptor.name };
       }),
     );
   }
@@ -931,6 +941,7 @@ export class WorkspaceDirectory {
       filter,
       deferScripts,
       preview,
+      sort,
     });
     entries = entries.filter((workspace) => this.matchesFilter({ workspace, filter }));
     const filteredCount = entries.length;
