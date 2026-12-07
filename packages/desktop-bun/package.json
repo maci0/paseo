@@ -1,6 +1,6 @@
 {
   "name": "@getpaseo/desktop-bun",
-  "version": "0.20.0-bun.81",
+  "version": "0.20.0-bun.82",
   "private": true,
   "description": "Paseo Bun AOT + Elysia + Tauri v2 desktop",
   "type": "module",

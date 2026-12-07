@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Paseo Bun",
-  "version": "0.20.0-bun.81",
+  "version": "0.20.0-bun.82",
   "identifier": "sh.paseo.bun",
   "build": {
     "frontendDist": "ui"
