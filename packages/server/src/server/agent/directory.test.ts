@@ -2,7 +2,7 @@ import { resolveWorkspaceRootAgent } from "../workspace-directory.js";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, expect, test } from "vitest";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 import { createTestLogger } from "../../test-utils/test-logger.js";
 import { buildStoredAgentPayload } from "./agent-projections.js";
@@ -22,6 +22,7 @@ let storage: AgentStorage;
 let directory: AgentDirectory;
 let registeredProviders: string[];
 let projected: string[];
+const readWorkspace = vi.fn<(id: string) => Promise<PersistedWorkspaceRecord | null>>();
 
 function workspace(workspaceId: string, background: boolean): PersistedWorkspaceRecord {
   return {
@@ -53,14 +54,15 @@ beforeEach(async () => {
   await storage.upsert({ ...base, id: "in-background-workspace", workspaceId: "hidden" });
   await storage.upsert({ ...base, id: "internal", workspaceId: "open", internal: true });
   const workspaces = [workspace("open", false), workspace("hidden", true)];
+  readWorkspace
+    .mockReset()
+    .mockImplementation(async (id) => workspaces.find((entry) => entry.workspaceId === id) ?? null);
   registeredProviders = ["codex"];
   projected = [];
   directory = new AgentDirectory({
     storage,
     manager: { listAgents: () => [] },
-    workspaces: {
-      get: async (id) => workspaces.find((entry) => entry.workspaceId === id) ?? null,
-    },
+    workspaces: { get: readWorkspace },
     projectLive: () => {
       throw new Error("No live agents in this suite");
     },
@@ -136,6 +138,7 @@ test("inclusive lists show every background agent", async () => {
 
 test("workspace-only visibility hides agent-level background agents from older clients", async () => {
   expect(await listedIds("workspaces")).toEqual(["in-background-workspace", "visible"]);
+  expect(readWorkspace).not.toHaveBeenCalled();
 });
 
 test("includes applies the same visibility to a single agent", async () => {
