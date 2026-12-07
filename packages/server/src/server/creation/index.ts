@@ -273,7 +273,16 @@ export class CreationService {
       return;
     }
     if (await exists(kind, id)) throw new Error(`${kind}_id_conflict`);
-    await writeFile(file, identity, { flag: "wx", mode: 0o600 });
+    try {
+      await writeFile(file, identity, { flag: "wx", mode: 0o600 });
+    } catch (error) {
+      // A concurrent claim for a different identity won the exclusive create
+      // between the check above and this write; surface the same conflict the
+      // pre-check would have raised instead of a raw EEXIST.
+      if ((error as NodeJS.ErrnoException).code === "EEXIST")
+        throw new Error(`${kind}_id_conflict`, { cause: error });
+      throw error;
+    }
   }
   private observe(identity: string, observer: Observer): () => void {
     const observers = this.observers.get(identity) ?? new Set<Observer>();

@@ -178,7 +178,10 @@ export function createWorkerTerminalManager(
   const terminalActivityTokenById = new Map<string, string>();
   // Creation owns a reference to the session independently of the live-terminal
   // index. Only terminalCreated registers it; terminalExit removes it permanently.
-  const pendingCreationsById = new Map<string, { session: TerminalSession | null }>();
+  const pendingCreationsById = new Map<
+    string,
+    { session: TerminalSession | null; settled: Promise<void> }
+  >();
   const terminalsChangedListeners = new Set<TerminalsChangedListener>();
   const terminalActivityListeners = new Set<TerminalActivityListener>();
   const terminalWorkspaceContributionChangedListeners =
@@ -554,6 +557,16 @@ export function createWorkerTerminalManager(
     });
   }
 
+  // A second create for an id already being created must not clobber the
+  // first one's pending record: the terminalCreated event resolves by id,
+  // so the first caller would never see its session. Queue behind it.
+  async function awaitPriorCreation(terminalId: string): Promise<void> {
+    const priorCreation = pendingCreationsById.get(terminalId);
+    if (priorCreation) {
+      await priorCreation.settled;
+    }
+  }
+
   function handleWorkerEvent(message: TerminalWorkerToParentMessage): void {
     switch (message.type) {
       case "terminalCreated": {
@@ -840,8 +853,15 @@ export function createWorkerTerminalManager(
       const terminalId = options.id ?? randomUUID();
       const activityToken = createActivityToken();
       const terminalActivityUrl = managerOptions.getTerminalActivityUrl?.() ?? null;
+      await awaitPriorCreation(terminalId);
       terminalActivityTokenById.set(terminalId, activityToken);
-      const creation = { session: null as TerminalSession | null };
+      let settleCreation: (() => void) | undefined;
+      const creation = {
+        session: null as TerminalSession | null,
+        settled: new Promise<void>((resolve) => {
+          settleCreation = resolve;
+        }),
+      };
       pendingCreationsById.set(terminalId, creation);
       try {
         const environment = resolveCreateEnvironment();
@@ -864,7 +884,10 @@ export function createWorkerTerminalManager(
         terminalActivityTokenById.delete(terminalId);
         throw error;
       } finally {
-        pendingCreationsById.delete(terminalId);
+        if (pendingCreationsById.get(terminalId) === creation) {
+          pendingCreationsById.delete(terminalId);
+        }
+        settleCreation?.();
       }
     },
 
