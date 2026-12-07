@@ -34,6 +34,16 @@ export function diffEntryHeaders(entries: DiffEntry[]): DiffFileHeader[] {
     status: entry.content === "binary" ? "binary" : "ok",
   }));
 }
+export function sumDiffHeaders(files: readonly DiffFileHeader[]) {
+  let additions = 0;
+  let deletions = 0;
+  for (const file of files) {
+    additions += file.additions;
+    deletions += file.deletions;
+  }
+  return { additions, deletions };
+}
+
 export interface CheckoutDiffResult {
   files: ParsedDiffFile[];
   entries: DiffEntry[] | null;
