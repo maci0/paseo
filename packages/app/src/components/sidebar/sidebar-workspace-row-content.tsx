@@ -389,7 +389,12 @@ function getStatusDotColorStyle(bucket: SidebarStateBucket) {
 
 export const sidebarWorkspaceRowStyles = StyleSheet.create((theme) => ({
   rowHoverWeb: {
-    _web: { _hover: { backgroundColor: theme.colors.surfaceSidebarHover } },
+    _web: {
+      _hover: {
+        backgroundColor: theme.colors.surfaceSidebarHover,
+        "--sidebar-timestamp-hover-color": theme.colors.foregroundSidebarHover,
+      },
+    },
   },
   // How far a workspace row sits inside the group header above it — a project row or a
   // status group header. Both groupings share this one indent, so every grouped workspace row

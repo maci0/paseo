@@ -1,6 +1,7 @@
 import { Text } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
 import { DiffStat } from "@/components/diff-stat";
+import { isWeb } from "@/constants/platform";
 import type { SidebarWorkspaceEntry } from "@/hooks/use-sidebar-workspaces-list";
 import { useAppSettings } from "@/hooks/use-settings";
 import type { SidebarWorkspaceTrailing } from "@/hooks/use-settings";
@@ -74,7 +75,7 @@ function WorkspaceTimestamp({
     <Text
       style={[
         styles.timestamp,
-        backdrop === "surfaceSidebarHover" && styles.hovered,
+        !isWeb && backdrop === "surfaceSidebarHover" && styles.hovered,
         backdrop === "surfaceSidebarSelected" && styles.selected,
       ]}
       numberOfLines={1}
@@ -93,6 +94,9 @@ const styles = StyleSheet.create((theme) => ({
     height: 20,
     lineHeight: 20,
     color: theme.colors.foregroundExtraMuted,
+    _web: {
+      color: `var(--sidebar-timestamp-hover-color, ${theme.colors.foregroundExtraMuted})`,
+    },
     fontSize: theme.fontSize.sm,
     fontWeight: theme.fontWeight.normal,
     flexShrink: 0,
