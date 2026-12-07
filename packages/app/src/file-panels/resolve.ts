@@ -32,13 +32,17 @@ export interface FilePanelResolution<Candidate> {
 }
 
 export function filePanelExtension(path: string): string {
-  const name = filePanelBasename(path);
+  return extensionOfName(filePanelBasename(path));
+}
+
+function extensionOfName(name: string): string {
   const dot = name.lastIndexOf(".");
   return dot < 0 ? "" : name.slice(dot + 1).toLowerCase();
 }
 
 function filePanelBasename(path: string): string {
-  return path.trim().split(/[\\/]/).pop() ?? "";
+  const trimmed = path.trim();
+  return trimmed.slice(Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\")) + 1);
 }
 
 /** Which files an association applies to: one extension, or one exact filename. */
@@ -55,11 +59,6 @@ export function parseFilePanelSelectorKey(selectorKey: string): FilePanelSelecto
   const separator = selectorKey.indexOf(":");
   const kind = selectorKey.slice(0, separator) === "name" ? "name" : "ext";
   return { kind, value: selectorKey.slice(separator + 1) };
-}
-
-function matchesFiles(file: FilePanelFile, files: FilePanelFiles): boolean {
-  if (files === "all") return true;
-  return matchesName(filePanelBasename(file.path), filePanelExtension(file.path), files);
 }
 
 function claimsFilename(files: FilePanelFiles, filename: string): boolean {
@@ -120,10 +119,12 @@ export function resolveFilePanel<Candidate extends FilePanelCandidate>(input: {
   choice?: string | null;
 }): FilePanelResolution<Candidate> {
   const { file, associations } = input;
+  const filename = filePanelBasename(file.path);
+  const extension = extensionOfName(filename);
   const matching = input.candidates.filter(
     (candidate) =>
       (candidate.fileKind === undefined || candidate.fileKind === file.kind) &&
-      matchesFiles(file, candidate.files),
+      (candidate.files === "all" || matchesName(filename, extension, candidate.files)),
   );
   const claimedByBuiltin = matching.some(
     (candidate) => candidate.builtin && candidate.files !== "all",
@@ -131,11 +132,10 @@ export function resolveFilePanel<Candidate extends FilePanelCandidate>(input: {
   const candidates = claimedByBuiltin
     ? matching.filter((candidate) => !isBuiltinFloor(candidate))
     : matching;
-  const filename = filePanelBasename(file.path);
   const matchedFilename = candidates.some((candidate) => claimsFilename(candidate.files, filename));
   const selectorKey = matchedFilename
     ? filePanelSelectorKey({ kind: "name", value: filename })
-    : filePanelSelectorKey({ kind: "ext", value: filePanelExtension(file.path) });
+    : filePanelSelectorKey({ kind: "ext", value: extension });
   const associated = candidates.find((candidate) => candidate.id === associations[selectorKey]);
   const chosen = candidates.find((candidate) => candidate.id === input.choice);
   const panel = chosen ?? associated ?? candidates[0] ?? null;
