@@ -71,6 +71,8 @@ interface CachedProjectIconSnapshot {
   snapshot: ProjectIconSnapshot;
 }
 
+const PROJECT_ICON_SNAPSHOT_CACHE_MAX = 512;
+
 /** Keeps the icon bytes served by a session aligned with its advertised revision. */
 export class ProjectIconReader {
   private readonly snapshots = new Map<string, CachedProjectIconSnapshot>();
@@ -85,11 +87,18 @@ export class ProjectIconReader {
     // A read that started before a concurrent refresh must not overwrite the
     // newer cached snapshot when it finishes last.
     if (this.generations.get(project.projectId) === generation) {
+      this.snapshots.delete(project.projectId);
       this.snapshots.set(project.projectId, {
         projectRevision: project.customIconRevision ?? null,
         rootPath: project.rootPath,
         snapshot,
       });
+      while (this.snapshots.size > PROJECT_ICON_SNAPSHOT_CACHE_MAX) {
+        const oldest = this.snapshots.keys().next().value;
+        if (!oldest) break;
+        this.snapshots.delete(oldest);
+        this.generations.delete(oldest);
+      }
     }
     return snapshot;
   }

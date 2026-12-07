@@ -83,18 +83,35 @@ function httpsTextPattern(forgeReferencePattern?: string): RegExp {
 
 export type MarkdownDestinations = "host" | "https";
 
+const INLINE_CODE_PATTERN_CACHE_MAX = 128;
+const inlineCodePatterns = new Map<string, RegExp>();
+const EMPTY_INLINE_CODE_PATTERN = /^(?:https?:\/\/[^\s<>]+)$/;
+
+function inlineCodePattern(inlineCodePaths: ReadonlySet<string>): RegExp {
+  if (inlineCodePaths.size === 0) return EMPTY_INLINE_CODE_PATTERN;
+  // Sorted join: same path set from a growing streaming source hits one entry.
+  const key = [...inlineCodePaths].sort().join("\u0000");
+  let pattern = inlineCodePatterns.get(key);
+  if (!pattern) {
+    const alternatives = key
+      .split("\u0000")
+      .map((path) => path.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+    pattern = new RegExp(String.raw`^(?:https?://[^\s<>]+|${alternatives.join("|")})$`);
+    if (inlineCodePatterns.size >= INLINE_CODE_PATTERN_CACHE_MAX) {
+      inlineCodePatterns.clear();
+    }
+    inlineCodePatterns.set(key, pattern);
+  }
+  return pattern;
+}
+
 function linkMetadata(inlineCodePaths: ReadonlySet<string>, forgeReferencePattern?: string) {
   // The engine accepts regexes on both platforms. Classify complete code spans
   // first, then pass literal matches rather than maintaining a second path grammar.
-  const alternatives = [...inlineCodePaths].map((path) =>
-    path.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"),
-  );
   return {
     linkRecognition: {
       text: textPattern(forgeReferencePattern),
-      inlineCode: new RegExp(
-        String.raw`^(?:https?://[^\s<>]+${alternatives.length ? `|${alternatives.join("|")}` : ""})$`,
-      ),
+      inlineCode: inlineCodePattern(inlineCodePaths),
     },
     linkSource: markdownLinkSource,
   };
