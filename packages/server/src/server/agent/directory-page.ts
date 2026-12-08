@@ -152,4 +152,135 @@ export async function collectAgentDirectoryBatches<K extends string>({
   let ranked: AgentDirectoryCandidate[] = [];
   let placements = new Map<AgentDirectoryCandidate, ProjectPlacementPayload>();
   const size = options.limit + 1;
+  const matchesSearch = options.search ? prepareAgentHistoryQuery(options.search, { oneWorkspace: Boolean(options.filter?.workspaceId) }) : null;
   options.signal?.throwIfAborted();
+  for await (const candidates of batches) {
+    const previousSize = ranked.length;
+    const ordered = !options.search;
+    await collectAgentDirectoryPage({
+      ...options,
+      matchesSearch,
+      candidates: ordered ? pager.ordered(candidates, sort, size * 2, cursor) : candidates,
+      acceptsCandidate:
+        !ordered && cursor
+          ? (candidate) => pager.compareWithCursor(candidate, cursor, sort) > 0
+          : undefined,
+      onMatch(candidate, project) {
+        ranked.push(candidate);
+        placements.set(candidate, project);
+        return ordered && ranked.length - previousSize === size;
+      },
+    });
+    options.signal?.throwIfAborted();
+    if (ranked.length !== previousSize) {
+      ranked = pager.take(ranked, sort, size);
+      placements = new Map(ranked.map((candidate) => [candidate, placements.get(candidate)!]));
+    }
+    if (ranked.length === size && batches.historyBoundary) {
+      const boundary = batches.historyBoundary();
+      const last = ranked[size - 1]!;
+      const lastUpdatedAt = candidateUpdatedAtMs(last);
+      const lastId = ("stored" in last ? last.stored : last).id;
+      if (
+        boundary.updatedAt < lastUpdatedAt ||
+        (boundary.updatedAt === lastUpdatedAt &&
+          boundary.id !== undefined &&
+          boundary.id.localeCompare(lastId) >= 0)
+      )
+        break;
+    }
+  }
+  return ranked.map((candidate) => ({
+    agent: candidateSnapshot(candidate),
+    project: placements.get(candidate)!,
+  }));
+}
+
+export async function collectAgentDirectoryPage({
+  candidates,
+  limit,
+  getPlacement,
+  filter,
+  search,
+  signal,
+  matchesSearch = search ? prepareAgentHistoryQuery(search, { oneWorkspace: Boolean(filter?.workspaceId) }) : null,
+  acceptsCandidate,
+  onMatch,
+}: CollectOptions): Promise<Entry[]> {
+  signal?.throwIfAborted();
+  const entries: Entry[] = [];
+  const iterator = candidates[Symbol.iterator]();
+  let candidatesThisTurn = 0;
+  let complete = false;
+
+  function rowFor(candidate: AgentDirectoryCandidate) {
+    return "stored" in candidate ? candidate.stored : candidate;
+  }
+
+  function append(candidate: AgentDirectoryCandidate, project: Placement): void {
+    if (!project || (matchesSearch && !matchesSearch({ agent: rowFor(candidate), project })))
+      return;
+    if (onMatch && "stored" in candidate && filter?.thinkingOptionId === undefined) {
+      const { archivedAt, internal, labels, lastStatus, requiresAttention } = candidate.stored;
+      const agent = { archivedAt, internal, labels, status: lastStatus, requiresAttention };
+      if (matchesAgentUpdatesFilter({ agent, project, filter })) {
+        complete = onMatch(candidate, project) === true;
+      }
+      return;
+    }
+    const agent = candidateSnapshot(candidate);
+    if (!matchesAgentUpdatesFilter({ agent, project, filter })) return;
+    if (onMatch) complete = onMatch(candidate, project) === true;
+    else {
+      entries.push({ agent, project });
+      complete = entries.length > limit;
+    }
+  }
+
+  function placementFor(candidate: AgentDirectoryCandidate) {
+    if (acceptsCandidate && !acceptsCandidate(candidate)) return null;
+    return getPlacement(rowFor(candidate).workspaceId);
+  }
+
+  async function appendColdBatch(
+    candidate: AgentDirectoryCandidate,
+    placement: Promise<Placement>,
+  ) {
+    const batch = [candidate];
+    const pending: (Placement | Promise<Placement>)[] = [placement];
+    while (batch.length < 25) {
+      const following = iterator.next();
+      if (following.done) break;
+      batch.push(following.value);
+      pending.push(placementFor(following.value));
+    }
+    const resolved = await Promise.all(pending);
+    signal?.throwIfAborted();
+    for (let index = 0; index < batch.length && !complete; index++) {
+      append(batch[index]!, resolved[index]!);
+    }
+    return batch.length;
+  }
+
+  try {
+    for (let next = iterator.next(); !next.done; next = iterator.next()) {
+      const candidate = next.value;
+      const placement = placementFor(candidate);
+      if (placement instanceof Promise) {
+        candidatesThisTurn += (await appendColdBatch(candidate, placement)) - 1;
+      } else {
+        append(candidate, placement);
+      }
+      if (complete) return entries;
+      // A sparse search can otherwise keep the daemon from servicing other requests.
+      if (++candidatesThisTurn >= CANDIDATES_PER_TURN) {
+        candidatesThisTurn = 0;
+        await setImmediate();
+        signal?.throwIfAborted();
+      }
+    }
+    return entries;
+  } finally {
+    iterator.return?.();
+  }
+}
