@@ -27,6 +27,7 @@ import {
 } from "./state";
 import { isWeb } from "@/constants/platform";
 import { createValidatedPersistStorage } from "@/storage/validated-persist-storage";
+import { deferWebPersistWrites } from "@/storage/deferred-web-persist-storage";
 export type {
   DesktopSidebarState,
   LeftSidebarPresentation,
@@ -139,6 +140,18 @@ const projectPanelState = (() => {
     return next;
   };
 })();
+
+const validatedPanelStorage = createValidatedPersistStorage(
+  AsyncStorage,
+  PanelPersistedStateSchema,
+  {
+    skipUnchanged: true,
+  },
+);
+const panelStorage =
+  isWeb && typeof window !== "undefined"
+    ? deferWebPersistWrites(validatedPanelStorage, window)
+    : validatedPanelStorage;
 
 export const usePanelStore = create<PanelState>()(
   persist(
@@ -284,9 +297,7 @@ export const usePanelStore = create<PanelState>()(
     {
       name: "panel-state",
       version: 17,
-      storage: createValidatedPersistStorage(AsyncStorage, PanelPersistedStateSchema, {
-        skipUnchanged: true,
-      }),
+      storage: panelStorage,
       migrate: (persistedState, version) => migratePanelState(persistedState, version),
       partialize: projectPanelState,
     },

@@ -25,7 +25,7 @@ export function deferWebPersistWrites<State>(
   }
 
   function flushDeferred() {
-    void flush().catch((error: unknown) => console.warn("Failed to save workspace layouts", error));
+    void flush().catch((error: unknown) => console.warn("Failed to save deferred state", error));
   }
 
   return {
