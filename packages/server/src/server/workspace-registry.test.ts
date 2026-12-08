@@ -2,13 +2,14 @@ import os from "node:os";
 import path from "node:path";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync, readFileSync } from "node:fs";
 
-import { beforeEach, afterEach, describe, expect, test } from "vitest";
+import { beforeEach, afterEach, describe, expect, test, vi } from "vitest";
 
 import { createTestLogger } from "../test-utils/test-logger.js";
 import { writeJsonFileAtomic } from "./atomic-file.js";
 import { openDaemonDatabase, DatabaseSchemaTooNewError } from "./database/index.js";
 import { timelineSchema } from "./agent/timeline/index.js";
 import {
+  SqliteWorkspaceRegistryStorage,
   workspaceRegistrySchema,
   WORKSPACE_REGISTRY_READER_VERSION,
 } from "./workspace-registry-storage.js";
@@ -111,6 +112,10 @@ test("migrates a legacy workspace snapshot and persists only changed SQLite rows
   const databasePath = path.join(directory, "paseo.db");
   const logger = createTestLogger();
   const modules = [timelineSchema, workspaceRegistrySchema];
+  const beforeProjectIndex = {
+    ...workspaceRegistrySchema,
+    migrations: workspaceRegistrySchema.migrations.slice(0, 2),
+  };
   const first = createPersistedWorkspaceRecord({
     workspaceId: "first",
     projectId: "project",
@@ -123,9 +128,14 @@ test("migrates a legacy workspace snapshot and persists only changed SQLite rows
   const snapshot = JSON.stringify([first, { ...first, workspaceId: "second" }]);
   try {
     writeFileSync(file, snapshot);
-    const database = openDaemonDatabase({ path: databasePath, modules, logger });
+    const database = openDaemonDatabase({
+      path: databasePath,
+      modules: [timelineSchema, beforeProjectIndex],
+      logger,
+    });
     try {
       const registry = new FileBackedWorkspaceRegistry(file, logger, { database });
+      expect(await registry.get("first")).toEqual(first);
       expect((await registry.listActive()).map(({ workspaceId }) => workspaceId)).toEqual([
         "first",
         "second",
@@ -137,20 +147,81 @@ test("migrates a legacy workspace snapshot and persists only changed SQLite rows
       expect(await registry.archive("second", first.updatedAt)).toBe(true);
       await registry.update("second", (record) => ({ ...record, cwd: "/moved" }));
       await registry.remove("first");
+      await registry.upsert({ ...first, workspaceId: "active", cwd: "/active", archivedAt: "" });
+      await registry.upsert({
+        ...first,
+        workspaceId: "other",
+        projectId: "other-project",
+        cwd: "/other",
+      });
       expect(readFileSync(file, "utf8")).toBe(snapshot);
     } finally {
       database.close();
     }
 
     const reopened = openDaemonDatabase({ path: databasePath, modules, logger });
+    const scan = vi.spyOn(SqliteWorkspaceRegistryStorage.prototype, "readRecords");
     try {
       const registry = new FileBackedWorkspaceRegistry(file, logger, { database: reopened });
+      await registry.initialize();
+      expect(await registry.get("first")).toBeNull();
+      expect(await registry.get("second")).toMatchObject({
+        title: "Updated",
+        archivedAt: first.updatedAt,
+      });
+      expect(await registry.listAtPath("/workspace")).toEqual([]);
+      expect((await registry.listAtPath("/moved/."))[0]?.workspaceId).toBe("second");
+      const requested = [
+        "other",
+        ...Array.from({ length: 512 }, (_, i) => `missing-${i}`),
+        "active",
+        "other",
+      ];
+      expect((await registry.getMany(requested)).map(({ workspaceId }) => workspaceId)).toEqual([
+        "other",
+        "active",
+      ]);
+      expect(
+        (await registry.listActiveForProject("project")).map(({ workspaceId }) => workspaceId),
+      ).toEqual(["active"]);
+      await Promise.all([
+        registry.update("second", (record) => ({ ...record, title: "Updated twice" })),
+        registry.update("second", (record) => ({ ...record, displayName: "Renamed" })),
+      ]);
+      expect(scan).not.toHaveBeenCalled();
+      expect((await registry.listActive()).map(({ workspaceId }) => workspaceId)).toEqual([
+        "active",
+        "other",
+      ]);
+      expect(scan).toHaveBeenLastCalledWith(expect.any(Function), true);
       expect(await registry.listAll()).toMatchObject([
-        { workspaceId: "second", title: "Updated", archivedAt: first.updatedAt, cwd: "/moved" },
+        {
+          workspaceId: "second",
+          title: "Updated twice",
+          displayName: "Renamed",
+          archivedAt: first.updatedAt,
+          cwd: "/moved",
+        },
+        { workspaceId: "active", archivedAt: "", cwd: "/active" },
+        { workspaceId: "other", projectId: "other-project", cwd: "/other" },
       ]);
       expect(await registry.listAtPath("/workspace")).toEqual([]);
       expect((await registry.listAtPath("/moved"))[0]?.workspaceId).toBe("second");
+      expect(scan).toHaveBeenCalledTimes(2);
+      expect(scan).toHaveBeenLastCalledWith(expect.any(Function));
+      expect((await registry.getMany(requested)).map(({ workspaceId }) => workspaceId)).toEqual([
+        "other",
+        "active",
+      ]);
+      await registry.update("active", (record) => ({ ...record, projectId: "other-project" }));
+      expect(await registry.listActiveForProject("project")).toEqual([]);
+      expect(
+        (await registry.listActiveForProject("other-project")).map(
+          ({ workspaceId }) => workspaceId,
+        ),
+      ).toEqual(["active", "other"]);
     } finally {
+      scan.mockRestore();
       reopened.close();
     }
 

@@ -87,6 +87,7 @@ import {
   type TerminalWorkspaceContributionChangedEvent,
 } from "../terminal/terminal-manager.js";
 import { TerminalSessionController } from "../terminal/terminal-session-controller.js";
+import type { TerminalSession } from "../terminal/terminal.js";
 import type { TerminalActivity } from "@getpaseo/protocol/terminal-activity";
 import {
   type BinaryFrame,
@@ -228,6 +229,7 @@ import {
 } from "./workspace-registry-model.js";
 import { resolveRegisteredWorkspaceIdForPath } from "./resolve-workspace-id-for-path.js";
 import {
+  listActiveWorkspacesForProject,
   resolveActiveProjectWorkspaces,
   resolveProjectDisplayName,
   resolveWorkspaceDisplayName,
@@ -323,7 +325,6 @@ import {
   projectWorkspaceDescriptorRecord,
   resolveWorkspaceDescriptorName,
   resolveWorkspaceRootAgent,
-  summarizeFetchWorkspacesEntries,
   registeredWorkspaceIdsOnCheckout,
   WorkspaceDirectory,
   type WorkspaceUpdatesFilter,
@@ -1541,7 +1542,8 @@ export class Session {
         this.agentDirectory.workspaceLastUserMessageTimes(workspaceIds),
       listProviderSubagentActivity: (parentIds) =>
         this.agentManager.listProviderSubagentActivity(parentIds),
-      listTerminalActivityContributions: () => this.listTerminalActivityContributions(),
+      listTerminalActivityContributions: (workspaceIds) =>
+        this.listTerminalActivityContributions(workspaceIds),
       isProviderVisibleToClient: (provider) => this.isProviderVisibleToClient(provider),
       resolveWorkspaceName: (workspace, nameOptions) =>
         this.resolveWorkspaceDescriptorName(workspace, nameOptions),
@@ -2283,12 +2285,10 @@ export class Session {
       if (this.isCleanedUp) {
         return;
       }
-      const projectWorkspaceIds = (await this.workspaceRegistry.listActive())
-        .filter(
-          (workspace) =>
-            workspace.projectId === mutation.projectId &&
-            !this.workspaceRegistry.isBroadcastDeferred?.(workspace.workspaceId),
-        )
+      const projectWorkspaceIds = (
+        await listActiveWorkspacesForProject(this.workspaceRegistry, mutation.projectId)
+      )
+        .filter((workspace) => !this.workspaceRegistry.isBroadcastDeferred?.(workspace.workspaceId))
         .map((workspace) => workspace.workspaceId);
 
       if (mutation.kind === "remove") {
@@ -4483,10 +4483,11 @@ export class Session {
 
       // Re-emit descriptors for every workspace under this project so the new
       // resolved name lands in the UI immediately.
-      const workspaces = await this.workspaceRegistry.listActive();
-      const affectedWorkspaceIds = workspaces
-        .filter((workspace) => workspace.projectId === existing.projectId)
-        .map((workspace) => workspace.workspaceId);
+      const workspaces = await listActiveWorkspacesForProject(
+        this.workspaceRegistry,
+        existing.projectId,
+      );
+      const affectedWorkspaceIds = workspaces.map((workspace) => workspace.workspaceId);
       if (affectedWorkspaceIds.length > 0) {
         await this.emitWorkspaceUpdatesForWorkspaceIds(affectedWorkspaceIds);
       }
@@ -4535,9 +4536,9 @@ export class Session {
       });
       await this.emitProjectUpdate({ kind: "upsert", project: updated });
 
-      const affectedWorkspaceIds = (await this.workspaceRegistry.listActive())
-        .filter((workspace) => workspace.projectId === projectId)
-        .map((workspace) => workspace.workspaceId);
+      const affectedWorkspaceIds = (
+        await listActiveWorkspacesForProject(this.workspaceRegistry, projectId)
+      ).map((workspace) => workspace.workspaceId);
       if (affectedWorkspaceIds.length > 0) {
         await this.emitWorkspaceUpdatesForWorkspaceIds(affectedWorkspaceIds);
       }
@@ -4581,8 +4582,9 @@ export class Session {
     try {
       const project = await this.projectRegistry.get(projectId);
       const resolvedProjectId = project?.projectId ?? projectId;
-      const projectWorkspaces = (await this.workspaceRegistry.listActive()).filter(
-        (workspace) => workspace.projectId === resolvedProjectId,
+      const projectWorkspaces = await listActiveWorkspacesForProject(
+        this.workspaceRegistry,
+        resolvedProjectId,
       );
       const activeWorkspaceIds = projectWorkspaces
         .filter((workspace) => !workspace.archivedAt)
@@ -6342,21 +6344,25 @@ export class Session {
     }
   }
 
-  private async listTerminalActivityContributions(): Promise<
-    Array<{ cwd: string; workspaceId?: string; activity: TerminalActivity | null }>
-  > {
-    if (!this.terminalManager) return [];
-    return (await listAllTerminalSessions(this.terminalManager)).map((session) => {
-      const contribution: { cwd: string; workspaceId?: string; activity: TerminalActivity | null } =
-        {
-          cwd: session.cwd,
-          activity: session.getActivity(),
-        };
-      if (session.workspaceId) {
-        contribution.workspaceId = session.workspaceId;
+  private async listTerminalActivityContributions(workspaceIds?: ReadonlySet<string>) {
+    const manager = this.terminalManager;
+    if (!manager) return [];
+    const contributions: Array<{ cwd: string; workspaceId: string; activity: TerminalActivity }> =
+      [];
+    const append = (session: TerminalSession) => {
+      const workspaceId = session.workspaceId;
+      if (!workspaceId || (workspaceIds && !workspaceIds.has(workspaceId))) return;
+      const activity = session.getActivity();
+      if (activity) contributions.push({ cwd: session.cwd, workspaceId, activity });
+    };
+    if (workspaceIds && manager.listTerminalSessions) {
+      for (const id of workspaceIds) {
+        for (const session of manager.listTerminalSessions(id)) append(session);
       }
-      return contribution;
-    });
+    } else {
+      for (const session of await listAllTerminalSessions(manager)) append(session);
+    }
+    return contributions;
   }
 
   /**
@@ -6778,7 +6784,9 @@ export class Session {
     includeScripts = true,
   ): Promise<WorkspaceDescriptorPayload> {
     const resolvedProjectRecord =
-      projectRecord ?? (await this.projectRegistry.get(workspace.projectId));
+      projectRecord === undefined
+        ? await this.projectRegistry.get(workspace.projectId)
+        : projectRecord;
     const snapshot = this.workspaceRuntimeStore.get(workspace.cwd);
     const project = resolvedProjectRecord
       ? await this.buildProjectPlacementForWorkspace(workspace, resolvedProjectRecord)
@@ -7252,9 +7260,9 @@ export class Session {
     }
 
     if (!existingWorkspace.archivedAt) {
-      const activeSiblings = (await this.workspaceRegistry.listActive()).filter(
-        (workspace) => workspace.projectId === existingWorkspace.projectId && !workspace.archivedAt,
-      );
+      const activeSiblings = (
+        await listActiveWorkspacesForProject(this.workspaceRegistry, existingWorkspace.projectId)
+      ).filter((workspace) => !workspace.archivedAt);
       this.sessionLogger.info(
         {
           workspaceId,
@@ -7773,11 +7781,11 @@ export class Session {
           requestId: request.requestId,
           subscriptionId,
           pageInfo: payload.pageInfo,
-          payload: summarizeFetchWorkspacesEntries(payload.entries),
+          entryCount: payload.entries.length,
+          emptyProjectCount: payload.emptyProjects.length,
         },
         "fetch_workspaces_response_ready",
       );
-      const snapshot = this.buildBootstrapSnapshot(clientWorkspaces);
       if (subscription) {
         this.seedWorkspaceSubscriptionSnapshot(
           subscription,
@@ -7797,6 +7805,9 @@ export class Session {
 
       if (subscription) {
         await this.reconcileWorkspaceGitObservers();
+        const snapshot = subscription.pendingUpdatesByWorkspaceId.size
+          ? this.buildBootstrapSnapshot(clientWorkspaces, subscription.pendingUpdatesByWorkspaceId)
+          : undefined;
         this.flushBootstrappedWorkspaceUpdates(subscription, snapshot);
       }
     } catch (error) {
@@ -8124,7 +8135,7 @@ export class Session {
         ...result,
         entries: result.entries.filter(matchesVisibility),
       },
-      clientWorkspaces: allWorkspaces.filter(matchesVisibility),
+      clientWorkspaces: request.subscribe ? allWorkspaces.filter(matchesVisibility) : [],
     };
   }
 
@@ -8134,11 +8145,15 @@ export class Session {
   // so a status-only change (e.g. the unmask case), a statusEnteredAt-only
   // change (e.g. a fresh unmask time), AND a fresher activity all still
   // ship to the client.
-  private buildBootstrapSnapshot(entries: FetchWorkspacesResponseEntry[]): {
+  private buildBootstrapSnapshot(
+    entries: FetchWorkspacesResponseEntry[],
+    pending: ReadonlyMap<string, WorkspaceUpdatePayload>,
+  ): {
     snapshotByWorkspaceId: Map<string, BootstrapUpdateSnapshot>;
   } {
     const snapshotByWorkspaceId = new Map<string, BootstrapUpdateSnapshot>();
     for (const entry of entries) {
+      if (pending.get(entry.id)?.kind !== "upsert") continue;
       const parsedActivity = entry.activityAt ? Date.parse(entry.activityAt) : null;
       snapshotByWorkspaceId.set(entry.id, {
         status: entry.status,

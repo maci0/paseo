@@ -3,6 +3,9 @@ import type { DaemonDatabase, SchemaModule } from "./database/index.js";
 /** The first timeline schema version whose daemon can open a migrated workspace registry. */
 export const WORKSPACE_REGISTRY_READER_VERSION = 5;
 
+const ACTIVE_WORKSPACE = "coalesce(json_extract(record, '$.archivedAt'), '') = ''";
+const WORKSPACE_PROJECT = "json_extract(record, '$.projectId')";
+
 export const workspaceRegistrySchema: SchemaModule = {
   name: "workspace_registry",
   migrations: [
@@ -20,6 +23,20 @@ export const workspaceRegistrySchema: SchemaModule = {
         id INTEGER PRIMARY KEY CHECK (id = 1)
       );
     `),
+    },
+    {
+      up: (sql) =>
+        sql.exec(
+          `CREATE INDEX workspace_registry_active ON workspace_registry_records(position)
+          WHERE ${ACTIVE_WORKSPACE}`,
+        ),
+    },
+    {
+      up: (sql) =>
+        sql.exec(
+          `CREATE INDEX workspace_registry_active_project
+          ON workspace_registry_records(${WORKSPACE_PROJECT}, position) WHERE ${ACTIVE_WORKSPACE}`,
+        ),
     },
   ],
 };
@@ -44,14 +61,67 @@ export class SqliteWorkspaceRegistryStorage<T> {
     });
   }
 
-  readRecords(read: (record: unknown) => void): void {
+  readRecords(read: (record: unknown) => void, activeOnly = false): void {
+    const predicate = activeOnly ? ` WHERE ${ACTIVE_WORKSPACE}` : "";
     this.database.read((sql) => {
       for (const row of sql.iterate<{ record: string }>(
-        "SELECT record FROM workspace_registry_records ORDER BY position",
+        `SELECT record FROM workspace_registry_records${predicate} ORDER BY position`,
       )) {
         read(JSON.parse(row.record));
       }
     });
+  }
+
+  readRecord(id: string): unknown {
+    return this.database.read((sql) => {
+      const row = sql.get<{ record: string }>(
+        "SELECT record FROM workspace_registry_records WHERE id = ?",
+        id,
+      );
+      return row ? JSON.parse(row.record) : undefined;
+    });
+  }
+
+  readRecordsById(ids: readonly string[]): Map<string, unknown> {
+    return this.database.read((sql) => {
+      const records = new Map<string, unknown>();
+      const batchSize = 512;
+      for (let offset = 0; offset < ids.length; offset += batchSize) {
+        const batch = ids.slice(offset, offset + batchSize);
+        const parameters = batch.map(() => "?").join(", ");
+        for (const row of sql.iterate<{ id: string; record: string }>(
+          `SELECT id, record FROM workspace_registry_records WHERE id IN (${parameters})`,
+          ...batch,
+        )) {
+          records.set(row.id, JSON.parse(row.record));
+        }
+      }
+      return records;
+    });
+  }
+
+  readActiveProject(projectId: string, read: (id: string, json: string) => void): void {
+    this.database.read((sql) => {
+      for (const row of sql.iterate<{ id: string; record: string }>(
+        `SELECT id, record FROM workspace_registry_records
+        WHERE ${ACTIVE_WORKSPACE} AND ${WORKSPACE_PROJECT} = ? ORDER BY position`,
+        projectId,
+      )) {
+        read(row.id, row.record);
+      }
+    });
+  }
+
+  recordsAtPath(cwd: string): unknown[] {
+    return this.database.read((sql) =>
+      Array.from(
+        sql.iterate<{ record: string }>(
+          "SELECT record FROM workspace_registry_records WHERE cwd = ? ORDER BY position",
+          cwd,
+        ),
+        (row: { record: string }) => JSON.parse(row.record),
+      ),
+    );
   }
 
   idsAtPath(cwd: string): string[] {

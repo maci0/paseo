@@ -130,12 +130,12 @@ export interface WorkspaceDirectoryDeps {
   logger: pino.Logger;
   projectRegistry: {
     list(): Promise<PersistedProjectRecord[]>;
+    get?(id: string): Promise<PersistedProjectRecord | null>;
   };
-  workspaceRegistry: {
-    listActive(): Promise<PersistedWorkspaceRecord[]>;
-    get(id: string): Promise<PersistedWorkspaceRecord | null>;
-    isPublicationDeferred?(workspaceId: string): boolean;
-  };
+  workspaceRegistry: Pick<
+    WorkspaceRegistry,
+    "listActive" | "listActiveForProject" | "get" | "getMany" | "isPublicationDeferred"
+  >;
   getArchivingAt(workspaceId: string): string | null;
   listAgentPayloads(workspaceIds?: Iterable<string>): Promise<AgentSnapshotPayload[]>;
   workspaceLastUserMessageTimes(
@@ -144,9 +144,9 @@ export interface WorkspaceDirectoryDeps {
   listProviderSubagentActivity(
     parentIds?: Iterable<string>,
   ): Promise<ProviderSubagentWorkspaceActivity[]>;
-  listTerminalActivityContributions(): Promise<
-    Array<{ cwd: string; workspaceId?: string; activity: TerminalActivity | null }>
-  >;
+  listTerminalActivityContributions(
+    workspaceIds?: ReadonlySet<string>,
+  ): Promise<Array<{ cwd: string; workspaceId?: string; activity: TerminalActivity | null }>>;
   isProviderVisibleToClient(provider: string): boolean;
   resolveWorkspaceName(
     workspace: PersistedWorkspaceRecord,
@@ -164,42 +164,6 @@ export interface WorkspaceDirectoryDeps {
   workspaceScriptsSnapshot?(
     workspace: PersistedWorkspaceRecord,
   ): Promise<WorkspaceDescriptorPayload["scripts"]>;
-}
-
-export function summarizeFetchWorkspacesEntries(entries: Iterable<FetchWorkspacesResponseEntry>): {
-  count: number;
-  projectIds: string[];
-  statusCounts: Record<string, number>;
-  workspaces: Array<{
-    id: string;
-    projectId: string;
-    projectDisplayName: string;
-    name: string;
-    status: FetchWorkspacesResponseEntry["status"];
-    workspaceKind: FetchWorkspacesResponseEntry["workspaceKind"];
-    activityAt: string | null;
-  }>;
-} {
-  const workspaces = Array.from(entries, (entry) => ({
-    id: entry.id,
-    projectId: entry.projectId,
-    projectDisplayName: entry.projectDisplayName,
-    name: entry.name,
-    status: entry.status,
-    workspaceKind: entry.workspaceKind,
-    activityAt: entry.activityAt,
-  }));
-  const statusCounts = new Map<string, number>();
-  for (const workspace of workspaces) {
-    statusCounts.set(workspace.status, (statusCounts.get(workspace.status) ?? 0) + 1);
-  }
-
-  return {
-    count: workspaces.length,
-    projectIds: [...new Set(workspaces.map((workspace) => workspace.projectId))],
-    statusCounts: Object.fromEntries(statusCounts),
-    workspaces,
-  };
 }
 
 /**
@@ -520,15 +484,12 @@ export class WorkspaceDirectory {
     if (requestedIds && requestedIds.size === 0) {
       return new Map();
     }
-    const [persistedWorkspaces, persistedProjects] = await Promise.all([
-      requestedIds
-        ? Promise.all(Array.from(requestedIds, (id) => this.deps.workspaceRegistry.get(id))).then(
-            (records) =>
-              records.filter((record): record is PersistedWorkspaceRecord => record !== null),
-          )
-        : this.deps.workspaceRegistry.listActive(),
-      this.deps.projectRegistry.list(),
-    ]);
+    const [persistedWorkspaces, persistedProjects] = requestedIds
+      ? await this.readRequestedRecords([...requestedIds])
+      : await Promise.all([
+          this.deps.workspaceRegistry.listActive(),
+          this.deps.projectRegistry.list(),
+        ]);
     const activeRecords = activeWorkspaceRecords(persistedWorkspaces, persistedProjects).filter(
       (workspace) => !this.deps.workspaceRegistry.isPublicationDeferred?.(workspace.workspaceId),
     );
@@ -538,6 +499,24 @@ export class WorkspaceDirectory {
       includeGitData: options.includeGitData,
       requestedIds,
     });
+  }
+
+  private async readRequestedRecords(ids: readonly string[]) {
+    const { workspaceRegistry, projectRegistry } = this.deps;
+    const workspaces = workspaceRegistry.getMany
+      ? await workspaceRegistry.getMany(ids)
+      : (await Promise.all(ids.map((id) => workspaceRegistry.get(id)))).filter(
+          (record): record is PersistedWorkspaceRecord => record !== null,
+        );
+    const getProject = projectRegistry.get?.bind(projectRegistry);
+    if (!getProject) return [workspaces, await projectRegistry.list()] as const;
+    const projects = await Promise.all(
+      Array.from(new Set(workspaces.map((record) => record.projectId)), getProject),
+    );
+    return [
+      workspaces,
+      projects.filter((record): record is PersistedProjectRecord => record !== null),
+    ] as const;
   }
 
   private async buildDescriptorsForRecords(options: {
@@ -639,7 +618,7 @@ export class WorkspaceDirectory {
     const [agents, providerSubagentActivity, terminalContributions] = await Promise.all([
       agentPayloads,
       providerActivity,
-      this.deps.listTerminalActivityContributions(),
+      this.deps.listTerminalActivityContributions(requestedIds),
     ]);
 
     // Background agents report to their creator; they never move the workspace's status.
@@ -1255,6 +1234,18 @@ export class WorkspaceDirectory {
     );
   }
 
+  private readPageRecords(projectId: string | undefined) {
+    const { workspaceRegistry, projectRegistry } = this.deps;
+    return Promise.all([
+      projectId && workspaceRegistry.listActiveForProject
+        ? workspaceRegistry.listActiveForProject(projectId)
+        : workspaceRegistry.listActive(),
+      projectId && projectRegistry.get
+        ? projectRegistry.get(projectId).then((project) => (project ? [project] : []))
+        : projectRegistry.list(),
+    ]);
+  }
+
   async listFetchEntries(request: FetchWorkspacesRequestMessage): Promise<{
     entries: FetchWorkspacesResponseEntry[];
     emptyProjects: WorkspaceProjectDescriptor[];
@@ -1262,10 +1253,9 @@ export class WorkspaceDirectory {
   }> {
     const filter = normalizeFetchWorkspacesFilter(request);
     const sort = this.pager.normalizeSort(request.sort);
-    const [persistedWorkspaces, persistedProjects] = await Promise.all([
-      this.deps.workspaceRegistry.listActive(),
-      this.deps.projectRegistry.list(),
-    ]);
+    const [persistedWorkspaces, persistedProjects] = await this.readPageRecords(
+      filter?.projectId?.trim(),
+    );
     const limit = request.page?.limit ?? 200;
     const cursorToken = request.page?.cursor;
     const emptyProjects = this.resolveFetchEmptyProjects({
