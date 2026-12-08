@@ -23,6 +23,7 @@ import { createViewedTimelineSync } from "@/timeline/viewed-timeline-sync";
 import { buildWorkspaceTabPersistenceKey, type WorkspaceTab } from "@/workspace-tabs/model";
 import { defaultChangesState, type ChangesState } from "@/panels/changes/state";
 import { defaultFileState, type FileState } from "@/panels/file/state";
+import { focusTabInLayout, selectTabInPaneInLayout } from "./workspace-layout-actions";
 import {
   canDismissPaneInLayout,
   collectAllPanes,
@@ -53,6 +54,28 @@ import {
   createWorkspaceLayoutWriteSchema,
   WorkspaceLayoutPersistedStateSchema,
 } from "./workspace-layout-storage";
+
+it("preserves validated parent links across focus changes", () => {
+  const tabs = ["parent", "child"].map((tabId) => ({
+    tabId,
+    createdAt: 1,
+    target: { kind: "agent", agentId: tabId },
+  }));
+  const layout = normalizeLayout({
+    root: { kind: "pane", pane: { id: "main", tabs, focusedTabId: "parent" } },
+    focusedPaneId: "main",
+    parentTabIdByTabId: { child: "parent" },
+  });
+  const focused = focusTabInLayout({ layout, tabId: "child" })!;
+  expect(focused.parentTabIdByTabId).toBe(layout.parentTabIdByTabId);
+  const selected = selectTabInPaneInLayout({ layout: focused, paneId: "main", tabId: "parent" });
+  expect(selected?.parentTabIdByTabId).toBe(layout.parentTabIdByTabId);
+
+  const unchecked = { ...layout, parentTabIdByTabId: { child: "parent", missing: "parent" } };
+  expect(focusTabInLayout({ layout: unchecked, tabId: "child" })?.parentTabIdByTabId).toEqual({
+    child: "parent",
+  });
+});
 
 it("validates an updated workspace while reusing previously validated layouts", () => {
   const schema = createWorkspaceLayoutWriteSchema();
