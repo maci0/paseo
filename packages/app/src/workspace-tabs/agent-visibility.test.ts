@@ -5,6 +5,7 @@ import { createWorkspaceLayoutStore } from "@/stores/workspace-layout-store";
 import {
   buildWorkspaceTabSnapshot,
   createWorkspaceAgentVisibilitySelector,
+  createWorkspacePendingDraftSelector,
   deriveWorkspaceAgentVisibility,
   shouldPruneWorkspaceAgentTab,
   workspaceAgentVisibilityEqual,
@@ -724,4 +725,26 @@ describe("workspace agent visibility", () => {
       expect(workspaceAgentVisibilityEqual(a, b)).toBe(true);
     });
   });
+});
+
+it("selects active pending creates only from drafts in this workspace and host", () => {
+  const select = createWorkspacePendingDraftSelector(
+    [{ target: { kind: "agent", agentId: "a" } }, { target: { kind: "draft", draftId: "draft" } }],
+    "host",
+  );
+  const pending = {
+    draftId: "draft",
+    serverId: "host",
+    workspaceId: "workspace",
+    agentId: null,
+    clientMessageId: "message",
+    text: "",
+    timestamp: 0,
+    lifecycle: "active" as const,
+  };
+  const unrelated = { ...pending, draftId: "unrelated" };
+  expect(select({ pendingByDraftId: { unrelated } })).toBe(false);
+  expect(select({ pendingByDraftId: { draft: { ...pending, serverId: "other" } } })).toBe(false);
+  expect(select({ pendingByDraftId: { draft: { ...pending, lifecycle: "sent" } } })).toBe(false);
+  expect(select({ pendingByDraftId: { draft: pending, unrelated } })).toBe(true);
 });

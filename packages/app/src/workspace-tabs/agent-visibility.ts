@@ -1,3 +1,5 @@
+import type { PendingCreateAttempt } from "@/stores/create-flow-store";
+import type { WorkspaceTab } from "@/workspace-tabs/model";
 import type { Agent } from "@/stores/session-store";
 import type { WorkspaceTabSnapshot } from "@/stores/workspace-layout-actions";
 import { isWorkspaceRootAgent } from "@/subagents/policies";
@@ -115,6 +117,21 @@ export function createWorkspaceAgentVisibilitySelector(input: {
     }
     return previousVisibility;
   };
+}
+
+export function createWorkspacePendingDraftSelector(
+  tabs: Iterable<Pick<WorkspaceTab, "target">>,
+  serverId: string,
+) {
+  const draftIds: string[] = [];
+  for (const { target } of tabs) {
+    if (target.kind === "draft") draftIds.push(target.draftId);
+  }
+  return (state: { pendingByDraftId: Record<string, PendingCreateAttempt> }) =>
+    draftIds.some((draftId) => {
+      const pending = state.pendingByDraftId[draftId];
+      return pending?.serverId === serverId && pending.lifecycle === "active";
+    });
 }
 
 export function buildWorkspaceTabSnapshot(input: {
