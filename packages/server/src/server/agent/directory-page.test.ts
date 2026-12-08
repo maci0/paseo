@@ -6,7 +6,7 @@ import type { AgentDirectoryCandidate } from "./directory.js";
 import {
   cacheAgentPagePlacements,
   collectAgentDirectoryPage,
-  collectAgentDirectorySearchBatches,
+  collectAgentDirectoryBatches,
   collectAgentDirectorySearchPage,
 } from "./directory-page.js";
 
@@ -135,7 +135,7 @@ test("selective search keeps exact cursor order when the ranked prefix has too f
     }
   }
   expect(
-    await collectAgentDirectorySearchBatches({
+    await collectAgentDirectoryBatches({
       ...options,
       filter: { statuses: [...options.filter.statuses] },
       batches: batches(),
@@ -145,6 +145,36 @@ test("selective search keeps exact cursor order when the ranked prefix has too f
     }),
   ).toEqual(expected);
   expect(result).toEqual(expected);
+});
+
+test("unfiltered batches preserve cursor order and stop resolving lower-ranked placements", async () => {
+  const pager = new SortablePager<AgentDirectoryCandidate, "rank">({
+    validKeys: ["rank"],
+    defaultSort: [{ key: "rank", direction: "desc" }],
+    label: "test",
+    getId: (row) => ("stored" in row ? row.stored : row).id,
+    getSortValue: (row) => Number(("stored" in row ? row.stored : row).id),
+  });
+  const sort = pager.normalizeSort(undefined);
+  const rows = Array.from({ length: 100 }, (_, index) =>
+    agent(String(index), index % 2 === 0 ? "visible" : "missing"),
+  );
+  const cursor = pager.decode(pager.encode(rows[97]!, sort), sort);
+  const getPlacement = vi.fn((id) => (id === "visible" ? placement : null));
+  async function* batches() {
+    yield rows.slice(0, 50);
+    yield rows.slice(50);
+  }
+  const result = await collectAgentDirectoryBatches({
+    batches: batches(),
+    getPlacement,
+    pager,
+    sort,
+    cursor,
+    limit: 2,
+  });
+  expect(result.map((entry) => entry.agent.id)).toEqual(["96", "94", "92"]);
+  expect(getPlacement).toHaveBeenCalledTimes(11);
 });
 
 test("search projects only the selected stored tail when filtering on stored fields", async () => {

@@ -3167,6 +3167,11 @@ test("fetch_agent_history_request pages archived historical rows separately", as
     },
   ];
 
+  session.agentDirectory.archivedCandidateBatches = async () =>
+    (async function* () {
+      yield await session.agentDirectory.listCandidates();
+    })();
+
   await session.handleMessage({
     type: "fetch_agent_history_request",
     requestId: "req-history",
@@ -3417,6 +3422,8 @@ test("fetch_agent_history_request skips rows whose workspace project record is m
       updatedAt: "2026-03-01T12:00:00.000Z",
     }),
   ];
+
+  session.agentDirectory.archivedCandidateBatches = async () => null;
 
   await session.handleMessage({
     type: "fetch_agent_history_request",

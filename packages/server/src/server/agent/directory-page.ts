@@ -53,7 +53,10 @@ interface CollectOptions {
   filter?: AgentFilter;
   search?: string;
   acceptsCandidate?: (candidate: AgentDirectoryCandidate) => boolean;
-  onMatch?: (candidate: AgentDirectoryCandidate, project: ProjectPlacementPayload) => void;
+  onMatch?: (
+    candidate: AgentDirectoryCandidate,
+    project: ProjectPlacementPayload,
+  ) => boolean | void;
 }
 
 export async function collectAgentDirectorySearchPage<K extends string>({
@@ -118,7 +121,7 @@ export async function collectAgentDirectorySearchPage<K extends string>({
   ];
 }
 
-export async function collectAgentDirectorySearchBatches<K extends string>({
+export async function collectAgentDirectoryBatches<K extends string>({
   batches,
   pager,
   sort,
@@ -135,15 +138,18 @@ export async function collectAgentDirectorySearchBatches<K extends string>({
   const size = options.limit + 1;
   for await (const candidates of batches) {
     const previousSize = ranked.length;
+    const ordered = !options.search;
     await collectAgentDirectoryPage({
       ...options,
-      candidates,
-      acceptsCandidate: cursor
-        ? (candidate) => pager.compareWithCursor(candidate, cursor, sort) > 0
-        : undefined,
+      candidates: ordered ? pager.ordered(candidates, sort, size * 2, cursor) : candidates,
+      acceptsCandidate:
+        !ordered && cursor
+          ? (candidate) => pager.compareWithCursor(candidate, cursor, sort) > 0
+          : undefined,
       onMatch(candidate, project) {
         ranked.push(candidate);
         placements.set(candidate, project);
+        return ordered && ranked.length - previousSize === size;
       },
     });
     if (ranked.length === previousSize) continue;
@@ -169,6 +175,7 @@ export async function collectAgentDirectoryPage({
   const entries: Entry[] = [];
   const iterator = candidates[Symbol.iterator]();
   let candidatesThisTurn = 0;
+  let complete = false;
 
   function rowFor(candidate: AgentDirectoryCandidate) {
     return "stored" in candidate ? candidate.stored : candidate;
@@ -180,13 +187,18 @@ export async function collectAgentDirectoryPage({
     if (onMatch && "stored" in candidate && filter?.thinkingOptionId === undefined) {
       const { archivedAt, internal, labels, lastStatus, requiresAttention } = candidate.stored;
       const agent = { archivedAt, internal, labels, status: lastStatus, requiresAttention };
-      if (matchesAgentUpdatesFilter({ agent, project, filter })) onMatch(candidate, project);
+      if (matchesAgentUpdatesFilter({ agent, project, filter })) {
+        complete = onMatch(candidate, project) === true;
+      }
       return;
     }
     const agent = candidateSnapshot(candidate);
     if (!matchesAgentUpdatesFilter({ agent, project, filter })) return;
-    if (onMatch) onMatch(candidate, project);
-    else entries.push({ agent, project });
+    if (onMatch) complete = onMatch(candidate, project) === true;
+    else {
+      entries.push({ agent, project });
+      complete = entries.length > limit;
+    }
   }
 
   function placementFor(candidate: AgentDirectoryCandidate) {
@@ -207,7 +219,7 @@ export async function collectAgentDirectoryPage({
       pending.push(placementFor(following.value));
     }
     const resolved = await Promise.all(pending);
-    for (let index = 0; index < batch.length && entries.length <= limit; index++) {
+    for (let index = 0; index < batch.length && !complete; index++) {
       append(batch[index]!, resolved[index]!);
     }
     return batch.length;
@@ -222,7 +234,7 @@ export async function collectAgentDirectoryPage({
       } else {
         append(candidate, placement);
       }
-      if (entries.length > limit) return entries;
+      if (complete) return entries;
       // A sparse search can otherwise keep the daemon from servicing other requests.
       if (++candidatesThisTurn >= CANDIDATES_PER_TURN) {
         candidatesThisTurn = 0;

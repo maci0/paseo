@@ -97,7 +97,7 @@ import { SortablePager, type SortSpec } from "./pagination/sortable-pager.js";
 import {
   cacheAgentPagePlacements,
   collectAgentDirectoryPage,
-  collectAgentDirectorySearchBatches,
+  collectAgentDirectoryBatches,
   collectAgentDirectorySearchPage,
 } from "./agent/directory-page.js";
 import type { SpeechToTextProvider, TextToSpeechProvider } from "./speech/speech-provider.js";
@@ -6508,9 +6508,9 @@ export class Session {
     activeWorkspaces: Awaited<ReturnType<Session["listActiveProjectWorkspaces"]>> | null,
   ): Promise<FetchAgentsResponseEntry[]> {
     const { search, pager, sort, cursor, limit } = options;
-    if (search && directoryFilter.includeUnavailablePersisted && directoryFilter.includeArchived) {
+    if (directoryFilter.includeUnavailablePersisted && directoryFilter.includeArchived) {
       const batches = await this.agentDirectory.archivedCandidateBatches(directoryFilter);
-      if (batches) return collectAgentDirectorySearchBatches({ ...options, batches });
+      if (batches) return collectAgentDirectoryBatches({ ...options, batches });
     }
     let agents = await this.agentDirectory.listCandidates(directoryFilter);
     if (activeWorkspaces) {
