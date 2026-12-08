@@ -1,3 +1,5 @@
+import { inheritWorkspaceAgentVisibility } from "@/workspace-tabs/agent-visibility";
+import { inheritManagedSubagentIndex } from "@/subagents/managed-index";
 import equal from "fast-deep-equal";
 import { create } from "zustand";
 import { subscribeWithSelector } from "zustand/middleware";
@@ -55,7 +57,7 @@ import {
   type AgentLastActivityCommitter,
 } from "@/runtime/activity";
 import {
-  buildWorkspaceAgentActivityIndex,
+  updateWorkspaceAgentActivityIndex,
   type WorkspaceAgentActivity,
 } from "@/utils/workspace-agent-activity";
 import {
@@ -873,6 +875,7 @@ interface SessionStoreActions {
   setAgents: (
     serverId: string,
     agents: Map<string, Agent> | ((prev: Map<string, Agent>) => Map<string, Agent>),
+    changedAgentId?: string,
   ) => void;
   setAgentDetails: (
     serverId: string,
@@ -1933,7 +1936,7 @@ export const useSessionStore = create<SessionStore>()(
       },
 
       // Agents
-      setAgents: (serverId, agents) => {
+      setAgents: (serverId, agents, changedAgentId) => {
         set((prev) => {
           const session = prev.sessions[serverId];
           if (!session) {
@@ -1949,6 +1952,10 @@ export const useSessionStore = create<SessionStore>()(
           if (!projected) {
             return prev;
           }
+          if (changedAgentId !== undefined && session.agentOverlays.size === 0) {
+            inheritManagedSubagentIndex(session.agents, projected.agents, serverId, changedAgentId);
+            inheritWorkspaceAgentVisibility(session.agents, projected.agents, changedAgentId);
+          }
           return {
             ...prev,
             sessions: {
@@ -1958,9 +1965,11 @@ export const useSessionStore = create<SessionStore>()(
                 agents: projected.agents,
                 agentOverlays: projected.overlays,
                 agentOverlayBases: projected.bases,
-                workspaceAgentActivity: buildWorkspaceAgentActivityIndex(
+                workspaceAgentActivity: updateWorkspaceAgentActivityIndex(
+                  session.agents,
                   projected.agents,
                   session.workspaceAgentActivity,
+                  session.agentOverlays.size === 0 ? changedAgentId : undefined,
                 ),
               },
             },
@@ -2039,6 +2048,8 @@ export const useSessionStore = create<SessionStore>()(
           }
           const nextMap =
             nextAgent === currentProjected ? targetMap : new Map(targetMap).set(agentId, nextAgent);
+          if (inAgents) inheritManagedSubagentIndex(targetMap, nextMap, serverId, agentId);
+          inheritWorkspaceAgentVisibility(targetMap, nextMap, agentId);
           return {
             ...prev,
             sessions: {
@@ -2053,9 +2064,11 @@ export const useSessionStore = create<SessionStore>()(
                       workspaceAgentActivity:
                         nextMap === session.agents
                           ? session.workspaceAgentActivity
-                          : buildWorkspaceAgentActivityIndex(
+                          : updateWorkspaceAgentActivityIndex(
+                              session.agents,
                               nextMap,
                               session.workspaceAgentActivity,
+                              agentId,
                             ),
                     }
                   : { agentDetails: nextMap }),
