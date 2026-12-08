@@ -880,7 +880,7 @@ export class WorkspaceDirectory {
       Boolean(filter?.projectId?.trim()) ||
       hasQuery ||
       candidateRecords.length < activeRecords.length;
-    const requestedIds = isScoped ? collectWorkspaceIds(candidateRecords) : undefined;
+    const requestedIds = isScoped ? await collectWorkspaceIds(candidateRecords) : undefined;
     if (preview && !hasQuery && sort.length === 1 && sort[0]?.key === "activity_at") {
       // Workspace previews have a null activity key. Rank persisted IDs before allocating previews.
       const page = await this.selectWorkspacePage(
@@ -1059,12 +1059,12 @@ export class WorkspaceDirectory {
     );
     if (listedCount <= limit) return undefined;
     const page = await this.selectWorkspacePage(this.activityPager, records, sort, limit, cursor);
+    const requested = await collectWorkspaceIds(records);
     const selected = await workspaceRegistry.getMany(
       page.pagedEntries.map((row) => row.workspaceId),
     );
     if (!this.matchesProjectedPage(page.pagedEntries, selected)) return undefined;
 
-    const requested = collectWorkspaceIds(records);
     const previews = records.length
       ? await this.buildPagePreviews(selected, projects, requested, false, records)
       : [];
@@ -1175,9 +1175,16 @@ export class WorkspaceDirectory {
   }
 }
 
-function collectWorkspaceIds(records: readonly WorkspaceActivityRecord[]): Set<string> {
+async function collectWorkspaceIds(
+  records: readonly WorkspaceActivityRecord[],
+): Promise<Set<string>> {
   const ids = new Set<string>();
-  for (const record of records) ids.add(record.workspaceId);
+  const batchSize = 8_192;
+  for (let start = 0; start < records.length; start += batchSize) {
+    if (start > 0) await setImmediate();
+    const end = Math.min(records.length, start + batchSize);
+    for (let index = start; index < end; index++) ids.add(records[index]!.workspaceId);
+  }
   return ids;
 }
 
@@ -1286,3 +1293,4 @@ export function compareWorkspaceObservationPriority(
   if (leftActivity !== rightActivity) return rightActivity - leftActivity;
   return 0;
 }
+import { setImmediate } from "node:timers/promises";
