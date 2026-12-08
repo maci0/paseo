@@ -101,6 +101,7 @@ function mapRenamedTabId(
 // Focus preserves the immutable tab ID array, so membership can be shared across clicks.
 const tabMembership = new WeakMap<readonly string[], ReadonlySet<string>>();
 const checkedTabMembership = new WeakMap<readonly string[], Map<string, boolean>>();
+const lastMissingPaneTab = new WeakMap<readonly string[], string>();
 const checkedTabPositions = new WeakMap<readonly string[], Map<string, number>>();
 const MAX_CHECKED_POSITIONS = 32;
 
@@ -132,7 +133,9 @@ export function hasPaneTab(tabIds: readonly string[], tabId: string): boolean {
   const checked = checkedTabMembership.get(tabIds);
   const prior = checked?.get(tabId);
   if (prior !== undefined) return prior;
+  if (lastMissingPaneTab.get(tabIds) === tabId) return false;
   const open = findPaneTabIndex(tabIds, tabId) >= 0;
+  if (!open && tabIds.length > 256) lastMissingPaneTab.set(tabIds, tabId);
   if (open && checked) checked.set(tabId, true);
   else if (open && tabIds.length > 256) checkedTabMembership.set(tabIds, new Map([[tabId, true]]));
   return open;
