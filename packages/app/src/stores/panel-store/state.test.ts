@@ -85,6 +85,25 @@ it("rejects invalid paths while importing browser fragments", async () => {
   expect(restored?.get("second")).toEqual(["docs"]);
 });
 
+it("opens only the requested encoded panel path group and preserves other groups on edit", () => {
+  const original = PanelPathCatalog.fromRecord({ workspace: ["src"], other: ["docs"] });
+  const fragments = original.fragments()!;
+  expect(fragments.size).toBe(2);
+  const catalog = PanelPathCatalog.fromEncodedGroups(fragments);
+  expect(catalog.get("workspace")).toEqual(["src"]);
+  const changed = catalog.set("workspace", ["lib"]);
+  expect(changed.get("other")).toEqual(["docs"]);
+  expect(catalog.get("workspace")).toEqual(["src"]);
+  expect(JSON.parse(changed.encode()!)).toEqual({ workspace: ["lib"], other: ["docs"] });
+
+  const invalid = [...fragments].find(([, fragment]) => fragment.includes('"workspace"'))!;
+  const damaged = PanelPathCatalog.fromEncodedGroups(
+    new Map(fragments).set(invalid[0], '"workspace":[1]'),
+  );
+  expect(damaged.get("workspace")).toBeUndefined();
+  expect(damaged.get("other")).toEqual(["docs"]);
+});
+
 it("restores a fragmented browser panel snapshot into path catalogs", async () => {
   const indexed = new IDBFactory();
   const values = new Map<string, string>();
