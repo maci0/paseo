@@ -1639,6 +1639,7 @@ function ProjectBlock({
     items: project.workspaces,
     selection: selectionEnabled ? activeWorkspaceSelection : null,
     expanded: workspacesExpanded,
+    collapsed,
     policy: visibilityPolicy,
   });
   const activeServerId = activeWorkspaceSelection?.serverId ?? null;
@@ -2252,6 +2253,7 @@ function ProjectModeList({
     items: pinnedChats,
     selection: selectionEnabled ? activeWorkspaceSelection : null,
     expanded: pinnedChatsExpanded,
+    collapsed: pinnedCollapsed,
   });
 
   const visibleOrderInputRef = useRef({

@@ -7,6 +7,7 @@ import {
 } from "./sidebar-group-visibility";
 import type { ActiveWorkspaceSelection } from "@/stores/last-workspace-selection";
 
+const COLLAPSED_GROUP = { leadingItem: null, visibleItems: [], canToggle: false };
 const PINNED_POLICY = { kind: "pinned" } as const;
 
 interface LimitedSidebarGroupInput<T> {
@@ -17,6 +18,7 @@ interface LimitedSidebarGroupInput<T> {
    * rows it moved, and a reveal held inside a row would reset with them.
    */
   expanded: boolean;
+  collapsed?: boolean;
   policy?: SidebarGroupVisibilityPolicy<T>;
 }
 
@@ -24,10 +26,14 @@ export function useLimitedSidebarGroup<T extends SidebarGroupItem>({
   items,
   selection,
   expanded,
+  collapsed = false,
   policy = PINNED_POLICY,
 }: LimitedSidebarGroupInput<T>): SidebarGroupVisibility<T> {
   return useMemo(
-    () => selectSidebarGroupVisibility({ items, expanded, policy, selection }),
-    [expanded, items, policy, selection],
+    () =>
+      collapsed
+        ? COLLAPSED_GROUP
+        : selectSidebarGroupVisibility({ items, expanded, policy, selection }),
+    [collapsed, expanded, items, policy, selection],
   );
 }
