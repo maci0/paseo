@@ -197,3 +197,18 @@ test("scoped status queries retain cross-workspace parent context", async () => 
     (await directory.list({ workspaceIds: ["hidden"], includeBackground: true })).map((a) => a.id),
   ).not.toContain("parent");
 });
+
+test("memoized workspace ancestry keeps cycles unresolved", () => {
+  const first = {
+    id: "first",
+    workspaceId: "workspace",
+    labels: { "paseo.parent-agent-id": "second" },
+  } as Parameters<typeof resolveWorkspaceRootAgent>[0];
+  const second = { ...first, id: "second", labels: { "paseo.parent-agent-id": "first" } };
+  const descendant = { ...first, id: "descendant" };
+  const agents = new Map([first, second, descendant].map((agent) => [agent.id, agent]));
+  const roots = new Map();
+  expect(resolveWorkspaceRootAgent(first, agents, roots)).toBeNull();
+  expect(resolveWorkspaceRootAgent(second, agents, roots)).toBeNull();
+  expect(resolveWorkspaceRootAgent(descendant, agents, roots)).toBeNull();
+});
