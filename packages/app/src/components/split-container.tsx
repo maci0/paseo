@@ -11,9 +11,7 @@ import {
   useMemo,
   useRef,
   useState,
-  type Dispatch,
   type ReactNode,
-  type SetStateAction,
 } from "react";
 import { useStableEvent } from "@/hooks/use-stable-event";
 import { View, type LayoutChangeEvent } from "react-native";
@@ -80,8 +78,6 @@ interface SplitContainerProps {
   normalizedWorkspaceId: string;
   isWorkspaceFocused: boolean;
   uiTabs: WorkspaceTab[];
-  hoveredCloseTabKey: string | null;
-  setHoveredCloseTabKey: Dispatch<SetStateAction<string | null>>;
   closingTabIds: ReadonlySet<string>;
   onNavigateTab: (tabId: string) => void;
   onCloseTab: (tabId: string) => Promise<void> | void;
@@ -168,8 +164,6 @@ export function SplitContainer({
   normalizedWorkspaceId,
   isWorkspaceFocused,
   uiTabs,
-  hoveredCloseTabKey,
-  setHoveredCloseTabKey,
   closingTabIds,
   onNavigateTab,
   onCloseTab,
@@ -275,8 +269,6 @@ export function SplitContainer({
                 normalizedServerId={normalizedServerId}
                 normalizedWorkspaceId={normalizedWorkspaceId}
                 isWorkspaceFocused={isWorkspaceFocused}
-                hoveredCloseTabKey={hoveredCloseTabKey}
-                setHoveredCloseTabKey={setHoveredCloseTabKey}
                 closingTabIds={closingTabIds}
                 onNavigateTab={onNavigateTab}
                 onCloseTab={onCloseTab}
@@ -365,26 +357,15 @@ function SplitGroupChild({
  * hidden pane give its space back instead of just going invisible. The stored `sizes` are never
  * touched, so unhiding restores the width the user dragged to.
  */
-function resolveVisibleGroupFlex(
-  children: SplitNode[],
-  sizes: number[],
-  maximizedPaneId: string | null,
-): number[] {
-  const visibleTotal = children.reduce(
-    (total, child, index) =>
-      isSplitNodeHiddenForPresentation(child, maximizedPaneId)
-        ? total
-        : total + (sizes[index] ?? 1),
+function resolveVisibleGroupFlex(hiddenChildren: boolean[], sizes: number[]): number[] {
+  const visibleTotal = hiddenChildren.reduce(
+    (total, hidden, index) => (hidden ? total : total + (sizes[index] ?? 1)),
     0,
   );
   if (visibleTotal <= 0) {
-    return children.map(() => 0);
+    return hiddenChildren.map(() => 0);
   }
-  return children.map((child, index) =>
-    isSplitNodeHiddenForPresentation(child, maximizedPaneId)
-      ? 0
-      : (sizes[index] ?? 1) / visibleTotal,
-  );
+  return hiddenChildren.map((hidden, index) => (hidden ? 0 : (sizes[index] ?? 1) / visibleTotal));
 }
 
 function isSplitNodeHiddenForPresentation(
@@ -412,8 +393,6 @@ function SplitNodeView({
   normalizedServerId,
   normalizedWorkspaceId,
   isWorkspaceFocused,
-  hoveredCloseTabKey,
-  setHoveredCloseTabKey,
   closingTabIds,
   onNavigateTab,
   onCloseTab,
@@ -459,9 +438,13 @@ function SplitNodeView({
   // unable to move.
   const groupSizes =
     node.kind === "group" ? resolveGroupSizes(node.group, storedGroupSizes) : EMPTY_SPLIT_SIZES;
+  const hiddenChildren = useMemo(
+    () => groupChildren.map((child) => isSplitNodeHiddenForPresentation(child, maximizedPaneId)),
+    [groupChildren, maximizedPaneId],
+  );
   const visibleFlex = useMemo(
-    () => resolveVisibleGroupFlex(groupChildren, groupSizes, maximizedPaneId),
-    [groupChildren, groupSizes, maximizedPaneId],
+    () => resolveVisibleGroupFlex(hiddenChildren, groupSizes),
+    [hiddenChildren, groupSizes],
   );
   const resizeFlex = useSharedValue(visibleFlex);
   useEffect(() => {
@@ -469,9 +452,9 @@ function SplitNodeView({
   }, [resizeFlex, visibleFlex]);
   const previewResizeSplit = useCallback(
     (_groupId: string, sizes: number[]) => {
-      resizeFlex.value = resolveVisibleGroupFlex(groupChildren, sizes, maximizedPaneId);
+      resizeFlex.value = resolveVisibleGroupFlex(hiddenChildren, sizes);
     },
-    [groupChildren, maximizedPaneId, resizeFlex],
+    [hiddenChildren, resizeFlex],
   );
   const handleGroupLayout = useCallback(
     (event: LayoutChangeEvent) => {
@@ -505,8 +488,6 @@ function SplitNodeView({
             normalizedServerId={normalizedServerId}
             normalizedWorkspaceId={normalizedWorkspaceId}
             isWorkspaceFocused={isWorkspaceFocused}
-            hoveredCloseTabKey={hoveredCloseTabKey}
-            setHoveredCloseTabKey={setHoveredCloseTabKey}
             closingTabIds={closingTabIds}
             onNavigateTab={onNavigateTab}
             onCloseTab={onCloseTab}
@@ -542,6 +523,8 @@ function SplitNodeView({
     );
   }
 
+  const firstVisible = hiddenChildren.indexOf(false);
+  const lastVisible = hiddenChildren.lastIndexOf(false);
   return (
     <View style={groupStyle} onLayout={handleGroupLayout}>
       {node.group.children.map((child, index) => (
@@ -549,7 +532,7 @@ function SplitNodeView({
           <SplitGroupChild
             resizeFlex={resizeFlex}
             index={index}
-            hidden={isSplitNodeHiddenForPresentation(child, maximizedPaneId)}
+            hidden={hiddenChildren[index] === true}
           >
             <SplitNodeView
               node={child}
@@ -559,8 +542,6 @@ function SplitNodeView({
               normalizedServerId={normalizedServerId}
               normalizedWorkspaceId={normalizedWorkspaceId}
               isWorkspaceFocused={isWorkspaceFocused}
-              hoveredCloseTabKey={hoveredCloseTabKey}
-              setHoveredCloseTabKey={setHoveredCloseTabKey}
               closingTabIds={closingTabIds}
               onNavigateTab={onNavigateTab}
               onCloseTab={onCloseTab}
@@ -586,14 +567,8 @@ function SplitNodeView({
               windowChromeCorners={resolveChildWindowChromeCorners({
                 corners: windowChromeCorners,
                 direction: node.group.direction,
-                isFirst:
-                  node.group.children.findIndex(
-                    (candidate) => !isSplitNodeHiddenForPresentation(candidate, maximizedPaneId),
-                  ) === index,
-                isLast:
-                  node.group.children.findLastIndex(
-                    (candidate) => !isSplitNodeHiddenForPresentation(candidate, maximizedPaneId),
-                  ) === index,
+                isFirst: firstVisible === index,
+                isLast: lastVisible === index,
               })}
               maximizedPaneId={maximizedPaneId}
               workspaceHasMultiplePanes={workspaceHasMultiplePanes}
@@ -606,8 +581,8 @@ function SplitNodeView({
             />
           </SplitGroupChild>
           {index < node.group.children.length - 1 &&
-          !isSplitNodeHiddenForPresentation(child, maximizedPaneId) &&
-          !isSplitNodeHiddenForPresentation(node.group.children[index + 1], maximizedPaneId) ? (
+          !hiddenChildren[index] &&
+          !hiddenChildren[index + 1] ? (
             <ResizeHandle
               testID="workspace-split-resize-handle"
               direction={node.group.direction}
@@ -632,8 +607,6 @@ const SplitPaneView = memo(function SplitPaneView({
   normalizedServerId,
   normalizedWorkspaceId,
   isWorkspaceFocused,
-  hoveredCloseTabKey,
-  setHoveredCloseTabKey,
   closingTabIds,
   onNavigateTab,
   onCloseTab,
@@ -682,10 +655,9 @@ const SplitPaneView = memo(function SplitPaneView({
       paneTabs.map((tab) => ({
         tab,
         isActive: tab.key === activeTabDescriptor?.key,
-        isCloseHovered: hoveredCloseTabKey === tab.key,
         isClosingTab: closingTabIds.has(tab.tabId),
       })),
-    [activeTabDescriptor?.key, closingTabIds, hoveredCloseTabKey, paneTabs],
+    [activeTabDescriptor?.key, closingTabIds, paneTabs],
   );
 
   useEffect(() => {
@@ -824,7 +796,6 @@ const SplitPaneView = memo(function SplitPaneView({
                   tabs={desktopTabRowItems}
                   normalizedServerId={normalizedServerId}
                   normalizedWorkspaceId={normalizedWorkspaceId}
-                  setHoveredCloseTabKey={setHoveredCloseTabKey}
                   onNavigateTab={onNavigateTab}
                   onCloseTab={onCloseTab}
                   onCopyResumeCommand={onCopyResumeCommand}

@@ -79,13 +79,17 @@ function samePin(a: UsagePin, b: UsagePin): boolean {
   return a.sourceId === b.sourceId && a.windowId === b.windowId;
 }
 
+function usagePinKey(sourceId: string, windowId: string): string {
+  return JSON.stringify([sourceId, windowId]);
+}
+
 /** The only owner of default and customized pin selection, shared by every usage surface. */
 export function effectiveUsagePins(
   preferences: UsagePreferences,
   reports: readonly UsageReportEntry[],
 ): UsagePin[] {
   if (preferences.pins !== null) return preferences.pins;
-  const pins: UsagePin[] = [];
+  const pins = new Map<string, UsagePin>();
   for (const entry of reports) {
     const snapshot = resolveUsageSnapshot(entry);
     if (!snapshot) continue;
@@ -94,11 +98,29 @@ export function effectiveUsagePins(
     );
     const marked = withPercent.filter((window) => window.summary);
     for (const window of marked.length > 0 ? marked : withPercent.slice(0, 1)) {
-      const pin = { sourceId: entry.sourceId, windowId: window.id };
-      if (!pins.some((existing) => samePin(existing, pin))) pins.push(pin);
+      pins.set(usagePinKey(entry.sourceId, window.id), {
+        sourceId: entry.sourceId,
+        windowId: window.id,
+      });
     }
   }
-  return pins;
+  return [...pins.values()];
+}
+
+export function indexUsagePins(
+  preferences: UsagePreferences,
+  reports: readonly UsageReportEntry[],
+): Map<string, Set<string>> {
+  const index = new Map<string, Set<string>>();
+  for (const pin of effectiveUsagePins(preferences, reports)) {
+    let windows = index.get(pin.sourceId);
+    if (!windows) {
+      windows = new Set();
+      index.set(pin.sourceId, windows);
+    }
+    windows.add(pin.windowId);
+  }
+  return index;
 }
 
 export function isUsagePinned(
@@ -171,8 +193,9 @@ export function usageReportsOn(
   reports: readonly UsageReportEntry[],
   preferences: UsagePreferences,
 ): UsageReportEntry[] {
-  return arrangeUsageReports(reports, preferences).filter((entry) =>
-    isUsageCardOn(preferences, entry),
+  return arrangeUsageReports(
+    reports.filter((entry) => isUsageCardOn(preferences, entry)),
+    preferences,
   );
 }
 

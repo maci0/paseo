@@ -40,6 +40,11 @@ const patchedPackages = [
     nodeModulesPath: "node_modules/react-native-unistyles",
     patchPrefix: "react-native-unistyles+",
   },
+  // Static Pressable styles and children have no consumer for React hover state.
+  {
+    nodeModulesPath: "node_modules/react-native-web",
+    patchPrefix: "react-native-web+",
+  },
   // Portal state lives in a store that each host subscribes to. As the provider's context value it
   // changed on every portal add, update and remove, and React searched every fiber under the
   // provider (the whole app) for consumers. No upstream fix; keep while the app uses this package.

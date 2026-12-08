@@ -62,6 +62,22 @@ describe("workspace-pane-state", () => {
     expect(state.activeTabId).toBe("agent_agent-a");
   });
 
+  it("keeps derived descriptors stable while focus moves and refreshes them on reorder", () => {
+    const tabs = [
+      createTab("a", { kind: "agent", agentId: "a" }),
+      createTab("b", { kind: "agent", agentId: "b" }),
+    ];
+    const pane = { id: "main", tabIds: ["a", "b"], focusedTabId: "a" };
+    const first = deriveWorkspacePaneState({ pane, tabs });
+    const focused = deriveWorkspacePaneState({ pane: { ...pane, focusedTabId: "b" }, tabs });
+    expect(focused.tabs).toBe(first.tabs);
+    expect(focused.activeTab).toBe(first.tabs[1]);
+
+    const reordered = deriveWorkspacePaneState({ pane: { ...pane, tabIds: ["b", "a"] }, tabs });
+    expect(reordered.tabs.map(({ descriptor }) => descriptor.tabId)).toEqual(["b", "a"]);
+    expect(reordered.tabs).not.toBe(first.tabs);
+  });
+
   it("falls back to the first ordered pane tab when focusedTabId is empty", () => {
     const pane = {
       id: "main",

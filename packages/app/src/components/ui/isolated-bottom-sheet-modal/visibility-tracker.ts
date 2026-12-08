@@ -35,6 +35,7 @@ type BottomSheetPhase = "closed" | "presenting" | "presented" | "dismissing";
 
 export function createBottomSheetVisibilityTracker(opts: {
   onClose: () => void;
+  onPresented?: () => void;
   backPress?: BackPressSource;
   /**
    * Offered the Back press before the sheet takes it as a close. Returns true when it handled
@@ -117,6 +118,7 @@ export function createBottomSheetVisibilityTracker(opts: {
     },
     handleSheetIndexChange(index) {
       if (index !== -1) {
+        const wasPresented = phase === "presented";
         // An open detent means the sheet is on screen, whatever the tracker last heard. An
         // interrupted open can report -1 first, and an owner that hid the sheet in that window
         // already moved the tracker to closed.
@@ -125,6 +127,8 @@ export function createBottomSheetVisibilityTracker(opts: {
         // finishes opening. The owner wants it hidden, so it goes again.
         if (!visible && isEnabled !== false) {
           dismiss();
+        } else if (visible && isEnabled !== false && !wasPresented) {
+          opts.onPresented?.();
         }
         return;
       }

@@ -5,6 +5,7 @@ import {
   nextUsagePollDelayMs,
   resolveUsageReport,
   markUsageRefreshFailure,
+  mergeStreamedReports,
   displayPercent,
   resolveAgentUsageView,
   replaceReport,
@@ -369,6 +370,19 @@ describe("upsertReport", () => {
     const refreshed = { ...alpha, planLabel: "Refreshed", fetchedAt: "2026-01-01T00:05:00.000Z" };
     expect(upsertReport([refreshed, beta], alpha)).toEqual([refreshed, beta]);
   });
+});
+
+it("merges a streamed burst in arrival order without replacing a newer reading", () => {
+  const alpha = { ...entry({ sourceId: "alpha" }), fetchedAt: "2026-01-02T00:00:00Z" };
+  const beta = entry({ sourceId: "beta" });
+  const staleAlpha = { ...alpha, fetchedAt: beta.fetchedAt };
+  const freshBeta = { ...beta, fetchedAt: alpha.fetchedAt };
+  const gamma = entry({ sourceId: "gamma" });
+  expect(mergeStreamedReports([alpha], [beta, staleAlpha, gamma, freshBeta])).toEqual([
+    alpha,
+    freshBeta,
+    gamma,
+  ]);
 });
 
 describe("settleReports", () => {

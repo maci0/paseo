@@ -155,6 +155,26 @@ export function upsertReport(
   return reports.map((entry) => (entry.id === report.id ? laterFetched(entry, report) : entry));
 }
 
+/** Apply one burst in arrival order while copying the displayed list at most once. */
+export function mergeStreamedReports(
+  shown: UsageReportEntry[] | undefined,
+  arriving: readonly UsageReportEntry[],
+): UsageReportEntry[] {
+  if (arriving.length === 1) return upsertReport(shown, arriving[0]!);
+  const positions = new Map(shown?.map((entry, index) => [entry.id, index]));
+  const merged = [...(shown ?? [])];
+  for (const report of arriving) {
+    const position = positions.get(report.id);
+    if (position === undefined) {
+      positions.set(report.id, merged.length);
+      merged.push(report);
+    } else {
+      merged[position] = laterFetched(merged[position]!, report);
+    }
+  }
+  return merged;
+}
+
 /**
  * Keep displayed reports in place: the finished list is in fetch-completion order, which can
  * change on every refresh. Drop missing reports, append new ones, and keep newer fetched copies.

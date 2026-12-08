@@ -1,4 +1,4 @@
-import { computeResizeHandleSizes } from "@/components/resize-handle-sizes";
+import { prepareResizeHandleSizes } from "@/components/resize-handle-sizes";
 
 interface StartResizeHandleDragInput {
   sizes: number[];
@@ -36,11 +36,14 @@ export function startResizeHandleDrag({
   preview,
   commit,
 }: StartResizeHandleDragInput): ResizeHandleDrag {
+  const computeSizes = prepareResizeHandleSizes(sizes, index);
   let pendingSizes: number[] | null = null;
 
   return {
     move(deltaRatio) {
-      pendingSizes = computeResizeHandleSizes({ sizes, index, deltaRatio });
+      const next = computeSizes(deltaRatio);
+      if (next === pendingSizes) return;
+      pendingSizes = next;
       preview(pendingSizes);
     },
     finish() {

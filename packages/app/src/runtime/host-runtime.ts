@@ -260,6 +260,7 @@ const PROBE_MAX_BACKOFF_MS = 30_000;
 const PROBE_INACTIVE_WHILE_ONLINE_INITIAL_MS = 120_000;
 const PROBE_INACTIVE_WHILE_ONLINE_MAX_MS = 30 * 60_000;
 const ACTIVE_RTT_WINDOW_MS = 60_000;
+const NO_LATENCY_REFRESH = Promise.resolve();
 const ADAPTIVE_SWITCH_THRESHOLD_MS = 40;
 const ADAPTIVE_SWITCH_MIN_IMPROVEMENT_RATIO = 0.35;
 const MAX_STALE_TIMELINE_PAGE_ATTEMPTS = 3;
@@ -784,6 +785,7 @@ export class HostRuntimeController {
   private switchCandidateHitCount = 0;
   private inactiveOnlineProbeBackoffStep = 0;
   private activeRttSamples: Array<{ at: number; rttMs: number }> = [];
+  private pendingActiveLatency: Promise<void> | null = null;
   private clientIdPromise: Promise<string> | null = null;
   private clientIdHash: string | null = null;
   private hostUpdateVersion = 0;
@@ -1033,7 +1035,7 @@ export class HostRuntimeController {
    * Measures the active connection's round-trip time when the host is online and no sample has
    * landed yet (for example right after connecting, before the first heartbeat interval fires).
    */
-  async refreshActiveLatency(): Promise<void> {
+  refreshActiveLatency(): Promise<void> {
     const activeConnectionId = this.snapshot.activeConnectionId;
     const activeClient = this.snapshot.client;
     if (
@@ -1042,30 +1044,40 @@ export class HostRuntimeController {
       !activeClient ||
       activeClient.getConnectionState().status !== "connected"
     ) {
-      return;
+      return NO_LATENCY_REFRESH;
     }
     const existing = this.snapshot.probeByConnectionId.get(activeConnectionId);
     if (existing?.status === "available") {
-      return;
+      return NO_LATENCY_REFRESH;
     }
     const existingRtt = activeClient.getLastLivenessRttMs();
     if (existingRtt !== null) {
       this.recordActiveLatencySample(activeConnectionId, existingRtt);
-      return;
+      return NO_LATENCY_REFRESH;
     }
-    try {
-      const rttMs = await activeClient.measureLatency({ timeoutMs: 3_000 });
-      if (
-        this.snapshot.activeConnectionId !== activeConnectionId ||
-        this.snapshot.client !== activeClient ||
-        this.snapshot.connectionStatus !== "online"
-      ) {
-        return;
-      }
-      this.recordActiveLatencySample(activeConnectionId, rttMs);
-    } catch {
-      // A latency probe never drives teardown; the heartbeat owns liveness.
-    }
+    if (this.pendingActiveLatency) return this.pendingActiveLatency;
+    const pending = activeClient
+      .measureLatency({ timeoutMs: 3_000 })
+      .then((rttMs) => {
+        if (
+          this.pendingActiveLatency === pending &&
+          this.snapshot.activeConnectionId === activeConnectionId &&
+          this.snapshot.client === activeClient &&
+          this.snapshot.connectionStatus === "online" &&
+          this.snapshot.probeByConnectionId.get(activeConnectionId)?.status !== "available"
+        ) {
+          this.recordActiveLatencySample(activeConnectionId, rttMs);
+        }
+        return undefined;
+      })
+      .catch(() => {
+        // A latency probe never drives teardown; the heartbeat owns liveness.
+      })
+      .finally(() => {
+        if (this.pendingActiveLatency === pending) this.pendingActiveLatency = null;
+      });
+    this.pendingActiveLatency = pending;
+    return pending;
   }
 
   private setConnectionProbe(connectionId: string, probe: ConnectionProbeState): void {
@@ -1426,6 +1438,7 @@ export class HostRuntimeController {
 
   private clearActiveRttSamples(): void {
     this.activeRttSamples = [];
+    this.pendingActiveLatency = null;
   }
 
   private currentActiveSocketBaselineRttMs(now: number): number | null {

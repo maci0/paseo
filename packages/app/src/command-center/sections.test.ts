@@ -1,9 +1,13 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { CommandCenterContribution, CommandCenterSublist } from "./contributions";
 import type { CommandCenterFileResult, CommandCenterWorkspaceResult } from "./results";
 import { COMMAND_CENTER_LIST_METRICS } from "./list-metrics";
 import { projectCommandCenterRows } from "./results";
-import { buildCommandCenterSections } from "./sections";
+import {
+  buildCommandCenterSections,
+  recentWorkspacesForCatalog,
+  takeRecentWorkspaces,
+} from "./sections";
 import type { CommandCenterTab } from "./tabs";
 import { createWorkspaceRanker } from "./workspace-search";
 
@@ -24,7 +28,7 @@ function workspace(
     workspaceId: id,
     title: options.title ?? id,
     subtitle: "project · main",
-    project: { viewKey: "project", name: "project", iconDataUri: null },
+    project: { viewKey: "project", name: "project", iconTarget: null },
     changeRequestNumber: null,
     activityAt: new Date(Date.UTC(2026, 9, 30) - (options.daysAgo ?? 0) * 86_400_000),
     agents: options.agentTitle
@@ -37,6 +41,34 @@ function workspace(
     openAgent: () => undefined,
   };
 }
+
+it("keeps input order across recency ties and excludes the open and background rows", () => {
+  const first = workspace("first", { daysAgo: 1 });
+  const second = workspace("second", { daysAgo: 1 });
+  const third = workspace("third", { daysAgo: 1 });
+  const newest = workspace("newest", { daysAgo: 0 });
+  const open = workspace("open", { daysAgo: 0 });
+  const background = workspace("background", { daysAgo: 0, background: true });
+  // The fixtures derive their timestamps from the clock; fix exact ties.
+  second.activityAt = first.activityAt;
+  third.activityAt = first.activityAt;
+  expect(takeRecentWorkspaces([first, open, second, third, background, newest], open.id)).toEqual([
+    newest,
+    first,
+    second,
+  ]);
+});
+
+it("reuses a recent shortlist when the open workspace changes", () => {
+  const catalog = [0, 1, 2, 3, 4].map((daysAgo) => workspace(String(daysAgo), { daysAgo }));
+  const [first, second, third, fourth] = catalog;
+  expect(recentWorkspacesForCatalog(catalog, null)).toEqual([first, second, third]);
+  vi.spyOn(catalog, Symbol.iterator).mockImplementation(() => {
+    throw new Error("The same workspace catalog does not need another scan");
+  });
+  expect(recentWorkspacesForCatalog(catalog, first!.id)).toEqual([second, third, fourth]);
+  expect(recentWorkspacesForCatalog(catalog, third!.id)).toEqual([first, second, fourth]);
+});
 
 function action(id: string, group: string, visibility: "always" | "query" = "always") {
   return {

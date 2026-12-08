@@ -1,11 +1,7 @@
-import {
-  type MatchClass,
-  scoreMatch,
-  textFieldsMatchClass,
-  tokenizeQuery,
-} from "@getpaseo/protocol/search/text-match";
+import { type MatchClass, scoreMatch, tokenizeQuery } from "@getpaseo/protocol/search/text-match";
 import type { CommandCenterContribution } from "./contributions";
 import type { CommandCenterListMetrics } from "./list-metrics";
+import type { ProjectIconTarget } from "@/projects/icon-target";
 
 /** Sections pinned above every contribution section. */
 export const LEADING_SECTION_BAND = -1;
@@ -65,7 +61,7 @@ export function compareCommandCenterScores(
 export interface CommandCenterWorkspaceProject {
   viewKey: string;
   name: string;
-  iconDataUri: string | null;
+  iconTarget: ProjectIconTarget | null;
 }
 
 /** An agent a workspace can be found by. Agents are never results of their own. */
@@ -242,12 +238,29 @@ export function scoreSearchFields(
   return matchRank !== null ? { fieldRank: KEYWORD_FIELD_RANK, matchRank } : null;
 }
 
-/** How closely the query matched the fields; see `MatchClass`. Null when it does not match. */
-export function searchFieldsMatchClass(
-  query: string,
-  fields: CommandCenterSearchFields,
-): MatchClass | null {
-  return textFieldsMatchClass(query, [...fields.visible, ...fields.hidden]);
+/** Reuse the common visible fields when testing an optional agent title against this workspace. */
+export function prepareWorkspaceTextMatch(tokens: readonly string[], fields: readonly string[]) {
+  const tokenRanks = tokens.map((token) => ({ token, base: bestFieldRank(token, fields, null) }));
+  // Reject titles missing a required token before checking whether they improve an existing match.
+  tokenRanks.sort((left, right) => Number(left.base !== null) - Number(right.base !== null));
+  return (title?: string): { matchClass: MatchClass; score: CommandCenterScore } | null => {
+    let matchRank = 0;
+    let weakest = FIELD_START_RANK;
+    for (const { token, base } of tokenRanks) {
+      let rank = base;
+      if (title !== undefined && rank !== FIELD_START_RANK) {
+        const titleRank = scoreTokenInField(token, title);
+        if (titleRank !== null && (rank === null || titleRank < rank)) rank = titleRank;
+      }
+      if (rank === null) return null;
+      matchRank += rank;
+      weakest = Math.max(weakest, rank);
+    }
+    let matchClass: MatchClass = "word";
+    if (weakest === INSIDE_WORD_RANK) matchClass = "inside-word";
+    if (weakest === SCATTERED_RANK) matchClass = "scattered";
+    return { matchClass, score: { fieldRank: VISIBLE_FIELD_RANK, matchRank } };
+  };
 }
 
 /** Join non-empty subtitle parts with " · ", dropping null/undefined/empty. */
