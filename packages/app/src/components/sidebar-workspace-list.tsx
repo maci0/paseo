@@ -1136,6 +1136,10 @@ function WorkspaceRowInner({
   );
   const isEditingTitle = titleEditor !== null;
   const disableDrag = isEditingTitle || isSelectionMode;
+  const serviceSummary = useMemo(
+    () => (showsServiceStatus ? selectWorkspaceServiceSummary(workspace.scripts) : null),
+    [showsServiceStatus, workspace.scripts],
+  );
 
   return (
     <SidebarWorkspaceRowFrame
@@ -1146,9 +1150,6 @@ function WorkspaceRowInner({
       showArchiveIndicator={showArchiveIndicator}
     >
       {({ isHovered, contextMenuOpen, onContextMenuOpenChange, hoverHandlers }) => {
-        const serviceSummary = showsServiceStatus
-          ? selectWorkspaceServiceSummary(workspace.scripts)
-          : null;
         const workspaceRowStyle = getProjectWorkspaceRowStyle({
           isDragging,
           selected: rowSelected,
