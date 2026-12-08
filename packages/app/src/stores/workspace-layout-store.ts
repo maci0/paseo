@@ -79,7 +79,7 @@ import { isSheetTabModified, resolveCompactSheetPolicy } from "@/workspace-tabs/
 import { panelResourceKey, type CompactSheetPolicy } from "@/panels/panel-manifest";
 import { createValidatedPersistStorage } from "@/storage/validated-persist-storage";
 import { deferWebPersistWrites } from "@/storage/deferred-web-persist-storage";
-import { createWorkspaceLayoutOverflowStorage } from "@/storage/workspace-layout-overflow";
+import { createPersistOverflowStorage } from "@/storage/persist-overflow";
 import { isWeb } from "@/constants/platform";
 import { panelTargetSupportsHostForWorkspaceKey } from "@/plugins/workspace-panels/locations";
 import {
@@ -1229,7 +1229,7 @@ export function createWorkspaceLayoutStore(
   const browser = isWeb && storage === AsyncStorage && typeof window !== "undefined";
   const backing =
     browser && typeof indexedDB !== "undefined"
-      ? createWorkspaceLayoutOverflowStorage(() => window.localStorage, indexedDB)
+      ? createPersistOverflowStorage(() => window.localStorage, indexedDB)
       : storage;
   const validatedStorage = createValidatedPersistStorage(backing, readSchema, {
     skipUnchanged: true,

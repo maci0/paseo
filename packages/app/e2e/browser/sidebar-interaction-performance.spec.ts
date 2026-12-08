@@ -12,7 +12,7 @@ import {
   WORKSPACE_LAYOUT_OVERFLOW_DATABASE,
   WORKSPACE_LAYOUT_OVERFLOW_MARKER,
   WORKSPACE_LAYOUT_OVERFLOW_STORE,
-} from "../../src/storage/workspace-layout-overflow";
+} from "../../src/storage/persist-overflow";
 
 const enabled = process.env.PASEO_SIDEBAR_INTERACTION_PERF_E2E === "1";
 const workload = Number(process.env.PASEO_SIDEBAR_INTERACTION_WORKSPACES ?? 24);
