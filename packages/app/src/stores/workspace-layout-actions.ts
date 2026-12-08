@@ -1244,13 +1244,17 @@ export function normalizeLayout(layout: unknown): WorkspaceLayout {
   });
 
   if (parentTabIdByTabId) {
-    // A duplicated id cannot identify either end of a parent relationship unambiguously.
-    for (const [childId, parentId] of Object.entries(parentTabIdByTabId)) {
-      if (ambiguousIds.has(childId) || ambiguousIds.has(parentId))
-        delete parentTabIdByTabId[childId];
+    if (ambiguousIds.size > 0) {
+      // Reject links to ambiguous endpoints after resolving normalized key collisions.
+      for (const [childId, parentId] of Object.entries(parentTabIdByTabId)) {
+        if (ambiguousIds.has(childId) || ambiguousIds.has(parentId))
+          delete parentTabIdByTabId[childId];
+      }
+      if (Object.keys(parentTabIdByTabId).length === 0) return normalizedLayout;
     }
-    if (Object.keys(parentTabIdByTabId).length > 0)
-      return { ...normalizedLayout, parentTabIdByTabId };
+    const result = { ...normalizedLayout, parentTabIdByTabId };
+    validatedParentLinkLayouts.add(result);
+    return result;
   }
   return normalizedLayout;
 }
@@ -1887,10 +1891,9 @@ export function focusTabInLayout(input: FocusTabInLayoutInput): WorkspaceLayout 
     return null;
   }
 
-  return withNormalizedParentTabMap({
+  return withParentLinksAfterFocus(input.layout, {
     root: focusTabInPane(layout.root, pane.id, input.tabId),
     focusedPaneId: pane.id,
-    parentTabIdByTabId: input.layout.parentTabIdByTabId,
   });
 }
 
@@ -1903,10 +1906,9 @@ export function selectTabInPaneInLayout(
   if (!pane || !hasPaneTab(pane.tabIds, input.tabId) || pane.focusedTabId === input.tabId) {
     return null;
   }
-  return withNormalizedParentTabMap({
+  return withParentLinksAfterFocus(input.layout, {
     root: focusTabInPane(layout.root, input.paneId, input.tabId),
     focusedPaneId: layout.focusedPaneId,
-    parentTabIdByTabId: input.layout.parentTabIdByTabId,
   });
 }
 
@@ -2457,11 +2459,28 @@ function normalizeLayoutParentTabMap(layout: WorkspaceLayout): Record<string, st
   });
 }
 
+const validatedParentLinkLayouts = new WeakSet<WorkspaceLayout>();
+
 function withNormalizedParentTabMap(layout: WorkspaceLayout): WorkspaceLayout {
   const parentTabIdByTabId = normalizeLayoutParentTabMap(layout);
-  return parentTabIdByTabId
-    ? { ...layout, parentTabIdByTabId }
-    : { root: layout.root, focusedPaneId: layout.focusedPaneId };
+  if (!parentTabIdByTabId) {
+    return { root: layout.root, focusedPaneId: layout.focusedPaneId };
+  }
+  const result = { ...layout, parentTabIdByTabId };
+  validatedParentLinkLayouts.add(result);
+  return result;
+}
+
+function withParentLinksAfterFocus(
+  previous: WorkspaceLayout,
+  next: WorkspaceLayout,
+): WorkspaceLayout {
+  if (!previous.parentTabIdByTabId) return next;
+  const result = { ...next, parentTabIdByTabId: previous.parentTabIdByTabId };
+  // Focus preserves both endpoints of every link in a validated layout.
+  if (!validatedParentLinkLayouts.has(previous)) return withNormalizedParentTabMap(result);
+  validatedParentLinkLayouts.add(result);
+  return result;
 }
 
 function getFocusedPaneIdAfterTabClose(input: {

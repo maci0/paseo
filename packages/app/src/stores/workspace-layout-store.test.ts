@@ -23,6 +23,7 @@ import { createViewedTimelineSync } from "@/timeline/viewed-timeline-sync";
 import { buildWorkspaceTabPersistenceKey, type WorkspaceTab } from "@/workspace-tabs/model";
 import { defaultChangesState, type ChangesState } from "@/panels/changes/state";
 import { defaultFileState, type FileState } from "@/panels/file/state";
+import { focusTabInLayout, selectTabInPaneInLayout } from "./workspace-layout-actions";
 import {
   canDismissPaneInLayout,
   collectAllPanes,
@@ -54,6 +55,28 @@ import {
   WorkspaceLayoutPersistedStateSchema,
 } from "./workspace-layout-storage";
 
+it("preserves validated parent links across focus changes", () => {
+  const tabs = ["parent", "child"].map((tabId) => ({
+    tabId,
+    createdAt: 1,
+    target: { kind: "agent", agentId: tabId },
+  }));
+  const layout = normalizeLayout({
+    root: { kind: "pane", pane: { id: "main", tabs, focusedTabId: "parent" } },
+    focusedPaneId: "main",
+    parentTabIdByTabId: { child: "parent" },
+  });
+  const focused = focusTabInLayout({ layout, tabId: "child" })!;
+  expect(focused.parentTabIdByTabId).toBe(layout.parentTabIdByTabId);
+  const selected = selectTabInPaneInLayout({ layout: focused, paneId: "main", tabId: "parent" });
+  expect(selected?.parentTabIdByTabId).toBe(layout.parentTabIdByTabId);
+
+  const unchecked = { ...layout, parentTabIdByTabId: { child: "parent", missing: "parent" } };
+  expect(focusTabInLayout({ layout: unchecked, tabId: "child" })?.parentTabIdByTabId).toEqual({
+    child: "parent",
+  });
+});
+
 it("validates an updated workspace while reusing previously validated layouts", () => {
   const schema = createWorkspaceLayoutWriteSchema();
   const unchanged = createDefaultLayout();
@@ -74,6 +97,22 @@ it("validates an updated workspace while reusing previously validated layouts", 
   ).toBe(false);
 });
 
+it("reuses validated layouts while checking changes to workspace metadata", () => {
+  const schema = createWorkspaceLayoutWriteSchema();
+  const layoutByWorkspace = { main: createDefaultLayout() };
+  const first = schema.parse({ layoutByWorkspace });
+  const metadata = { explorerSidebarWidthByWorkspace: { main: 220 } };
+  const resized = schema.parse({ layoutByWorkspace, ...metadata });
+  expect(resized.layoutByWorkspace).toBe(first.layoutByWorkspace);
+  expect(resized.explorerSidebarWidthByWorkspace).toEqual(metadata.explorerSidebarWidthByWorkspace);
+  expect(
+    schema.safeParse({
+      layoutByWorkspace,
+      explorerSidebarWidthByWorkspace: { main: "wide" },
+    }).success,
+  ).toBe(false);
+});
+
 it("serializes cached layouts in the original storage envelope", () => {
   const serialize = createWorkspaceLayoutSerializer();
   const layout = createDefaultLayout();
@@ -83,6 +122,10 @@ it("serializes cached layouts in the original storage envelope", () => {
   };
   expect(JSON.parse(serialize({ state, version: 2 }))).toEqual(
     JSON.parse(JSON.stringify({ state, version: 2 })),
+  );
+  const resized = { ...state, explorerSidebarWidthByWorkspace: { a: 240 } };
+  expect(JSON.parse(serialize({ state: resized, version: 3 }))).toEqual(
+    JSON.parse(JSON.stringify({ state: resized, version: 3 })),
   );
   expect(JSON.parse(serialize({ state: { layoutByWorkspace: { second: layout } } }))).toEqual(
     JSON.parse(JSON.stringify({ state: { layoutByWorkspace: { second: layout } } })),
