@@ -1,5 +1,6 @@
+import { setImmediate } from "node:timers/promises";
 import type { DaemonDatabase, SchemaModule } from "./database/index.js";
-import type { WorkspaceActivityRecord } from "./workspace-registry.js";
+import type { WorkspaceActivityRecord, WorkspaceObservationRecord } from "./workspace-registry.js";
 
 /** The first timeline schema version whose daemon can open a migrated workspace registry. */
 export const WORKSPACE_REGISTRY_READER_VERSION = 5;
@@ -7,6 +8,11 @@ export const WORKSPACE_REGISTRY_READER_VERSION = 5;
 const ACTIVE_WORKSPACE = "coalesce(json_extract(record, '$.archivedAt'), '') = ''";
 const VISIBLE_WORKSPACE = "coalesce(json_extract(record, '$.background'), 0) = 0";
 const WORKSPACE_PROJECT = "json_extract(record, '$.projectId')";
+const writeRevisions = new WeakMap<DaemonDatabase, number>();
+
+function isWorkspaceBackgroundType(value: string | null): boolean {
+  return value === null || value === "true" || value === "false";
+}
 
 export const workspaceRegistrySchema: SchemaModule = {
   name: "workspace_registry",
@@ -148,40 +154,123 @@ export class SqliteWorkspaceRegistryStorage<T> {
     });
   }
 
-  readProjectActivity(projectId: string): WorkspaceActivityRecord[] | null {
-    return this.database.read((sql) => {
-      const records: WorkspaceActivityRecord[] = [];
-      for (const row of sql.iterate<{
-        id: string;
-        workspaceId: unknown;
-        createdAt: unknown;
-        backgroundType: string | null;
-      }>(
-        `SELECT id, json_extract(record, '$.workspaceId') AS workspaceId,
-          json_extract(record, '$.createdAt') AS createdAt,
-          json_type(record, '$.background') AS backgroundType
-        FROM workspace_registry_records
-        WHERE ${ACTIVE_WORKSPACE} AND ${WORKSPACE_PROJECT} = ? ORDER BY position`,
-        projectId,
-      )) {
+  readProjectActivity(projectId: string): Promise<WorkspaceActivityRecord[] | null> {
+    return this.readActiveBatches<
+      { id: string; workspaceId: unknown; createdAt: unknown; backgroundType: string | null },
+      WorkspaceActivityRecord
+    >(
+      `id, json_extract(record, '$.workspaceId') AS workspaceId,
+       json_extract(record, '$.createdAt') AS createdAt,
+       json_type(record, '$.background') AS backgroundType`,
+      projectId,
+      (row) => {
         if (
           row.workspaceId !== row.id ||
           typeof row.createdAt !== "string" ||
-          (row.backgroundType !== null &&
-            row.backgroundType !== "true" &&
-            row.backgroundType !== "false")
-        ) {
+          !isWorkspaceBackgroundType(row.backgroundType)
+        )
           return null;
-        }
-        records.push({
+        return {
           workspaceId: row.id,
           projectId,
           createdAt: row.createdAt,
           background: row.backgroundType === "true",
-        });
+        };
+      },
+    );
+  }
+
+  readObservationRecords(signal?: AbortSignal): Promise<WorkspaceObservationRecord[] | null> {
+    return this.readActiveBatches<
+      {
+        id: string;
+        workspaceId: unknown;
+        cwd: unknown;
+        projectId: unknown;
+        kind: unknown;
+        createdAt: unknown;
+        updatedAt: unknown;
+        pinnedAt: unknown;
+        backgroundType: string | null;
+      },
+      WorkspaceObservationRecord
+    >(
+      `id, json_extract(record, '$.workspaceId') AS workspaceId,
+       json_extract(record, '$.cwd') AS cwd,
+       ${WORKSPACE_PROJECT} AS projectId,
+       json_extract(record, '$.kind') AS kind,
+       json_extract(record, '$.createdAt') AS createdAt,
+       json_extract(record, '$.updatedAt') AS updatedAt,
+       json_extract(record, '$.pinnedAt') AS pinnedAt,
+       json_type(record, '$.background') AS backgroundType`,
+      undefined,
+      (row) => {
+        if (
+          row.workspaceId !== row.id ||
+          typeof row.cwd !== "string" ||
+          typeof row.projectId !== "string" ||
+          (row.kind !== "local_checkout" && row.kind !== "worktree" && row.kind !== "directory") ||
+          typeof row.createdAt !== "string" ||
+          typeof row.updatedAt !== "string" ||
+          (row.pinnedAt !== null && typeof row.pinnedAt !== "string") ||
+          !isWorkspaceBackgroundType(row.backgroundType)
+        )
+          return null;
+        return {
+          workspaceId: row.id,
+          cwd: row.cwd,
+          projectId: row.projectId,
+          kind: row.kind,
+          createdAt: row.createdAt,
+          updatedAt: row.updatedAt,
+          pinnedAt: row.pinnedAt,
+          background: row.backgroundType === "true",
+          archivedAt: null,
+        };
+      },
+      signal,
+    );
+  }
+
+  private async readActiveBatches<Row, Result>(
+    columns: string,
+    projectId: string | undefined,
+    project: (row: Row) => Result | null,
+    signal?: AbortSignal,
+  ): Promise<Result[] | null> {
+    const batchSize = 8_192;
+    const writeRevision = writeRevisions.get(this.database);
+    let dataVersion: number | undefined;
+    let position: number | undefined;
+    const records: Result[] = [];
+    for (;;) {
+      signal?.throwIfAborted();
+      const next = this.database.read((sql) => {
+        // Each batch opens a new snapshot. Discard the scan if either connection path wrote.
+        const current = sql.get<{ data_version: number }>("PRAGMA data_version")!.data_version;
+        dataVersion ??= current;
+        if (writeRevisions.get(this.database) !== writeRevision || current !== dataVersion) {
+          return null;
+        }
+        return sql.all<Row & { position: number }>(
+          `SELECT position, ${columns} FROM workspace_registry_records
+           WHERE ${ACTIVE_WORKSPACE} ${projectId === undefined ? "" : `AND ${WORKSPACE_PROJECT} = ?`}
+           ${position === undefined ? "" : "AND position > ?"} ORDER BY position LIMIT ?`,
+          ...(projectId === undefined ? [] : [projectId]),
+          ...(position === undefined ? [] : [position]),
+          batchSize,
+        );
+      });
+      if (!next) return null;
+      for (const row of next) {
+        const record = project(row);
+        if (!record) return null;
+        records.push(record);
       }
-      return records;
-    });
+      if (next.length < batchSize) return records;
+      position = next.at(-1)!.position;
+      await setImmediate();
+    }
   }
 
   hasActiveProjectAtOffset(projectId: string, offset: number): boolean {
@@ -245,5 +334,6 @@ export class SqliteWorkspaceRegistryStorage<T> {
         );
       }
     });
+    writeRevisions.set(this.database, (writeRevisions.get(this.database) ?? 0) + 1);
   }
 }
