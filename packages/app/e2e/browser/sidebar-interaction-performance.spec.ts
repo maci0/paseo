@@ -317,6 +317,8 @@ async function sampleExplorerResize(
   const separator = page
     .getByTestId("workspace-explorer-sidebar-resize-handle")
     .getByRole("separator");
+  const steps = Number(process.env.PASEO_EXPLORER_RESIZE_STEPS ?? 12);
+  if (!Number.isSafeInteger(steps) || steps < 1) throw Error("Expected positive resize steps");
   const widths: number[] = [];
   for (const delta of [-60, 30, -30, 60]) {
     const before = await explorer.boundingBox();
@@ -327,7 +329,7 @@ async function sampleExplorerResize(
     await sample("explorer-resize-drag", async () => {
       await page.mouse.move(x, y);
       await page.mouse.down();
-      await page.mouse.move(x + delta, y, { steps: 12 });
+      await page.mouse.move(x + delta, y, { steps });
       await page.mouse.up();
     });
     await expect
