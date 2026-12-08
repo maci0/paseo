@@ -9,6 +9,8 @@ export const WORKSPACE_REGISTRY_READER_VERSION = 5;
 const ACTIVE_WORKSPACE = "coalesce(json_extract(record, '$.archivedAt'), '') = ''";
 const VISIBLE_WORKSPACE = "coalesce(json_extract(record, '$.background'), 0) = 0";
 const WORKSPACE_PROJECT = "json_extract(record, '$.projectId')";
+// Unary plus removes the text column affinity so JSON numbers cannot match string IDs.
+const WORKSPACE_ID_MATCHES = "(json_extract(record, '$.workspaceId') IS +id)";
 const writeRevisions = new WeakMap<DaemonDatabase, number>();
 
 function isWorkspaceBackgroundType(value: string | null): boolean {
@@ -158,16 +160,16 @@ export class SqliteWorkspaceRegistryStorage<T> {
   readProjectActivity(projectId: string): Promise<WorkspaceActivityRecord[] | null> {
     let lastCreatedAt: string | undefined;
     return this.readActiveBatches<
-      { id: string; workspaceId: unknown; createdAt: unknown; backgroundType: string | null },
+      { id: string; idMatches: number; createdAt: unknown; backgroundType: string | null },
       WorkspaceActivityRecord
     >(
-      `id, json_extract(record, '$.workspaceId') AS workspaceId,
+      `id, ${WORKSPACE_ID_MATCHES} AS idMatches,
        json_extract(record, '$.createdAt') AS createdAt,
        json_type(record, '$.background') AS backgroundType`,
       projectId,
       (row) => {
         if (
-          row.workspaceId !== row.id ||
+          row.idMatches !== 1 ||
           typeof row.createdAt !== "string" ||
           !isWorkspaceBackgroundType(row.backgroundType)
         )
