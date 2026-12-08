@@ -64,6 +64,21 @@ it("preserves the JSON envelope when cached panel paths are reused or replaced",
   }
 });
 
+it("skips repeated workspace paths while saving real changes", () => {
+  const panels = usePanelStore.getState();
+  const workspace = "repeat-path-fixture";
+  panels.setExpandedPathsForWorkspace(workspace, [".", "src"]);
+  panels.setDiffCollapsedFoldersForWorkspace(workspace, ["src"]);
+  panels.setCollapsedFilePathsForWorkspace(workspace, ["file"]);
+  const saved = usePanelStore.getState();
+  panels.setExpandedPathsForWorkspace(workspace, (paths) => [...paths]);
+  panels.setDiffCollapsedFoldersForWorkspace(workspace, ["src"]);
+  panels.setCollapsedFilePathsForWorkspace(workspace, ["file"]);
+  expect(usePanelStore.getState()).toBe(saved);
+  panels.setExpandedPathsForWorkspace(workspace, ["."]);
+  expect(usePanelStore.getState().expandedPathsByWorkspace[workspace]).toEqual(["."]);
+});
+
 describe("panel-store migration", () => {
   it("defaults hidden-file visibility to showing hidden files", () => {
     const state = migratePanelState({}, 10);
