@@ -35,17 +35,27 @@ describe("file explorer tree", () => {
       { ...makeDirectoryEntry("b", "b"), kind: "file" as const, size: 2 },
     ];
     const slice = vi.spyOn(entries, "slice");
+    const filter = vi.spyOn(entries, "filter");
     const input = {
       directories: new Map<string, ExplorerDirectory>([
-        [".", { path: ".", entries, sort: { by: "name", locale: EXPLORER_NAME_SORT_LOCALE } }],
+        [
+          ".",
+          {
+            path: ".",
+            entries,
+            hasHiddenEntries: false,
+            sort: { by: "name", locale: EXPLORER_NAME_SORT_LOCALE },
+          },
+        ],
       ]),
       expandedPaths: new Set<string>(),
-      showHiddenFiles: true,
+      showHiddenFiles: false,
     };
     expect(
       flattenExplorerTree({ ...input, sortOption: "name" }).map(({ entry }) => entry.name),
     ).toEqual(["a", "b"]);
     expect(slice).not.toHaveBeenCalled();
+    expect(filter).not.toHaveBeenCalled();
     expect(
       flattenExplorerTree({ ...input, sortOption: "size" }).map(({ entry }) => entry.name),
     ).toEqual(["b", "a"]);

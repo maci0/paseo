@@ -277,7 +277,10 @@ function rowsForDirectory(
   ) {
     return cached.rows;
   }
-  const visibleEntries = filterVisibleExplorerEntries(directory.entries, showHiddenFiles);
+  const visibleEntries =
+    directory.hasHiddenEntries === false
+      ? directory.entries
+      : filterVisibleExplorerEntries(directory.entries, showHiddenFiles);
   const matchesServerOrder =
     directory.sort?.by === sortOption &&
     (sortOption !== "name" || directory.sort.locale === EXPLORER_NAME_SORT_LOCALE);
