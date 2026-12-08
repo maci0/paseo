@@ -1889,17 +1889,6 @@ export function Combobox({
 
   const normalizedSearch = searchable ? searchQuery.trim().toLowerCase() : "";
   const sanitizedSearchValue = searchQuery.trim();
-  const showCustomOption = useMemo(
-    () =>
-      shouldShowCustomComboboxOption({
-        options,
-        searchQuery,
-        searchable,
-        allowCustomValue,
-      }),
-    [allowCustomValue, options, searchQuery, searchable],
-  );
-
   const visibleOptions = useMemo(
     () =>
       buildVisibleComboboxOptions({
@@ -2000,8 +1989,13 @@ export function Combobox({
   );
 
   const handleSubmitSearch = useCallback(
-    () => runIfSubmitSearch(showCustomOption, handleSelect, sanitizedSearchValue),
-    [handleSelect, sanitizedSearchValue, showCustomOption],
+    () =>
+      runIfSubmitSearch(
+        shouldShowCustomComboboxOption({ options, searchQuery, searchable, allowCustomValue }),
+        handleSelect,
+        sanitizedSearchValue,
+      ),
+    [allowCustomValue, handleSelect, options, sanitizedSearchValue, searchQuery, searchable],
   );
 
   const handleDesktopKey = useCallback(
