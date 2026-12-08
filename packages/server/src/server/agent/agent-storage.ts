@@ -691,16 +691,12 @@ export class AgentStorage {
 
   async upsert(record: StoredAgentRecord): Promise<void> {
     await this.initialize();
-    await this.queueRecordWrite(record);
-  }
-
-  private queueRecordWrite(record: StoredAgentRecord): Promise<void> {
-    return this.queueRecordMutation(record.id, () => record);
+    await this.queueRecordMutation(record.id, () => record);
   }
 
   private queueRecordMutation(
     agentId: string,
-    mutate: (existing: StoredAgentRecord | null) => StoredAgentRecord,
+    buildRecord: () => StoredAgentRecord | Promise<StoredAgentRecord>,
   ): Promise<void> {
     const prev = this.pendingWrites.get(agentId) ?? Promise.resolve();
     const next = prev.then(async () => {
@@ -708,7 +704,7 @@ export class AgentStorage {
         return undefined;
       }
 
-      const record = mutate(await this.get(agentId));
+      const record = await buildRecord();
       await this.writeRecord(record);
       return undefined;
     });
@@ -825,8 +821,8 @@ export class AgentStorage {
       options !== undefined && Object.prototype.hasOwnProperty.call(options, "internal");
     const hasPreviousSessionsOverride =
       options !== undefined && Object.prototype.hasOwnProperty.call(options, "previousSessions");
-    await this.queueRecordMutation(agent.id, (existing) =>
-      mergeStoredAgentSnapshot(agent, existing, {
+    await this.queueRecordMutation(agent.id, async () =>
+      mergeStoredAgentSnapshot(agent, await this.get(agent.id), {
         hasTitleOverride,
         hasInternalOverride,
         hasPreviousSessionsOverride,
@@ -839,7 +835,8 @@ export class AgentStorage {
     await this.initialize();
     // Queue through the same per-agent mutation chain as snapshots: a snapshot
     // queued between read and write must not be overwritten by a stale record.
-    await this.queueRecordMutation(agentId, (existing) => {
+    await this.queueRecordMutation(agentId, async () => {
+      const existing = await this.get(agentId);
       if (!existing) {
         throw new Error(`Agent ${agentId} not found`);
       }
