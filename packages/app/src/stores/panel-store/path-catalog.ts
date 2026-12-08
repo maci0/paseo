@@ -1,5 +1,9 @@
+import { z } from "zod";
+
 type PathRecord = Record<string, string[]>;
 type Buckets = Map<number, PathRecord>;
+const bucketJson = new WeakMap<PathRecord, string | null>();
+const groupJson = new WeakMap<Buckets, string | null>();
 
 function hashWorkspaceKey(key: string): number {
   let hash = 0x811c9dc5;
@@ -10,10 +14,7 @@ function hashWorkspaceKey(key: string): number {
 }
 
 export class PanelPathCatalog {
-  private constructor(
-    private readonly groups: Map<number, Buckets>,
-    private flat?: PathRecord,
-  ) {}
+  private constructor(private readonly groups: Map<number, Buckets>) {}
 
   static fromRecord(record: PathRecord = {}): PanelPathCatalog {
     const groups = new Map<number, Buckets>();
@@ -34,7 +35,7 @@ export class PanelPathCatalog {
       }
       bucket[key] = record[key];
     }
-    return new PanelPathCatalog(groups, record);
+    return new PanelPathCatalog(groups);
   }
 
   get(key: string): string[] | undefined {
@@ -63,13 +64,40 @@ export class PanelPathCatalog {
     return new PanelPathCatalog(groups);
   }
 
-  toRecord(): PathRecord {
-    if (this.flat) return this.flat;
-    const record: PathRecord = Object.create(null);
+  encode(): string | null {
+    if (this.encoded !== undefined) return this.encoded;
+    const fragments = [];
     for (const group of this.groups.values()) {
-      for (const bucket of group.values()) Object.assign(record, bucket);
+      let groupFragment = groupJson.get(group);
+      if (groupFragment === undefined) {
+        const buckets = [];
+        for (const bucket of group.values()) {
+          let fragment = bucketJson.get(bucket);
+          if (fragment === undefined) {
+            fragment = encodeBucket(bucket);
+            bucketJson.set(bucket, fragment);
+          }
+          if (fragment === null) {
+            groupJson.set(group, null);
+            return (this.encoded = null);
+          }
+          if (fragment) buckets.push(fragment);
+        }
+        groupFragment = buckets.join(",");
+        groupJson.set(group, groupFragment);
+      }
+      if (groupFragment === null) return (this.encoded = null);
+      if (groupFragment) fragments.push(groupFragment);
     }
-    this.flat = record;
-    return record;
+    return (this.encoded = `{${fragments.join(",")}}`);
   }
+
+  private encoded?: string | null;
+}
+
+const pathBucketSchema = z.record(z.string(), z.array(z.string()));
+
+function encodeBucket(bucket: PathRecord): string | null {
+  const result = pathBucketSchema.safeParse(bucket);
+  return result.success ? JSON.stringify(result.data).slice(1, -1) : null;
 }
