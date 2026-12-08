@@ -12,7 +12,7 @@ import {
   getWorkspaceStateBucketPriority,
   type WorkspaceStateBucket,
 } from "@getpaseo/protocol/agent-state-bucket";
-import { getParentAgentIdFromLabels } from "@getpaseo/protocol/agent-labels";
+import { getParentAgentIdFromLabels, PARENT_AGENT_ID_LABEL } from "@getpaseo/protocol/agent-labels";
 import { SortablePager } from "./pagination/sortable-pager.js";
 import type {
   PersistedProjectRecord,
@@ -397,14 +397,12 @@ export class WorkspaceDirectory {
     }: Awaited<ReturnType<WorkspaceDirectory["readWorkspaceActivity"]>>,
     descriptorFor: WorkspaceStatusLookup,
   ) {
-    // Background agents report to their creator; they never move the workspace's status.
-    const activeAgents = agents.filter(
-      (agent) =>
-        !agent.archivedAt &&
-        !agent.background &&
-        this.deps.isProviderVisibleToClient(agent.provider),
-    );
-    const activeAgentsById = new Map(activeAgents.map((agent) => [agent.id, agent] as const));
+    const { activeAgents, activeAgentsById, contributingAgentsByWorkspaceId } =
+      indexWorkspaceActivityAgents(
+        agents,
+        (provider) => this.deps.isProviderVisibleToClient(provider),
+        providerSubagentActivity.length > 0,
+      );
     const roots = new Map<string, AgentSnapshotPayload | null>();
     const resolveRoot = (agent: AgentSnapshotPayload) =>
       resolveWorkspaceRootAgent(agent, activeAgentsById, roots);
@@ -427,7 +425,6 @@ export class WorkspaceDirectory {
       activityEntriesByWorkspaceId,
     });
 
-    const contributingAgentsByWorkspaceId = groupAgentsByWorkspaceId(activeAgents);
     const nowIso = new Date().toISOString();
     const hasContributingAgents = contributingAgentsByWorkspaceId.size > 0;
     const hasActivityEntries = activityEntriesByWorkspaceId.size > 0;
@@ -1216,20 +1213,29 @@ function activeProjectsById(projects: PersistedProjectRecord[]) {
   );
 }
 
-function groupAgentsByWorkspaceId(
+function indexWorkspaceActivityAgents(
   agents: AgentSnapshotPayload[],
-): Map<string, AgentSnapshotPayload[]> {
-  const byWorkspaceId = new Map<string, AgentSnapshotPayload[]>();
+  isProviderVisible: (provider: AgentSnapshotPayload["provider"]) => boolean,
+  needsAncestry: boolean,
+) {
+  const activeAgents: AgentSnapshotPayload[] = [];
+  const activeAgentsById = new Map<string, AgentSnapshotPayload>();
+  const contributingAgentsByWorkspaceId = new Map<string, AgentSnapshotPayload[]>();
   for (const agent of agents) {
+    // Background agents report to their creator; they never move the workspace's status.
+    if (agent.archivedAt || agent.background || !isProviderVisible(agent.provider)) continue;
+    activeAgents.push(agent);
+    needsAncestry ||= Boolean(agent.labels?.[PARENT_AGENT_ID_LABEL]);
     const workspaceId = agent.workspaceId;
-    if (!workspaceId) {
-      continue;
-    }
-    const entries = byWorkspaceId.get(workspaceId) ?? [];
-    entries.push(agent);
-    byWorkspaceId.set(workspaceId, entries);
+    if (!workspaceId) continue;
+    const entries = contributingAgentsByWorkspaceId.get(workspaceId);
+    if (entries) entries.push(agent);
+    else contributingAgentsByWorkspaceId.set(workspaceId, [agent]);
   }
-  return byWorkspaceId;
+  if (needsAncestry) {
+    for (const agent of activeAgents) activeAgentsById.set(agent.id, agent);
+  }
+  return { activeAgents, activeAgentsById, contributingAgentsByWorkspaceId };
 }
 
 export function resolveWorkspaceRootAgent(
