@@ -1,4 +1,5 @@
 import { basename, resolve } from "node:path";
+import { parseWorkspaceObservationTimestamp } from "./workspace-observation-time.js";
 import type pino from "pino";
 import type { JsonValue } from "@getpaseo/protocol/agent-types";
 import {
@@ -28,7 +29,9 @@ import type { WorkspaceGitRuntimeSnapshot } from "./workspace-git-service.js";
 import {
   type PersistedProjectRecord,
   type PersistedWorkspaceRecord,
+  type WorkspaceObservationRecord,
   type WorkspaceRegistry,
+  listActiveWorkspacesForProject,
   resolveProjectDisplayName,
   resolveWorkspaceDisplayName,
   resolveWorkspaceName,
@@ -134,7 +137,14 @@ export interface WorkspaceDirectoryDeps {
   };
   workspaceRegistry: Pick<
     WorkspaceRegistry,
-    "listActive" | "listActiveForProject" | "get" | "getMany" | "isPublicationDeferred"
+    | "listActive"
+    | "listActiveForProject"
+    | "hasVisibleWorkspaceForProject"
+    | "listColdProjectActivity"
+    | "listColdObservationRecords"
+    | "get"
+    | "getMany"
+    | "isPublicationDeferred"
   >;
   getArchivingAt(workspaceId: string): string | null;
   listAgentPayloads(workspaceIds?: Iterable<string>): Promise<AgentSnapshotPayload[]>;
@@ -298,10 +308,10 @@ function normalizeFetchWorkspacesFilter(
   };
 }
 
-function activeWorkspaceRecords(
-  workspaces: PersistedWorkspaceRecord[],
+function activeWorkspaceRecords<T extends { projectId: string; archivedAt?: string | null }>(
+  workspaces: T[],
   projects: PersistedProjectRecord[],
-): PersistedWorkspaceRecord[] {
+): T[] {
   const archivedProjects = new Set(
     projects.filter((project) => project.archivedAt).map((project) => project.projectId),
   );
@@ -925,17 +935,34 @@ export class WorkspaceDirectory {
     return newest;
   }
 
-  // Project parents that have no active workspaces. The wire field is the
-  // sidebar projection bucket for projects whose workspace list is currently
-  // empty; it is not a separate domain record.
-  async listEmptyProjects(options?: {
-    includeBackground?: boolean;
-  }): Promise<WorkspaceProjectDescriptor[]> {
-    const [persistedWorkspaces, persistedProjects] = await Promise.all([
-      this.deps.workspaceRegistry.listActive(),
-      this.deps.projectRegistry.list(),
-    ]);
-    return this.emptyProjectsFromRecords(persistedWorkspaces, persistedProjects, options);
+  async getEmptyProject(projectId: string): Promise<WorkspaceProjectDescriptor | null> {
+    const { projectRegistry, workspaceRegistry } = this.deps;
+    const project = projectRegistry.get
+      ? await projectRegistry.get(projectId)
+      : (await projectRegistry.list()).find((record) => record.projectId === projectId);
+    if (!project || project.archivedAt) return null;
+
+    const hasVisibleWorkspace = workspaceRegistry.hasVisibleWorkspaceForProject
+      ? await workspaceRegistry.hasVisibleWorkspaceForProject(projectId)
+      : (await listActiveWorkspacesForProject(workspaceRegistry, projectId)).some(
+          (record) =>
+            !record.archivedAt &&
+            !record.background &&
+            !workspaceRegistry.isPublicationDeferred?.(record.workspaceId),
+        );
+    return hasVisibleWorkspace ? null : this.describeProject(project);
+  }
+
+  private describeProject(project: PersistedProjectRecord): WorkspaceProjectDescriptor {
+    return {
+      projectId: project.projectId,
+      projectKey: project.projectKey ?? undefined,
+      projectDisplayName: resolveProjectDisplayName(project),
+      projectCustomName: project.customName ?? null,
+      projectCustomIconRevision: project.customIconRevision ?? null,
+      projectRootPath: project.rootPath,
+      projectKind: project.kind,
+    };
   }
 
   private emptyProjectsFromRecords(
@@ -958,34 +985,52 @@ export class WorkspaceDirectory {
       .filter(
         (project) => !project.archivedAt && !projectIdsWithActiveWorkspaces.has(project.projectId),
       )
-      .map((project) => ({
-        projectId: project.projectId,
-        projectKey: project.projectKey ?? undefined,
-        projectDisplayName: resolveProjectDisplayName(project),
-        projectCustomName: project.customName ?? null,
-        projectCustomIconRevision: project.customIconRevision ?? null,
-        projectRootPath: project.rootPath,
-        projectKind: project.kind,
-      }));
+      .map((project) => this.describeProject(project));
   }
 
-  async listObservationTargets(): Promise<
-    Pick<WorkspaceDescriptorPayload, "id" | "workspaceDirectory" | "workspaceKind">[]
+  async listObservationTargets(
+    signal?: AbortSignal,
+  ): Promise<
+    Iterable<Pick<WorkspaceDescriptorPayload, "id" | "workspaceDirectory" | "workspaceKind">>
   > {
-    const [workspaces, projects] = await Promise.all([
-      this.deps.workspaceRegistry.listActive(),
-      this.deps.projectRegistry.list(),
+    const { workspaceRegistry, projectRegistry } = this.deps;
+    const [projected, projects] = await Promise.all([
+      workspaceRegistry.listColdObservationRecords?.(signal),
+      projectRegistry.list(),
     ]);
-    return activeWorkspaceRecords(workspaces, projects)
-      .filter(
-        (workspace) => !this.deps.workspaceRegistry.isPublicationDeferred?.(workspace.workspaceId),
-      )
-      .sort(compareWorkspaceObservationPriority)
-      .map((workspace) => ({
-        id: workspace.workspaceId,
-        workspaceDirectory: workspace.cwd,
-        workspaceKind: workspace.kind,
-      }));
+    const workspaces: (WorkspaceObservationRecord | PersistedWorkspaceRecord)[] =
+      projected ?? (await workspaceRegistry.listActive());
+    const archivedProjects = new Set(
+      projects.filter((project) => project.archivedAt).map((project) => project.projectId),
+    );
+    const candidates: typeof workspaces = projected ?? [];
+    let retained = 0;
+    for (let start = 0; start < workspaces.length; start += OBSERVATION_SORT_BATCH_SIZE) {
+      signal?.throwIfAborted();
+      const end = Math.min(workspaces.length, start + OBSERVATION_SORT_BATCH_SIZE);
+      for (let index = start; index < end; index++) {
+        const workspace = workspaces[index]!;
+        if (
+          ("archivedAt" in workspace && workspace.archivedAt) ||
+          archivedProjects.has(workspace.projectId) ||
+          workspaceRegistry.isPublicationDeferred?.(workspace.workspaceId)
+        )
+          continue;
+        candidates[retained++] = workspace;
+      }
+      if (end < workspaces.length) await setImmediate();
+    }
+    candidates.length = retained;
+    const ordered = await prepareWorkspaceObservationTargets(candidates, signal);
+    return (function* () {
+      for (const workspace of ordered) {
+        yield {
+          id: workspace.workspaceId,
+          workspaceDirectory: workspace.cwd,
+          workspaceKind: workspace.kind,
+        };
+      }
+    })();
   }
 
   // Every active workspace, background ones included. Callers that answer a
@@ -1700,6 +1745,8 @@ export function resolveWorkspaceRootAgent(
 export interface WorkspaceObservationPriorityInput {
   background?: boolean;
   pinnedAt?: string | null;
+  pinned?: boolean;
+  observationActivityMs?: number;
   status?: WorkspaceStateBucket;
   lastUserMessageAt?: string | null;
   activityAt?: string | null;
@@ -1710,19 +1757,16 @@ export interface WorkspaceObservationPriorityInput {
 
 const DONE_BUCKET_PRIORITY = getWorkspaceStateBucketPriority("done");
 
-function parseTimestampMs(value: string | null | undefined): number {
-  if (!value) return Number.NEGATIVE_INFINITY;
-  const parsed = Date.parse(value);
-  return Number.isFinite(parsed) ? parsed : Number.NEGATIVE_INFINITY;
-}
-
 function latestWorkspaceActivityMs(workspace: WorkspaceObservationPriorityInput): number {
-  return Math.max(
-    parseTimestampMs(workspace.lastUserMessageAt),
-    parseTimestampMs(workspace.activityAt),
-    parseTimestampMs(workspace.statusEnteredAt),
-    parseTimestampMs(workspace.updatedAt),
-    parseTimestampMs(workspace.createdAt),
+  return (
+    workspace.observationActivityMs ??
+    Math.max(
+      parseWorkspaceObservationTimestamp(workspace.lastUserMessageAt),
+      parseWorkspaceObservationTimestamp(workspace.activityAt),
+      parseWorkspaceObservationTimestamp(workspace.statusEnteredAt),
+      parseWorkspaceObservationTimestamp(workspace.updatedAt),
+      parseWorkspaceObservationTimestamp(workspace.createdAt),
+    )
   );
 }
 
@@ -1737,7 +1781,8 @@ export function compareWorkspaceObservationPriority(
   const backgroundOrder = Number(Boolean(left.background)) - Number(Boolean(right.background));
   if (backgroundOrder !== 0) return backgroundOrder;
 
-  const pinnedOrder = Number(!left.pinnedAt) - Number(!right.pinnedAt);
+  const pinnedOrder =
+    Number(!(left.pinned ?? left.pinnedAt)) - Number(!(right.pinned ?? right.pinnedAt));
   if (pinnedOrder !== 0) return pinnedOrder;
 
   const leftBucket = left.status
@@ -1752,4 +1797,134 @@ export function compareWorkspaceObservationPriority(
   const rightActivity = latestWorkspaceActivityMs(right);
   if (leftActivity !== rightActivity) return rightActivity - leftActivity;
   return 0;
+}
+
+export function sortWorkspaceObservationTargets<T extends WorkspaceObservationPriorityInput>(
+  targets: T[],
+): T[] {
+  if (targets.length < 256) return targets.sort(compareWorkspaceObservationPriority);
+  const visibility = new Uint8Array(targets.length);
+  const status = new Uint8Array(targets.length);
+  const activity = new Float64Array(targets.length);
+  const order = new Uint32Array(targets.length);
+  for (let index = 0; index < targets.length; index++) {
+    const target = targets[index]!;
+    visibility[index] =
+      Number(Boolean(target.background)) * 2 + Number(!(target.pinned ?? target.pinnedAt));
+    status[index] = target.status
+      ? getWorkspaceStateBucketPriority(target.status)
+      : DONE_BUCKET_PRIORITY;
+    activity[index] = latestWorkspaceActivityMs(target);
+    order[index] = index;
+  }
+  order.sort(
+    (left, right) =>
+      visibility[left]! - visibility[right]! ||
+      status[left]! - status[right]! ||
+      activity[right]! - activity[left]! ||
+      0,
+  );
+  return Array.from(order, (index) => targets[index]!);
+}
+
+const OBSERVATION_SORT_BATCH_SIZE = 32_768;
+
+async function sortObservationPass(
+  order: Uint32Array,
+  next: Uint32Array,
+  keys: Uint32Array | Uint16Array,
+  shift: number,
+  counts: Uint32Array,
+  signal?: AbortSignal,
+): Promise<void> {
+  counts.fill(0);
+  for (let start = 0; start < order.length; start += OBSERVATION_SORT_BATCH_SIZE) {
+    const end = Math.min(order.length, start + OBSERVATION_SORT_BATCH_SIZE);
+    for (let index = start; index < end; index++) {
+      const digit = (keys[index]! >>> shift) & 0xffff;
+      counts[digit]!++;
+    }
+    await setImmediate();
+    signal?.throwIfAborted();
+  }
+
+  let offset = 0;
+  for (let digit = 0; digit < counts.length; digit++) {
+    const size = counts[digit]!;
+    counts[digit] = offset;
+    offset += size;
+  }
+  for (let start = 0; start < order.length; start += OBSERVATION_SORT_BATCH_SIZE) {
+    const end = Math.min(order.length, start + OBSERVATION_SORT_BATCH_SIZE);
+    for (let index = start; index < end; index++) {
+      const position = order[index]!;
+      const digit = (keys[position]! >>> shift) & 0xffff;
+      next[counts[digit]!++] = position;
+    }
+    await setImmediate();
+    signal?.throwIfAborted();
+  }
+}
+
+/** Stable radix passes keep large observer priorities off the synchronous sort path. */
+export async function prepareWorkspaceObservationTargets<
+  T extends WorkspaceObservationPriorityInput,
+>(targets: T[], signal?: AbortSignal): Promise<T[]> {
+  signal?.throwIfAborted();
+  const length = targets.length;
+  if (length < OBSERVATION_SORT_BATCH_SIZE) return sortWorkspaceObservationTargets(targets);
+
+  const highWord = new Uint32Array(length);
+  const lowWord = new Uint32Array(length);
+  const priority = new Uint16Array(length);
+  let order = new Uint32Array(length);
+  let next = new Uint32Array(length);
+  let variedHigh = 0;
+  let variedLow = 0;
+  let variedPriority = 0;
+  for (let start = 0; start < length; start += OBSERVATION_SORT_BATCH_SIZE) {
+    const end = Math.min(length, start + OBSERVATION_SORT_BATCH_SIZE);
+    for (let index = start; index < end; index++) {
+      const target = targets[index]!;
+      const timestamp = latestWorkspaceActivityMs(target);
+      // Invert both words for descending timestamps. Missing dates sort last.
+      const hasTimestamp = Number.isFinite(timestamp);
+      highWord[index] = hasTimestamp ? ~(Math.floor(timestamp / 2 ** 32) ^ 0x80000000) : 0xffffffff;
+      lowWord[index] = hasTimestamp ? ~(timestamp >>> 0) : 0xffffffff;
+      const bucket = target.status
+        ? getWorkspaceStateBucketPriority(target.status)
+        : DONE_BUCKET_PRIORITY;
+      priority[index] =
+        (Number(Boolean(target.background)) * 2 + Number(!(target.pinned ?? target.pinnedAt))) *
+          256 +
+        bucket;
+      variedHigh |= highWord[index]! ^ highWord[0]!;
+      variedLow |= lowWord[index]! ^ lowWord[0]!;
+      variedPriority |= priority[index]! ^ priority[0]!;
+      order[index] = index;
+    }
+    await setImmediate();
+    signal?.throwIfAborted();
+  }
+
+  const counts = new Uint32Array(1 << 16);
+  for (const [keys, varied, shift] of [
+    [lowWord, variedLow, 0],
+    [lowWord, variedLow, 16],
+    [highWord, variedHigh, 0],
+    [highWord, variedHigh, 16],
+    [priority, variedPriority, 0],
+  ] as const) {
+    if (((varied >>> shift) & 0xffff) === 0) continue;
+    await sortObservationPass(order, next, keys, shift, counts, signal);
+    [order, next] = [next, order];
+  }
+  const result: T[] = [];
+  for (let start = 0; start < length; start += OBSERVATION_SORT_BATCH_SIZE) {
+    const end = Math.min(length, start + OBSERVATION_SORT_BATCH_SIZE);
+    for (let index = start; index < end; index++) result.push(targets[order[index]!]!);
+    await setImmediate();
+    signal?.throwIfAborted();
+  }
+  return result;
 }

@@ -125,6 +125,11 @@ export type WorkspaceActivityRecord = Pick<
   "workspaceId" | "projectId" | "createdAt" | "background"
 >;
 
+export type WorkspaceObservationRecord = Pick<
+  PersistedWorkspaceRecord,
+  "workspaceId" | "projectId" | "cwd" | "kind" | "background"
+> & { pinned: boolean; observationActivityMs: number };
+
 export interface WorkspaceMutation {
   kind: "upsert" | "archive" | "remove";
   workspaceId: string;
@@ -198,8 +203,13 @@ export interface WorkspaceRegistry {
   existsOnDisk(): Promise<boolean>;
   listAll(): Promise<PersistedWorkspaceRecord[]>;
   listActive(): Promise<PersistedWorkspaceRecord[]>;
+  hasVisibleWorkspaceForProject?(projectId: string): Promise<boolean>;
   listActiveForProject?(projectId: string): Promise<PersistedWorkspaceRecord[]>;
-  listColdProjectActivity?(projectId: string, pageLimit: number): WorkspaceActivityRecord[] | null;
+  listColdObservationRecords?(signal?: AbortSignal): Promise<WorkspaceObservationRecord[] | null>;
+  listColdProjectActivity?(
+    projectId: string,
+    pageLimit: number,
+  ): Promise<WorkspaceActivityRecord[] | null>;
   listAtPath?(cwd: string): Promise<PersistedWorkspaceRecord[]>;
   get(workspaceId: string): Promise<PersistedWorkspaceRecord | null>;
   getMany?(workspaceIds: readonly string[]): Promise<PersistedWorkspaceRecord[]>;
@@ -242,7 +252,7 @@ export interface WorkspaceRegistry {
 }
 
 export async function listActiveWorkspacesForProject(
-  registry: WorkspaceRegistry,
+  registry: Pick<WorkspaceRegistry, "listActive" | "listActiveForProject">,
   projectId: string,
 ): Promise<PersistedWorkspaceRecord[]> {
   if (registry.listActiveForProject) return registry.listActiveForProject(projectId);
@@ -263,7 +273,7 @@ class FileBackedRegistry<TRecord extends RegistryRecord> {
   protected onRecordChange?: (previous: TRecord | undefined, next: TRecord | null) => void;
   private mutationQueue: Promise<void> = Promise.resolve();
   private mutationsBlockedUntilRestart = false;
-  private readonly storage: SqliteWorkspaceRegistryStorage<TRecord> | undefined;
+  protected readonly storage: SqliteWorkspaceRegistryStorage<TRecord> | undefined;
   private readonly writeRecords: (filePath: string, records: readonly TRecord[]) => Promise<void>;
 
   constructor(options: {
@@ -348,7 +358,16 @@ class FileBackedRegistry<TRecord extends RegistryRecord> {
     return offset >= 64 && this.storage?.hasActiveProjectAtOffset(projectId, offset) === true;
   }
 
-  listColdProjectActivity(projectId: string, pageLimit: number): WorkspaceActivityRecord[] | null {
+  async listColdObservationRecords(
+    signal?: AbortSignal,
+  ): Promise<WorkspaceObservationRecord[] | null> {
+    return this.coldStorage()?.readObservationRecords(signal) ?? null;
+  }
+
+  async listColdProjectActivity(
+    projectId: string,
+    pageLimit: number,
+  ): Promise<WorkspaceActivityRecord[] | null> {
     const storage = this.coldStorage();
     return storage?.hasActiveProjectAtOffset(projectId, pageLimit)
       ? storage.readProjectActivity(projectId)
@@ -762,6 +781,17 @@ export class FileBackedWorkspaceRegistry
   extends FileBackedRegistry<PersistedWorkspaceRecord>
   implements WorkspaceRegistry
 {
+  async hasVisibleWorkspaceForProject(projectId: string): Promise<boolean> {
+    if (this.storage?.exists()) {
+      return this.storage.hasVisibleWorkspaceForProject(projectId, (id) =>
+        this.isPublicationDeferred(id),
+      );
+    }
+    return (await this.listActiveForProject(projectId)).some(
+      (record) => !record.background && !this.isPublicationDeferred(record.workspaceId),
+    );
+  }
+
   private workspaceIdsByLabel: Map<string, Set<string>> | undefined;
 
   protected override onRecordChange = (
