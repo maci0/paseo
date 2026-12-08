@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { Agent, WorkspaceDescriptor } from "@/stores/session-store";
 import type { WorkspaceStructureProject } from "@/projects/workspace-structure";
 import { buildWorkspaceAgentActivityIndex } from "@/utils/workspace-agent-activity";
@@ -11,6 +11,7 @@ import {
   computeSidebarOrderUpdates,
   createSidebarWorkspacePlacementSelector,
   createSidebarWorkspaceEntry,
+  createSidebarProjectStatusSelector,
   deriveProjectStatusBucket,
   deriveSidebarLoadingState,
   shouldShowSidebarHostLabels,
@@ -816,6 +817,24 @@ function projectWorkspace(id: string, status: WorkspaceDescriptor["status"]): Wo
     status,
   });
 }
+
+describe("createSidebarProjectStatusSelector", () => {
+  it("reuses the aggregate across unrelated notifications and updates for a changed host", () => {
+    const evaluate = createSidebarProjectStatusSelector([
+      workspacePlacement({ workspaceId: "ws-1" }),
+    ]);
+    const session = sessionWith({ workspaces: [projectWorkspace("ws-1", "done")] });
+    const reads = vi.spyOn(session.workspaces, "get");
+    expect(evaluate({ sessions: { srv: session } })).toBe("done");
+    expect(evaluate({ sessions: { srv: { ...session }, other: { ...session } } })).toBe("done");
+    expect(reads).toHaveBeenCalledTimes(1);
+
+    const changed = sessionWith({ workspaces: [projectWorkspace("ws-1", "running")] });
+    expect(evaluate({ sessions: { srv: changed } })).toBe("running");
+    expect(evaluate({ sessions: {} })).toBe("done");
+    expect(evaluate({ sessions: { srv: changed } })).toBe("running");
+  });
+});
 
 describe("deriveProjectStatusBucket", () => {
   it("is done when the project has no workspaces", () => {
