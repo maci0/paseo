@@ -5,6 +5,7 @@ export const AGENT_CATALOG_READER_VERSION = 6;
 
 const WORKSPACE = "coalesce(json_extract(record, '$.workspaceId'), '')";
 const ACTIVE = "coalesce(json_extract(record, '$.archivedAt'), '') = ''";
+const TITLED = "coalesce(json_extract(record, '$.title'), '') != ''";
 const RESTART = `json_extract(record, '$.resumeOnStartup') = 1
   OR json_extract(record, '$.lastStatus') IN ('running', 'initializing')`;
 
@@ -34,6 +35,8 @@ const NON_UUID_HISTORY_ID = `length(id) != 36 OR id GLOB '*[^0-9a-f-]*'
   OR substr(id, 9, 1) != '-' OR substr(id, 14, 1) != '-'
   OR substr(id, 19, 1) != '-' OR substr(id, 24, 1) != '-'
   OR length(replace(id, '-', '')) != 32 OR instr(id, char(0)) != 0`;
+const UNORDERED_HISTORY_ID = `(${NON_UUID_HISTORY_ID})
+  AND (id = '' OR id GLOB '*[^0-9]*' OR instr(id, char(0)) != 0)`;
 
 export const agentCatalogSchema: SchemaModule = {
   name: "agent_catalog",
@@ -142,6 +145,16 @@ export const agentCatalogSchema: SchemaModule = {
             ON agent_catalog_records (position) WHERE ${NON_UUID_HISTORY_ID};
         `),
     },
+    {
+      up: (sql) =>
+        sql.exec(`CREATE INDEX agent_catalog_titled ON agent_catalog_records (position)
+          WHERE ${TITLED}`),
+    },
+    {
+      up: (sql) =>
+        sql.exec(`CREATE INDEX agent_catalog_history_unordered_id ON agent_catalog_records (position)
+          WHERE ${UNORDERED_HISTORY_ID}`),
+    },
   ],
 };
 
@@ -160,6 +173,8 @@ interface HistoryCatalogRow {
 }
 
 export class SqliteAgentCatalog {
+  mutationVersion = 0;
+
   constructor(private readonly database: DaemonDatabase) {}
 
   exists(): boolean {
@@ -254,6 +269,84 @@ export class SqliteAgentCatalog {
     );
   }
 
+  readSparseSearchBatch(
+    after: number,
+    through: number,
+    limit: number,
+    placementMatches: readonly number[],
+  ) {
+    if (placementMatches.length > 0) {
+      return this.database.read((sql) =>
+        sql.all<{ position: number; record: string }>(
+          `SELECT position, record FROM agent_catalog_records WHERE position IN (
+            SELECT position FROM agent_catalog_records INDEXED BY agent_catalog_titled
+              WHERE position > ? AND position <= ? AND ${TITLED}
+            UNION SELECT value FROM json_each(?) WHERE value > ?
+          ) ORDER BY position LIMIT ?`,
+          after,
+          through,
+          JSON.stringify(placementMatches),
+          after,
+          limit,
+        ),
+      );
+    }
+    return this.database.read((sql) =>
+      sql.all<{ position: number; record: string }>(
+        `SELECT position, record FROM agent_catalog_records INDEXED BY agent_catalog_titled
+          WHERE position > ? AND position <= ? AND ${TITLED} ORDER BY position LIMIT ?`,
+        after,
+        through,
+        limit,
+      ),
+    );
+  }
+
+  canPruneUntitledSearch(through: number): boolean {
+    return this.database.read(
+      (sql) =>
+        !sql.get(
+          `SELECT 1 FROM agent_catalog_records INDEXED BY agent_catalog_titled
+          WHERE position <= ? AND ${TITLED} ORDER BY position LIMIT 1 OFFSET 4096`,
+          through,
+        ),
+    );
+  }
+
+  searchWorkspaceIds(through: number, limit: number): string[] | null {
+    return this.database.read((sql) => {
+      const ids: string[] = [];
+      let previous: string | undefined;
+      while (ids.length <= limit) {
+        const row = sql.get<{ workspaceId: string }>(
+          `SELECT ${WORKSPACE} AS workspaceId FROM agent_catalog_records INDEXED BY agent_catalog_workspace
+            WHERE ${WORKSPACE} ${previous === undefined ? ">=" : ">"} ?
+              AND position <= ? ORDER BY ${WORKSPACE} LIMIT 1`,
+          previous ?? "",
+          through,
+        );
+        if (!row) return ids;
+        ids.push(row.workspaceId);
+        previous = row.workspaceId;
+      }
+      return null;
+    });
+  }
+
+  searchWorkspacePositions(workspaceId: string, through: number, limit: number): number[] {
+    return this.database.read((sql) =>
+      sql
+        .all<{ position: number }>(
+          `SELECT position FROM agent_catalog_records INDEXED BY agent_catalog_workspace
+            WHERE ${WORKSPACE} = ? AND position <= ? ORDER BY position LIMIT ?`,
+          workspaceId,
+          through,
+          limit,
+        )
+        .map(({ position }) => position),
+    );
+  }
+
   hasLegacyHistoryDates(): boolean {
     return this.database.read((sql) =>
       Boolean(
@@ -264,11 +357,11 @@ export class SqliteAgentCatalog {
     );
   }
 
-  hasNonUuidHistoryIds(): boolean {
+  hasUnorderedHistoryIds(): boolean {
     return this.database.read((sql) =>
       Boolean(
-        sql.get(`SELECT 1 FROM agent_catalog_records INDEXED BY agent_catalog_history_non_uuid
-        WHERE ${NON_UUID_HISTORY_ID} LIMIT 1`),
+        sql.get(`SELECT 1 FROM agent_catalog_records INDEXED BY agent_catalog_history_unordered_id
+        WHERE ${UNORDERED_HISTORY_ID} LIMIT 1`),
       ),
     );
   }
@@ -457,9 +550,11 @@ export class SqliteAgentCatalog {
 
   upsert(record: StoredAgentRecord): void {
     this.database.write((sql) => sql.run(UPSERT, record.id, JSON.stringify(record)));
+    this.mutationVersion++;
   }
 
   remove(id: string): void {
     this.database.write((sql) => sql.run("DELETE FROM agent_catalog_records WHERE id = ?", id));
+    this.mutationVersion++;
   }
 }

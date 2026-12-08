@@ -156,20 +156,27 @@ test("imports legacy files, then keeps catalog updates and deletions across rest
   });
   try {
     writeFileSync(join(legacy, "first.json"), JSON.stringify(record));
-    const initial = new AgentStorage(legacy, logger, new SqliteAgentCatalog(db));
+    const catalog = new SqliteAgentCatalog(db);
+    const initial = new AgentStorage(legacy, logger, catalog);
     expect(await initial.get("first")).toMatchObject({ workspaceId: "workspace" });
     await initial.setTitle("first", "Updated");
-    await initial.upsert({ ...record, id: "second" });
-    await initial.setTitle("second", "Restored");
-    await initial.remove("first");
+
+    const cold = new AgentStorage(legacy, logger, catalog);
+    const find = vi.spyOn(catalog, "find");
+    await cold.upsert({ ...record, id: "second" });
+    expect(find).not.toHaveBeenCalled();
+    await Promise.all([
+      cold.upsert({ ...record, id: "second", workspaceId: "moved" }),
+      cold.setTitle("second", "Restored"),
+    ]);
+    expect(find).toHaveBeenCalledExactlyOnceWith("second");
+    await cold.remove("first");
     db.close();
     db = open();
     const reopened = new AgentStorage(legacy, logger, new SqliteAgentCatalog(db));
     expect(await reopened.get("first")).toBeNull();
-    expect(await reopened.get("second")).toMatchObject({ title: "Restored" });
-    expect((await reopened.listByWorkspace("workspace")).map((agent) => agent.id)).toEqual([
-      "second",
-    ]);
+    expect(await reopened.get("second")).toMatchObject({ title: "Restored", workspaceId: "moved" });
+    expect((await reopened.listByWorkspace("moved")).map((agent) => agent.id)).toEqual(["second"]);
     expect(() =>
       openDaemonDatabase({
         path,
@@ -518,6 +525,85 @@ test("cold daemon execution lookup reads only its indexed owner and follows writ
   }
 });
 
+test("archive search skips untitled records only when placement cannot match", async () => {
+  const logger = createTestLogger();
+  const db = openDaemonDatabase({
+    path: ":memory:",
+    logger,
+    modules: [timelineSchema, agentCatalogSchema],
+  });
+  try {
+    const catalog = new SqliteAgentCatalog(db);
+    const stamp = "2026-01-01T00:00:00Z";
+    const base = parseStoredAgentRecord({
+      id: "untitled",
+      cwd: "/repo",
+      workspaceId: "one",
+      provider: "codex",
+      createdAt: stamp,
+      updatedAt: stamp,
+    });
+    catalog.importSnapshot([
+      base,
+      { ...base, id: "titled", title: "Needle" },
+      { ...base, id: "unassigned", workspaceId: undefined },
+    ]);
+    const storage = new AgentStorage("/unused", logger, catalog);
+    const read = async (testPlacement: (id: string | undefined) => Promise<boolean>) => {
+      const ids: string[] = [];
+      for await (const batch of (await storage.archivedListingBatches(undefined, testPlacement))!) {
+        for (const { id } of batch) ids.push(id);
+      }
+      return ids;
+    };
+    expect(await read(async () => false)).toEqual(["titled"]);
+    const controller = new AbortController();
+    const cancelledPlacement = vi.fn(async () => {
+      controller.abort();
+      return true;
+    });
+    const positions = vi.spyOn(catalog, "searchWorkspacePositions");
+    await expect(
+      storage.archivedListingBatches(undefined, cancelledPlacement, controller.signal),
+    ).rejects.toMatchObject({ name: "AbortError" });
+    expect(cancelledPlacement).toHaveBeenCalledTimes(1);
+    expect(positions).not.toHaveBeenCalled();
+
+    expect(await read(async (workspaceId) => workspaceId === "one")).toEqual([
+      "untitled",
+      "titled",
+    ]);
+    expect(await read(async (workspaceId) => workspaceId === undefined)).toEqual([
+      "titled",
+      "unassigned",
+    ]);
+    expect(
+      await read(async (workspaceId) => {
+        if (workspaceId === "one") catalog.upsert({ ...base, workspaceId: "two" });
+        return false;
+      }),
+    ).toEqual(["untitled", "titled", "unassigned"]);
+    const batches = (await storage.archivedListingBatches(undefined, async () => false))!;
+    const iterator = batches[Symbol.asyncIterator]();
+    expect((await iterator.next()).value?.map((record: { id: string }) => record.id)).toEqual([
+      "titled",
+    ]);
+    catalog.upsert({ ...base, id: "unassigned", workspaceId: "now-matches" });
+    expect((await iterator.next()).value?.map((record: { id: string }) => record.id)).toEqual([
+      "unassigned",
+    ]);
+    expect((await iterator.next()).done).toBe(true);
+    for (let index = 0; index < 4097; index++) {
+      catalog.upsert({ ...base, id: `dense-${index}`, workspaceId: "dense" });
+    }
+    const dense = await read(async (workspaceId) => workspaceId === "dense");
+    expect(dense).toHaveLength(4100);
+    expect(dense[0]).toBe("untitled");
+  } finally {
+    db.close();
+  }
+});
+
 test("archived listings leave subsequent scoped reads on the catalog", async () => {
   const home = mkdtempSync(join(tmpdir(), "agent-catalog-archive-"));
   const logger = createTestLogger();
@@ -576,6 +662,50 @@ test("archived listings leave subsequent scoped reads on the catalog", async () 
   }
 });
 
+test("History seeks across tied decimal and UUID IDs and falls back for other IDs", async () => {
+  const logger = createTestLogger();
+  const db = openDaemonDatabase({
+    path: ":memory:",
+    logger,
+    modules: [timelineSchema, agentCatalogSchema],
+  });
+  try {
+    const catalog = new SqliteAgentCatalog(db);
+    const stamp = "2026-01-01T00:00:00Z";
+    const uuid = "00000000-0000-4000-8000-000000000000";
+    const ids = ["000000001", "2", uuid, "0", "10", "11"];
+    const base = parseStoredAgentRecord({
+      id: "0",
+      cwd: "/repo",
+      provider: "codex",
+      createdAt: stamp,
+      updatedAt: stamp,
+    });
+    catalog.importSnapshot(ids.map((id) => ({ ...base, id })));
+    const storage = new AgentStorage("/unused", logger, catalog);
+    expect(catalog.hasUnorderedHistoryIds()).toBe(false);
+    const cursor = { through: Date.parse(stamp), id: "10" };
+    const batches = (await storage.archivedListingBatches(cursor))!;
+    const first = await batches[Symbol.asyncIterator]().next();
+    if (new Intl.Collator().resolvedOptions().locale === "en-US") {
+      const expected = ids
+        .filter((id) => id.localeCompare(cursor.id) > 0)
+        .sort((a, b) => a.localeCompare(b));
+      expect(first.value?.map((record: { id: string }) => record.id)).toEqual(expected);
+      expect(batches.historyBoundary?.().id).toBe("2");
+    }
+    catalog.upsert({ ...base, id: "legacy:some-name" });
+    expect(catalog.hasUnorderedHistoryIds()).toBe(true);
+    const fallback = (await storage.archivedListingBatches(cursor))!;
+    await fallback[Symbol.asyncIterator]().next();
+    expect(fallback.historyBoundary?.().id).toBeUndefined();
+    catalog.remove("legacy:some-name");
+    expect(catalog.hasUnorderedHistoryIds()).toBe(false);
+  } finally {
+    db.close();
+  }
+});
+
 test("History timestamp ties seek by UUID while preserving cursor order", async () => {
   const logger = createTestLogger();
   const db = openDaemonDatabase({
@@ -598,7 +728,7 @@ test("History timestamp ties seek by UUID while preserving cursor order", async 
         }),
       ),
     );
-    expect(catalog.hasNonUuidHistoryIds()).toBe(false);
+    expect(catalog.hasUnorderedHistoryIds()).toBe(false);
     const rows = catalog.readHistoryBatch("2026-01-01T00:00:00.000Z", id(300), 600, 3);
     expect(rows.map((row) => row.id)).toEqual([301, 302, 303].map(id));
     const storage = new AgentStorage("/tmp", logger, catalog);

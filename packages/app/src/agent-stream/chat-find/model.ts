@@ -280,27 +280,7 @@ export class ChatFindModel {
       this.resolved.set(location, target);
       // Multiple source hits may belong to the same displayed message. Resolve that
       // here, using loaded client rows, without changing the timeline's data model.
-      const previous = this.locations[index - 1];
-      const next = this.locations[index + 1];
-      if (
-        !this.orderedLocations ||
-        (previous && previous.seq > target.before) ||
-        (next && next.seq <= target.seq)
-      ) {
-        this.locations = this.locations.filter((candidate) => {
-          if (
-            candidate === location ||
-            candidate.role !== location.role ||
-            candidate.seq <= target.before ||
-            candidate.seq > target.seq
-          )
-            return true;
-          this.totalCount -= candidate.count;
-          this.resolved.delete(candidate);
-          return false;
-        });
-        index = this.locations.indexOf(location);
-      }
+      index = this.deduplicateLocation(index, location, target);
       this.publish({ selectedItemId: target.id });
       const result = await tagged(
         "reveal",
@@ -319,6 +299,30 @@ export class ChatFindModel {
     }
     this.operations.clear();
     this.publish({ phase: "ready", selectedItemId: null, count: 0, occurrence: 0, hasMore: false });
+  }
+  private deduplicateLocation(index: number, location: Location, target: Target): number {
+    const previous = this.locations[index - 1];
+    const next = this.locations[index + 1];
+    if (
+      !this.orderedLocations ||
+      (previous && previous.seq > target.before) ||
+      (next && next.seq <= target.seq)
+    ) {
+      this.locations = this.locations.filter((candidate) => {
+        if (
+          candidate === location ||
+          candidate.role !== location.role ||
+          candidate.seq <= target.before ||
+          candidate.seq > target.seq
+        )
+          return true;
+        this.totalCount -= candidate.count;
+        this.resolved.delete(candidate);
+        return false;
+      });
+      return this.locations.indexOf(location);
+    }
+    return index;
   }
   private position(location: Location, revealed: { occurrence: number; count: number }) {
     this.inMessage = revealed;

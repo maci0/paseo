@@ -248,8 +248,17 @@ interface HistoryBatchBoundary {
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const historyCollation = new Intl.Collator().resolvedOptions();
-// Fixed-width lowercase UUIDs have identical binary and en-US order.
-const uuidOrderMatchesSql = historyCollation.locale === "en-US" && !historyCollation.numeric;
+// Canonical UUIDs and decimal IDs have binary order in standard en-US collation.
+const historyIdOrderMatchesSql =
+  historyCollation.locale === "en-US" &&
+  historyCollation.collation === "default" &&
+  !historyCollation.numeric &&
+  !historyCollation.ignorePunctuation &&
+  "1-9".localeCompare("10") < 0;
+
+function isSqlOrderedHistoryId(id: string): boolean {
+  return (id.length === 36 && UUID.test(id)) || (id.length > 0 && !/[^0-9]/.test(id));
+}
 
 export class AgentStorage {
   private cache: Map<string, StoredAgentRecord> = new Map();
@@ -346,20 +355,25 @@ export class AgentStorage {
     );
   }
 
-  async archivedListingBatches(byUpdatedAt?: {
-    through?: number;
-    id?: string;
-  }): Promise<
+  async archivedListingBatches(
+    byUpdatedAt?: { through?: number; id?: string },
+    untitledMayMatch?: (workspaceId: string | undefined) => Promise<boolean>,
+    signal?: AbortSignal,
+  ): Promise<
     (AsyncIterable<StoredAgentRecord[]> & { historyBoundary?: () => HistoryBatchBoundary }) | null
   > {
     await this.initialize();
+    signal?.throwIfAborted();
     const catalog = this.catalogReady ? this.catalog : undefined;
     if (!catalog) return null;
     const batchSize = 2048;
     const through = catalog.lastPosition();
+    const searchPlan = untitledMayMatch
+      ? await this.planSparseArchiveSearch(catalog, through, untitledMayMatch, signal)
+      : undefined;
     let chronological = false;
     let before = "9999-12-31T23:59:59.999Z";
-    if (byUpdatedAt && !catalog.hasLegacyHistoryDates()) {
+    if (!searchPlan && byUpdatedAt && !catalog.hasLegacyHistoryDates()) {
       if (byUpdatedAt.through === undefined) chronological = true;
       else {
         const date = new Date(byUpdatedAt.through);
@@ -374,18 +388,19 @@ export class AgentStorage {
       }
     }
     if (chronological) {
-      const uuidOrder = uuidOrderMatchesSql && !catalog.hasNonUuidHistoryIds();
+      const sqlIdOrder = historyIdOrderMatchesSql && !catalog.hasUnorderedHistoryIds();
       const cursorId = byUpdatedAt?.id;
       let boundary: HistoryBatchBoundary = { updatedAt: Infinity };
       const batches = (async function* () {
         let afterId =
-          uuidOrder && cursorId?.length === 36 && UUID.test(cursorId) ? cursorId : undefined;
+          sqlIdOrder && cursorId && isSqlOrderedHistoryId(cursorId) ? cursorId : undefined;
         let limit = 256;
         for (;;) {
+          signal?.throwIfAborted();
           const rows = catalog.readHistoryBatch(before, afterId, through, limit);
           const last = rows.at(-1);
           if (!last) return;
-          boundary = { updatedAt: Date.parse(last.updated), id: uuidOrder ? last.id : undefined };
+          boundary = { updatedAt: Date.parse(last.updated), id: sqlIdOrder ? last.id : undefined };
           yield rows.map((row) => parseStoredAgentRecord(JSON.parse(row.record)));
           if (rows.length < limit) return;
           limit = batchSize;
@@ -399,14 +414,45 @@ export class AgentStorage {
     return (async function* () {
       let after = 0;
       for (;;) {
-        const rows = catalog.readBatch(after, through, batchSize);
+        signal?.throwIfAborted();
+        // A record may move to a matching workspace while the consumer handles a batch.
+        const usePlan = searchPlan && catalog.mutationVersion === searchPlan.version;
+        const rows = usePlan
+          ? catalog.readSparseSearchBatch(after, through, batchSize, searchPlan.placementMatches)
+          : catalog.readBatch(after, through, batchSize);
         if (rows.length === 0) return;
         yield rows.map((row) => parseStoredAgentRecord(JSON.parse(row.record)));
-        if (rows.length < batchSize) return;
+        if (rows.length < batchSize && (!usePlan || catalog.mutationVersion === searchPlan.version))
+          return;
         after = rows[rows.length - 1]!.position;
         await setImmediate();
       }
     })();
+  }
+
+  private async planSparseArchiveSearch(
+    catalog: SqliteAgentCatalog,
+    through: number,
+    untitledMayMatch: (workspaceId: string | undefined) => Promise<boolean>,
+    signal?: AbortSignal,
+  ): Promise<{ version: number; placementMatches: number[] } | undefined> {
+    if (!catalog.canPruneUntitledSearch(through)) return undefined;
+    const version = catalog.mutationVersion;
+    const workspaceIds = catalog.searchWorkspaceIds(through, 64);
+    if (!workspaceIds) return undefined;
+    const placementMatches: number[] = [];
+    const maxPlacementMatches = 4096;
+    for (const workspaceId of workspaceIds) {
+      const matches = await untitledMayMatch(workspaceId || undefined);
+      signal?.throwIfAborted();
+      if (version !== catalog.mutationVersion) return undefined;
+      if (!matches) continue;
+      const remaining = maxPlacementMatches - placementMatches.length;
+      const positions = catalog.searchWorkspacePositions(workspaceId, through, remaining + 1);
+      if (positions.length > remaining) return undefined;
+      placementMatches.push(...positions);
+    }
+    return { version, placementMatches };
   }
 
   async visitActivePersistence(
@@ -662,16 +708,12 @@ export class AgentStorage {
 
   async upsert(record: StoredAgentRecord): Promise<void> {
     await this.initialize();
-    await this.queueRecordWrite(record);
-  }
-
-  private queueRecordWrite(record: StoredAgentRecord): Promise<void> {
-    return this.queueRecordMutation(record.id, () => record);
+    await this.queueRecordMutation(record.id, () => record);
   }
 
   private queueRecordMutation(
     agentId: string,
-    mutate: (existing: StoredAgentRecord | null) => StoredAgentRecord,
+    buildRecord: () => StoredAgentRecord | Promise<StoredAgentRecord>,
   ): Promise<void> {
     const prev = this.pendingWrites.get(agentId) ?? Promise.resolve();
     const next = prev.then(async () => {
@@ -679,7 +721,7 @@ export class AgentStorage {
         return undefined;
       }
 
-      const record = mutate(await this.get(agentId));
+      const record = await buildRecord();
       await this.writeRecord(record);
       return undefined;
     });
@@ -796,8 +838,8 @@ export class AgentStorage {
       options !== undefined && Object.prototype.hasOwnProperty.call(options, "internal");
     const hasPreviousSessionsOverride =
       options !== undefined && Object.prototype.hasOwnProperty.call(options, "previousSessions");
-    await this.queueRecordMutation(agent.id, (existing) =>
-      mergeStoredAgentSnapshot(agent, existing, {
+    await this.queueRecordMutation(agent.id, async () =>
+      mergeStoredAgentSnapshot(agent, await this.get(agent.id), {
         hasTitleOverride,
         hasInternalOverride,
         hasPreviousSessionsOverride,
@@ -810,7 +852,8 @@ export class AgentStorage {
     await this.initialize();
     // Queue through the same per-agent mutation chain as snapshots: a snapshot
     // queued between read and write must not be overwritten by a stale record.
-    await this.queueRecordMutation(agentId, (existing) => {
+    await this.queueRecordMutation(agentId, async () => {
+      const existing = await this.get(agentId);
       if (!existing) {
         throw new Error(`Agent ${agentId} not found`);
       }
