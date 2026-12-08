@@ -16,7 +16,7 @@ import type {
 import type { FetchAgentsEntry } from "@getpaseo/client/internal/daemon-client";
 import { AgentDirectoryReplica } from "@/runtime/directory-sync/agent-replica";
 import { WorkspaceDirectoryReplica } from "@/runtime/directory-sync/workspace-replica";
-import type { CachedTimeline } from "@/runtime/replica-cache";
+import type { CachedTimeline, TimelineCacheUpdate } from "@/runtime/replica-cache";
 import {
   normalizeWorkspaceDescriptor,
   hasRestoredCachedTimeline,
@@ -51,6 +51,10 @@ function item(id: string, text: string, seq: number): StreamItem {
     timestamp: new Date("2026-08-26T10:00:00.000Z"),
     timelineCursor: { epoch: "epoch-1", seq, anchorSeq: seq },
   };
+}
+
+function cacheCommit({ liveHead, ...timeline }: TimelineCacheUpdate): CachedTimeline {
+  return { ...timeline, items: [...timeline.items, ...(liveHead ?? [])] };
 }
 
 function cachedTimeline(): CachedTimeline {
@@ -481,7 +485,7 @@ describe("viewed timeline persistence", () => {
     const storage: TimelineReplicaStorage = {
       readTimeline: async () => durable,
       commitTimeline: (_serverId, _agentId, timeline) => {
-        pending = timeline;
+        pending = cacheCommit(timeline);
       },
     };
     const first = createOwner(storage);
@@ -669,7 +673,7 @@ describe("viewed timeline persistence", () => {
     const commits: CachedTimeline[] = [];
     const owner = createOwner({
       readTimeline: async () => undefined,
-      commitTimeline: (_serverId, _agentId, timeline) => commits.push(timeline),
+      commitTimeline: (_serverId, _agentId, timeline) => commits.push(cacheCommit(timeline)),
     });
     owner.applyStreamEvent(AGENT_ID, {
       event: {
@@ -804,7 +808,7 @@ describe("conversation rewind through the owner", () => {
     const commits: CachedTimeline[] = [];
     const owner = createOwner({
       readTimeline: async () => undefined,
-      commitTimeline: (_serverId, _agentId, timeline) => commits.push(timeline),
+      commitTimeline: (_serverId, _agentId, timeline) => commits.push(cacheCommit(timeline)),
     });
     owner.applyTimelineResponse({
       ...page,
@@ -1697,7 +1701,7 @@ describe("the turn footer changes together with its messages", () => {
     const owner = createOwner(
       {
         readTimeline: async () => undefined,
-        commitTimeline: (_serverId, _agentId, timeline) => commits.push(timeline),
+        commitTimeline: (_serverId, _agentId, timeline) => commits.push(cacheCommit(timeline)),
       },
       (_agentId, transitions) => {
         for (const transition of transitions) setTurn(transition);
@@ -2074,7 +2078,7 @@ describe("a chat that was empty when it went offline", () => {
         reasoning,
         storage: {
           readTimeline: async () => undefined,
-          commitTimeline: (_serverId, _agentId, timeline) => commits.push(timeline),
+          commitTimeline: (_serverId, _agentId, timeline) => commits.push(cacheCommit(timeline)),
         },
       });
       try {
@@ -2113,7 +2117,7 @@ describe("a chat that was empty when it went offline", () => {
       reasoning: true,
       storage: {
         readTimeline: async () => undefined,
-        commitTimeline: (_serverId, _agentId, timeline) => commits.push(timeline),
+        commitTimeline: (_serverId, _agentId, timeline) => commits.push(cacheCommit(timeline)),
       },
     });
     try {
@@ -2137,7 +2141,7 @@ describe("a chat that was empty when it went offline", () => {
       reasoning: true,
       storage: {
         readTimeline: async () => undefined,
-        commitTimeline: (_serverId, _agentId, timeline) => commits.push(timeline),
+        commitTimeline: (_serverId, _agentId, timeline) => commits.push(cacheCommit(timeline)),
       },
     });
     try {

@@ -59,7 +59,49 @@ describe("useChatOutline", () => {
 
     rerender({ agentId: "agent-1", timelineEpoch: "epoch-1" });
     await waitFor(() => expect(runtime.listAgentTimelinePrompts).toHaveBeenCalledTimes(1));
-    expect(runtime.listAgentTimelinePrompts).toHaveBeenCalledWith("agent-1");
+    expect(runtime.listAgentTimelinePrompts).toHaveBeenCalledWith("agent-1", {
+      page: { direction: "before" },
+    });
+  });
+
+  it("moves through bounded prompt pages in both directions", async () => {
+    const page = (seq: number, more: boolean) => ({
+      epoch: "epoch-1",
+      prompts: [{ seq, timestamp: new Date(seq).toISOString(), preview: "prompt" }],
+      more,
+    });
+    runtime.listAgentTimelinePrompts
+      .mockResolvedValueOnce(page(20, true))
+      .mockResolvedValueOnce(page(10, false))
+      .mockResolvedValueOnce(page(20, false))
+      .mockResolvedValueOnce(page(20, true));
+    const viewportRef = createRef<StreamViewportHandle>();
+    const { result } = renderHook(() =>
+      useChatOutline({
+        agentId: "agent-1",
+        serverId: "server-1",
+        timelineEpoch: "epoch-1",
+        tail: [],
+        head: [],
+        enabled: true,
+        viewportRef,
+        onJumpError: vi.fn(),
+      }),
+    );
+    await waitFor(() => expect(result.current.loadOlder).toBeDefined());
+    act(() => result.current.loadOlder?.());
+    await waitFor(() => expect(result.current.prompts[0]?.seq).toBe(10));
+    expect(result.current.loadOlder).toBeUndefined();
+    expect(runtime.listAgentTimelinePrompts).toHaveBeenNthCalledWith(2, "agent-1", {
+      page: { direction: "before", cursorSeq: 20 },
+    });
+    act(() => result.current.loadNewer?.());
+    await waitFor(() => expect(result.current.loadOlder).toBeDefined());
+    expect(result.current.prompts[0]?.seq).toBe(20);
+    expect(result.current.loadNewer).toBeUndefined();
+    expect(runtime.listAgentTimelinePrompts).toHaveBeenNthCalledWith(3, "agent-1", {
+      page: { direction: "after", cursorSeq: 10 },
+    });
   });
 
   it("drops a late prompt index after the authoritative timeline epoch changes", async () => {

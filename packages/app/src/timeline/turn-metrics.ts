@@ -42,7 +42,7 @@ export function stampTimelineTurnMetrics(
     const metrics = isTurnFooterAnchor(item)
       ? metricsBySeq.get(cursorSeqIn(item.timelineCursor, epoch) ?? -1)
       : undefined;
-    if (metrics) next = replaceAt(next, index, metrics);
+    if (metrics) next = replaceAt(next, index, metrics, next !== items);
   });
   return next;
 }
@@ -77,12 +77,17 @@ function cursorSeqIn(cursor: TimelinePosition | undefined, epoch: string): numbe
 }
 
 /** Returns `items` itself when the row already shows these metrics, so unchanged rows keep identity. */
-function replaceAt(items: StreamItem[], index: number, metrics: AgentMetric[]): StreamItem[] {
+function replaceAt(
+  items: StreamItem[],
+  index: number,
+  metrics: AgentMetric[],
+  ownsArray = false,
+): StreamItem[] {
   const item = items[index];
   if (!item || !isTurnFooterAnchor(item) || areMetricsEqual(item.turnMetrics, metrics)) {
     return items;
   }
-  const next = [...items];
+  const next = ownsArray ? items : [...items];
   next[index] = { ...item, turnMetrics: metrics };
   return next;
 }

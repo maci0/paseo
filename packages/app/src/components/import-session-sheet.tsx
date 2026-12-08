@@ -41,17 +41,17 @@ import {
   buildProviderLabelMap,
   collectProviderErrorRows,
   computeEmptyState,
-  type DirectoryProject,
   formatDirectoryLabel,
   getPromptPreview,
   getSessionTitle,
   hasMoreSessions,
-  resolveDirectoryLabel,
+  prepareDirectoryLabel,
   nextPageLimit,
   PER_PROVIDER_LIMIT,
   previousPageLimit,
   type ProviderErrorRow,
   type SessionsListing,
+  type SessionsQueryResult,
   resolveImportTarget,
   resolveProvidersToFetch,
   requiresImportSessionsHostUpgrade,
@@ -104,6 +104,19 @@ function buildSessionsQueryKey(input: {
     input.limit,
     ...(input.provider === undefined ? [] : [input.provider]),
   ];
+}
+
+function combineSessionsQueries(queries: readonly SessionsQueryResult[]) {
+  return {
+    queries: queries.map(({ data, isFetching, isLoading, isPending, isPlaceholderData }) => ({
+      data,
+      isFetching,
+      isLoading,
+      isPending,
+      isPlaceholderData,
+    })),
+    entryPages: queries.map((query) => query.data?.response?.entries),
+  };
 }
 
 function buildSessionsQueriesConfig(args: {
@@ -506,7 +519,16 @@ function SessionRows({
   );
 }
 
-export function ImportSessionSheet({
+export function ImportSessionSheet(props: ImportSessionSheetProps) {
+  const [hasOpened, setHasOpened] = useState(props.visible);
+  if (!hasOpened) {
+    if (!props.visible) return null;
+    setHasOpened(true);
+  }
+  return <ImportSessionSheetContent {...props} />;
+}
+
+function ImportSessionSheetContent({
   visible,
   client,
   serverId,
@@ -587,9 +609,12 @@ export function ImportSessionSheet({
     [queryClient, providersToFetch, visible, client, serverId, scopeCwd, query, pageLimit, t],
   );
 
-  const queries = useQueries({ queries: queriesConfig });
+  const { queries, entryPages } = useQueries({
+    queries: queriesConfig,
+    combine: combineSessionsQueries,
+  });
 
-  const aggregatedEntries = useMemo(() => aggregateSessionEntries(queries), [queries]);
+  const aggregatedEntries = useMemo(() => aggregateSessionEntries(entryPages), [entryPages]);
   const totalAlreadyImportedCount = useMemo(
     () => sumFilteredAlreadyImportedCount(queries),
     [queries],
@@ -613,25 +638,21 @@ export function ImportSessionSheet({
     return aggregatedEntries.filter((entry) => entry.providerId === selectedProvider);
   }, [aggregatedEntries, selectedProvider]);
 
-  const projectServerIds = useMemo(() => (serverId ? [serverId] : []), [serverId]);
-  const hostProjects = useHostProjects(projectServerIds);
-  const directoryProjects = useMemo<DirectoryProject[]>(
-    () =>
-      hostProjects.map((project) => ({
-        rootPath: project.iconWorkingDir,
-        name: project.projectName,
-      })),
-    [hostProjects],
-  );
-
   // A scoped sheet only lists one directory, so naming it on every row is noise.
-  const showRowFolders = scopeCwd === null;
+  const showRowFolders = visible && scopeCwd === null;
+  const projectServerIds = useMemo(
+    () => (showRowFolders && serverId ? [serverId] : []),
+    [serverId, showRowFolders],
+  );
+  const hostProjects = useHostProjects(projectServerIds);
+  const directoryLabel = useMemo(
+    () => (showRowFolders ? prepareDirectoryLabel(hostProjects) : null),
+    [hostProjects, showRowFolders],
+  );
   const resolveFolder = useCallback(
     (entry: FetchRecentProviderSessionEntry) =>
-      showRowFolders
-        ? formatDirectoryLabel(resolveDirectoryLabel(entry.cwd, directoryProjects))
-        : null,
-    [showRowFolders, directoryProjects],
+      directoryLabel ? formatDirectoryLabel(directoryLabel(entry.cwd)) : null,
+    [directoryLabel],
   );
 
   const filterComboboxOptions = useMemo<ComboboxOption[]>(
