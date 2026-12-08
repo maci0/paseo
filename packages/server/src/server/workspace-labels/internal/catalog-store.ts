@@ -23,7 +23,7 @@ interface WorkspaceLabelCompoundRegistry {
 }
 
 interface WorkspaceLabelMutation<TResult> {
-  labels: WorkspaceLabelDefinition[];
+  labels: readonly WorkspaceLabelDefinition[];
   workspaceUpdates: PersistedWorkspaceRecord[];
   result: TResult;
 }
@@ -55,7 +55,7 @@ export class WorkspaceLabelStorageUncertainError extends Error {
 export class WorkspaceLabelCatalogStore {
   private loaded = false;
   private initializing: Promise<void> | null = null;
-  private labels: WorkspaceLabelDefinition[] = [];
+  private labels: readonly WorkspaceLabelDefinition[] = [];
   private blocked = false;
 
   constructor(
@@ -111,12 +111,13 @@ export class WorkspaceLabelCatalogStore {
         labelKey,
         stage: (workspaces) => {
           mutation = planner(this.labels, workspaces);
-          transaction = transactionFor(this.labels, mutation, workspaces);
+          const forcePersist =
+            mutation.workspaceUpdates.length > 0 || !catalogsEqual(this.labels, mutation.labels);
+          if (forcePersist) transaction = transactionFor(this.labels, mutation, workspaces);
           return {
             updates: mutation.workspaceUpdates,
             result: mutation.result,
-            forcePersist:
-              mutation.workspaceUpdates.length > 0 || !catalogsEqual(this.labels, mutation.labels),
+            forcePersist,
           };
         },
         beforeWorkspaceWrite: async () => {
@@ -130,7 +131,7 @@ export class WorkspaceLabelCatalogStore {
           await this.writeTransaction(this.transactionPath, transaction);
         },
         afterCommit: () => {
-          this.labels = [...mutation.labels];
+          if (mutation.labels !== this.labels) this.labels = [...mutation.labels];
         },
       })
       .catch(async (error: unknown) => {
@@ -261,9 +262,10 @@ function catalogsEqual(
   right: readonly WorkspaceLabelDefinition[],
 ): boolean {
   return (
-    left.length === right.length &&
-    left.every(
-      (label, index) => label.name === right[index]?.name && label.color === right[index]?.color,
-    )
+    left === right ||
+    (left.length === right.length &&
+      left.every(
+        (label, index) => label.name === right[index]?.name && label.color === right[index]?.color,
+      ))
   );
 }
