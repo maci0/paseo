@@ -924,6 +924,32 @@ export class WorkspaceDirectory {
     ]);
   }
 
+  private async selectWorkspacePage(
+    entries: WorkspacePageCandidate[],
+    sort: readonly FetchWorkspacesRequestSort[],
+    limit: number,
+    cursorToken?: string | null,
+  ) {
+    const cursor = cursorToken ? this.pager.decode(cursorToken, sort) : undefined;
+    const prefix = await this.pager.preparePrefix(entries, sort, limit + 1, cursor);
+    if (!prefix && cursor) {
+      entries = entries.filter(
+        (workspace) => this.pager.compareWithCursor(workspace, cursor, sort) > 0,
+      );
+    }
+
+    const pagedEntries = prefix
+      ? prefix.items.slice(0, limit)
+      : this.pager.take(entries, sort, limit);
+    const hasMore = (prefix?.items.length ?? entries.length) > limit;
+    const nextCursor =
+      hasMore && pagedEntries.length > 0
+        ? this.pager.encode(pagedEntries[pagedEntries.length - 1], sort)
+        : null;
+
+    return { pagedEntries, hasMore, nextCursor };
+  }
+
   async listFetchEntries(request: FetchWorkspacesRequestMessage): Promise<{
     entries: FetchWorkspacesResponseEntry[];
     emptyProjects: WorkspaceProjectDescriptor[];
@@ -949,23 +975,19 @@ export class WorkspaceDirectory {
       preview,
       sort,
     });
-    entries = entries.filter((workspace) => this.matchesFilter({ workspace, filter }));
+    // A preview without a name query has already applied the same visibility and project filter.
+    if (!preview || filter?.query?.trim()) {
+      entries = entries.filter((workspace) => this.matchesFilter({ workspace, filter }));
+    }
     const filteredCount = entries.length;
 
     const cursorToken = request.page?.cursor;
-    if (cursorToken) {
-      const cursor = this.pager.decode(cursorToken, sort);
-      entries = entries.filter(
-        (workspace) => this.pager.compareWithCursor(workspace, cursor, sort) > 0,
-      );
-    }
-
-    const pagedEntries = this.pager.take(entries, sort, limit);
-    const hasMore = entries.length > limit;
-    const nextCursor =
-      hasMore && pagedEntries.length > 0
-        ? this.pager.encode(pagedEntries[pagedEntries.length - 1], sort)
-        : null;
+    const { pagedEntries, hasMore, nextCursor } = await this.selectWorkspacePage(
+      entries,
+      sort,
+      limit,
+      cursorToken,
+    );
 
     // Project parents with no active workspaces ride only on the first page so
     // the sidebar can render them without duplicating them across pagination.
