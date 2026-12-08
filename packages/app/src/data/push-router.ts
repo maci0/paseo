@@ -248,10 +248,7 @@ export function mountServerDataPushRouter(input: PushRouterInput): () => void {
     const desiredCheckoutDiffSubscriptions = new Map<string, CheckoutDiffRoute>();
     const desiredTerminalSubscriptions = new Map<string, WorkspaceTerminalsRoute>();
     for (const query of input.queryClient.getQueryCache().getAll()) {
-      const route = getActiveServerDataRoute(query, input.serverId, {
-        checkoutDiff: fallbackActive.checkoutDiff,
-        workspaceTerminals: fallbackActive.workspaceTerminals,
-      });
+      const route = getActiveServerDataRoute(query, input.serverId, fallbackActive);
       if (!route) {
         continue;
       }
@@ -451,7 +448,7 @@ function setCheckoutDiffPayload(input: {
 }): void {
   for (const query of input.queryClient.getQueryCache().getAll()) {
     const route =
-      getServerDataRoute(query) ??
+      getServerDataRoute(query.meta) ??
       getActiveCheckoutDiffRouteForQueryKey({
         active: input.activeCheckoutDiffSubscriptions,
         queryKey: query.queryKey,
@@ -513,13 +510,15 @@ function getActiveServerDataRoute(
   }
   // Query metadata belongs to the last observer that updated its options. A
   // retained hidden panel must not cancel demand from another visible panel.
-  const observerRoutes = query.observers
-    .map((observer) => getServerDataRoute({ meta: observer.options.meta }))
-    .filter((route): route is ServerDataRoute => route !== null);
-  if (observerRoutes.length > 0) {
-    return observerRoutes.find((route) => route.enabled && route.serverId === serverId) ?? null;
+  let hasObserverRoute = false;
+  for (const observer of query.observers) {
+    const route = getServerDataRoute(observer.options.meta);
+    if (!route) continue;
+    if (route.enabled && route.serverId === serverId) return route;
+    hasObserverRoute = true;
   }
-  const route = getServerDataRoute(query);
+  if (hasObserverRoute) return null;
+  const route = getServerDataRoute(query.meta);
   if (route) {
     return route.enabled && route.serverId === serverId ? route : null;
   }
@@ -592,7 +591,7 @@ function shouldReconcileSubscriptionsForCacheEvent(
   if (!canEventChangeDesiredSubscriptions(event.type)) {
     return false;
   }
-  const route = getServerDataRoute(event.query);
+  const route = getServerDataRoute(event.query.meta);
   if (route?.serverId === serverId) {
     return true;
   }
@@ -615,8 +614,7 @@ function canEventChangeDesiredSubscriptions(type: QueryCacheNotifyEvent["type"])
   );
 }
 
-function getServerDataRoute(query: Pick<Query, "meta">): ServerDataRoute | null {
-  const meta = query.meta;
+function getServerDataRoute(meta: Query["meta"]): ServerDataRoute | null {
   if (!isRecord(meta) || !isRecord(meta.serverData)) {
     return null;
   }
