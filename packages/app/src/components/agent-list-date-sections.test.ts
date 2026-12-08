@@ -41,3 +41,26 @@ describe("indexed History rows", () => {
     ).toBe(0);
   });
 });
+
+it("finds a single History section without searching for boundaries", () => {
+  const now = new Date(2026, 6, 20, 15);
+  for (const [lastActivityAt, section, expectedReads] of [
+    [new Date(2026, 3, 1), "older", [0]],
+    [now, "today", [0, 99_999_999]],
+  ] as const) {
+    const reads: number[] = [];
+    const data = indexHistoryDateRows(
+      {
+        length: 100_000_000,
+        getRow(index) {
+          reads.push(index);
+          return { lastActivityAt };
+        },
+      },
+      now,
+    );
+    expect(reads).toEqual(expectedReads);
+    expect(data.length).toBe(100_000_001);
+    expect(getHistoryDateRow(data, 0)).toEqual({ section });
+  }
+});

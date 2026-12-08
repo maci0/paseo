@@ -60,10 +60,23 @@ export function indexHistoryDateRows<Row extends DatedHistoryRow>(
 ): HistoryDateRows<Row> {
   const classify = createDateSectionClassifier(now);
   const sections: HistoryDateSection[] = [];
+  if (rows.length === 0) return { rows, sections, length: 0 };
+  const first = classify(rows.getRow(0).lastActivityAt);
+  if (first === "older" || rows.length === 1) {
+    sections.push({ start: 0, end: rows.length, header: { section: first } });
+    return { rows, sections, length: rows.length + 1 };
+  }
+  const last = classify(rows.getRow(rows.length - 1).lastActivityAt);
+  const lastSectionIndex = DATE_SECTION_ORDER.indexOf(last);
   let start = 0;
-  for (const section of DATE_SECTION_ORDER) {
+  for (
+    let sectionIndex = DATE_SECTION_ORDER.indexOf(first);
+    sectionIndex <= lastSectionIndex;
+    sectionIndex++
+  ) {
+    const section = DATE_SECTION_ORDER[sectionIndex];
     let end = rows.length;
-    if (section !== "older") {
+    if (sectionIndex < lastSectionIndex) {
       let low = start;
       while (low < end) {
         const middle = low + Math.floor((end - low) / 2);
