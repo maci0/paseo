@@ -8,6 +8,7 @@ export function createValidatedPersistStorage<State, WriteState = State>(
   options: {
     skipUnchanged?: boolean;
     writeSchema?: z.ZodType<WriteState>;
+    read?: (name: string) => Promise<unknown>;
     write?: (name: string, value: StorageValue<State | WriteState>) => unknown;
     serialize?: (value: StorageValue<State | WriteState>) => string;
   } = {},
@@ -25,15 +26,19 @@ export function createValidatedPersistStorage<State, WriteState = State>(
   const reading = new Set<string>();
 
   async function read(name: string): Promise<StorageValue<State> | null> {
-    const raw = await backingStorage.getItem(name);
-    if (raw === null) return null;
-
     let decoded: unknown;
-    try {
-      decoded = JSON.parse(raw);
-    } catch {
-      await backingStorage.removeItem(name);
-      return null;
+    if (options.read) {
+      decoded = await options.read(name);
+      if (decoded === null) return null;
+    } else {
+      const raw = await backingStorage.getItem(name);
+      if (raw === null) return null;
+      try {
+        decoded = JSON.parse(raw);
+      } catch {
+        await backingStorage.removeItem(name);
+        return null;
+      }
     }
 
     const result = envelopeSchema.safeParse(decoded);

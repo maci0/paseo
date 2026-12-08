@@ -17,6 +17,7 @@ export interface DesktopSidebarState {
 
 export type SortOption = "name" | "modified" | "size";
 
+export const PANEL_STATE_VERSION = 17;
 export const DEFAULT_SIDEBAR_WIDTH = 320;
 export const MIN_SIDEBAR_WIDTH = 200;
 export const MAX_SIDEBAR_WIDTH = 600;
@@ -178,8 +179,16 @@ export function createBucketedPanelPersistenceSchemas() {
     (paths) => paths instanceof PanelPathCatalog && paths.fragments() !== null,
   );
   const paths = z.union([catalog, writeSchema.shape.expandedPathsByWorkspace]);
+  const restoredCatalog = z
+    .custom<PanelPathCatalog>((value) => value instanceof PanelPathCatalog)
+    .optional();
+  const restored = PanelPersistedStateSchema.extend({
+    expandedPathsByWorkspace: restoredCatalog,
+    diffCollapsedFoldersByWorkspace: restoredCatalog,
+    collapsedFilePathsByWorkspace: restoredCatalog,
+  });
   return {
-    readSchema,
+    readSchema: z.union([readSchema, restored]),
     writeSchema: writeSchema.extend({
       expandedPathsByWorkspace: paths,
       diffCollapsedFoldersByWorkspace: paths,
