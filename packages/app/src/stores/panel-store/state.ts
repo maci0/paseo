@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { cacheWriteValidation } from "../../storage/cache-write-validation";
 
 export type MobilePanelView = "agent" | "agent-list" | "file-explorer";
 
@@ -144,6 +145,16 @@ export const PanelPersistedStateSchema = z.strictObject({
   treeRailWidth: z.number().optional(),
   fileTreeVisible: z.boolean().optional(),
 });
+
+export function createPanelWriteSchema() {
+  const paths = cacheWriteValidation(z.array(z.string()));
+  const pathsByWorkspace = cacheWriteValidation(z.record(z.string(), paths)).optional();
+  return PanelPersistedStateSchema.extend({
+    expandedPathsByWorkspace: pathsByWorkspace,
+    diffCollapsedFoldersByWorkspace: pathsByWorkspace,
+    collapsedFilePathsByWorkspace: pathsByWorkspace,
+  });
+}
 
 type MigratablePanelState = z.infer<typeof PanelPersistedStateSchema>;
 

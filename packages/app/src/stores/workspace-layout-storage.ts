@@ -1,5 +1,6 @@
 import type { StorageValue } from "zustand/middleware";
 import { z } from "zod";
+import { cacheWriteValidation } from "../storage/cache-write-validation";
 import type { SplitNode, WorkspaceLayout } from "./workspace-layout-actions";
 
 // COMPAT(providerOptionControls): added in v0.15.0, remove after 2027-05-01. Layouts saved before
@@ -133,25 +134,6 @@ export const WorkspaceLayoutPersistedStateSchema = z.strictObject({
 
 // The persist projection reuses normalized layout objects only for unchanged workspaces.
 // Cache write validation by projection identity. Disk reads always use the strict schema above.
-function cacheWriteValidation<T>(schema: z.ZodType<T>) {
-  const validated = new WeakMap<object, T>();
-  return z.unknown().transform((value, context) => {
-    if (typeof value === "object" && value !== null) {
-      const existing = validated.get(value);
-      if (existing) return existing;
-    }
-    const result = schema.safeParse(value);
-    if (!result.success) {
-      for (const issue of result.error.issues) {
-        context.addIssue({ code: "custom", path: issue.path, message: issue.message });
-      }
-      return z.NEVER;
-    }
-    if (typeof value === "object" && value !== null) validated.set(value, result.data);
-    return result.data;
-  });
-}
-
 export function createWorkspaceLayoutWriteSchema() {
   const layout = cacheWriteValidation(WorkspaceLayoutStorageSchema);
   return WorkspaceLayoutPersistedStateSchema.extend({
