@@ -340,12 +340,12 @@ export class AgentStorage {
     if (!catalog) return null;
     const batchSize = 2048;
     const through = catalog.lastPosition();
-    const titledVersion = untitledMayMatch
-      ? await this.prunableTitleVersion(catalog, through, untitledMayMatch)
+    const searchPlan = untitledMayMatch
+      ? await this.planSparseArchiveSearch(catalog, through, untitledMayMatch)
       : undefined;
     let chronological = false;
     let before = "9999-12-31T23:59:59.999Z";
-    if (titledVersion === undefined && byUpdatedAt && !catalog.hasLegacyHistoryDates()) {
+    if (!searchPlan && byUpdatedAt && !catalog.hasLegacyHistoryDates()) {
       if (byUpdatedAt.through === undefined) chronological = true;
       else {
         const date = new Date(byUpdatedAt.through);
@@ -386,13 +386,13 @@ export class AgentStorage {
       let after = 0;
       for (;;) {
         // A record may move to a matching workspace while the consumer handles a batch.
-        const titled = catalog.mutationVersion === titledVersion;
-        const rows = titled
-          ? catalog.readTitledBatch(after, through, batchSize)
+        const usePlan = searchPlan && catalog.mutationVersion === searchPlan.version;
+        const rows = usePlan
+          ? catalog.readSparseSearchBatch(after, through, batchSize, searchPlan.placementMatches)
           : catalog.readBatch(after, through, batchSize);
         if (rows.length === 0) return;
         yield rows.map((row) => parseStoredAgentRecord(JSON.parse(row.record)));
-        if (rows.length < batchSize && (!titled || catalog.mutationVersion === titledVersion))
+        if (rows.length < batchSize && (!usePlan || catalog.mutationVersion === searchPlan.version))
           return;
         after = rows[rows.length - 1]!.position;
         await setImmediate();
@@ -400,19 +400,25 @@ export class AgentStorage {
     })();
   }
 
-  private async prunableTitleVersion(
+  private async planSparseArchiveSearch(
     catalog: SqliteAgentCatalog,
     through: number,
     untitledMayMatch: (workspaceId: string | undefined) => Promise<boolean>,
-  ): Promise<number | undefined> {
+  ): Promise<{ version: number; placementMatches: number[] } | undefined> {
     if (!catalog.canPruneUntitledSearch(through)) return undefined;
     const version = catalog.mutationVersion;
     const workspaceIds = catalog.searchWorkspaceIds(through, 64);
     if (!workspaceIds) return undefined;
+    const placementMatches: number[] = [];
+    const maxPlacementMatches = 4096;
     for (const workspaceId of workspaceIds) {
-      if (await untitledMayMatch(workspaceId || undefined)) return undefined;
+      if (!(await untitledMayMatch(workspaceId || undefined))) continue;
+      const remaining = maxPlacementMatches - placementMatches.length;
+      const positions = catalog.searchWorkspacePositions(workspaceId, through, remaining + 1);
+      if (positions.length > remaining) return undefined;
+      placementMatches.push(...positions);
     }
-    return version === catalog.mutationVersion ? version : undefined;
+    return version === catalog.mutationVersion ? { version, placementMatches } : undefined;
   }
 
   async visitActivePersistence(
