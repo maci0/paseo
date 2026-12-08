@@ -1,4 +1,5 @@
 import { resolve } from "node:path";
+import { setImmediate } from "node:timers/promises";
 import type pino from "pino";
 import type {
   AgentSnapshotPayload,
@@ -730,40 +731,33 @@ export class WorkspaceDirectory {
   // whose bucket matches `winningBucket`. For agents, uses:
   //   - `attentionTimestamp` when attention is set (covers attention/failed)
   //   - `updatedAt` as a general fallback for any bucket
-  // Returns `null` if no matching contributor has a parseable timestamp.
+  // Returns `null` if no matching contributor has a timestamp.
   private findNewestTimestampInBucket(
     contributingAgents: AgentSnapshotPayload[],
     activityEntries: WorkspaceBucketTimestampEntry[],
     winningBucket: WorkspaceStateBucket,
   ): string | null {
-    const agentTimestamps = contributingAgents
-      .filter((agent) => {
-        const derived = deriveAgentStateBucket({
-          status: agent.status,
-          pendingPermissionCount: agent.pendingPermissions?.length ?? 0,
-          requiresAttention: agent.requiresAttention,
-          attentionReason: agent.attentionReason ?? null,
-          backgroundWork: agent.backgroundWork,
-        });
-        return derived === winningBucket;
-      })
-      .map((agent) => {
-        // Prefer attentionTimestamp when the agent has attention set — this is
-        // the most accurate "entered current status" signal.
-        if (agent.attentionTimestamp) {
-          return agent.attentionTimestamp;
-        }
-        // Fall back to updatedAt as a general proxy for recent activity.
-        return agent.updatedAt;
-      })
-      .filter((value): value is string => typeof value === "string" && value.length > 0);
-
-    const activityTimestamps = activityEntries
-      .filter((entry) => entry.bucket === winningBucket)
-      .map((entry) => entry.changedAtIso);
-
-    const candidates = [...agentTimestamps, ...activityTimestamps].sort();
-    return candidates.at(-1) ?? null;
+    let newest: string | null = null;
+    for (const agent of contributingAgents) {
+      const derived = deriveAgentStateBucket({
+        status: agent.status,
+        pendingPermissionCount: agent.pendingPermissions?.length ?? 0,
+        requiresAttention: agent.requiresAttention,
+        attentionReason: agent.attentionReason ?? null,
+        backgroundWork: agent.backgroundWork,
+      });
+      if (derived !== winningBucket) continue;
+      const timestamp = agent.attentionTimestamp || agent.updatedAt;
+      if (typeof timestamp === "string" && timestamp && (newest === null || timestamp > newest)) {
+        newest = timestamp;
+      }
+    }
+    for (const entry of activityEntries) {
+      if (entry.bucket === winningBucket && (newest === null || entry.changedAtIso > newest)) {
+        newest = entry.changedAtIso;
+      }
+    }
+    return newest;
   }
 
   // Project parents that have no active workspaces. The wire field is the
@@ -1333,4 +1327,3 @@ export function compareWorkspaceObservationPriority(
   if (leftActivity !== rightActivity) return rightActivity - leftActivity;
   return 0;
 }
-import { setImmediate } from "node:timers/promises";
