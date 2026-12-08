@@ -660,15 +660,23 @@ export class FileBackedWorkspaceRegistry
   extends FileBackedRegistry<PersistedWorkspaceRecord>
   implements WorkspaceRegistry
 {
-  private labelCounts: Map<string, number> | undefined;
+  private workspaceIdsByLabel: Map<string, Set<string>> | undefined;
 
   protected override onRecordChange = (
     previous: PersistedWorkspaceRecord | undefined,
     next: PersistedWorkspaceRecord | null,
   ) => {
-    if (!this.labelCounts) return;
-    this.adjustLabelCounts(this.labelCounts, previous?.labels, -1);
-    this.adjustLabelCounts(this.labelCounts, next?.labels, 1);
+    const index = this.workspaceIdsByLabel;
+    if (!index || (!previous?.labels?.length && !next?.labels?.length)) return;
+    const nextKeys = new Set(next?.labels?.map(workspaceLabelKey));
+    const previousKeys = new Set(previous?.labels?.map(workspaceLabelKey));
+    for (const key of previousKeys) {
+      if (nextKeys.delete(key) || !previous) continue;
+      const ids = index.get(key);
+      ids?.delete(previous.workspaceId);
+      if (ids?.size === 0) index.delete(key);
+    }
+    if (next) for (const key of nextKeys) this.addLabelAssignment(index, key, next.workspaceId);
   };
 
   private readonly mutationListeners = new Set<
@@ -707,27 +715,31 @@ export class FileBackedWorkspaceRegistry
   }
 
   countLabelAssignments(key: string): Promise<number> {
-    return this.readCommittedRecords((records) => {
-      if (!this.labelCounts) {
-        const counts = new Map<string, number>();
-        for (const record of records.values()) this.adjustLabelCounts(counts, record.labels, 1);
-        this.labelCounts = counts;
-      }
-      return this.labelCounts.get(key) ?? 0;
-    });
+    return this.readCommittedRecords(
+      (records) => this.labelAssignments(records).get(key)?.size ?? 0,
+    );
   }
 
-  private adjustLabelCounts(
-    counts: Map<string, number>,
-    labels: readonly string[] | undefined,
-    delta: -1 | 1,
-  ): void {
-    if (!labels?.length) return;
-    for (const key of new Set(labels.map(workspaceLabelKey))) {
-      const count = (counts.get(key) ?? 0) + delta;
-      if (count === 0) counts.delete(key);
-      else counts.set(key, count);
+  private labelAssignments(
+    records: ReadonlyMap<string, PersistedWorkspaceRecord>,
+  ): Map<string, Set<string>> {
+    if (this.workspaceIdsByLabel) return this.workspaceIdsByLabel;
+
+    const index = new Map<string, Set<string>>();
+    for (const record of records.values()) {
+      if (!record.labels?.length) continue;
+      for (const label of record.labels) {
+        this.addLabelAssignment(index, workspaceLabelKey(label), record.workspaceId);
+      }
     }
+    this.workspaceIdsByLabel = index;
+    return index;
+  }
+
+  private addLabelAssignment(index: Map<string, Set<string>>, key: string, id: string): void {
+    const ids = index.get(key);
+    if (ids) ids.add(id);
+    else index.set(key, new Set([id]));
   }
 
   listAtPath(cwd: string): Promise<PersistedWorkspaceRecord[]> {
@@ -1000,12 +1012,22 @@ export class FileBackedWorkspaceRegistry
     afterWorkspaceWrite: () => Promise<void>;
     afterCommit: () => void;
     publish?: boolean;
+    labelKey?: string;
   }): Promise<TResult> {
     let changed: PersistedWorkspaceRecord[] = [];
     const committed = await this.applyUpdates({
       ...input,
       stage: (records) => {
-        const staged = input.stage(records);
+        let selected = records;
+        if (input.labelKey !== undefined) {
+          const matching = new Map<string, PersistedWorkspaceRecord>();
+          for (const id of this.labelAssignments(records).get(input.labelKey) ?? []) {
+            const record = records.get(id);
+            if (record) matching.set(id, record);
+          }
+          selected = matching;
+        }
+        const staged = input.stage(selected);
         changed = staged.updates.map((record) => PersistedWorkspaceRecordSchema.parse(record));
         return { ...staged, updates: changed };
       },
