@@ -115,6 +115,7 @@ export interface TerminalManager {
   ): Promise<CaptureTerminalLinesResult>;
   listDirectories(): string[];
   listTerminalSessions?(workspaceId?: string): TerminalSession[];
+  terminalSessionCount?(): number;
   killAll(): void;
   subscribeTerminalsChanged(listener: TerminalsChangedListener): () => void;
   subscribeTerminalActivity(listener: TerminalActivityListener): () => void;
@@ -540,6 +541,10 @@ export function createTerminalManager(
       return workspaceId === undefined
         ? [...terminalsById.values()]
         : terminalsByWorkspace.list(workspaceId);
+    },
+
+    terminalSessionCount(): number {
+      return terminalsById.size;
     },
 
     listDirectories(): string[] {

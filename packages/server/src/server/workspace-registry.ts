@@ -120,6 +120,10 @@ const PersistedWorkspaceRecordSchema = z.object({
 
 export type PersistedProjectRecord = z.infer<typeof PersistedProjectRecordSchema>;
 export type PersistedWorkspaceRecord = z.infer<typeof PersistedWorkspaceRecordSchema>;
+export type WorkspaceActivityRecord = Pick<
+  PersistedWorkspaceRecord,
+  "workspaceId" | "projectId" | "createdAt" | "background"
+>;
 
 export interface WorkspaceMutation {
   kind: "upsert" | "archive" | "remove";
@@ -195,6 +199,7 @@ export interface WorkspaceRegistry {
   listAll(): Promise<PersistedWorkspaceRecord[]>;
   listActive(): Promise<PersistedWorkspaceRecord[]>;
   listActiveForProject?(projectId: string): Promise<PersistedWorkspaceRecord[]>;
+  listColdProjectActivity?(projectId: string, pageLimit: number): WorkspaceActivityRecord[] | null;
   listAtPath?(cwd: string): Promise<PersistedWorkspaceRecord[]>;
   get(workspaceId: string): Promise<PersistedWorkspaceRecord | null>;
   getMany?(workspaceIds: readonly string[]): Promise<PersistedWorkspaceRecord[]>;
@@ -323,11 +328,31 @@ class FileBackedRegistry<TRecord extends RegistryRecord> {
     }
     if (!this.coldStorage()) await this.load();
     const records: TRecord[] = [];
-    this.storage.readActiveProject(projectId, (id, json) => {
-      const record = this.loaded ? this.cache.get(id) : this.schema.parse(JSON.parse(json));
+    const collect = (record: TRecord | undefined) => {
       if (record && record.projectId === projectId && !record.archivedAt) records.push(record);
-    });
+    };
+    if (!this.loaded) {
+      this.storage.readActiveProject(projectId, (json) =>
+        collect(this.schema.parse(JSON.parse(json))),
+      );
+    } else if (this.shouldScanCachedProject(projectId)) {
+      for (const id of this.activeIds) collect(this.cache.get(id));
+    } else {
+      this.storage.readActiveProjectIds(projectId, (id) => collect(this.cache.get(id)));
+    }
     return records;
+  }
+
+  private shouldScanCachedProject(projectId: string): boolean {
+    const offset = Math.floor(this.activeIds.size / 8);
+    return offset >= 64 && this.storage?.hasActiveProjectAtOffset(projectId, offset) === true;
+  }
+
+  listColdProjectActivity(projectId: string, pageLimit: number): WorkspaceActivityRecord[] | null {
+    const storage = this.coldStorage();
+    return storage?.hasActiveProjectAtOffset(projectId, pageLimit)
+      ? storage.readProjectActivity(projectId)
+      : null;
   }
 
   async get(id: string): Promise<TRecord | null> {
