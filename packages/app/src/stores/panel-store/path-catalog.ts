@@ -13,6 +13,27 @@ function hashWorkspaceKey(key: string): number {
   return hash ^ (hash >>> 16);
 }
 
+function insertPath(groups: Map<number, Buckets>, key: string, paths: string[]) {
+  const hash = hashWorkspaceKey(key);
+  const groupId = hash & 255;
+  const bucketId = (hash >>> 8) & 255;
+  let group = groups.get(groupId);
+  if (!group) {
+    group = new Map();
+    groups.set(groupId, group);
+  }
+  let bucket = group.get(bucketId);
+  if (!bucket) {
+    bucket = Object.create(null) as PathRecord;
+    group.set(bucketId, bucket);
+  }
+  bucket[key] = paths;
+}
+
+function yieldToBrowser(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
 export class PanelPathCatalog {
   private constructor(private readonly groups: Map<number, Buckets>) {}
 
@@ -25,20 +46,36 @@ export class PanelPathCatalog {
     for (const record of records) {
       for (const key in record) {
         if (!Object.hasOwn(record, key)) continue;
-        const hash = hashWorkspaceKey(key);
-        const groupId = hash & 255;
-        const bucketId = (hash >>> 8) & 255;
-        let group = groups.get(groupId);
-        if (!group) {
-          group = new Map();
-          groups.set(groupId, group);
+        insertPath(groups, key, record[key]);
+      }
+    }
+    return new PanelPathCatalog(groups);
+  }
+
+  static async fromFragments(fragments: Iterable<string>): Promise<PanelPathCatalog | null> {
+    const groups = new Map<number, Buckets>();
+    let deadline = performance.now() + 8;
+    let entries = 0;
+    for (const fragment of fragments) {
+      if (performance.now() >= deadline) {
+        await yieldToBrowser();
+        deadline = performance.now() + 8;
+      }
+      let record: Record<string, unknown>;
+      try {
+        record = JSON.parse(`{${fragment}}`) as Record<string, unknown>;
+      } catch {
+        return null;
+      }
+      for (const key in record) {
+        if (!Object.hasOwn(record, key) || key === "__proto__") continue;
+        const paths = record[key];
+        if (!Array.isArray(paths) || !paths.every((path) => typeof path === "string")) return null;
+        insertPath(groups, key, paths as string[]);
+        if (++entries % 256 === 0 && performance.now() >= deadline) {
+          await yieldToBrowser();
+          deadline = performance.now() + 8;
         }
-        let bucket = group.get(bucketId);
-        if (!bucket) {
-          bucket = Object.create(null) as PathRecord;
-          group.set(bucketId, bucket);
-        }
-        bucket[key] = record[key];
       }
     }
     return new PanelPathCatalog(groups);
