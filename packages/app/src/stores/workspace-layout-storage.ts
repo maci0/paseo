@@ -133,14 +133,14 @@ export const WorkspaceLayoutPersistedStateSchema = z.strictObject({
 
 // The persist projection reuses normalized layout objects only for unchanged workspaces.
 // Cache write validation by projection identity. Disk reads always use the strict schema above.
-export function createWorkspaceLayoutWriteSchema() {
-  const validated = new WeakMap<object, WorkspaceLayout>();
-  const layout = z.unknown().transform((value, context) => {
+function cacheWriteValidation<T>(schema: z.ZodType<T>) {
+  const validated = new WeakMap<object, T>();
+  return z.unknown().transform((value, context) => {
     if (typeof value === "object" && value !== null) {
       const existing = validated.get(value);
       if (existing) return existing;
     }
-    const result = WorkspaceLayoutStorageSchema.safeParse(value);
+    const result = schema.safeParse(value);
     if (!result.success) {
       for (const issue of result.error.issues) {
         context.addIssue({ code: "custom", path: issue.path, message: issue.message });
@@ -150,8 +150,12 @@ export function createWorkspaceLayoutWriteSchema() {
     if (typeof value === "object" && value !== null) validated.set(value, result.data);
     return result.data;
   });
+}
+
+export function createWorkspaceLayoutWriteSchema() {
+  const layout = cacheWriteValidation(WorkspaceLayoutStorageSchema);
   return WorkspaceLayoutPersistedStateSchema.extend({
-    layoutByWorkspace: z.record(z.string(), layout),
+    layoutByWorkspace: cacheWriteValidation(z.record(z.string(), layout)),
   });
 }
 
