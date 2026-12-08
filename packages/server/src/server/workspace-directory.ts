@@ -611,9 +611,12 @@ export class WorkspaceDirectory {
   }> {
     const requestedIds = new Set(input.records.map((workspace) => workspace.workspaceId));
     const agentPayloads = this.deps.listAgentPayloads(requestedIds);
-    const providerActivity = agentPayloads.then((agents) =>
-      this.deps.listProviderSubagentActivity(agents.map((agent) => agent.id)),
-    );
+    const providerActivity = agentPayloads.then((agents) => {
+      const parentIds = function* () {
+        for (const agent of agents) yield agent.id;
+      };
+      return this.deps.listProviderSubagentActivity(parentIds());
+    });
     const [agents, providerSubagentActivity, terminalContributions] = await Promise.all([
       agentPayloads,
       providerActivity,
