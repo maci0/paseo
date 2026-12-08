@@ -1,14 +1,15 @@
 import React, { useCallback, useMemo, useRef, useState } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, render } from "@testing-library/react";
+import { cleanup, fireEvent, render } from "@testing-library/react";
 import { View } from "react-native";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { userEvent } from "vitest/browser";
 import { CoreRegistriesProvider } from "@/core-actions/testing";
 import { HostPicker, type HostPickerHost } from "@/components/hosts/host-picker";
 import { Button } from "@/components/ui/button";
 import { Combobox, ComboboxItem } from "@/components/ui/combobox";
 import { SelectField } from "@/components/ui/select-field";
+import { getHostRuntimeStore } from "@/runtime/host-runtime";
 
 const SELECT_OPTIONS = [
   { id: "one", value: "one", label: "One", testID: "choice-opt-1" },
@@ -116,10 +117,18 @@ const LONG_PICKER_OPTIONS = Array.from({ length: 24 }, (_, index) => ({
   label: `feature/branch-${index}`,
 }));
 
-function LongOptionsComboboxSurface() {
+function LongOptionsComboboxSurface({
+  options = LONG_PICKER_OPTIONS,
+  initialValue = "branch-0",
+  virtualize = false,
+}: {
+  options?: typeof LONG_PICKER_OPTIONS;
+  initialValue?: string;
+  virtualize?: boolean;
+} = {}) {
   const anchorRef = useRef<View | null>(null);
   const [open, setOpen] = useState(false);
-  const [selected, setSelected] = useState("branch-0");
+  const [selected, setSelected] = useState(initialValue);
   const handleToggle = useCallback(() => setOpen((prev) => !prev), []);
   const renderOption = useCallback(
     ({
@@ -147,10 +156,11 @@ function LongOptionsComboboxSurface() {
   return (
     <View ref={anchorRef}>
       <Button testID="long-picker-trigger" onPress={handleToggle}>
-        Branch
+        Branch {selected}
       </Button>
       <Combobox
-        options={LONG_PICKER_OPTIONS}
+        options={options}
+        virtualizeDesktopOptions={virtualize}
         value={selected}
         onSelect={setSelected}
         open={open}
@@ -164,7 +174,7 @@ function LongOptionsComboboxSurface() {
   );
 }
 
-function SearchableHostPickerSurface() {
+function SearchableHostPickerSurface({ hosts = PICKER_HOSTS }: { hosts?: HostPickerHost[] }) {
   const anchorRef = useRef<View | null>(null);
   const [open, setOpen] = useState(false);
   const [hostId, setHostId] = useState("srv-alpha");
@@ -172,7 +182,7 @@ function SearchableHostPickerSurface() {
   return (
     <View ref={anchorRef}>
       <HostPicker
-        hosts={PICKER_HOSTS}
+        hosts={hosts}
         value={hostId}
         onSelect={setHostId}
         open={open}
@@ -212,6 +222,85 @@ function findScrollableAncestor(element: HTMLElement | null): HTMLElement | null
 describe("Combobox WAI-ARIA and active-row scrolling", () => {
   afterEach(() => {
     cleanup();
+  });
+
+  it("focuses desktop search in the opening commit", () => {
+    const { getByTestId } = render(
+      <CoreRegistriesProvider>
+        <LongOptionsComboboxSurface />
+      </CoreRegistriesProvider>,
+    );
+    fireEvent.click(getByTestId("long-picker-trigger"));
+    const search = document.querySelector('[data-testid="combobox-desktop-container"] input');
+    expect(search).toBeTruthy();
+    expect(document.activeElement).toBe(search);
+  });
+
+  it("mounts and probes only displayed rows in a large host picker", async () => {
+    const hosts = Array.from({ length: 2_000 }, (_, index) => ({
+      serverId: `srv-${index}`,
+      label: `Host ${index}`,
+    }));
+    const refresh = vi.spyOn(getHostRuntimeStore(), "refreshActiveLatencies");
+    try {
+      const { getByTestId } = render(
+        <QueryClientProvider client={new QueryClient()}>
+          <CoreRegistriesProvider>
+            <SearchableHostPickerSurface hosts={hosts} />
+          </CoreRegistriesProvider>
+        </QueryClientProvider>,
+      );
+      expect(refresh).not.toHaveBeenCalled();
+      await userEvent.click(getByTestId("picker-trigger"));
+      await expect.poll(() => refresh.mock.calls.length).toBeGreaterThan(0);
+      expect(refresh.mock.calls.length).toBeLessThan(32);
+      expect(refresh).not.toHaveBeenCalledWith(["srv-1999"]);
+      const search = document.querySelector<HTMLInputElement>(
+        '[data-testid="combobox-desktop-container"] input',
+      );
+      expect(search).toBeTruthy();
+      await userEvent.fill(search!, "Host 1999");
+      await expect.poll(() => getByTestId("picker-host-srv-1999")).toBeTruthy();
+      expect(refresh).toHaveBeenCalledWith(["srv-1999"]);
+    } finally {
+      refresh.mockRestore();
+    }
+  });
+
+  it("windows a large option list while keeping an offscreen selection keyboard reachable", async () => {
+    const options = Array.from({ length: 10_000 }, (_, index) => ({
+      id: `branch-${index}`,
+      label: `feature/branch-${index}`,
+    }));
+    const { getByTestId } = render(
+      <CoreRegistriesProvider>
+        <LongOptionsComboboxSurface options={options} initialValue="branch-9000" virtualize />
+      </CoreRegistriesProvider>,
+    );
+
+    await userEvent.click(getByTestId("long-picker-trigger"));
+    const selectedRow = () => getByTestId("long-opt-branch-9000");
+    await expect
+      .poll(() => {
+        const row = selectedRow();
+        const scroller = findScrollableAncestor(row);
+        if (!scroller) return false;
+        const bounds = row.getBoundingClientRect();
+        const viewport = scroller.getBoundingClientRect();
+        return bounds.top >= viewport.top - 1 && bounds.bottom <= viewport.bottom + 1;
+      })
+      .toBe(true);
+    const mountedCount = document.querySelectorAll('[data-testid^="long-opt-"]').length;
+    expect(mountedCount).toBeLessThan(50);
+
+    const search = document.activeElement;
+    expect(search?.getAttribute("aria-activedescendant")).toBe(selectedRow().id);
+    await userEvent.keyboard("{ArrowDown}");
+    await expect
+      .poll(() => search?.getAttribute("aria-activedescendant"))
+      .toBe(getByTestId("long-opt-branch-9001").id);
+    await userEvent.keyboard("{Enter}");
+    expect(getByTestId("long-picker-trigger").textContent).toContain("branch-9001");
   });
 
   it("keeps non-searchable SelectField Combobox options out of Tab order and updates aria-activedescendant without stuck row-0 outlines", async () => {
@@ -265,8 +354,6 @@ describe("Combobox WAI-ARIA and active-row scrolling", () => {
     );
 
     await userEvent.click(getByTestId("picker-trigger"));
-    // SearchInput uses a 50ms autoFocus timer on web desktop.
-    await new Promise((resolve) => setTimeout(resolve, 75));
     await nextFrame();
 
     const searchInput = document.querySelector<HTMLInputElement>(
@@ -357,7 +444,6 @@ describe("Combobox WAI-ARIA and active-row scrolling", () => {
     );
 
     await userEvent.click(getByTestId("long-picker-trigger"));
-    await new Promise((resolve) => setTimeout(resolve, 75));
     await nextFrame();
 
     const listbox = document.querySelector<HTMLElement>(

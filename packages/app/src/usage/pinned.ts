@@ -13,13 +13,7 @@ import {
   resolveBalanceAmount,
   resolveUsageSnapshot,
 } from "./model";
-import {
-  effectiveUsagePins,
-  sameUsagePin,
-  usageReportsOn,
-  type UsagePin,
-  type UsagePreferences,
-} from "./preferences";
+import { indexUsagePins, usageReportsOn, type UsagePreferences } from "./preferences";
 import { windowTone } from "./tone";
 import type { UsageBalance, UsageReportEntry, UsageTone, UsageWindow } from "./types";
 
@@ -230,17 +224,18 @@ export function resolvePinnedUsage(
   preferences: UsagePreferences,
   t: TFunction = i18n.t,
 ): PinnedUsageSource[] {
-  const pins = effectiveUsagePins(preferences, reports);
-  return usageReportsOn(reports, preferences).flatMap((entry) => {
+  const pins = indexUsagePins(preferences, reports);
+  if (pins.size === 0) return [];
+  const candidates = reports.filter((entry) => pins.has(entry.sourceId));
+  return usageReportsOn(candidates, preferences).flatMap((entry) => {
     const snapshot = resolveUsageSnapshot(entry);
-    if (!snapshot) return [];
-    const { sourceId } = entry;
-    const pinned = (pin: UsagePin) => pins.some((existing) => sameUsagePin(existing, pin));
+    const selected = pins.get(entry.sourceId);
+    if (!snapshot || !selected) return [];
     const windows = snapshot.report.windows
-      .filter((window) => pinned({ sourceId, windowId: window.id }))
+      .filter((window) => selected.windows.has(window.id))
       .map((window) => pinnedWindow(entry, window, preferences, t));
     const balances = (snapshot.report.balances ?? [])
-      .filter((balance) => pinned({ sourceId, balanceId: balance.id }))
+      .filter((balance) => selected.balances.has(balance.id))
       .map((balance) => pinnedBalance(entry, balance, t));
     const values = [...windows, ...balances].filter((value) => value !== null);
     if (values.length === 0) return [];

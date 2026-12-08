@@ -10,8 +10,6 @@ import React, {
   useMemo,
   useRef,
   useState,
-  type Dispatch,
-  type SetStateAction,
 } from "react";
 import { Pressable, Text, View, type LayoutChangeEvent } from "react-native";
 import { useFilePanelOpenWithMenu } from "@/file-panels";
@@ -463,7 +461,6 @@ function tabKeyExtractor(tab: WorkspaceDesktopTabRowItem) {
 export interface WorkspaceDesktopTabRowItem {
   tab: WorkspaceTabDescriptor;
   isActive: boolean;
-  isCloseHovered: boolean;
   isClosingTab: boolean;
 }
 
@@ -536,7 +533,6 @@ export interface WorkspaceDesktopTabsRowProps {
   tabs: WorkspaceDesktopTabRowItem[];
   normalizedServerId: string;
   normalizedWorkspaceId: string;
-  setHoveredCloseTabKey: Dispatch<SetStateAction<string | null>>;
   onNavigateTab: (tabId: string) => void;
   onCloseTab: (tabId: string) => Promise<void> | void;
   onCopyResumeCommand: (agentId: string) => Promise<void> | void;
@@ -745,13 +741,11 @@ function TabChip({
   showLabel,
   showCloseButton,
   rail,
-  isCloseHovered,
   isClosingTab,
   presentation,
   tooltipLabel,
   accessibilityLabel,
   resolvedTab,
-  setHoveredCloseTabKey,
   onNavigateTab,
   onCloseTab,
   dragHandleProps,
@@ -767,13 +761,11 @@ function TabChip({
   showCloseButton: boolean;
   /** The surface the row paints, so chip fills and their knockouts match the host. */
   rail: WorkspaceTabRailSurface;
-  isCloseHovered: boolean;
   isClosingTab: boolean;
   presentation: WorkspaceTabPresentation;
   tooltipLabel: string;
   accessibilityLabel: string;
   resolvedTab: WorkspaceDesktopTabActions;
-  setHoveredCloseTabKey: Dispatch<SetStateAction<string | null>>;
   onNavigateTab: (tabId: string) => void;
   onCloseTab: (tabId: string) => Promise<void> | void;
   dragHandleProps: DraggableListDragHandleProps | undefined;
@@ -795,6 +787,7 @@ function TabChip({
   );
   const revealsWithoutHover = useRevealsWithoutHover();
   const [hovered, setHovered] = useState(false);
+  const [isCloseHovered, setCloseHovered] = useState(false);
   // An active tab in a pane that does not have focus stays legible but quiet: it keeps the fill of
   // a hovered chip and the muted label, so only one chip in the window reads as the live one.
   const isActiveFocused = isActive && isFocused;
@@ -849,12 +842,12 @@ function TabChip({
   }, []);
 
   const handleCloseButtonHoverIn = useCallback(() => {
-    setHoveredCloseTabKey(tab.key);
-  }, [setHoveredCloseTabKey, tab.key]);
+    setCloseHovered(true);
+  }, []);
 
   const handleCloseButtonHoverOut = useCallback(() => {
-    setHoveredCloseTabKey((current) => (current === tab.key ? null : current));
-  }, [setHoveredCloseTabKey, tab.key]);
+    setCloseHovered(false);
+  }, []);
 
   const handleCloseButtonPress = useCallback(
     (event: { stopPropagation?: () => void }) => {
@@ -868,8 +861,8 @@ function TabChip({
   // the chip would keep its hover state and its close control after the dialog.
   const clearTabHover = useCallback(() => {
     setHovered(false);
-    setHoveredCloseTabKey((current) => (current === tab.key ? null : current));
-  }, [setHoveredCloseTabKey, tab.key]);
+    setCloseHovered(false);
+  }, []);
 
   const tabMenuEntries = useMemo(
     () =>
@@ -1227,7 +1220,6 @@ function ResolvedWorkspaceDesktopTabsRow({
   expectedTabKeys,
   normalizedServerId,
   normalizedWorkspaceId,
-  setHoveredCloseTabKey,
   onNavigateTab,
   onCloseTab,
   onCopyResumeCommand,
@@ -1351,12 +1343,13 @@ function ResolvedWorkspaceDesktopTabsRow({
     activeTabKey,
   );
 
-  // A scroll view keeps its offset when its content shrinks under the viewport, so a row that
-  // stops scrolling would leave the tabs it had panned past out of view with no way back.
+  // Reset an offset left behind when a tab strip that had overflowed fits again.
+  const hadHorizontalOverflow = useRef(false);
   useEffect(() => {
-    if (!layout.requiresHorizontalScrollFallback) {
+    if (hadHorizontalOverflow.current && !layout.requiresHorizontalScrollFallback) {
       tabsScrollRef.current?.scrollTo({ x: 0, animated: false });
     }
+    hadHorizontalOverflow.current = layout.requiresHorizontalScrollFallback;
   }, [layout.requiresHorizontalScrollFallback, tabsScrollRef]);
 
   const handleDragEnd = useCallback(
@@ -1422,7 +1415,6 @@ function ResolvedWorkspaceDesktopTabsRow({
           showLabel={showLabel}
           showCloseButton={shouldShowCloseButton}
           rail={rail}
-          setHoveredCloseTabKey={setHoveredCloseTabKey}
           onNavigateTab={onNavigateTab}
           onCloseTab={onCloseTab}
           labels={tabMenuLabels}
@@ -1450,7 +1442,6 @@ function ResolvedWorkspaceDesktopTabsRow({
       onReloadAgent,
       onRenameTab,
       rail,
-      setHoveredCloseTabKey,
       tabMenuLabels,
       tabDropPreviewIndex,
       displayedTabs.length,
@@ -1573,7 +1564,6 @@ function ResolvedDesktopTabChip({
   showLabel,
   showCloseButton,
   rail,
-  setHoveredCloseTabKey,
   onNavigateTab,
   onCloseTab,
   labels,
@@ -1600,7 +1590,6 @@ function ResolvedDesktopTabChip({
   showLabel: boolean;
   showCloseButton: boolean;
   rail: WorkspaceTabRailSurface;
-  setHoveredCloseTabKey: Dispatch<SetStateAction<string | null>>;
   onNavigateTab: (tabId: string) => void;
   onCloseTab: (tabId: string) => Promise<void> | void;
   labels: WorkspaceTabMenuLabels;
@@ -1671,13 +1660,11 @@ function ResolvedDesktopTabChip({
         showLabel={showLabel}
         showCloseButton={showCloseButton}
         rail={rail}
-        isCloseHovered={item.isCloseHovered}
         isClosingTab={item.isClosingTab}
         presentation={presentation}
         tooltipLabel={tooltipLabel}
         accessibilityLabel={accessibilityLabel}
         resolvedTab={resolvedTab}
-        setHoveredCloseTabKey={setHoveredCloseTabKey}
         onNavigateTab={onNavigateTab}
         onCloseTab={onCloseTab}
         dragHandleProps={dragHandleProps}
