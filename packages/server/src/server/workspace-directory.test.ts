@@ -110,7 +110,7 @@ class WorkspaceStatus {
           });
         },
         listColdProjectActivity: projectProjection
-          ? (requestedProjectId) =>
+          ? async (requestedProjectId) =>
               this.workspaces
                 .filter((row) => row.projectId === requestedProjectId && !row.archivedAt)
                 .map(({ workspaceId, projectId, background, createdAt }) => ({

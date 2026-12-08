@@ -107,10 +107,10 @@ test("chooses the cached scan for a dense project and keeps indexed order", asyn
   const indexReads = vi.spyOn(SqliteWorkspaceRegistryStorage.prototype, "readActiveProjectIds");
   const timestamp = "2026-01-01T00:00:00.000Z";
   try {
-    const records = Array.from({ length: 520 }, (_, index) =>
+    const records = Array.from({ length: 8_200 }, (_, index) =>
       createPersistedWorkspaceRecord({
         workspaceId: `workspace-${index}`,
-        projectId: index === 519 ? "sparse" : "dense",
+        projectId: index === 8_199 ? "sparse" : "dense",
         cwd: `/workspace/${index}`,
         kind: "directory",
         displayName: `Workspace ${index}`,
@@ -123,7 +123,7 @@ test("chooses the cached scan for a dense project and keeps indexed order", asyn
     const registry = new FileBackedWorkspaceRegistry(file, logger, { database });
     await registry.listAll();
     const cold = new FileBackedWorkspaceRegistry(file, logger, { database });
-    expect(cold.listColdProjectActivity("dense", 200)).toEqual(
+    expect(await cold.listColdProjectActivity("dense", 200)).toEqual(
       records.slice(1, -1).map(({ workspaceId, projectId, createdAt, background }) => ({
         workspaceId,
         projectId,
@@ -131,14 +131,16 @@ test("chooses the cached scan for a dense project and keeps indexed order", asyn
         background,
       })),
     );
-    expect(cold.listColdProjectActivity("sparse", 200)).toBeNull();
+    expect(await cold.listColdProjectActivity("sparse", 200)).toBeNull();
+    const interruptedProjection = cold.listColdProjectActivity("dense", 200);
     await registry.update("workspace-0", (record) => ({ ...record, archivedAt: null }));
+    expect(await interruptedProjection).toBeNull();
     expect((await registry.listActiveForProject("dense")).map((row) => row.workspaceId)).toEqual(
       records.slice(0, -1).map((row) => row.workspaceId),
     );
     expect(indexReads).not.toHaveBeenCalled();
     expect((await registry.listActiveForProject("sparse")).map((row) => row.workspaceId)).toEqual([
-      "workspace-519",
+      "workspace-8199",
     ]);
     expect(indexReads).toHaveBeenCalledOnce();
   } finally {

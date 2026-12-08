@@ -199,7 +199,10 @@ export interface WorkspaceRegistry {
   listAll(): Promise<PersistedWorkspaceRecord[]>;
   listActive(): Promise<PersistedWorkspaceRecord[]>;
   listActiveForProject?(projectId: string): Promise<PersistedWorkspaceRecord[]>;
-  listColdProjectActivity?(projectId: string, pageLimit: number): WorkspaceActivityRecord[] | null;
+  listColdProjectActivity?(
+    projectId: string,
+    pageLimit: number,
+  ): Promise<WorkspaceActivityRecord[] | null>;
   listAtPath?(cwd: string): Promise<PersistedWorkspaceRecord[]>;
   get(workspaceId: string): Promise<PersistedWorkspaceRecord | null>;
   getMany?(workspaceIds: readonly string[]): Promise<PersistedWorkspaceRecord[]>;
@@ -348,7 +351,10 @@ class FileBackedRegistry<TRecord extends RegistryRecord> {
     return offset >= 64 && this.storage?.hasActiveProjectAtOffset(projectId, offset) === true;
   }
 
-  listColdProjectActivity(projectId: string, pageLimit: number): WorkspaceActivityRecord[] | null {
+  async listColdProjectActivity(
+    projectId: string,
+    pageLimit: number,
+  ): Promise<WorkspaceActivityRecord[] | null> {
     const storage = this.coldStorage();
     return storage?.hasActiveProjectAtOffset(projectId, pageLimit)
       ? storage.readProjectActivity(projectId)

@@ -1046,7 +1046,7 @@ export class WorkspaceDirectory {
     ) {
       return undefined;
     }
-    const projected = workspaceRegistry.listColdProjectActivity?.(projectId, limit);
+    const projected = await workspaceRegistry.listColdProjectActivity?.(projectId, limit);
     if (!projected || projected.length <= limit) return undefined;
 
     const project = await projectRegistry.get(projectId);
