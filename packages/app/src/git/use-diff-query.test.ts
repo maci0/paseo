@@ -60,6 +60,7 @@ describe("deriveCheckoutDiffResult", () => {
     expect(result).toEqual({
       files: [],
       entries: null,
+      treeFiles: [],
       payloadError: error,
       diffTooLarge: true,
       isLoading: false,

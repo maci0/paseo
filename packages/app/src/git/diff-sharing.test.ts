@@ -126,7 +126,12 @@ describe("diff sharing", () => {
     expect(retainDiffFiles(reordered, [structuredClone(file)])[0]).toBe(file);
   });
   it("updates response metadata without invalidating unchanged text", () => {
-    const previous = { cwd: "/repo", files: [file], error: null, requestId: "a" };
+    const previous = shareCheckoutDiff(undefined, {
+      cwd: "/repo",
+      files: [file],
+      error: null,
+      requestId: "a",
+    });
     expect(shareCheckoutDiff(previous, structuredClone(previous))).toBe(previous);
     const next = shareCheckoutDiff(previous, { ...structuredClone(previous), requestId: "b" });
     expect(next.requestId).toBe("b");
@@ -137,12 +142,41 @@ describe("diff sharing", () => {
       error: { code: "UNKNOWN", message: "Too large" },
       diffTooLarge: true,
     };
-    expect(shareCheckoutDiff(next, rejected)).toEqual(rejected);
+    expect(shareCheckoutDiff(next, rejected)).toEqual({ ...rejected, treeFiles: [] });
   });
   it("preserves cached commit bodies and publishes null transitions", () => {
     const previous = { file };
     expect(shareCommitFileDiff(previous, structuredClone(previous))).toBe(previous);
     expect(shareCommitFileDiff(previous, { file: null })).toEqual({ file: null });
     expect(shareCommitFileDiff({ file: null }, previous)).toBe(previous);
+  });
+  it("retains the announced tree through body-only updates", () => {
+    const snapshot = { cwd: "/repo", error: null, requestId: "a" };
+    const loading = shareCheckoutDiff(undefined, {
+      ...snapshot,
+      files: [],
+      entries: [
+        {
+          path: file.path,
+          oldPath: file.oldPath,
+          change: "renamed",
+          content: "text",
+          additions: file.additions,
+          deletions: file.deletions,
+        },
+      ],
+    });
+    const ready = shareCheckoutDiff(loading, { ...snapshot, files: [file] });
+    const changed = structuredClone(file);
+    changed.hunks[0]!.lines[0]!.content = "const b";
+    const refreshed = shareCheckoutDiff(ready, { ...snapshot, files: [changed] });
+    expect(refreshed.files[0]).toBe(changed);
+    expect(refreshed.treeFiles).toBe(loading.treeFiles);
+    expect(refreshed.treeFiles?.[0]).not.toHaveProperty("hunks");
+    const metadata = shareCheckoutDiff(refreshed, {
+      ...snapshot,
+      files: [{ ...changed, additions: 2 }],
+    });
+    expect(metadata.treeFiles?.[0]?.additions).toBe(2);
   });
 });
