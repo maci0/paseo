@@ -324,6 +324,7 @@ export async function refreshExplorerDirectories({
   expandedPaths,
   showHiddenFiles,
   requestDirectoryListing,
+  reloadDirectoryBatch,
   invalidateDirectoryListings,
 }: {
   hasWorkspaceScope: boolean;
@@ -333,6 +334,7 @@ export async function refreshExplorerDirectories({
     path: string,
     opts?: { recordHistory?: boolean; setCurrentPath?: boolean },
   ) => Promise<DirectoryListingResult>;
+  reloadDirectoryBatch: (paths: readonly string[]) => Promise<void>;
   invalidateDirectoryListings: (retainedPaths: readonly string[]) => void;
 }): Promise<null> {
   if (!hasWorkspaceScope) {
@@ -345,13 +347,9 @@ export async function refreshExplorerDirectories({
     directoryPaths.unshift(".");
   }
   invalidateDirectoryListings(directoryPaths);
-  await Promise.all(
-    directoryPaths.map((path) =>
-      requestDirectoryListing(path, {
-        recordHistory: false,
-        setCurrentPath: false,
-      }),
-    ),
-  );
+  await Promise.all([
+    requestDirectoryListing(".", { recordHistory: false, setCurrentPath: false }),
+    reloadDirectoryBatch(directoryPaths.filter((path) => path !== ".")),
+  ]);
   return null;
 }
