@@ -145,8 +145,13 @@ export const agentCatalogSchema: SchemaModule = {
   ],
 };
 
-const UPSERT = `INSERT INTO agent_catalog_records (id, record) VALUES (?, ?)
-  ON CONFLICT (id) DO UPDATE SET record = excluded.record`;
+const UPSERT_PREFIX = "INSERT INTO agent_catalog_records (id, record) VALUES ";
+const UPSERT_SUFFIX = " ON CONFLICT (id) DO UPDATE SET record = excluded.record";
+const UPSERT = UPSERT_PREFIX + "(?, ?)" + UPSERT_SUFFIX;
+const IMPORT_BATCH_SIZE = 256;
+const IMPORT_BATCH_CODE_UNITS = 1_048_576;
+const IMPORT_BATCH_UPSERT =
+  UPSERT_PREFIX + Array<string>(IMPORT_BATCH_SIZE).fill("(?, ?)").join(", ") + UPSERT_SUFFIX;
 
 interface HistoryCatalogRow {
   id: string;
@@ -164,7 +169,27 @@ export class SqliteAgentCatalog {
   importSnapshot(records: Iterable<StoredAgentRecord>): boolean {
     return this.database.write((sql) => {
       if (sql.get("SELECT 1 FROM agent_catalog_state")) return false;
-      for (const record of records) sql.run(UPSERT, record.id, JSON.stringify(record));
+      const params: string[] = [];
+      let codeUnits = 0;
+      const flushBatch = () => {
+        const rows = params.length / 2;
+        const statement =
+          rows === IMPORT_BATCH_SIZE
+            ? IMPORT_BATCH_UPSERT
+            : UPSERT_PREFIX + Array<string>(rows).fill("(?, ?)").join(", ") + UPSERT_SUFFIX;
+        sql.run(statement, ...params);
+        params.length = 0;
+        codeUnits = 0;
+      };
+      for (const record of records) {
+        const serialized = JSON.stringify(record);
+        params.push(record.id, serialized);
+        codeUnits += record.id.length + serialized.length;
+        if (params.length === IMPORT_BATCH_SIZE * 2 || codeUnits >= IMPORT_BATCH_CODE_UNITS) {
+          flushBatch();
+        }
+      }
+      if (params.length > 0) flushBatch();
       sql.run("INSERT INTO agent_catalog_state VALUES (1)");
       // Older daemons only read the legacy JSON files, which now hold the pre-migration state.
       sql.run(
