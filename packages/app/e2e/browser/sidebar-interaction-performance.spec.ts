@@ -8,6 +8,11 @@ import { getServerId } from "../support/helpers/server-id";
 import { selectSidebarStatusGrouping } from "../support/helpers/sidebar";
 import { runWorkspaceActionFromCommandCenter } from "../support/helpers/command-center-workspace-actions";
 import { ensureExplorerSidebar } from "../support/helpers/workspace-tabs";
+import {
+  WORKSPACE_LAYOUT_OVERFLOW_DATABASE,
+  WORKSPACE_LAYOUT_OVERFLOW_MARKER,
+  WORKSPACE_LAYOUT_OVERFLOW_STORE,
+} from "../../src/storage/workspace-layout-overflow";
 
 const enabled = process.env.PASEO_SIDEBAR_INTERACTION_PERF_E2E === "1";
 const workload = Number(process.env.PASEO_SIDEBAR_INTERACTION_WORKSPACES ?? 24);
@@ -309,6 +314,41 @@ async function seedProfileWorkspace(
   }
 }
 
+function readSavedLayoutMetric(page: Page, metric: { widthKey: string } | { prefix: string }) {
+  return page.evaluate(
+    async ({ filter, marker, database, store }) => {
+      const key = "workspace-layout-state";
+      let raw = localStorage.getItem(key);
+      if (raw === marker) {
+        raw = await new Promise<string | null>((resolve, reject) => {
+          const open = indexedDB.open(database);
+          open.addEventListener("error", () => reject(open.error));
+          open.addEventListener("success", () => {
+            const db = open.result;
+            const transaction = db.transaction(store);
+            const request = transaction.objectStore(store).get(key);
+            request.addEventListener("success", () => resolve(request.result ?? null));
+            request.addEventListener("error", () => reject(request.error));
+            db.close();
+          });
+        });
+      }
+      const state = raw ? JSON.parse(raw).state : null;
+      if ("widthKey" in filter)
+        return state?.explorerSidebarWidthByWorkspace?.[filter.widthKey] ?? null;
+      return Object.keys(state?.layoutByWorkspace ?? {}).filter((layoutKey) =>
+        layoutKey.startsWith(filter.prefix),
+      ).length;
+    },
+    {
+      filter: metric,
+      marker: WORKSPACE_LAYOUT_OVERFLOW_MARKER,
+      database: WORKSPACE_LAYOUT_OVERFLOW_DATABASE,
+      store: WORKSPACE_LAYOUT_OVERFLOW_STORE,
+    },
+  );
+}
+
 async function sampleExplorerResize(
   page: Page,
   workspaceKey: string,
@@ -343,12 +383,7 @@ async function sampleExplorerResize(
     await expect
       .poll(
         async () => {
-          const persisted = await page.evaluate((key) => {
-            const stored = localStorage.getItem("workspace-layout-state");
-            return stored
-              ? (JSON.parse(stored).state.explorerSidebarWidthByWorkspace?.[key] ?? null)
-              : null;
-          }, workspaceKey);
+          const persisted = await readSavedLayoutMetric(page, { widthKey: workspaceKey });
           const width = (await explorer.boundingBox())?.width;
           return {
             moved: width !== undefined && Math.abs(width - before.width) > 10,
@@ -586,12 +621,7 @@ test("profile populated sidebar interactions", async ({ page }, testInfo) => {
     await finish();
 
     if (cachedLayouts > 0) {
-      const retained = await page.evaluate((prefix) => {
-        const envelope = JSON.parse(localStorage.getItem("workspace-layout-state") ?? "{}");
-        return Object.keys(envelope.state?.layoutByWorkspace ?? {}).filter((layoutKey) =>
-          layoutKey.startsWith(prefix),
-        ).length;
-      }, cachedLayoutPrefix);
+      const retained = await readSavedLayoutMetric(page, { prefix: cachedLayoutPrefix });
       expect(retained).toBe(cachedLayouts);
     }
 
