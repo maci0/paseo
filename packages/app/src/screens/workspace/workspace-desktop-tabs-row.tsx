@@ -13,7 +13,7 @@ import React, {
 } from "react";
 import { Pressable, Text, View, type LayoutChangeEvent } from "react-native";
 import { useFilePanelOpenWithMenu } from "@/file-panels";
-import { useFileTabMenu } from "@/screens/workspace/use-file-tab-menu";
+import { FileTabMenu } from "@/screens/workspace/use-file-tab-menu";
 import CopyX from "lucide-react-native/icons/copy-x";
 import ArrowLeftToLine from "lucide-react-native/icons/arrow-left-to-line";
 import ArrowRightToLine from "lucide-react-native/icons/arrow-right-to-line";
@@ -776,12 +776,6 @@ function TabChip({
     { serverId, workspaceId, tabId: tab.tabId },
     contextMenuTestId,
   );
-  const fileMenu = useFileTabMenu({
-    serverId,
-    workspaceId,
-    tab,
-    testIDBase: contextMenuTestId,
-  });
   const middleClickRef = useMiddleClickClose(
     useCallback(() => void onCloseTab(tab.tabId), [onCloseTab, tab.tabId]),
   );
@@ -992,7 +986,15 @@ function TabChip({
           {tabMenuEntries.map((entry) => {
             if (entry.kind === "separator") return <ContextMenuSeparator key={entry.key} />;
             if (entry.kind === "file-actions") {
-              return <Fragment key={entry.key}>{fileMenu}</Fragment>;
+              return (
+                <FileTabMenu
+                  key={entry.key}
+                  serverId={serverId}
+                  workspaceId={workspaceId}
+                  tab={tab}
+                  testIDBase={contextMenuTestId}
+                />
+              );
             }
             if (entry.kind === "file-panel-open-with") {
               return <Fragment key={entry.key}>{openWith.trigger}</Fragment>;
@@ -1170,10 +1172,11 @@ function useWorkspaceTabTrackSnapshot(input: {
   const [retainedTrackSnapshot, setRetainedTrackSnapshot] =
     useState<WorkspaceTabTrackSnapshot | null>(null);
 
+  const hasMeasuredTabsContainer = tabsContainerWidth > 0;
   const measuredLabelWidths = useMemo(
     () =>
-      tabsContainerWidth > 0 ? completeWorkspaceTabLabelWidths(tabLabels, labelMeasurements) : null,
-    [labelMeasurements, tabLabels, tabsContainerWidth],
+      hasMeasuredTabsContainer ? completeWorkspaceTabLabelWidths(tabLabels, labelMeasurements) : null,
+    [hasMeasuredTabsContainer, labelMeasurements, tabLabels],
   );
   const synchronousTrackSnapshot = useMemo<WorkspaceTabTrackSnapshot | null>(() => {
     if (!measuredLabelWidths) {
