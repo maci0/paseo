@@ -7,9 +7,8 @@ import { DaemonConnectionError, type DaemonClient } from "@getpaseo/client/inter
 import { create } from "zustand";
 import {
   getProviderSubagentDescriptor,
-  replaceProviderDescriptorBucket,
   updateProviderDescriptor,
-  type ProviderDescriptors,
+  ProviderDescriptors,
 } from "./provider-index";
 import { applyStreamEvent } from "@/types/stream";
 import {
@@ -175,7 +174,7 @@ function settleTimeline(
 }
 
 export const useProviderSubagentStore = create<ProviderSubagentState>((set) => ({
-  descriptors: new Map(),
+  descriptors: new ProviderDescriptors(),
   timelines: new Map(),
   hiddenFromTrack: new Set(),
   trackedParents: new Set(),
@@ -209,7 +208,7 @@ export const useProviderSubagentStore = create<ProviderSubagentState>((set) => (
           hiddenFromTrack.delete(key);
         }
       }
-      const descriptors = replaceProviderDescriptorBucket(state.descriptors, prefix, bucket);
+      const descriptors = state.descriptors.withBucket(prefix, bucket);
       const timelines = new Map(
         [...state.timelines].filter(([key]) => !key.startsWith(prefix) || bucket.has(key)),
       );
