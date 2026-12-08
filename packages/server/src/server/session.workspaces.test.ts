@@ -4133,6 +4133,8 @@ test("archiving the last workspace emits a remove carrying the now-empty project
   });
 
   session.projectRegistry.list = async () => [project];
+  session.projectRegistry.get = async (projectId: string) =>
+    projectId === project.projectId ? project : null;
   session.workspaceRegistry.listAll = session.workspaceRegistry.listActive = async () => [
     archivedWorkspace,
   ];

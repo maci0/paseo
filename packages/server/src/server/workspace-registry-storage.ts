@@ -115,6 +115,20 @@ export class SqliteWorkspaceRegistryStorage<T> {
     });
   }
 
+  hasVisibleWorkspaceForProject(projectId: string, isDeferred: (id: string) => boolean): boolean {
+    return this.database.read((sql) => {
+      for (const { id } of sql.iterate<{ id: string }>(
+        `SELECT id FROM workspace_registry_records
+        WHERE ${ACTIVE_WORKSPACE} AND ${WORKSPACE_PROJECT} = ?
+          AND coalesce(json_extract(record, '$.background'), 0) = 0`,
+        projectId,
+      )) {
+        if (!isDeferred(id)) return true;
+      }
+      return false;
+    });
+  }
+
   readActiveProjectIds(projectId: string, read: (id: string) => void): void {
     this.database.read((sql) => {
       for (const { id } of sql.iterate<{ id: string }>(

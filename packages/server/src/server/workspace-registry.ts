@@ -198,6 +198,7 @@ export interface WorkspaceRegistry {
   existsOnDisk(): Promise<boolean>;
   listAll(): Promise<PersistedWorkspaceRecord[]>;
   listActive(): Promise<PersistedWorkspaceRecord[]>;
+  hasVisibleWorkspaceForProject?(projectId: string): Promise<boolean>;
   listActiveForProject?(projectId: string): Promise<PersistedWorkspaceRecord[]>;
   listColdProjectActivity?(
     projectId: string,
@@ -245,7 +246,7 @@ export interface WorkspaceRegistry {
 }
 
 export async function listActiveWorkspacesForProject(
-  registry: WorkspaceRegistry,
+  registry: Pick<WorkspaceRegistry, "listActive" | "listActiveForProject">,
   projectId: string,
 ): Promise<PersistedWorkspaceRecord[]> {
   if (registry.listActiveForProject) return registry.listActiveForProject(projectId);
@@ -266,7 +267,7 @@ class FileBackedRegistry<TRecord extends RegistryRecord> {
   protected onRecordChange?: (previous: TRecord | undefined, next: TRecord | null) => void;
   private mutationQueue: Promise<void> = Promise.resolve();
   private mutationsBlockedUntilRestart = false;
-  private readonly storage: SqliteWorkspaceRegistryStorage<TRecord> | undefined;
+  protected readonly storage: SqliteWorkspaceRegistryStorage<TRecord> | undefined;
   private readonly writeRecords: (filePath: string, records: readonly TRecord[]) => Promise<void>;
 
   constructor(options: {
@@ -768,6 +769,17 @@ export class FileBackedWorkspaceRegistry
   extends FileBackedRegistry<PersistedWorkspaceRecord>
   implements WorkspaceRegistry
 {
+  async hasVisibleWorkspaceForProject(projectId: string): Promise<boolean> {
+    if (this.storage?.exists()) {
+      return this.storage.hasVisibleWorkspaceForProject(projectId, (id) =>
+        this.isPublicationDeferred(id),
+      );
+    }
+    return (await this.listActiveForProject(projectId)).some(
+      (record) => !record.background && !this.isPublicationDeferred(record.workspaceId),
+    );
+  }
+
   private workspaceIdsByLabel: Map<string, Set<string>> | undefined;
 
   protected override onRecordChange = (

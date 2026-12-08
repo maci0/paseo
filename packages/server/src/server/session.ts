@@ -7422,8 +7422,8 @@ export class Session {
     if (!archivedWorkspace) {
       return null;
     }
-    const projectWithoutActiveWorkspaces = (await this.workspaceDirectory.listEmptyProjects()).find(
-      (project) => project.projectId === archivedWorkspace.projectId,
+    const projectWithoutActiveWorkspaces = await this.workspaceDirectory.getEmptyProject(
+      archivedWorkspace.projectId,
     );
     return projectWithoutActiveWorkspaces ? { emptyProject: projectWithoutActiveWorkspaces } : null;
   }

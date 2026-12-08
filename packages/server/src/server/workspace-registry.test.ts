@@ -123,6 +123,11 @@ test("chooses the cached scan for a dense project and keeps indexed order", asyn
     const registry = new FileBackedWorkspaceRegistry(file, logger, { database });
     await registry.listAll();
     const cold = new FileBackedWorkspaceRegistry(file, logger, { database });
+    expect(await cold.hasVisibleWorkspaceForProject("missing")).toBe(false);
+    expect(await cold.hasVisibleWorkspaceForProject("sparse")).toBe(true);
+    await registry.update("workspace-8199", (record) => ({ ...record, background: true }));
+    expect(await cold.hasVisibleWorkspaceForProject("sparse")).toBe(false);
+    await registry.update("workspace-8199", (record) => ({ ...record, background: false }));
     expect(await cold.listColdProjectActivity("dense", 200)).toEqual(
       records.slice(1, -1).map(({ workspaceId, projectId, createdAt, background }) => ({
         workspaceId,
