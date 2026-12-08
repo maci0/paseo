@@ -365,7 +365,7 @@ export class WorkspaceDirectory {
       }
     }
 
-    const updateStatus = this.workspaceStatusUpdater(activity, (id) =>
+    const { updateStatus } = this.workspaceStatusUpdater(activity, (id) =>
       descriptorsByWorkspaceId.get(id),
     );
     for (const [workspaceId, descriptor] of descriptorsByWorkspaceId) {
@@ -425,7 +425,15 @@ export class WorkspaceDirectory {
     const nowIso = new Date().toISOString();
     const hasContributingAgents = contributingAgentsByWorkspaceId.size > 0;
     const hasActivityEntries = activityEntriesByWorkspaceId.size > 0;
-    return (
+    const history = this.bucketHistoryByWorkspaceId;
+    const observeIdle = (workspaceId: string, createdAt: string | undefined) => {
+      const previous = history.get(workspaceId);
+      if (typeof previous === "string") return previous;
+      const enteredAt = previous ? nowIso : createdAt || null;
+      if (enteredAt !== null) history.set(workspaceId, enteredAt);
+      return enteredAt;
+    };
+    const updateStatus = (
       workspaceId: string,
       descriptor: Pick<WorkspacePageFields, "status" | "createdAt" | "statusEnteredAt">,
     ) => {
@@ -435,19 +443,11 @@ export class WorkspaceDirectory {
       const activityEntries = hasActivityEntries
         ? activityEntriesByWorkspaceId.get(workspaceId)
         : undefined;
-      const previous = this.bucketHistoryByWorkspaceId.get(workspaceId);
       if (!contributingAgents?.length && !activityEntries?.length) {
-        if (typeof previous === "string") {
-          descriptor.statusEnteredAt = previous;
-          return;
-        }
-        const enteredAt = previous ? nowIso : descriptor.createdAt || null;
-        descriptor.statusEnteredAt = enteredAt;
-        if (enteredAt !== null) {
-          this.bucketHistoryByWorkspaceId.set(workspaceId, enteredAt);
-        }
+        descriptor.statusEnteredAt = observeIdle(workspaceId, descriptor.createdAt);
         return;
       }
+      const previous = history.get(workspaceId);
       const result = this.resolveStatusEnteredAt({
         workspaceId,
         winningBucket: descriptor.status,
@@ -469,6 +469,10 @@ export class WorkspaceDirectory {
         );
       }
     };
+    return {
+      updateStatus,
+      observeIdle: hasContributingAgents || hasActivityEntries ? undefined : observeIdle,
+    };
   }
 
   private async buildPagePreviews(
@@ -482,7 +486,7 @@ export class WorkspaceDirectory {
     const projects = activeProjectsById(persistedProjects);
     // Only workspaces reached by an activity source need an entry in this map.
     const statuses = new Map<string, Pick<WorkspacePageFields, "status">>();
-    const updateStatus = this.workspaceStatusUpdater(activity, (id) => {
+    const { updateStatus, observeIdle } = this.workspaceStatusUpdater(activity, (id) => {
       let status = statuses.get(id);
       if (!status) {
         status = { status: "done" };
@@ -519,6 +523,11 @@ export class WorkspaceDirectory {
     }
 
     const page = selectedRecords.map(toPreview);
+    if (observeIdle) {
+      for (const record of activityRecords) observeIdle(record.workspaceId, record.createdAt);
+      for (const preview of page) updateStatus(preview.id, preview);
+      return page;
+    }
     const byId = new Map(page.map((row) => [row.id, row]));
     const scratch: Pick<WorkspacePageFields, "status" | "createdAt" | "statusEnteredAt"> = {
       status: "done",
