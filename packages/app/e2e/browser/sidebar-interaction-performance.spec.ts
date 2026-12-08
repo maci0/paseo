@@ -479,6 +479,34 @@ async function sampleCachedLayoutRestore(page: Page, tabTestId: string, testInfo
   return timings;
 }
 
+async function sampleWorkspaceSwitcher(
+  page: Page,
+  sample: Awaited<ReturnType<typeof observeActions>>["sample"],
+) {
+  const switcher = page.getByTestId("workspace-switcher-hud");
+  const beforeSwitcher = page.url();
+  for (let index = 0; index < 5; index++) {
+    await page.keyboard.down("Alt");
+    try {
+      await sample(
+        index === 0 ? "workspace-switcher-first-open" : "workspace-switcher-reopen",
+        async () => {
+          await page.keyboard.press("Backquote");
+          await expect(switcher).toBeVisible();
+          await expect(switcher.getByRole("menuitem")).toHaveCount(5);
+        },
+      );
+      await sample("workspace-switcher-cancel", async () => {
+        await page.keyboard.press("Escape");
+        await expect(switcher).toBeHidden();
+      });
+    } finally {
+      await page.keyboard.up("Alt");
+    }
+    await expect(page).toHaveURL(beforeSwitcher);
+  }
+}
+
 test("profile populated sidebar interactions", async ({ page }, testInfo) => {
   test.skip(!enabled, "Run with PASEO_SIDEBAR_INTERACTION_PERF_E2E=1");
   if (!Number.isSafeInteger(workload) || workload < 4)
@@ -656,6 +684,7 @@ test("profile populated sidebar interactions", async ({ page }, testInfo) => {
       });
     }
 
+    await sampleWorkspaceSwitcher(page, sample);
     const historyOpenTimings = await sampleHistoryNavigation(page, sample);
     await sampleSettingsNavigation(page, sample);
     const globalNewWorkspaceVisibleMs = await sampleGlobalNewWorkspace(page, sample);
