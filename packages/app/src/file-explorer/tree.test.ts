@@ -23,6 +23,22 @@ function makeDirectoryEntry(name: string, path: string): ExplorerEntry {
 }
 
 describe("file explorer tree", () => {
+  it("sorts visible rows without mutating the directory listing", () => {
+    const entries = ["z", ".hidden", "a"].map((name) => makeDirectoryEntry(name, name));
+    const input = {
+      directories: new Map([[".", { path: ".", entries }]]),
+      expandedPaths: new Set<string>(),
+      sortOption: "name" as const,
+    };
+    expect(
+      flattenExplorerTree({ ...input, showHiddenFiles: false }).map(({ entry }) => entry.name),
+    ).toEqual(["a", "z"]);
+    expect(
+      flattenExplorerTree({ ...input, showHiddenFiles: true }).map(({ entry }) => entry.name),
+    ).toEqual([".hidden", "a", "z"]);
+    expect(entries.map(({ name }) => name)).toEqual(["z", ".hidden", "a"]);
+  });
+
   it("sorts modified time within each entry kind and preserves ties", () => {
     const older = { ...makeDirectoryEntry("a", "a"), kind: "file" as const };
     const newer = { ...older, name: "z", path: "z", modifiedAt: "2026-06-01T10:00:00-02:00" };

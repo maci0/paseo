@@ -52,6 +52,20 @@ describe("resolveFileFilterView", () => {
     });
   });
 
+  it("reuses matches across queries while the displayed entries stay unchanged", () => {
+    const initial = resolve({});
+    const updated = resolve({ query: "report", isFetching: true, response: { ...RESPONSE } });
+    expect(initial.status).toBe("results");
+    expect(updated.status).toBe("results");
+    if (initial.status === "results" && updated.status === "results") {
+      expect(updated.matches).toBe(initial.matches);
+    }
+    expect(resolve({ query: "report", isFetching: true, showHiddenFiles: false })).toMatchObject({
+      status: "results",
+      matches: [{ path: "data/nested/report.csv" }, { path: "README.md" }],
+    });
+  });
+
   it("is loading until the current query has an answer", () => {
     expect(resolve({ response: undefined, isFetching: true })).toEqual({ status: "loading" });
     // The previous query matched nothing; that says nothing about this one.
