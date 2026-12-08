@@ -1,3 +1,4 @@
+import { inheritWorkspaceAgentVisibility } from "@/workspace-tabs/agent-visibility";
 import { inheritManagedSubagentIndex } from "@/subagents/managed-index";
 import equal from "fast-deep-equal";
 import { create } from "zustand";
@@ -1953,6 +1954,7 @@ export const useSessionStore = create<SessionStore>()(
           }
           if (changedAgentId !== undefined && session.agentOverlays.size === 0) {
             inheritManagedSubagentIndex(session.agents, projected.agents, serverId, changedAgentId);
+            inheritWorkspaceAgentVisibility(session.agents, projected.agents, changedAgentId);
           }
           return {
             ...prev,
@@ -2047,6 +2049,7 @@ export const useSessionStore = create<SessionStore>()(
           const nextMap =
             nextAgent === currentProjected ? targetMap : new Map(targetMap).set(agentId, nextAgent);
           if (inAgents) inheritManagedSubagentIndex(targetMap, nextMap, serverId, agentId);
+          inheritWorkspaceAgentVisibility(targetMap, nextMap, agentId);
           return {
             ...prev,
             sessions: {
