@@ -246,22 +246,29 @@ function preserveMapIdentity<Key, Value>(
     return existing;
   }
 
-  const next = new Map<Key, Value>();
-  let changed = existing.size !== incoming.size;
+  let next = existing.size === incoming.size ? undefined : new Map<Key, Value>();
   const existingEntries = existing.entries();
+  let matchingPrefix = 0;
 
-  for (const [key, workspace] of incoming) {
-    const existingWorkspace = existing.get(key);
-    const nextWorkspace =
-      existingWorkspace && equal(existingWorkspace, workspace) ? existingWorkspace : workspace;
-    next.set(key, nextWorkspace);
-    const existingEntry = existingEntries.next().value;
-    if (!existingEntry || existingEntry[0] !== key || existingEntry[1] !== nextWorkspace) {
-      changed = true;
+  for (const [key, value] of incoming) {
+    const entry = next ? undefined : existingEntries.next().value;
+    const previous = entry && entry[0] === key ? entry[1] : existing.get(key);
+    const preserved = previous && equal(previous, value) ? previous : value;
+    if (!next) {
+      if (entry && entry[0] === key && entry[1] === preserved) {
+        matchingPrefix++;
+        continue;
+      }
+      next = new Map<Key, Value>();
+      for (const [prefixKey, prefixValue] of existing) {
+        if (matchingPrefix-- === 0) break;
+        next.set(prefixKey, prefixValue);
+      }
     }
+    next.set(key, preserved);
   }
 
-  return changed ? next : existing;
+  return next ?? existing;
 }
 
 function preserveAgentFieldIdentity(previous: Agent | undefined, incoming: Agent): Agent {
