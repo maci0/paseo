@@ -926,6 +926,7 @@ export class Session {
   private readonly worktreesRoot: string | undefined;
   private readonly daemonState: DaemonStateGuard;
   private readonly rewindInitiators = new Map<string, object | undefined>();
+  private readonly historySearches = new WeakMap<object, Map<string, AbortController>>();
 
   private agentManager: AgentManager;
   private readonly agentStorage: AgentStorage;
@@ -6451,6 +6452,7 @@ export class Session {
   private async listFetchAgentsEntries(
     request: AgentDirectoryRequestMessage,
     backgroundVisibility: BackgroundVisibility,
+    signal?: AbortSignal,
   ): Promise<{
     entries: FetchAgentsResponseEntry[];
     pageInfo: FetchAgentsResponsePageInfo;
@@ -6469,7 +6471,8 @@ export class Session {
     const search = agentDirectorySearchQuery(request);
     const { cursor: cursorToken, limit = 200 } = request.page ?? {};
     const cursor = cursorToken ? this.decodeAgentCursor(cursorToken, sort) : undefined;
-    const options = { getPlacement, limit, filter, search };
+    signal?.throwIfAborted();
+    const options = { getPlacement, limit, filter, search, signal };
     const directoryFilter = {
       workspaceIds: activeWorkspaces?.keys(),
       labels: filter?.labels,
@@ -6509,6 +6512,7 @@ export class Session {
     activeWorkspaces: Awaited<ReturnType<Session["listActiveProjectWorkspaces"]>> | null,
   ): Promise<FetchAgentsResponseEntry[]> {
     const { search, pager, sort, cursor, limit } = options;
+    options.signal?.throwIfAborted();
     if (directoryFilter.includeUnavailablePersisted && directoryFilter.includeArchived) {
       const updatedAt = cursor?.values.updated_at;
       const chronological =
@@ -6522,6 +6526,7 @@ export class Session {
           ? { through: typeof updatedAt === "number" ? updatedAt : undefined, id: cursor?.id }
           : undefined,
         search ? { query: search, getPlacement: options.getPlacement } : undefined,
+        options.signal,
       );
       if (batches) return collectAgentDirectoryBatches({ ...options, batches });
     }
@@ -6539,7 +6544,13 @@ export class Session {
       ...options,
       candidates:
         agents.length > (limit + 1) * 4
-          ? await pager.prepareOrdered(agents, sort, Math.max(25, (limit + 1) * 2), cursor)
+          ? await pager.prepareOrdered(
+              agents,
+              sort,
+              Math.max(25, (limit + 1) * 2),
+              cursor,
+              options.signal,
+            )
           : pager.sorted(agents, sort, cursor),
     });
   }
@@ -7508,11 +7519,30 @@ export class Session {
   private async handleFetchAgentHistory(
     request: Extract<SessionInboundMessage, { type: "fetch_agent_history_request" }>,
   ): Promise<void> {
+    const source = this.delivery.currentSource;
+    const sourceSignal = this.delivery.requestSignal;
+    const { searchGroup } = request;
+    let searches = source && this.historySearches.get(source);
+    let cancellation: AbortController | undefined;
+    if (source && searchGroup) {
+      if (!searches) {
+        searches = new Map();
+        this.historySearches.set(source, searches);
+      }
+      searches.get(searchGroup)?.abort();
+      cancellation = new AbortController();
+      searches.set(searchGroup, cancellation);
+    }
+    const signal = cancellation
+      ? AbortSignal.any([sourceSignal, cancellation.signal])
+      : sourceSignal;
     try {
       const payload = await this.listFetchAgentsEntries(
         request,
         this.resolveBackgroundVisibility(request.filter?.includeBackground),
+        signal,
       );
+      signal.throwIfAborted();
       this.emit({
         type: "fetch_agent_history_response",
         payload: {
@@ -7521,18 +7551,22 @@ export class Session {
         },
       });
     } catch (error) {
+      if (sourceSignal.aborted) return;
       const code = error instanceof SessionRequestError ? error.code : "fetch_agent_history_failed";
       const message = error instanceof Error ? error.message : "Failed to fetch agent history";
-      this.sessionLogger.error({ err: error }, "Failed to handle fetch_agent_history_request");
+      if (!signal.aborted)
+        this.sessionLogger.error({ err: error }, "Failed to handle fetch_agent_history_request");
       this.emit({
         type: "rpc_error",
         payload: {
           requestId: request.requestId,
           requestType: request.type,
           error: message,
-          code,
+          code: signal.aborted ? "fetch_agent_history_cancelled" : code,
         },
       });
+    } finally {
+      if (searchGroup && searches?.get(searchGroup) === cancellation) searches?.delete(searchGroup);
     }
   }
 

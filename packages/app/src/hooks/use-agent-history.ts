@@ -4,7 +4,7 @@ import type {
   FetchAgentHistoryPageInfo,
 } from "@getpaseo/client/internal/daemon-client";
 import { keepPreviousData, useInfiniteQuery } from "@tanstack/react-query";
-import { useCallback, useMemo } from "react";
+import { useCallback, useId, useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import { useShallow } from "zustand/shallow";
 import type { AggregatedAgent } from "@/hooks/use-aggregated-agents";
@@ -86,9 +86,13 @@ export async function fetchAgentHistoryPage(input: {
   cursor: string | null;
   serverLabel?: string;
   search?: string;
+  searchGroup?: string;
+  signal?: AbortSignal;
 }): Promise<AgentHistoryPage> {
   const payload = await input.client.fetchAgentHistory({
     ...(input.search ? { search: input.search } : {}),
+    ...(input.searchGroup ? { searchGroup: input.searchGroup } : {}),
+    ...(input.signal ? { signal: input.signal } : {}),
     sort: AGENT_HISTORY_SORT,
     page: input.cursor
       ? { limit: AGENT_HISTORY_PAGE_LIMIT, cursor: input.cursor }
@@ -177,6 +181,8 @@ export async function fetchAgentHistoryBatch(input: {
   hosts: readonly AgentHistoryHost[];
   cursorByServerId: AgentHistoryCursorByServerId | null;
   search?: string;
+  searchGroup?: string;
+  signal?: AbortSignal;
 }): Promise<AgentHistoryBatchPage> {
   const cursorByServerId = input.cursorByServerId ?? {};
   const hasCursorFilter = Object.keys(cursorByServerId).length > 0;
@@ -192,10 +198,13 @@ export async function fetchAgentHistoryBatch(input: {
         serverLabel: host.serverLabel,
         cursor: cursorByServerId[host.serverId] ?? null,
         ...(input.search ? { search: input.search } : {}),
+        searchGroup: input.searchGroup,
+        signal: input.signal,
       });
       return { host, page };
     }),
   );
+  input.signal?.throwIfAborted();
   const pages = settledPages.flatMap((result) =>
     result.status === "fulfilled" ? [result.value] : [],
   );
@@ -245,6 +254,7 @@ interface AgentHistoryOptions {
 const EMPTY_PAGES: AgentHistoryBatchPage[] = [];
 
 function useAgentHistoryPages(options: AgentHistoryOptions) {
+  const searchGroup = useId();
   const { t } = useTranslation();
   const daemons = useHosts();
   const runtime = getHostRuntimeStore();
@@ -333,7 +343,7 @@ function useAgentHistoryPages(options: AgentHistoryOptions) {
     ...(options.keepPreviousResults && queryEnabled ? { placeholderData: keepPreviousData } : {}),
     initialPageParam: null,
     getNextPageParam: getNextAgentHistoryPageParam,
-    queryFn: async ({ pageParam }) => {
+    queryFn: async ({ pageParam, signal }) => {
       if (targetHosts.length === 0) {
         throw new Error(t("workspace.terminal.hostDisconnected"));
       }
@@ -341,6 +351,8 @@ function useAgentHistoryPages(options: AgentHistoryOptions) {
         hosts: targetHosts,
         cursorByServerId: pageParam,
         ...(search ? { search } : {}),
+        searchGroup,
+        signal,
       });
     },
   });

@@ -3199,6 +3199,57 @@ test("fetch_agent_history_request pages archived historical rows separately", as
   expect(session.agentUpdates.hasSubscription()).toBe(false);
 });
 
+test.each([true, false])(
+  "History replacement respects the requesting connection (same=%s)",
+  async (sameSource) => {
+    const emitted: SessionOutboundMessage[] = [];
+    const session = createSessionForWorkspaceTests();
+    const source = {};
+    const ready = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    let calls = 0;
+    const cleanedUp = vi.fn();
+    session.emit = (message) => {
+      if (isSessionOutboundMessage(message)) emitted.push(message);
+    };
+    session.agentDirectory.archivedCandidateBatches = async () => {
+      const first = ++calls === 1;
+      return (async function* () {
+        try {
+          if (first) {
+            ready.resolve();
+            await resume.promise;
+          }
+          yield [];
+        } finally {
+          if (first) cleanedUp();
+        }
+      })();
+    };
+    const request = {
+      type: "fetch_agent_history_request" as const,
+      requestId: "first",
+      search: "first",
+      searchGroup: "history",
+    };
+    const first = session.handleMessage(request, source);
+    await ready.promise;
+    await session.handleMessage(
+      { ...request, requestId: "second", search: "second" },
+      sameSource ? source : {},
+    );
+    resume.resolve();
+    await first;
+    expect(cleanedUp).toHaveBeenCalledOnce();
+    expect(
+      filterByType(emitted, "fetch_agent_history_response").map((m) => m.payload.requestId),
+    ).toEqual(sameSource ? ["second"] : ["second", "first"]);
+    expect(filterByType(emitted, "rpc_error").map((m) => m.payload.code)).toEqual(
+      sameSource ? ["fetch_agent_history_cancelled"] : [],
+    );
+  },
+);
+
 test.each([false, true])("History search pagination (batched=%s)", async (batched) => {
   const emitted: SessionOutboundMessage[] = [];
   const session = createSessionForWorkspaceTests();
