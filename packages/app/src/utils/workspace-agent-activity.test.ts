@@ -1,6 +1,9 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { Agent } from "@/stores/session-store";
-import { buildWorkspaceAgentActivityIndex } from "./workspace-agent-activity";
+import {
+  buildWorkspaceAgentActivityIndex,
+  updateWorkspaceAgentActivityIndex,
+} from "./workspace-agent-activity";
 
 function agent(input: {
   id: string;
@@ -68,6 +71,52 @@ function agent(input: {
 }
 
 describe("workspace agent activity index", () => {
+  it("updates the changed workspace without scanning unrelated agents", () => {
+    const first = agent({ id: "first", workspaceId: "one", updatedAt: "2026-01-01T00:00:00Z" });
+    const second = agent({ id: "second", workspaceId: "one", updatedAt: "2026-01-01T00:00:01Z" });
+    const unrelated = agent({
+      id: "unrelated",
+      workspaceId: "two",
+      updatedAt: "2026-01-01T00:00:00Z",
+    });
+    const before = new Map([first, second, unrelated].map((entry) => [entry.id, entry]));
+    const activity = buildWorkspaceAgentActivityIndex(before);
+    const bumped = { ...first, updatedAt: new Date("2026-01-01T00:00:02Z") };
+    const after = new Map(before).set(first.id, bumped);
+    const iterate = vi.spyOn(after, "values");
+    const updated = updateWorkspaceAgentActivityIndex(before, after, activity, first.id);
+    expect(iterate).not.toHaveBeenCalled();
+    expect(updated.get("two")).toBe(activity.get("two"));
+    expect(updated.get("one")?.agentId).toBe(first.id);
+    iterate.mockRestore();
+    expect(updated).toEqual(buildWorkspaceAgentActivityIndex(after, activity));
+  });
+
+  it("preserves directory ordering when updates tie or a timestamp is invalid", () => {
+    const first = agent({ id: "first", workspaceId: "one", updatedAt: "2026-01-01T00:00:00Z" });
+    const second = agent({ id: "second", workspaceId: "one", updatedAt: "2026-01-01T00:00:01Z" });
+    const candidates = new Map([first, second].map((entry) => [entry.id, entry]));
+    const activity = buildWorkspaceAgentActivityIndex(candidates);
+    const tied = new Map(candidates).set(first.id, { ...first, updatedAt: second.updatedAt });
+    expect(
+      updateWorkspaceAgentActivityIndex(candidates, tied, activity, first.id).get("one")?.agentId,
+    ).toBe(first.id);
+
+    const invalid = new Map(candidates).set("invalid", {
+      ...first,
+      id: "invalid",
+      updatedAt: new Date(NaN),
+    });
+    const invalidActivity = buildWorkspaceAgentActivityIndex(invalid);
+    const next = new Map(invalid).set(first.id, {
+      ...first,
+      updatedAt: new Date("2026-01-01T00:00:02Z"),
+    });
+    expect(updateWorkspaceAgentActivityIndex(invalid, next, invalidActivity, first.id)).toEqual(
+      buildWorkspaceAgentActivityIndex(next, invalidActivity),
+    );
+  });
+
   it("uses turn liveness for running while preserving protocol lifecycle states", () => {
     const result = buildWorkspaceAgentActivityIndex(
       new Map([

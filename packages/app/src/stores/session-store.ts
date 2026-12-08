@@ -56,7 +56,7 @@ import {
   type AgentLastActivityCommitter,
 } from "@/runtime/activity";
 import {
-  buildWorkspaceAgentActivityIndex,
+  updateWorkspaceAgentActivityIndex,
   type WorkspaceAgentActivity,
 } from "@/utils/workspace-agent-activity";
 import {
@@ -1903,9 +1903,11 @@ export const useSessionStore = create<SessionStore>()(
                 agents: projected.agents,
                 agentOverlays: projected.overlays,
                 agentOverlayBases: projected.bases,
-                workspaceAgentActivity: buildWorkspaceAgentActivityIndex(
+                workspaceAgentActivity: updateWorkspaceAgentActivityIndex(
+                  session.agents,
                   projected.agents,
                   session.workspaceAgentActivity,
+                  session.agentOverlays.size === 0 ? changedAgentId : undefined,
                 ),
               },
             },
@@ -1999,9 +2001,11 @@ export const useSessionStore = create<SessionStore>()(
                       workspaceAgentActivity:
                         nextMap === session.agents
                           ? session.workspaceAgentActivity
-                          : buildWorkspaceAgentActivityIndex(
+                          : updateWorkspaceAgentActivityIndex(
+                              session.agents,
                               nextMap,
                               session.workspaceAgentActivity,
+                              agentId,
                             ),
                     }
                   : { agentDetails: nextMap }),
