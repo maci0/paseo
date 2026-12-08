@@ -6,7 +6,7 @@ import {
   selectSubagentsForParent,
 } from "./select";
 import { createWorkspaceAgentVisibilitySelector } from "@/workspace-tabs/agent-visibility";
-import { ProviderDescriptors } from "./provider-index";
+import { ProviderChildIndex } from "./provider-index";
 import { useProviderSubagentStore } from "./provider-store";
 import { useSessionStore, type Agent } from "@/stores/session-store";
 
@@ -73,8 +73,8 @@ function setAgents(agents: Agent[]): void {
 afterEach(() => {
   useSessionStore.getState().clearSession(SERVER_ID);
   useProviderSubagentStore.setState({
-    descriptors: new ProviderDescriptors(),
-    timelines: new Map(),
+    descriptors: new ProviderChildIndex(),
+    timelines: new ProviderChildIndex(),
     hiddenFromTrack: new Set(),
   });
 });
