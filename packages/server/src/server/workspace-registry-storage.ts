@@ -100,14 +100,26 @@ export class SqliteWorkspaceRegistryStorage<T> {
     });
   }
 
-  readActiveProject(projectId: string, read: (id: string, json: string) => void): void {
+  readActiveProject(projectId: string, read: (json: string) => void): void {
     this.database.read((sql) => {
-      for (const row of sql.iterate<{ id: string; record: string }>(
-        `SELECT id, record FROM workspace_registry_records
+      for (const row of sql.iterate<{ record: string }>(
+        `SELECT record FROM workspace_registry_records
         WHERE ${ACTIVE_WORKSPACE} AND ${WORKSPACE_PROJECT} = ? ORDER BY position`,
         projectId,
       )) {
-        read(row.id, row.record);
+        read(row.record);
+      }
+    });
+  }
+
+  readActiveProjectIds(projectId: string, read: (id: string) => void): void {
+    this.database.read((sql) => {
+      for (const { id } of sql.iterate<{ id: string }>(
+        `SELECT id FROM workspace_registry_records
+        WHERE ${ACTIVE_WORKSPACE} AND ${WORKSPACE_PROJECT} = ? ORDER BY position`,
+        projectId,
+      )) {
+        read(id);
       }
     });
   }
