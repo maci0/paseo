@@ -626,7 +626,7 @@ describe("runFollowMode", () => {
   });
 
   it("ignores transient reconnects and stops on terminal disconnect during live stream", async () => {
-    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+    const logSpy = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
     const harness = createFollowTestClient();
 
     const runPromise = runFollowMode({
@@ -696,7 +696,7 @@ describe("runFollowMode", () => {
   });
 
   it("detaches the disconnect watcher before client.close() on clean stop", async () => {
-    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+    const logSpy = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
     const stopController = new AbortController();
     const harness = createFollowTestClient({ emitDisconnectedOnClose: true });
 
