@@ -5,7 +5,12 @@ import { randomUUID } from "crypto";
 import { setImmediate } from "node:timers/promises";
 import { expandUserPath, resolvePathFromBase } from "../path-utils.js";
 import { runGitCommand } from "../../utils/run-git-command.js";
-import type { FileExplorerSort } from "@getpaseo/protocol/messages";
+import type {
+  FileExplorerDirectoryPageRequest,
+  FileExplorerPageCursor,
+  FileExplorerSort,
+} from "@getpaseo/protocol/messages";
+import { DirectoryPage } from "./directory-page.js";
 
 export type ExplorerEntryKind = "file" | "directory";
 export type ExplorerFileKind = "text" | "image" | "binary";
@@ -16,6 +21,7 @@ export interface ListDirectoryParams {
   relativePath?: string;
   probeOnly?: boolean;
   sort?: FileExplorerSort;
+  page?: FileExplorerDirectoryPageRequest;
   includeEntry?: (entry: FileExplorerEntry) => boolean;
 }
 
@@ -64,6 +70,7 @@ export interface FileExplorerDirectory {
   entries: FileExplorerEntry[];
   sort?: FileExplorerSort;
   hasHiddenEntries?: boolean;
+  page?: { next: FileExplorerPageCursor | null };
 }
 
 export interface FileExplorerFile {
@@ -169,6 +176,7 @@ export async function listDirectoryEntries({
   relativePath = ".",
   probeOnly,
   sort,
+  page,
   includeEntry,
 }: ListDirectoryParams): Promise<FileExplorerDirectory> {
   const directoryPath = await resolveScopedPath({ root, relativePath });
@@ -185,6 +193,8 @@ export async function listDirectoryEntries({
   }
 
   const order = sort ? resolveDirectoryOrder(sort) : undefined;
+  const compare = order?.compare ?? compareDirectoryEntries;
+  const pageSelection = page ? new DirectoryPage(page, compare) : undefined;
   const entries: FileExplorerEntry[] = [];
   let hasHiddenEntries = false;
   const batch: Dirent[] = [];
@@ -213,6 +223,10 @@ export async function listDirectoryEntries({
     );
     for (const entry of results) {
       if (entry === null || (includeEntry && !includeEntry(entry))) continue;
+      if (pageSelection) {
+        pageSelection.add(entry);
+        continue;
+      }
       entries.push(entry);
       hasHiddenEntries ||= entry.name.startsWith(".");
     }
@@ -227,14 +241,31 @@ export async function listDirectoryEntries({
   }
   if (batch.length > 0) await appendBatch();
 
+  if (pageSelection) {
+    const result = pageSelection.finish();
+    return {
+      path: listedPath,
+      entries: result.entries,
+      page: { next: result.next },
+      ...(order
+        ? {
+            sort: order.sort,
+            hasHiddenEntries: result.entries.some((entry) => entry.name.startsWith(".")),
+          }
+        : {}),
+    };
+  }
   return {
     path: listedPath,
-    entries: await sortDirectoryEntries(entries, order?.compare ?? compareDirectoryEntries),
+    entries: await sortDirectoryEntries(entries, compare),
     ...(order ? { sort: order.sort, hasHiddenEntries } : {}),
   };
 }
 
-function compareDirectoryEntries(left: FileExplorerEntry, right: FileExplorerEntry): number {
+function compareDirectoryEntries(
+  left: FileExplorerPageCursor,
+  right: FileExplorerPageCursor,
+): number {
   // modifiedAt is generated with toISOString(), so compare it without parsing.
   if (left.modifiedAt !== right.modifiedAt) {
     if (left.modifiedAt.length !== 24 || right.modifiedAt.length !== 24) {

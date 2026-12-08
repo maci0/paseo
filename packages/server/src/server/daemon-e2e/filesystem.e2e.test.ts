@@ -574,6 +574,38 @@ describe("file explorer", () => {
     }
   });
 
+  test("pages a directory with the same order as a full listing", async () => {
+    const cwd = tmpCwd();
+    try {
+      mkdirSync(path.join(cwd, "z-folder"));
+      for (const name of ["c.txt", "a.txt", "d.txt", "b.txt"]) {
+        writeFileSync(path.join(cwd, name), name);
+      }
+      const sort = { by: "name", locale: "en-US" } as const;
+      const full = await ctx.client.listDirectory(cwd, ".", undefined, { sort });
+      const first = await ctx.client.listDirectory(cwd, ".", undefined, {
+        sort,
+        page: { limit: 2 },
+      });
+      const second = await ctx.client.listDirectory(cwd, ".", undefined, {
+        sort,
+        page: { limit: 2, after: first.page?.next ?? undefined },
+      });
+      const third = await ctx.client.listDirectory(cwd, ".", undefined, {
+        sort,
+        page: { limit: 2, after: second.page?.next ?? undefined },
+      });
+
+      expect(first.entries.map((entry) => entry.name)).toEqual(["z-folder", "a.txt"]);
+      expect(second.entries).toHaveLength(2);
+      expect(third.entries).toHaveLength(1);
+      expect(third.page).toEqual({ next: null });
+      expect([...first.entries, ...second.entries, ...third.entries]).toEqual(full.entries);
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
   test("lists directory contents", async () => {
     const cwd = tmpCwd();
 
