@@ -277,6 +277,15 @@ describe("workspace labels", () => {
     expect(await labels.countAffectedWorkspaces("blocked")).toBe(1);
     expect(await labels.delete("Blocked")).toEqual({ affectedWorkspaceCount: 1 });
     expect((await registry.get("wks_one"))?.labels).toBeUndefined();
+    expect(await labels.countAffectedWorkspaces("blocked")).toBe(0);
+
+    await registry.update("wks_one", (workspace) => ({
+      ...workspace,
+      labels: ["Blocked", " blocked "],
+    }));
+    expect(await labels.countAffectedWorkspaces("blocked")).toBe(1);
+    await registry.remove("wks_one");
+    expect(await labels.countAffectedWorkspaces("blocked")).toBe(0);
   });
 
   test("rejects name collisions without changing catalog or assignments", async () => {
