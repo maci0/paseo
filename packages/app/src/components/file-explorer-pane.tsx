@@ -560,7 +560,7 @@ export function FileExplorerPane({
     (state) => state.toggleExplorerShowHiddenFiles,
   );
   const expandedPathsArray = usePanelStore((state) =>
-    workspaceStateKey ? state.expandedPathsByWorkspace[workspaceStateKey] : undefined,
+    workspaceStateKey ? state.expandedPathsByWorkspace.get(workspaceStateKey) : undefined,
   );
   const setExpandedPathsForWorkspace = usePanelStore((state) => state.setExpandedPathsForWorkspace);
   const expandedPaths = useMemo(

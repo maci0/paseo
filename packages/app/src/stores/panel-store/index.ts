@@ -1,12 +1,13 @@
+import type { z } from "zod";
+import { PanelPathCatalog } from "./path-catalog";
 import { create } from "zustand";
-import { persist } from "zustand/middleware";
+import { persist, type PersistStorage } from "zustand/middleware";
 import { shallow } from "zustand/shallow";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import {
   clampTreeRailWidth,
   clampSidebarWidth,
   createPanelPersistenceSchemas,
-  updatePanelPathCatalog,
   createPanelSerializer,
   DEFAULT_TREE_RAIL_WIDTH,
   dropOverlayAgentList,
@@ -16,6 +17,7 @@ import {
   MIN_TREE_RAIL_WIDTH,
   MIN_SIDEBAR_WIDTH,
   migratePanelState,
+  PanelPersistedStateSchema,
   selectIsAgentListOpen,
   selectIsCompactFileExplorerOpen,
   setMobilePanelTarget,
@@ -63,13 +65,13 @@ export interface PanelState {
   desktop: DesktopSidebarState;
 
   // File explorer settings (shared between mobile/desktop)
-  expandedPathsByWorkspace: Record<string, string[]>;
+  expandedPathsByWorkspace: PanelPathCatalog;
   // Changes-view folder tree. Inverted semantics vs the fields above:
   // this stores COLLAPSED directory paths (empty = all folders expanded), keyed
   // by full uncompressed dir path, so folders default to expanded and new
   // folders stay expanded as the diff changes.
-  diffCollapsedFoldersByWorkspace: Record<string, string[]>;
-  collapsedFilePathsByWorkspace: Record<string, string[]>;
+  diffCollapsedFoldersByWorkspace: PanelPathCatalog;
+  collapsedFilePathsByWorkspace: PanelPathCatalog;
   sidebarWidth: number;
   explorerSortOption: SortOption;
   explorerShowHiddenFiles: boolean;
@@ -155,9 +157,33 @@ const validatedPanelStorage = createValidatedPersistStorage(panelBackingStorage,
   writeSchema,
   serialize: createPanelSerializer(),
 });
-const panelStorage = browser
-  ? deferWebPersistWrites(validatedPanelStorage, window)
-  : validatedPanelStorage;
+type DiskPanelState = z.infer<typeof PanelPersistedStateSchema>;
+type ProjectedPanelState = ReturnType<typeof projectPanelState>;
+const materializedProjections = new WeakMap<ProjectedPanelState, DiskPanelState>();
+
+function materializePanelState(state: DiskPanelState | ProjectedPanelState): DiskPanelState {
+  if (!(state.expandedPathsByWorkspace instanceof PanelPathCatalog)) return state as DiskPanelState;
+  const projected = state as ProjectedPanelState;
+  let flat = materializedProjections.get(projected);
+  if (!flat) {
+    flat = {
+      ...projected,
+      expandedPathsByWorkspace: projected.expandedPathsByWorkspace.toRecord(),
+      diffCollapsedFoldersByWorkspace: projected.diffCollapsedFoldersByWorkspace.toRecord(),
+      collapsedFilePathsByWorkspace: projected.collapsedFilePathsByWorkspace.toRecord(),
+    };
+    materializedProjections.set(projected, flat);
+  }
+  return flat;
+}
+
+const projectedStorage: PersistStorage<DiskPanelState | ProjectedPanelState> = {
+  getItem: validatedPanelStorage.getItem,
+  removeItem: validatedPanelStorage.removeItem,
+  setItem: (key, value) =>
+    validatedPanelStorage.setItem(key, { ...value, state: materializePanelState(value.state) }),
+};
+const panelStorage = browser ? deferWebPersistWrites(projectedStorage, window) : projectedStorage;
 
 export const usePanelStore = create<PanelState>()(
   persist(
@@ -173,9 +199,9 @@ export const usePanelStore = create<PanelState>()(
       },
 
       // File explorer defaults
-      expandedPathsByWorkspace: {},
-      diffCollapsedFoldersByWorkspace: {},
-      collapsedFilePathsByWorkspace: {},
+      expandedPathsByWorkspace: PanelPathCatalog.fromRecord(),
+      diffCollapsedFoldersByWorkspace: PanelPathCatalog.fromRecord(),
+      collapsedFilePathsByWorkspace: PanelPathCatalog.fromRecord(),
       sidebarWidth: DEFAULT_SIDEBAR_WIDTH,
       explorerSortOption: "name",
       explorerShowHiddenFiles: true,
@@ -271,25 +297,19 @@ export const usePanelStore = create<PanelState>()(
       setExpandedPathsForWorkspace: (workspaceKey, paths) => {
         const catalog = get().expandedPathsByWorkspace;
         const nextPaths =
-          typeof paths === "function" ? paths(catalog[workspaceKey] ?? ["."]) : paths;
-        const expandedPathsByWorkspace = updatePanelPathCatalog(catalog, workspaceKey, nextPaths);
-        if (expandedPathsByWorkspace) set({ expandedPathsByWorkspace });
+          typeof paths === "function" ? paths(catalog.get(workspaceKey) ?? ["."]) : paths;
+        const expandedPathsByWorkspace = catalog.set(workspaceKey, nextPaths);
+        if (expandedPathsByWorkspace !== catalog) set({ expandedPathsByWorkspace });
       },
       setDiffCollapsedFoldersForWorkspace: (workspaceKey, dirPaths) => {
-        const diffCollapsedFoldersByWorkspace = updatePanelPathCatalog(
-          get().diffCollapsedFoldersByWorkspace,
-          workspaceKey,
-          dirPaths,
-        );
-        if (diffCollapsedFoldersByWorkspace) set({ diffCollapsedFoldersByWorkspace });
+        const catalog = get().diffCollapsedFoldersByWorkspace;
+        const diffCollapsedFoldersByWorkspace = catalog.set(workspaceKey, dirPaths);
+        if (diffCollapsedFoldersByWorkspace !== catalog) set({ diffCollapsedFoldersByWorkspace });
       },
       setCollapsedFilePathsForWorkspace: (workspaceKey, paths) => {
-        const collapsedFilePathsByWorkspace = updatePanelPathCatalog(
-          get().collapsedFilePathsByWorkspace,
-          workspaceKey,
-          paths,
-        );
-        if (collapsedFilePathsByWorkspace) set({ collapsedFilePathsByWorkspace });
+        const catalog = get().collapsedFilePathsByWorkspace;
+        const collapsedFilePathsByWorkspace = catalog.set(workspaceKey, paths);
+        if (collapsedFilePathsByWorkspace !== catalog) set({ collapsedFilePathsByWorkspace });
       },
       setSidebarWidth: (width) => set({ sidebarWidth: clampSidebarWidth(width) }),
       setExplorerSortOption: (option) => set({ explorerSortOption: option }),
@@ -304,6 +324,27 @@ export const usePanelStore = create<PanelState>()(
       storage: panelStorage,
       migrate: (persistedState, version) => migratePanelState(persistedState, version),
       partialize: projectPanelState,
+      merge: (persisted, current) => {
+        if (!persisted) return current;
+        const disk = persisted as DiskPanelState;
+        return {
+          ...current,
+          ...disk,
+          desktop: {
+            agentListOpen: disk.desktop?.agentListOpen ?? current.desktop.agentListOpen,
+            focusModeEnabled: disk.desktop?.focusModeEnabled ?? current.desktop.focusModeEnabled,
+          },
+          expandedPathsByWorkspace: disk.expandedPathsByWorkspace
+            ? PanelPathCatalog.fromRecord(disk.expandedPathsByWorkspace)
+            : current.expandedPathsByWorkspace,
+          diffCollapsedFoldersByWorkspace: disk.diffCollapsedFoldersByWorkspace
+            ? PanelPathCatalog.fromRecord(disk.diffCollapsedFoldersByWorkspace)
+            : current.diffCollapsedFoldersByWorkspace,
+          collapsedFilePathsByWorkspace: disk.collapsedFilePathsByWorkspace
+            ? PanelPathCatalog.fromRecord(disk.collapsedFilePathsByWorkspace)
+            : current.collapsedFilePathsByWorkspace,
+        };
+      },
     },
   ),
 );
