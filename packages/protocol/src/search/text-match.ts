@@ -39,52 +39,51 @@ function isWordBoundaryChar(ch: string | undefined): boolean {
 }
 
 function scoreSubstringMatch(query: string, text: string): MatchScore | null {
-  let best: MatchScore | null = null;
+  let bestTier = TIER_SUBSEQUENCE;
+  let bestOffset = -1;
   let pos = 0;
   while (pos <= text.length - query.length) {
     const found = text.indexOf(query, pos);
     if (found === -1) break;
-    const before = found > 0 ? text[found - 1] : undefined;
-    const after = text[found + query.length];
-    const startsAtBoundary = found === 0 || isWordBoundaryChar(before);
-    const endsAtBoundary = after === undefined || isWordBoundaryChar(after);
-    let tier: number;
-    if (startsAtBoundary && endsAtBoundary) {
-      tier = TIER_WHOLE_WORD;
-    } else if (found === 0) {
-      tier = TIER_PREFIX;
-    } else if (startsAtBoundary) {
-      tier = TIER_WORD_START;
-    } else {
-      tier = TIER_SUBSTRING;
+    const startsAtBoundary = found === 0 || isWordBoundaryChar(text[found - 1]);
+    if (startsAtBoundary && isWordBoundaryChar(text[found + query.length])) {
+      // Later occurrences cannot beat the first whole-word match.
+      return { tier: TIER_WHOLE_WORD, offset: found };
     }
-    if (!best || tier < best.tier || (tier === best.tier && found < best.offset)) {
-      best = { tier, offset: found };
+    let tier = TIER_SUBSTRING;
+    if (found === 0) tier = TIER_PREFIX;
+    else if (startsAtBoundary) tier = TIER_WORD_START;
+    if (tier < bestTier) {
+      bestTier = tier;
+      bestOffset = found;
     }
     pos = found + 1;
   }
-  return best;
+  return bestOffset === -1 ? null : { tier: bestTier, offset: bestOffset };
 }
 
 function scoreSubsequenceMatch(query: string, text: string): MatchScore | null {
-  let queryIndex = 0;
-  let firstIndex = -1;
-  let lastIndex = -1;
-  for (let textIndex = 0; textIndex < text.length && queryIndex < query.length; textIndex += 1) {
-    if (/\s/u.test(text[textIndex])) {
-      queryIndex = 0;
-      firstIndex = -1;
-      lastIndex = -1;
-      continue;
+  const first = query[0];
+  let start = text.indexOf(first);
+  if (start === -1) return null;
+  const end = text.lastIndexOf(query[query.length - 1]);
+  // Even a contiguous match needs this many characters before the last possible end.
+  const latestStart = end - query.length + 1;
+  if (start > latestStart || /\s/u.test(first)) return null;
+  while (start !== -1 && start <= latestStart) {
+    let queryIndex = 1;
+    let index = start + 1;
+    while (queryIndex < query.length && index <= end) {
+      const char = text[index++];
+      if (/\s/u.test(char)) break;
+      if (char === query[queryIndex]) queryIndex += 1;
     }
-    if (text[textIndex] !== query[queryIndex]) continue;
-    if (firstIndex === -1) firstIndex = textIndex;
-    lastIndex = textIndex;
-    queryIndex += 1;
+    if (queryIndex === query.length) {
+      return { tier: TIER_SUBSEQUENCE, offset: start, spread: index - start };
+    }
+    start = text.indexOf(first, index);
   }
-
-  if (queryIndex !== query.length || firstIndex === -1) return null;
-  return { tier: TIER_SUBSEQUENCE, offset: firstIndex, spread: lastIndex - firstIndex + 1 };
+  return null;
 }
 
 /**
@@ -331,26 +330,37 @@ export interface TextFieldsOptions {
   subsequence?: boolean;
 }
 
-/** Each token's best score across the fields, or null when some token matches none. */
-function scoreTokens(
-  query: string,
+function bestTokenScore(
+  token: string,
   fields: string[],
   options: TextFieldsOptions,
-): { token: string; score: MatchScore }[] | null {
-  const scores: { token: string; score: MatchScore }[] = [];
-  for (const token of tokenizeQuery(query)) {
-    const fuzzy = options.typoTolerant ? fuzzyPolicyForToken(token) : null;
-    let best: MatchScore | null = null;
-    for (const field of fields) {
-      const score = scoreMatch(token, field, { fuzzy, subsequence: options.subsequence });
-      if (score && (!best || compareMatchScores(score, best) < 0)) {
-        best = score;
-      }
-    }
-    if (!best) return null;
-    scores.push({ token, score: best });
+): MatchScore | null {
+  const fuzzy = options.typoTolerant ? fuzzyPolicyForToken(token) : null;
+  const matchOptions = { fuzzy, subsequence: options.subsequence };
+  let best: MatchScore | null = null;
+  for (const field of fields) {
+    const score = scoreMatch(token, field, matchOptions);
+    if (score && (!best || compareMatchScores(score, best) < 0)) best = score;
   }
-  return scores;
+  return best;
+}
+
+function scoreTextFieldsForTokens(
+  tokens: readonly string[],
+  fields: string[],
+  options: TextFieldsOptions = {},
+): MatchScore | null {
+  let tier = TIER_EXACT;
+  let offset = 0;
+  let spread = 0;
+  for (const token of tokens) {
+    const score = bestTokenScore(token, fields, options);
+    if (!score) return null;
+    tier += score.tier;
+    offset += score.offset;
+    spread += score.spread ?? token.length;
+  }
+  return { tier, offset, spread };
 }
 
 export function scoreTextFields(
@@ -358,15 +368,13 @@ export function scoreTextFields(
   fields: string[],
   options: TextFieldsOptions = {},
 ): MatchScore | null {
-  const scores = scoreTokens(query, fields, options);
-  if (!scores) return null;
-  const aggregate: MatchScore = { tier: TIER_EXACT, offset: 0, spread: 0 };
-  for (const { token, score } of scores) {
-    aggregate.tier += score.tier;
-    aggregate.offset += score.offset;
-    aggregate.spread = (aggregate.spread ?? 0) + (score.spread ?? token.length);
-  }
-  return aggregate;
+  return scoreTextFieldsForTokens(tokenizeQuery(query), fields, options);
+}
+
+/** Prepare the tokens once when scoring many rows against a single query. */
+export function prepareTextFieldsScorer(query: string): (fields: string[]) => MatchScore | null {
+  const tokens = tokenizeQuery(query);
+  return (fields) => scoreTextFieldsForTokens(tokens, fields);
 }
 
 /**
@@ -395,10 +403,10 @@ export function textFieldsMatchClass(
   fields: string[],
   options: TextFieldsOptions = {},
 ): MatchClass | null {
-  const scores = scoreTokens(query, fields, options);
-  if (!scores) return null;
   let loosest: MatchClass = "word";
-  for (const { score } of scores) {
+  for (const token of tokenizeQuery(query)) {
+    const score = bestTokenScore(token, fields, options);
+    if (!score) return null;
     const tokenClass = matchClassOfTier(score.tier);
     if (compareMatchClasses(tokenClass, loosest) > 0) loosest = tokenClass;
   }

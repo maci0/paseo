@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { createGitOutputFields } from "../../utils/git-output-fields.js";
 import { runGitCommand, type GitCommandOptions } from "../../utils/run-git-command.js";
 
 interface Interpretation {
@@ -22,34 +23,44 @@ export async function readGitInputs({
   options,
   literalContent = new Map(),
 }: ReadGitInputsOptions) {
-  const regular = paths.filter((path) => hashedPaths.has(path));
-  const [interpretation, blobs] = await Promise.all([
+  const regular = hashedPaths.size ? paths.filter((path) => hashedPaths.has(path)) : [];
+  const [interpretation, blobByPath] = await Promise.all([
     readInterpretation(paths, options),
-    regular.length
-      ? runGitCommand(["hash-object", "--stdin-paths"], {
-          ...options,
-          input: regular.map(quotePath).join("\n") + "\n",
-        })
-      : null,
+    readBlobIdentities(regular, options),
   ]);
-  if (blobs?.truncated) throw new Error("Git input identity exceeded the output budget");
-  const hashes = blobs?.stdout.trim().split(/\r?\n/) ?? [];
-  if (hashes.length !== regular.length) throw new Error("Git returned incomplete blob identities");
-  const blobByPath = new Map(regular.map((path, index) => [path, hashes[index]]));
-  const identities = new Map(
-    paths.map((path) => [
-      path,
-      fingerprint([
-        interpretation.config,
-        interpretation.attributes.get(path) ?? [],
-        blobByPath.get(path) ?? literalContent.get(path) ?? null,
-      ]),
-    ]),
-  );
+  const defaultIdentity = fingerprint([interpretation.config, [], null]);
   return {
-    identities,
+    identityFor(path: string) {
+      const attributes = interpretation.attributes.get(path);
+      const content = blobByPath.get(path) ?? literalContent.get(path) ?? null;
+      return attributes || content !== null
+        ? fingerprint([interpretation.config, attributes ?? [], content])
+        : defaultIdentity;
+    },
     hasInterpretationChanged: interpretationCheck(paths, options.cwd, interpretation.fingerprint),
   };
+}
+
+async function readBlobIdentities(paths: string[], options: GitCommandOptions) {
+  const blobs = new Map<string, string>();
+  if (!paths.length) return blobs;
+  let index = 0;
+  const fields = createGitOutputFields("\n", (hash) => {
+    const path = paths[index++];
+    if (path === undefined) throw new Error("Git returned excess blob identities");
+    blobs.set(path, hash.trimEnd());
+  });
+  const result = await runGitCommand(["hash-object", "--stdin-paths"], {
+    timeout: 180_000,
+    ...options,
+    input: paths.map(quotePath).join("\n") + "\n",
+    maxOutputBytes: Infinity,
+    onStdout: fields.write,
+  });
+  fields.finish(result.stdout);
+  if (result.truncated || index !== paths.length)
+    throw new Error("Git returned incomplete blob identities");
+  return blobs;
 }
 
 function interpretationCheck(
@@ -72,33 +83,44 @@ async function readInterpretation(
   options: GitCommandOptions,
 ): Promise<Interpretation> {
   if (!paths.length) return { config: "", attributes: new Map(), fingerprint: "" };
+  const attributes = new Map<string, string[]>();
+  let path: string | undefined;
+  let key: string | undefined;
+  const fields = createGitOutputFields("\0", (field) => {
+    if (path === undefined) {
+      path = field;
+    } else if (key === undefined) {
+      key = field;
+    } else {
+      let values = attributes.get(path);
+      if (!values) attributes.set(path, (values = []));
+      values.push(JSON.stringify([key, field]));
+      path = key = undefined;
+    }
+  });
   const [config, result] = await Promise.all([
     runGitCommand(["config", "--null", "--list"], options),
     runGitCommand(["check-attr", "--all", "-z", "--stdin"], {
+      timeout: 180_000,
       ...options,
       input: paths.join("\0") + "\0",
+      maxOutputBytes: Infinity,
+      onStdout: fields.write,
     }),
   ]);
   if (config.truncated || result.truncated)
     throw new Error("Git input identity exceeded the output budget");
-  const attributes = new Map<string, string[]>();
-  const fields = result.stdout.split("\0");
-  if (fields.at(-1) === "") fields.pop();
-  if (fields.length % 3) throw new Error("Git returned invalid attributes");
-  for (let index = 0; index < fields.length; index += 3) {
-    const values = attributes.get(fields[index]) ?? [];
-    values.push(JSON.stringify([fields[index + 1], fields[index + 2]]));
-    attributes.set(fields[index], values);
-  }
-  for (const values of attributes.values()) values.sort();
+  fields.finish(result.stdout);
+  if (path !== undefined) throw new Error("Git returned invalid attributes");
   const configIdentity = createHash("sha256").update(config.stdout).digest("hex");
+  const hash = createHash("sha256").update(configIdentity);
+  for (const filename of [...attributes.keys()].sort()) {
+    hash.update(JSON.stringify([filename, attributes.get(filename)!.sort()])).update("\0");
+  }
   return {
     config: configIdentity,
     attributes,
-    fingerprint: fingerprint([
-      configIdentity,
-      paths.map((path) => [path, attributes.get(path) ?? []]),
-    ]),
+    fingerprint: hash.digest("hex"),
   };
 }
 

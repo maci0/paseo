@@ -2,7 +2,7 @@ import os from "node:os";
 import path from "node:path";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 
-import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { createTestLogger } from "../test-utils/test-logger.js";
 import { AgentStorage } from "./agent/agent-storage.js";
@@ -171,6 +171,7 @@ describe("bootstrapWorkspaceRegistries", () => {
   });
 
   test("materializes workspace registries from non-archived agent records", async () => {
+    const getCheckout = vi.spyOn(workspaceGitService, "getCheckout");
     await agentStorage.initialize();
     await agentStorage.upsert({
       id: "agent-1",
@@ -233,6 +234,7 @@ describe("bootstrapWorkspaceRegistries", () => {
       logger,
     });
 
+    expect(getCheckout.mock.calls).toEqual([[NON_GIT_PROJECT]]);
     const workspaces = await workspaceRegistry.listAll();
     expect(workspaces).toHaveLength(1);
     expect(workspaces[0]?.workspaceId).toMatch(/^wks_[0-9a-f]{16}$/);

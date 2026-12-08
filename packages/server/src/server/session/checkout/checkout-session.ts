@@ -324,6 +324,7 @@ export class CheckoutSession {
         cwd: expandTilde(cwd),
         sha,
         path,
+        renameHint: msg.renameHint,
         signal,
       });
       this.host.emit({

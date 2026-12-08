@@ -7,10 +7,22 @@ import type {
 } from "./agent-sdk-types.js";
 import { timelineItemIdentity } from "@getpaseo/protocol/timeline-identity";
 
-import type { AgentTimelineRow } from "./agent-timeline-store-types.js";
+import type { AgentTimelineRow, TimelinePromptWindow } from "./agent-timeline-store-types.js";
 import { continuesAssistantMessage, lastAssistantMessageText } from "./assistant-message.js";
 
 export type TimelineProjectionMode = "canonical" | "projected";
+
+export const SEARCH_SOURCE_PAGE_SIZE = 512;
+
+export interface TimelineSearchRow {
+  seqEnd: number;
+  item: { type: "user_message" | "assistant_message"; text: string };
+}
+
+export interface TimelineSearchPage {
+  rows: TimelineSearchRow[];
+  endSeq: number;
+}
 
 export interface TimelineSeqRange {
   startSeq: number;
@@ -516,6 +528,31 @@ export class TimelineProjection {
     return this.rows.map((row) => ({ ...row }));
   }
 
+  getPromptRows(window?: TimelinePromptWindow): ProjectedTimelineRow[] {
+    if (!window) return this.rows.filter((row) => row.item.type === "user_message");
+    const before = window.direction === "before";
+    const cursor = window.cursorSeq ?? (before ? Number.MAX_SAFE_INTEGER : 0);
+    const rows: ProjectedTimelineRow[] = [];
+    if (before) {
+      for (
+        let i = this.firstRowAnchoredAtOrAfter(cursor) - 1;
+        i >= 0 && rows.length < window.limit;
+        i--
+      ) {
+        if (this.rows[i].item.type === "user_message") rows.push(this.rows[i]);
+      }
+      return rows.toReversed();
+    }
+    for (
+      let i = this.firstRowAnchoredAtOrAfter(cursor + 1);
+      i < this.rows.length && rows.length < window.limit;
+      i++
+    ) {
+      if (this.rows[i].item.type === "user_message") rows.push(this.rows[i]);
+    }
+    return rows;
+  }
+
   /**
    * Whether a new source row belongs to retired history: late output of a turn with no active
    * rows left, or a late update to a retired tool call. An update to an active item is never
@@ -705,11 +742,7 @@ export class TimelineProjection {
     }
   }
 
-  private selectAfter(input: ProjectedTimelinePageOptions): ProjectedTimelinePageSelection {
-    const startSeq = Math.max(
-      input.bounds.minSeq,
-      (input.cursorSeq ?? input.bounds.minSeq - 1) + 1,
-    );
+  private firstSourceRangeEndingAtOrAfter(startSeq: number): number {
     let low = 0;
     let high = this.sourceRanges.length;
     while (low < high) {
@@ -717,6 +750,34 @@ export class TimelineProjection {
       if (this.sourceRanges[middle].endSeq < startSeq) low = middle + 1;
       else high = middle;
     }
+    return low;
+  }
+
+  searchRows(afterSeq: number, throughSeq: number): TimelineSearchPage {
+    const start = this.firstSourceRangeEndingAtOrAfter(afterSeq + 1);
+    const rows: TimelineSearchRow[] = [];
+    let index = start;
+    for (; index < Math.min(start + SEARCH_SOURCE_PAGE_SIZE, this.sourceRanges.length); index++) {
+      const range = this.sourceRanges[index];
+      if (range.endSeq > throughSeq) break;
+      const row = this.rows[range.rowIndex];
+      if (
+        row?.seqEnd === range.endSeq &&
+        (row.item.type === "user_message" || row.item.type === "assistant_message")
+      )
+        rows.push({ seqEnd: row.seqEnd, item: { type: row.item.type, text: row.item.text } });
+    }
+    const endSeq =
+      index - start === SEARCH_SOURCE_PAGE_SIZE ? this.sourceRanges[index - 1].endSeq : throughSeq;
+    return { rows, endSeq };
+  }
+
+  private selectAfter(input: ProjectedTimelinePageOptions): ProjectedTimelinePageSelection {
+    const startSeq = Math.max(
+      input.bounds.minSeq,
+      (input.cursorSeq ?? input.bounds.minSeq - 1) + 1,
+    );
+    const low = this.firstSourceRangeEndingAtOrAfter(startSeq);
     const indexes = new Set<number>();
     const covered: TimelineSeqRange[] = [];
     const limit = Math.max(0, Math.floor(input.limit ?? 0));

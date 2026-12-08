@@ -1,3 +1,4 @@
+import { createGitOutputFields } from "../../utils/git-output-fields.js";
 import { parseGitRevParsePath } from "../../utils/git-rev-parse-path.js";
 import { readGitInputs } from "./inputs.js";
 import { Patches } from "./patches.js";
@@ -12,14 +13,20 @@ import {
   type CheckoutDiffCompare,
 } from "../../utils/checkout-git.js";
 import { lstat, readFile, readlink } from "node:fs/promises";
+import pLimit from "p-limit";
 import { join, resolve } from "node:path";
 import type { DiffEndpoint, DiffSubscribeRequest } from "@getpaseo/protocol/messages";
 import type { DiffEntry, DiffBody } from "@getpaseo/protocol/binary-frames/index";
-import { runGitCommand, type GitCommandOptions } from "../../utils/run-git-command.js";
+import {
+  DEFAULT_MAX_OUTPUT_BYTES,
+  runGitCommand,
+  type GitCommandOptions,
+} from "../../utils/run-git-command.js";
 import { parseDiff, highlightDiffWithFileContent } from "../utils/diff-highlighter.js";
 
 export type Compare = Omit<DiffSubscribeRequest, "type" | "requestId"> & {
   checkoutBase?: { compare: CheckoutDiffCompare; paseoHome: string };
+  commitPaths?: readonly string[];
 };
 export interface ComparisonRevisions {
   refs: Map<string, string | null>;
@@ -137,30 +144,199 @@ function parseDiffStatCount(value: string): number {
   return Number.isSafeInteger(parsed) ? parsed : 0;
 }
 
-function parseStats(
-  text: string,
-): Map<string, { additions: number; deletions: number; binary: boolean }> {
-  const fields = text.split("\0");
-  const stats = new Map<string, { additions: number; deletions: number; binary: boolean }>();
-  for (let index = 0; index < fields.length - 1; index++) {
-    const line = fields[index];
-    const tab = line.indexOf("\t");
-    const second = line.indexOf("\t", tab + 1);
-    const add = line.slice(0, tab);
-    const del = line.slice(tab + 1, second);
-    let path = line.slice(second + 1);
-    if (!path) {
-      index++;
-      path = fields[++index];
+async function readFields(
+  args: string[],
+  options: GitCommandOptions,
+  onField: (field: string) => void,
+): Promise<void> {
+  const fields = createGitOutputFields("\0", onField);
+  const result = await runGitCommand(args, {
+    timeout: 180_000,
+    ...options,
+    maxOutputBytes: Infinity,
+    onStdout: fields.write,
+  });
+  if (result.truncated) throw new Error("Diff entry list exceeded the git output budget");
+  fields.finish(result.stdout);
+}
+
+interface DiffCounts {
+  additions: number;
+  deletions: number;
+  binary: boolean;
+}
+
+function numstatReader(onRecord: (path: string, counts: DiffCounts) => void) {
+  let rename: { counts: DiffCounts; old: boolean } | undefined;
+  return (field: string) => {
+    if (rename) {
+      if (rename.old) rename.old = false;
+      else {
+        onRecord(field, rename.counts);
+        rename = undefined;
+      }
+      return;
     }
-    stats.set(path, {
+    const tab = field.indexOf("\t");
+    const second = field.indexOf("\t", tab + 1);
+    const add = field.slice(0, tab);
+    const del = field.slice(tab + 1, second);
+    const path = field.slice(second + 1);
+    const counts = {
       additions: parseDiffStatCount(add),
       deletions: parseDiffStatCount(del),
       binary: add === "-",
-    });
-  }
+    };
+    if (path) onRecord(path, counts);
+    else rename = { counts, old: true };
+  };
+}
+
+async function readStats(args: string[], options: GitCommandOptions, pathspec: string[]) {
+  const stats = new Map<string, DiffCounts>();
+  await readFields(
+    [...args, "--numstat", "-z", ...pathspec],
+    options,
+    numstatReader((path, counts) => stats.set(path, counts)),
+  );
   return stats;
 }
+
+interface RawHeader {
+  text: string;
+  fields: string[];
+}
+
+function rawReader(onRecord: (path: string, header: RawHeader, oldPath: string | null) => void) {
+  let header: RawHeader | undefined;
+  let previousHeader: RawHeader | undefined;
+  let renameFrom: string | null = null;
+  return (field: string): boolean => {
+    if (!header) {
+      if (!field.startsWith(":")) return false;
+      if (previousHeader?.text !== field) {
+        previousHeader = { text: field, fields: field.split(" ") };
+      }
+      header = previousHeader;
+    } else {
+      const code = header.fields[4]?.[0];
+      if ((code === "R" || code === "C") && renameFrom === null) {
+        renameFrom = field;
+      } else {
+        onRecord(field, header, renameFrom);
+        header = undefined;
+        renameFrom = null;
+      }
+    }
+    return true;
+  };
+}
+
+function trackedFile(
+  path: string,
+  header: RawHeader,
+  oldPath: string | null,
+  counts?: DiffCounts,
+): ListedFile {
+  const code = header.fields[4]?.[0];
+  let change: DiffEntry["change"] = "modified";
+  if (code === "A") change = "added";
+  else if (code === "D") change = "deleted";
+  else if (oldPath !== null) change = "renamed";
+  return {
+    entry: {
+      path,
+      oldPath,
+      change,
+      content: counts?.binary ? "binary" : "text",
+      additions: counts?.additions ?? 0,
+      deletions: counts?.deletions ?? 0,
+      body: !counts?.binary,
+    },
+    identity: header.text,
+    source: { kind: "tracked" },
+  };
+}
+
+function revisionFileReader() {
+  const files: ListedFile[] = [];
+  const interpretationPaths = new Set<string>();
+  let invalid = false;
+  let readingStats = false;
+  let statIndex = 0;
+  const raw = rawReader((path, header, oldPath) => {
+    files.push(trackedFile(path, header, oldPath));
+    interpretationPaths.add(path);
+    if (oldPath !== null) interpretationPaths.add(oldPath);
+  });
+  const stats = numstatReader((path, counts) => {
+    const entry = files[statIndex++]?.entry;
+    if (!entry || entry.path !== path) {
+      invalid = true;
+      return;
+    }
+    entry.content = counts.binary ? "binary" : "text";
+    entry.body = !counts.binary;
+    entry.additions = counts.additions;
+    entry.deletions = counts.deletions;
+  });
+  return {
+    accept(field: string) {
+      if (invalid) return;
+      if (!readingStats && raw(field)) return;
+      readingStats = true;
+      stats(field);
+    },
+    finish() {
+      if (invalid || statIndex !== files.length) return null;
+      return { files, interpretationPaths, worktreeInputs: new Map<string, WorktreeInput>() };
+    },
+  };
+}
+
+const REVISION_LIST_ARGS = ["--raw", "--numstat", "--no-abbrev", "-z"];
+
+async function readRevisionFiles(args: string[], options: GitCommandOptions, pathspec: string[]) {
+  // Git prints the raw queue first and then numstat in the same order.
+  const reader = revisionFileReader();
+  await readFields([...args, ...REVISION_LIST_ARGS, ...pathspec], options, reader.accept);
+  return reader.finish();
+}
+
+const COMMIT_METADATA_ALLOWANCE = 64 * 1024;
+
+async function readCommitPatch(
+  compare: Compare,
+  baseSha: string,
+  headSha: string,
+  pathspec: string[],
+) {
+  const result = await runGitCommand(
+    [...diffArguments(compare, baseSha, headSha), ...REVISION_LIST_ARGS, "--patch", ...pathspec],
+    {
+      cwd: compare.cwd,
+      envOverlay: { GIT_OPTIONAL_LOCKS: "0" },
+      maxOutputBytes: DEFAULT_MAX_OUTPUT_BYTES + COMMIT_METADATA_ALLOWANCE,
+    },
+  );
+  const reader = revisionFileReader();
+  // Raw and numstat paths are nonempty NUL-delimited fields. Git writes
+  // an extra separator before the patch.
+  const separator = result.stdout.indexOf("\0\0diff --git ");
+  if (separator < 0 && (result.truncated || result.stdout !== "")) return null;
+  if (separator >= 0) {
+    const metadata = result.stdout.slice(0, separator);
+    if (result.truncated && Buffer.byteLength(metadata) + 2 > COMMIT_METADATA_ALLOWANCE) {
+      return null;
+    }
+    for (const field of metadata.split("\0")) reader.accept(field);
+  }
+  const tracked = reader.finish();
+  if (!tracked || tracked.files.length > 1) return null;
+  const patch = result.truncated || separator < 0 ? "" : result.stdout.slice(separator + 2);
+  return { tracked, patch: { stdout: patch, truncated: result.truncated } };
+}
+
 export async function listComparison(
   compare: Compare,
   revisions?: ComparisonRevisions,
@@ -213,10 +389,262 @@ export async function listComparison(
   }
 }
 
+interface RenameCandidates {
+  added: string[];
+  deleted: string[];
+}
+
+interface ChangedTree {
+  path: string;
+  before?: string;
+  after?: string;
+}
+
+const RENAME_PATH_LIMIT = 512;
+const RENAME_SCAN_BYTES = 8 * 1024 * 1024;
+
+async function readShallowRenameCandidates(
+  cwd: string,
+  before: string,
+  after: string,
+): Promise<{ paths: RenameCandidates; trees: ChangedTree[] } | null> {
+  const paths: RenameCandidates = { added: [], deleted: [] };
+  const trees: ChangedTree[] = [];
+  let ambiguous = false;
+  const output = createGitOutputFields(
+    "\0",
+    rawReader((path, { fields }) => {
+      if (ambiguous) return;
+      const [oldMode, newMode, oldOid, newOid, status] = fields;
+      if (status === "T") {
+        ambiguous = true;
+      } else if (oldMode === ":040000" || newMode === "040000") {
+        trees.push({
+          path,
+          before: oldMode === ":040000" ? oldOid : undefined,
+          after: newMode === "040000" ? newOid : undefined,
+        });
+      } else if (status === "A" || status === "D") {
+        paths[status === "A" ? "added" : "deleted"].push(path);
+        ambiguous = paths.added.length + paths.deleted.length > RENAME_PATH_LIMIT;
+      }
+    }),
+  );
+  const result = await runGitCommand(
+    [
+      "diff-tree",
+      "--no-commit-id",
+      ...GIT_PATCH_FORMAT_ARGS,
+      "--raw",
+      "--no-abbrev",
+      "--no-renames",
+      "-z",
+      before,
+      after,
+    ],
+    {
+      cwd,
+      envOverlay: { GIT_OPTIONAL_LOCKS: "0" },
+      maxOutputBytes: RENAME_SCAN_BYTES,
+      onStdout: output.write,
+    },
+  );
+  if (result.truncated) return null;
+  output.finish(result.stdout);
+  return ambiguous ? null : { paths, trees };
+}
+
+async function readOneSidedRenameCandidates(
+  cwd: string,
+  oid: string,
+  kind: keyof RenameCandidates,
+): Promise<RenameCandidates | null> {
+  const paths: RenameCandidates = { added: [], deleted: [] };
+  const output = createGitOutputFields("\0", (path) => {
+    if (paths[kind].length <= RENAME_PATH_LIMIT) paths[kind].push(path);
+  });
+  const result = await runGitCommand(["ls-tree", "-r", "-z", "--name-only", oid], {
+    cwd,
+    envOverlay: { GIT_OPTIONAL_LOCKS: "0" },
+    maxOutputBytes: RENAME_SCAN_BYTES,
+    onStdout: output.write,
+  });
+  if (result.truncated) return null;
+  output.finish(result.stdout);
+  return paths[kind].length > RENAME_PATH_LIMIT ? null : paths;
+}
+
+async function findRenameCandidates(
+  cwd: string,
+  before: string,
+  after: string,
+): Promise<RenameCandidates | null> {
+  const memo = new Map<string, RenameCandidates>();
+  let reads = 0;
+  async function scan(oldTree?: string, newTree?: string): Promise<RenameCandidates | null> {
+    const key = `${oldTree ?? ""}:${newTree ?? ""}`;
+    const cached = memo.get(key);
+    if (cached) return cached;
+    // shortcut: defer to Git after 16 distinct subtree pairs, increase only if wide commits benefit.
+    if (++reads > 16) return null;
+    if (!oldTree || !newTree) {
+      const oid = oldTree ?? newTree;
+      if (!oid) return null;
+      const paths = await readOneSidedRenameCandidates(cwd, oid, oldTree ? "deleted" : "added");
+      if (paths) memo.set(key, paths);
+      return paths;
+    }
+    const shallow = await readShallowRenameCandidates(cwd, oldTree, newTree);
+    if (!shallow) return null;
+    const paths = shallow.paths;
+    for (const tree of shallow.trees) {
+      const children = await scan(tree.before, tree.after);
+      if (!children) return null;
+      for (const kind of ["added", "deleted"] as const) {
+        for (const path of children[kind]) paths[kind].push(`${tree.path}/${path}`);
+      }
+      if (paths.added.length + paths.deleted.length > RENAME_PATH_LIMIT) return null;
+    }
+    memo.set(key, paths);
+    return paths;
+  }
+  return scan(before, after);
+}
+
+interface BoundedRenamePairing {
+  candidates: ReadonlySet<string>;
+  sources: ReadonlyMap<string, string | null>;
+}
+
+const pendingBoundedRenames = new Map<string, Promise<BoundedRenamePairing | null>>();
+
+function readBoundedRenamePairing(
+  compare: Compare,
+  parent: string,
+  head: string,
+): Promise<BoundedRenamePairing | null> {
+  const key = JSON.stringify([compare.cwd, parent, head]);
+  const existing = pendingBoundedRenames.get(key);
+  if (existing) return existing;
+  const pending = computeBoundedRenamePairing(compare, parent, head).finally(() => {
+    pendingBoundedRenames.delete(key);
+  });
+  pendingBoundedRenames.set(key, pending);
+  return pending;
+}
+
+async function computeBoundedRenamePairing(
+  compare: Compare,
+  parent: string,
+  head: string,
+): Promise<BoundedRenamePairing | null> {
+  const candidates = await findRenameCandidates(compare.cwd, parent, head);
+  if (!candidates) return null;
+  const { added, deleted } = candidates;
+  const paths = [...deleted, ...added];
+  // Bound the argument payload, including Windows command-line quoting.
+  const bytes = paths.reduce(
+    (total, candidate) => total + 2 * (Buffer.byteLength(candidate) + 16),
+    0,
+  );
+  if (bytes > (process.platform === "win32" ? 24_000 : 64_000)) return null;
+  const sources = new Map<string, string | null>();
+  if (added.length === 0 || deleted.length === 0) {
+    for (const candidate of paths) sources.set(candidate, null);
+  } else {
+    await readRenamePairs(compare, parent, head, paths, (candidate, oldPath) => {
+      sources.set(candidate, oldPath);
+    });
+  }
+  return { candidates: new Set(paths), sources };
+}
+
+function readRenamePairs(
+  compare: Compare,
+  parent: string,
+  head: string,
+  paths: string[],
+  visit: (candidate: string, oldPath: string | null) => void,
+): Promise<void> {
+  const pathspec = paths.length
+    ? ["--", ...paths.map((candidate) => `:(literal)${candidate}`)]
+    : [];
+  return readFields(
+    [...diffArguments(compare, parent, head), "--diff-filter=ACDRT", "--raw", "-z", ...pathspec],
+    { cwd: compare.cwd, envOverlay: { GIT_OPTIONAL_LOCKS: "0" } },
+    rawReader((candidate, _header, oldPath) => visit(candidate, oldPath)),
+  );
+}
+
+async function findCommitRenameSource(
+  compare: Compare,
+  parent: string,
+  head: string,
+  path: string,
+  hintedPairing?: BoundedRenamePairing | null,
+) {
+  const pairing =
+    hintedPairing === undefined
+      ? await readBoundedRenamePairing(compare, parent, head)
+      : hintedPairing;
+  if (pairing?.candidates.has(path)) return pairing.sources.get(path);
+  let source: string | null | undefined;
+  await readRenamePairs(compare, parent, head, [], (candidate, oldPath) => {
+    if (candidate === path) source = oldPath;
+  });
+  return source;
+}
+
+async function readPairedCommitFile(
+  compare: Compare,
+  resolved: ResolvedComparison,
+  source: string,
+  path: string,
+): Promise<Comparison> {
+  const paired = { ...compare, commitPaths: [source, path] };
+  const pathspec = ["--", `:(literal)${source}`, `:(literal)${path}`];
+  const bundled = await readCommitPatch(paired, resolved.baseSha, resolved.headSha, pathspec);
+  return readComparisonList(paired, resolved, null, bundled);
+}
+
+/** The caller has resolved the commit and parent OIDs with Git. */
+export async function listCommitPathComparison(
+  cwd: string,
+  head: string,
+  parent: string | undefined,
+  path: string,
+  renameHint = false,
+): Promise<Comparison> {
+  const baseSha = parent ?? EMPTY;
+  const compare: Compare = {
+    cwd,
+    base: parent ? { kind: "rev", rev: parent } : { kind: "empty" },
+    head: { kind: "rev", rev: head },
+    commitPaths: [path],
+  };
+  const resolved = { baseSha, headSha: head, mergeBaseSha: "", comparisonBaseSha: baseSha };
+  // A hint only changes the read order. Git still determines the pairing.
+  const hintedPairing =
+    parent && renameHint ? await readBoundedRenamePairing(compare, parent, head) : undefined;
+  const hinted = hintedPairing?.sources.get(path);
+  if (hinted) return readPairedCommitFile(compare, resolved, hinted, path);
+  const scopedPatch = await readCommitPatch(compare, baseSha, head, ["--", `:(literal)${path}`]);
+  const scoped = await readComparisonList(compare, resolved, null, scopedPatch);
+  const file = scoped.files.find((candidate) => candidate.entry.path === path);
+  // A path-only diff cannot see rename partners outside its pathspec.
+  if (!parent || !file || file.identity.split(" ", 5)[4]?.startsWith("M")) return scoped;
+  const target = await findCommitRenameSource(compare, parent, head, path, hintedPairing);
+  if (target === null) return scoped;
+  await scoped.close();
+  if (target === undefined) return { ...scoped, files: [] };
+  return readPairedCommitFile(compare, resolved, target, path);
+}
+
 async function readComparisonList(
   compare: Compare,
   resolved: ResolvedComparison,
   privateIndex: Awaited<ReturnType<typeof prepareAllChangesIndex>>,
+  bundled?: Awaited<ReturnType<typeof readCommitPatch>>,
 ): Promise<Comparison> {
   const { baseSha, headSha, mergeBaseSha, comparisonBaseSha } = resolved;
   const cwd = compare.cwd;
@@ -228,47 +656,23 @@ async function readComparisonList(
       ...(privateIndex ? { GIT_INDEX_FILE: privateIndex.indexFile } : {}),
     },
   };
-  const tracked = await readTrackedFiles(compare, args, options);
+  const tracked = bundled?.tracked ?? (await readTrackedFiles(compare, args, options));
   const files = tracked.files;
   const worktreeInputs = tracked.worktreeInputs;
   if (compare.head.kind === "worktree") {
     const untracked = await listUntrackedFiles(options);
-    files.push(...untracked.files);
+    for (const file of untracked.files) {
+      files.push(file);
+      tracked.interpretationPaths.add(file.entry.path);
+    }
     for (const [path, input] of untracked.worktreeInputs) worktreeInputs.set(path, input);
   }
   files.sort((a, b) => a.entry.path.localeCompare(b.entry.path));
-  for (const file of files) tracked.interpretationPaths.add(file.entry.path);
-  const hashedPaths = new Set(
-    [...worktreeInputs].filter(([, input]) => input.hashed).map(([path]) => path),
-  );
-  const literalContent = new Map(
-    [...worktreeInputs].flatMap(([path, input]) =>
-      input.literal === null ? [] : [[path, input.literal] as const],
-    ),
-  );
-  const gitInputs = await readGitInputs({
-    paths: [...tracked.interpretationPaths].sort(),
-    hashedPaths,
-    options,
-    literalContent,
-  });
-  for (const file of files) {
-    if (compare.head.kind === "worktree") {
-      const input = worktreeInputs.get(file.entry.path);
-      if (!input) throw new Error(`Missing worktree identity for ${file.entry.path}`);
-      file.identity = JSON.stringify([
-        input.oldMode,
-        input.oldBlob,
-        gitInputs.identities.get(file.entry.path) ?? null,
-        gitInputs.identities.get(file.entry.oldPath ?? file.entry.path) ?? null,
-      ]);
-      continue;
-    }
-    file.identity += JSON.stringify([
-      gitInputs.identities.get(file.entry.path),
-      gitInputs.identities.get(file.entry.oldPath ?? file.entry.path),
-    ]);
-  }
+  // One-shot commit reads always ask Git for the patch and never reuse
+  // file identities or poll interpretation changes.
+  const gitInputs = compare.commitPaths
+    ? null
+    : await readComparisonInputs(compare, tracked, worktreeInputs, files, options);
   const metrics = { highlightCalls: 0 };
   const patches = new Patches(args, options, files);
   const sources = new HighlightSources({
@@ -284,7 +688,7 @@ async function readComparisonList(
     files,
     metrics,
     selectBodies: (paths) => patches.select(paths),
-    hasInterpretationChanged: gitInputs.hasInterpretationChanged,
+    hasInterpretationChanged: gitInputs?.hasInterpretationChanged ?? (async () => false),
     close: async () => {
       await privateIndex?.cleanup();
     },
@@ -295,7 +699,8 @@ async function readComparisonList(
         return { kind: "too_large" };
       }
       const result =
-        file.source.kind === "untracked"
+        bundled?.patch ??
+        (file.source.kind === "untracked"
           ? await runGitCommand(
               [
                 "diff",
@@ -312,7 +717,7 @@ async function readComparisonList(
                 maxOutputBytes: maxPatchBytes + 1,
               },
             )
-          : await patches.read(file, maxPatchBytes);
+          : await patches.read(file, maxPatchBytes));
       const bytes = Buffer.byteLength(result.stdout);
       if (result.truncated || bytes > remainingBytes || bytes > maxPatchBytes)
         return { kind: "too_large" };
@@ -333,8 +738,9 @@ async function readComparisonList(
       let highlighted = parsed;
       if (compare.highlight !== false) {
         metrics.highlightCalls++;
-        const context = await sources.read(file);
-        highlighted = await highlightDiffWithFileContent(parsed, cwd, context);
+        highlighted = await highlightDiffWithFileContent(parsed, cwd, {
+          loadSource: (checkSizes) => sources.read(file, checkSizes),
+        });
       }
       const hunks = highlighted.hunks.map((hunk) => ({
         oldStart: hunk.oldStart,
@@ -357,6 +763,44 @@ async function readComparisonList(
   };
 }
 
+async function readComparisonInputs(
+  compare: Compare,
+  { interpretationPaths }: { interpretationPaths: Set<string> },
+  worktreeInputs: Map<string, WorktreeInput>,
+  files: ListedFile[],
+  options: GitCommandOptions,
+) {
+  const hashedPaths = new Set(
+    [...worktreeInputs].filter(([, input]) => input.hashed).map(([path]) => path),
+  );
+  const literalContent = new Map(
+    [...worktreeInputs].flatMap(([path, input]) =>
+      input.literal === null ? [] : [[path, input.literal] as const],
+    ),
+  );
+  const gitInputs = await readGitInputs({
+    paths: [...interpretationPaths].sort(),
+    hashedPaths,
+    options,
+    literalContent,
+  });
+  for (const file of files) {
+    const identity = gitInputs.identityFor(file.entry.path);
+    const oldIdentity =
+      file.entry.oldPath === null ? identity : gitInputs.identityFor(file.entry.oldPath);
+    if (compare.head.kind === "worktree") {
+      const input = worktreeInputs.get(file.entry.path);
+      if (!input) throw new Error(`Missing worktree identity for ${file.entry.path}`);
+      file.identity = JSON.stringify([input.oldMode, input.oldBlob, identity, oldIdentity]);
+      continue;
+    }
+    file.identity += JSON.stringify([identity, oldIdentity]);
+  }
+  return gitInputs;
+}
+
+const diffMetadataIo = pLimit(4);
+
 async function readTrackedFiles(
   compare: Compare,
   args: string[],
@@ -366,73 +810,98 @@ async function readTrackedFiles(
   worktreeInputs: Map<string, WorktreeInput>;
   interpretationPaths: Set<string>;
 }> {
-  const [raw, stat] = await Promise.all([
-    runGitCommand([...args.filter((arg) => arg !== "-w"), "--raw", "--no-abbrev", "-z"], options),
-    runGitCommand([...args, "--numstat", "-z"], options),
-  ]);
-  if (raw.truncated || stat.truncated)
-    throw new Error("Diff entry list exceeded the git output budget");
-  const stats = parseStats(stat.stdout);
-  const fields = raw.stdout.split("\0");
+  const pathspec = compare.commitPaths
+    ? ["--", ...compare.commitPaths.map((path) => `:(literal)${path}`)]
+    : [];
+  if (compare.head.kind === "rev" && !compare.ignoreWhitespace) {
+    const revision = await readRevisionFiles(args, options, pathspec);
+    if (revision) return revision;
+  }
+  let readyStats: Awaited<ReturnType<typeof readStats>> | undefined;
+  const pending: Array<{ path: string; header: RawHeader; oldPath: string | null }> = [];
+  const statsRead = readStats(args, options, pathspec).then((result) => {
+    readyStats = result;
+    for (const record of pending)
+      addTrackedFile(record.path, record.header, record.oldPath, result);
+    pending.length = 0;
+    return result;
+  });
   const files: ListedFile[] = [];
   const worktreeInputs = new Map<string, WorktreeInput>();
   const interpretationPaths = new Set<string>();
-  for (let index = 0; index < fields.length - 1; index++) {
-    const header = fields[index].split(" ");
-    const code = header[4]?.[0];
-    let path = fields[++index];
-    let oldPath: string | null = null;
-    if (code === "R" || code === "C") {
-      oldPath = path;
-      path = fields[++index];
-    }
+  const metadata: Array<() => Promise<void>> = [];
+  const rawRead = readFields(
+    [...args.filter((arg) => arg !== "-w"), "--raw", "--no-abbrev", "-z", ...pathspec],
+    options,
+    rawReader((path, header, oldPath) => {
+      if (readyStats) addTrackedFile(path, header, oldPath, readyStats);
+      else pending.push({ path, header, oldPath });
+    }),
+  );
+
+  function addTrackedFile(
+    path: string,
+    header: RawHeader,
+    oldPath: string | null,
+    stats: Awaited<ReturnType<typeof readStats>>,
+  ) {
+    const code = header.fields[4]?.[0];
     interpretationPaths.add(path);
     if (oldPath !== null) interpretationPaths.add(oldPath);
     const counts = stats.get(path);
     // With -w, a raw metadata entry need not have a numstat record.
-    if (!counts && compare.ignoreWhitespace) continue;
+    if (!counts && compare.ignoreWhitespace) return;
     if (!counts) throw new Error(`Missing diff statistics for ${path}`);
-    let change: DiffEntry["change"] = "modified";
-    if (code === "A") change = "added";
-    else if (code === "D") change = "deleted";
-    else if (oldPath !== null) change = "renamed";
-    let identity = header.join(" ");
+    const file = trackedFile(path, header, oldPath, counts);
     if (compare.head.kind === "worktree") {
       const input: WorktreeInput = {
-        oldMode: code === "A" ? null : header[0],
-        oldBlob: code === "A" ? null : absentBlob(header[2]),
+        oldMode: code === "A" ? null : header.fields[0],
+        oldBlob: code === "A" ? null : absentBlob(header.fields[2]),
         hashed: false,
         literal: null,
       };
       if (code !== "D") {
-        const worktree = await readWorktreeContent({
-          path,
-          header,
-          text: !counts.binary,
-          options,
-        });
-        input.hashed = worktree.hashed;
-        input.literal = worktree.literal;
+        metadata.push(() =>
+          diffMetadataIo(async () => {
+            const worktree = await readWorktreeContent({
+              path,
+              header: header.fields,
+              text: !counts.binary,
+              options,
+            });
+            input.hashed = worktree.hashed;
+            input.literal = worktree.literal;
+          }),
+        );
       }
       worktreeInputs.set(path, input);
-      identity = "";
+      file.identity = "";
     }
 
-    files.push({
-      entry: {
-        path,
-        oldPath,
-        change,
-        content: counts.binary ? "binary" : "text",
-        additions: counts.additions,
-        deletions: counts.deletions,
-        body: !counts.binary,
-      },
-      identity,
-      source: { kind: "tracked" },
-    });
+    files.push(file);
   }
+  const [statsResult, rawResult] = await Promise.allSettled([statsRead, rawRead]);
+  if (statsResult.status === "rejected") throw statsResult.reason;
+  if (rawResult.status === "rejected") throw rawResult.reason;
+  statsResult.value.clear();
+  await readDiffMetadata(metadata);
   return { files, worktreeInputs, interpretationPaths };
+}
+
+async function readDiffMetadata(reads: Iterable<() => Promise<void>>): Promise<void> {
+  const batch: Promise<void>[] = [];
+  async function settleBatch(): Promise<void> {
+    // Finish in-flight Git reads before the caller can clean up its private index.
+    for (const result of await Promise.allSettled(batch)) {
+      if (result.status === "rejected") throw result.reason;
+    }
+    batch.length = 0;
+  }
+  for (const read of reads) {
+    batch.push(read());
+    if (batch.length === 64) await settleBatch();
+  }
+  if (batch.length > 0) await settleBatch();
 }
 
 async function readWorktreeContent({
@@ -491,62 +960,56 @@ function diffArguments(compare: Compare, baseSha: string, headSha: string): stri
   return args;
 }
 
-async function readUntrackedText(
-  path: string,
-  symlink: boolean,
-  omitted: boolean,
-): Promise<Buffer> {
-  if (symlink) return Buffer.from(await readlink(path));
-  if (omitted) return Buffer.alloc(0);
-  return readFile(path);
-}
-
 async function listUntrackedFiles(
   options: GitCommandOptions,
 ): Promise<{ files: ListedFile[]; worktreeInputs: Map<string, WorktreeInput> }> {
   const cwd = options.cwd;
   const files: ListedFile[] = [];
   const worktreeInputs = new Map<string, WorktreeInput>();
-  const untracked = await runGitCommand(
-    ["ls-files", "--others", "--exclude-standard", "-z"],
-    options,
-  );
-  for (const path of untracked.stdout.split("\0").filter(Boolean)) {
-    const value = await lstat(resolve(cwd, path), { bigint: true });
-    if (!value.isFile() && !value.isSymbolicLink()) continue;
-    const symlink = value.isSymbolicLink();
-    let binary = false;
-    let omitted = false;
-    if (!symlink) {
-      const inspected = await inspectUntrackedFile(cwd, path);
-      binary = inspected.stat?.isBinary === true;
-      omitted = inspected.truncated;
+  const paths: string[] = [];
+  await readFields(["ls-files", "--others", "--exclude-standard", "-z"], options, (path) => {
+    if (path) paths.push(path);
+  });
+  function* readUntrackedMetadata() {
+    for (const path of paths) {
+      yield () =>
+        diffMetadataIo(async () => {
+          const fullPath = resolve(cwd, path);
+          const value = await lstat(fullPath, { bigint: true });
+          if (!value.isFile() && !value.isSymbolicLink()) return;
+          const symlink = value.isSymbolicLink();
+          const size = Number(value.size);
+          const inspected = symlink ? null : await inspectUntrackedFile(cwd, path, size);
+          const binary = inspected?.stat?.isBinary === true;
+          const omitted = inspected?.truncated === true;
+          let content: Buffer = Buffer.alloc(0);
+          if (symlink) content = Buffer.from(await readlink(fullPath));
+          else if (!binary && !omitted) content = inspected?.content ?? (await readFile(fullPath));
+          let additions = Number(content.length > 0 && content.at(-1) !== 10);
+          for (const byte of content) if (byte === 10) additions++;
+          worktreeInputs.set(path, {
+            oldMode: null,
+            oldBlob: null,
+            hashed: !symlink && !binary && !omitted,
+            literal: symlink ? `symlink:${content.toString("utf8")}` : null,
+          });
+          files.push({
+            entry: {
+              path,
+              oldPath: null,
+              change: "added",
+              content: binary ? "binary" : "text",
+              additions,
+              deletions: 0,
+              body: !binary,
+            },
+            identity: "",
+            source: { kind: "untracked", size },
+          });
+        });
     }
-    const content = await readUntrackedText(resolve(cwd, path), symlink, binary || omitted);
-    const additions =
-      binary || content.length === 0
-        ? 0
-        : content.toString("utf8").split("\n").length - Number(content.at(-1) === 10);
-    worktreeInputs.set(path, {
-      oldMode: null,
-      oldBlob: null,
-      hashed: !symlink && !binary && !omitted,
-      literal: symlink ? `symlink:${content.toString("utf8")}` : null,
-    });
-    files.push({
-      entry: {
-        path,
-        oldPath: null,
-        change: "added",
-        content: binary ? "binary" : "text",
-        additions,
-        deletions: 0,
-        body: !binary,
-      },
-      identity: "",
-      source: { kind: "untracked", size: Number(value.size) },
-    });
   }
+  await readDiffMetadata(readUntrackedMetadata());
   return { files, worktreeInputs };
 }
 

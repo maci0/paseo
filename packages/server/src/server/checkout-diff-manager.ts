@@ -92,6 +92,7 @@ export class CheckoutDiffManager {
         for (const body of frame.files) bodies.set(body.path, body);
         return;
       }
+      if (frame.opcode !== DiffOpcode.End) return;
       let payload: CheckoutDiffSnapshotPayload;
       if (frame.error) {
         const message = frame.error.message;

@@ -26,6 +26,18 @@ describe("checkout.commits.file_diff schemas", () => {
     });
   });
 
+  test("accepts a rename hint on the inbound request", () => {
+    const request = {
+      type: "checkout.commits.file_diff.request",
+      cwd: "/tmp/repo",
+      sha: "1111111111111111111111111111111111111111",
+      path: "src/new-name.ts",
+      requestId: "request-file-diff",
+      renameHint: true,
+    };
+    expect(SessionInboundMessageSchema.parse(request)).toEqual(request);
+  });
+
   test("parses a valid response with a populated ParsedDiffFile", () => {
     const payload = {
       cwd: "/tmp/repo",

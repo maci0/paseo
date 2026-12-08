@@ -783,23 +783,17 @@ test("untrusted workspaces pass untrusted=true to worktree manager remove and re
     expect(git(worktreePath, ["rev-parse", "HEAD"])).toBe(remoteTip);
 
     // Mark the persisted workspace record as originating from an untrusted fork PR and reload daemon.
+    await daemon.daemon.workspaceRegistry.update(workspaceId, (record) => ({
+      ...record,
+      untrustedSource: {
+        kind: "change_request",
+        forge: "github",
+        number: 42,
+        headRepository: "fork-owner/repo",
+      },
+    }));
     await client.close();
     await daemon.close();
-    const workspacesPath = path.join(daemon.paseoHome, "projects", "workspaces.json");
-    const records = JSON.parse(await readFile(workspacesPath, "utf8")) as Array<
-      Record<string, unknown>
-    >;
-    for (const record of records) {
-      if (record.workspaceId === workspaceId) {
-        record.untrustedSource = {
-          kind: "change_request",
-          forge: "github",
-          number: 42,
-          headRepository: "fork-owner/repo",
-        };
-      }
-    }
-    await writeFile(workspacesPath, JSON.stringify(records, null, 2));
 
     daemon = await createTestPaseoDaemon({
       paseoHomeRoot: stateDir,
