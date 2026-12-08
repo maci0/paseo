@@ -108,6 +108,22 @@ it("opens only the requested encoded panel path group and preserves other groups
   expect(damaged.get("other")).toEqual(["docs"]);
 });
 
+it("reads and replaces one encoded workspace while respecting escaped JSON", () => {
+  const key = 'workspace"\\';
+  const fake = 'path with ],"' + key + '":["fake"]';
+  const original = { first: [fake], [key]: ["actual]", '"quoted"', "\\"], last: ["tail"] };
+  const [id] = PanelPathCatalog.fromRecord({ [key]: [] })
+    .fragments()!
+    .keys();
+  const fragment = JSON.stringify(original).slice(1, -1);
+  const catalog = PanelPathCatalog.fromEncodedGroups(new Map([[id, fragment]]));
+  expect(catalog.get(key)).toEqual(original[key]);
+  expect(catalog.get(key)).toBe(catalog.get(key));
+  const updated = catalog.set(key, ["next"]);
+  expect(JSON.parse(updated.encode()!)).toEqual({ ...original, [key]: ["next"] });
+  expect(catalog.get(key)).toEqual(original[key]);
+});
+
 it("restores a fragmented browser panel snapshot into path catalogs", async () => {
   const indexed = new IDBFactory();
   const values = new Map<string, string>();
