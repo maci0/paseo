@@ -1,6 +1,7 @@
 import { createElement, useCallback, useMemo, useState } from "react";
 import { Text, View } from "react-native";
-import { ExternalLink, RotateCw } from "lucide-react-native";
+import ExternalLink from "lucide-react-native/icons/external-link";
+import RotateCw from "lucide-react-native/icons/rotate-cw";
 import { useTranslation } from "react-i18next";
 import { StyleSheet, useUnistyles } from "react-native-unistyles";
 import { EditingTextInput as TextInput } from "@/components/ui/text-input";

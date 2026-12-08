@@ -865,6 +865,17 @@ function resolveWorkspaceGitServiceDeps(
   return { ...buildDefaultWorkspaceGitServiceDeps(subscribe), ...deps };
 }
 
+function configuredRemoteTrackingRef(
+  facts: Extract<CheckoutSnapshotFacts, { isGit: true }>,
+): string | null {
+  const trackedBranch = facts.branchMergeRef?.startsWith("refs/heads/")
+    ? facts.branchMergeRef.slice("refs/heads/".length)
+    : null;
+  return facts.branchRemoteName && facts.branchRemoteName !== "." && trackedBranch
+    ? `${facts.branchRemoteName}/${trackedBranch}`
+    : null;
+}
+
 export class WorkspaceGitServiceImpl implements WorkspaceGitService {
   private readonly logger: pino.Logger;
   private readonly paseoHome: string;
@@ -3264,13 +3275,6 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
     for (const workspaceKey of target.workspaceKeys) {
       const facts = this.workspaceTargets.get(workspaceKey)?.latestFacts;
       if (!facts?.isGit) continue;
-      const trackedBranch = facts.branchMergeRef?.startsWith("refs/heads/")
-        ? facts.branchMergeRef.slice("refs/heads/".length)
-        : null;
-      const configuredRemoteRef =
-        facts.branchRemoteName && facts.branchRemoteName !== "." && trackedBranch
-          ? `${facts.branchRemoteName}/${trackedBranch}`
-          : null;
       const shortstatRemoteRef =
         facts.currentBranch &&
         (!facts.resolvedBaseRef || branchNameFromRef(facts.resolvedBaseRef) === facts.currentBranch)
@@ -3281,7 +3285,7 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
         matches(facts.resolvedBaseRef) ||
         matches(facts.comparisonBaseRef) ||
         matches(configuredUpstreamRef(facts.upstreamStatus)) ||
-        matches(configuredRemoteRef) ||
+        matches(configuredRemoteTrackingRef(facts)) ||
         matches(shortstatRemoteRef)
       ) {
         this.addWorkspaceMetadataRefresh(refreshes, workspaceKey, true, {
