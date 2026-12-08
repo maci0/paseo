@@ -122,6 +122,16 @@ test("chooses the cached scan for a dense project and keeps indexed order", asyn
     writeFileSync(file, JSON.stringify(records));
     const registry = new FileBackedWorkspaceRegistry(file, logger, { database });
     await registry.listAll();
+    const cold = new FileBackedWorkspaceRegistry(file, logger, { database });
+    expect(cold.listColdProjectActivity("dense", 200)).toEqual(
+      records.slice(1, -1).map(({ workspaceId, projectId, createdAt, background }) => ({
+        workspaceId,
+        projectId,
+        createdAt,
+        background,
+      })),
+    );
+    expect(cold.listColdProjectActivity("sparse", 200)).toBeNull();
     await registry.update("workspace-0", (record) => ({ ...record, archivedAt: null }));
     expect((await registry.listActiveForProject("dense")).map((row) => row.workspaceId)).toEqual(
       records.slice(0, -1).map((row) => row.workspaceId),
