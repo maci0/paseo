@@ -3444,6 +3444,7 @@ const FileExplorerDirectorySchema = z.object({
   path: z.string(),
   entries: z.array(FileExplorerEntrySchema),
   sort: FileExplorerSortSchema.optional(),
+  hasHiddenEntries: z.boolean().optional(),
 });
 
 export const FileExplorerRequestSchema = z.object({
