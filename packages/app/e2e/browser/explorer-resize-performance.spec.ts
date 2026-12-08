@@ -16,7 +16,9 @@ async function waitForResizePaint(page: Page): Promise<void> {
 }
 
 async function beginResizeMeasurement(page: Page): Promise<void> {
-  await page.evaluate(() => globalThis.__PASEO_RESET_RENDER_PROFILE__!());
+  await page.evaluate(() => {
+    globalThis.__PASEO_RENDER_PROFILE_REASONS__ = {};
+  });
   await rememberSharedStylesheet(page);
 }
 
