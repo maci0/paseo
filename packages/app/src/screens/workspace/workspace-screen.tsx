@@ -1187,14 +1187,20 @@ function WorkspaceScreenContent({
     ),
   });
 
+  const pinnedAgentIds = useWorkspaceLayoutStore((state) =>
+    persistenceKey
+      ? (state.pinnedAgentIdsByWorkspace[persistenceKey] ?? EMPTY_PINNED_AGENT_IDS)
+      : EMPTY_PINNED_AGENT_IDS,
+  );
+
   const selectWorkspaceAgentVisibility = useMemo(
     () =>
       createWorkspaceAgentVisibilitySelector({
         serverId: normalizedServerId,
         workspaceId: normalizedWorkspaceId,
-        lookupForeignAgents: true,
+        foreignAgentCandidates: pinnedAgentIds,
       }),
-    [normalizedServerId, normalizedWorkspaceId],
+    [normalizedServerId, normalizedWorkspaceId, pinnedAgentIds],
   );
   const workspaceAgentVisibility = useStoreWithEqualityFn(
     useSessionStore,
@@ -1393,11 +1399,6 @@ function WorkspaceScreenContent({
   const paneFocusSuppressedRef = useRef(false);
   const resizeWorkspaceSplit = useWorkspaceLayoutStore((state) => state.resizeSplit);
   const reorderWorkspaceTabsInPane = useWorkspaceLayoutStore((state) => state.reorderTabsInPane);
-  const _pinnedAgentIds = useWorkspaceLayoutStore((state) =>
-    persistenceKey
-      ? (state.pinnedAgentIdsByWorkspace[persistenceKey] ?? EMPTY_PINNED_AGENT_IDS)
-      : EMPTY_PINNED_AGENT_IDS,
-  );
   const hiddenAgentIds = useWorkspaceLayoutStore((state) =>
     persistenceKey ? (state.hiddenAgentIdsByWorkspace[persistenceKey] ?? EMPTY_SET) : EMPTY_SET,
   );

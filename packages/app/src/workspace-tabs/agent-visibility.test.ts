@@ -229,14 +229,20 @@ describe("workspace agent visibility", () => {
     const select = createWorkspaceAgentVisibilitySelector({
       serverId: "host",
       workspaceId: WORKSPACE_ID,
-      lookupForeignAgents: true,
+      foreignAgentCandidates: new Set([foreign.id, peerDetail.id]),
     });
     const before = select({ sessions: { host: session } });
-    expect(before.foreignAgentIds.size).toBe(0);
+    expect(before.foreignAgentIds).toEqual(new Set([peerDetail.id]));
     expect(hasForeignWorkspaceOwner(session, WORKSPACE_ID, foreign.id)).toBe(false);
     expect(hasForeignWorkspaceOwner(session, WORKSPACE_ID, peerDetail.id)).toBe(true);
     expect(hasForeignWorkspaceOwner(session, WORKSPACE_ID, "absent")).toBe(false);
 
+    const other = { ...peerDetail, id: "other" };
+    const unrelated = {
+      ...session,
+      agentDetails: new Map(session.agentDetails).set(other.id, other),
+    };
+    expect(select({ sessions: { host: unrelated } })).toBe(before);
     const next = { ...session, agentDetails: new Map() };
     expect(select({ sessions: { host: next } })).not.toBe(before);
     expect(hasForeignWorkspaceOwner(next, WORKSPACE_ID, peerDetail.id)).toBe(false);
