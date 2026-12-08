@@ -93,6 +93,18 @@ describe("workspace tab departure focus policy", () => {
     expect(findPaneTabIndex(ids.slice(1), "299")).toBe(298);
   });
 
+  it("reuses only the latest missing lookup per large tab list", () => {
+    const ids = Array<string>(300).fill("open");
+    const scan = vi.spyOn(ids, "indexOf");
+    expect(hasPaneTab(ids, "first")).toBe(false);
+    expect(hasPaneTab(ids, "first")).toBe(false);
+    expect(scan).toHaveBeenCalledTimes(1);
+    expect(hasPaneTab(ids, "second")).toBe(false);
+    expect(hasPaneTab(ids, "first")).toBe(false);
+    expect(scan).toHaveBeenCalledTimes(3);
+    expect(hasPaneTab([...ids, "first"], "first")).toBe(true);
+  });
+
   it("rechecks membership when a pane gains a previously missing tab", () => {
     const pane = { id: "main", tabIds: ["a"], focusedTabId: "a" };
     const previousHistory = { main: ["b"] };
