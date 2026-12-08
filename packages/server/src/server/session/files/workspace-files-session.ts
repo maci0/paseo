@@ -304,6 +304,7 @@ export class WorkspaceFilesSession {
           root: cwd,
           relativePath: requestedPath,
           probeOnly: request.probeOnly,
+          sort: request.sort,
           includeEntry: (entry) => !this.reachesDaemonState(cwd, entry.path),
         });
 

@@ -3433,9 +3433,17 @@ const FileExplorerFileSchema = z.object({
   revision: z.string().optional(),
 });
 
+const FileExplorerSortSchema = z.object({
+  by: z.enum(["name", "modified", "size"]),
+  locale: z.string().min(1).max(85).optional(),
+});
+
+export type FileExplorerSort = z.infer<typeof FileExplorerSortSchema>;
+
 const FileExplorerDirectorySchema = z.object({
   path: z.string(),
   entries: z.array(FileExplorerEntrySchema),
+  sort: FileExplorerSortSchema.optional(),
 });
 
 export const FileExplorerRequestSchema = z.object({
@@ -3447,6 +3455,7 @@ export const FileExplorerRequestSchema = z.object({
   acceptBinary: z.boolean().optional(),
   maxBytes: z.number().int().positive().optional(),
   probeOnly: z.boolean().optional(),
+  sort: FileExplorerSortSchema.optional(),
 });
 
 export const FileVersionSchema = z.discriminatedUnion("status", [

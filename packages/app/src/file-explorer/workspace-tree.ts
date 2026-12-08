@@ -6,7 +6,7 @@ import {
 } from "@/file-explorer/directory-listings";
 import { clearFileFilter } from "@/file-explorer/filter";
 import { useExplorerRevealStore } from "@/file-explorer/reveal-request";
-import { revealExplorerEntry } from "@/file-explorer/tree";
+import { EXPLORER_NAME_SORT_LOCALE, revealExplorerEntry } from "@/file-explorer/tree";
 import { i18n } from "@/i18n/i18next";
 import { usePanelStore } from "@/stores/panel-store";
 import { useSessionStore, type AgentFileExplorerState } from "@/stores/session-store";
@@ -93,7 +93,10 @@ async function fetchWorkspaceDirectory(tree: WorkspaceFileTree, path: string) {
   }
   const client = useSessionStore.getState().sessions[tree.serverId]?.client;
   if (!client) throw new Error(i18n.t("workspace.terminal.hostDisconnected"));
-  return client.listDirectory(tree.workspaceRoot, path);
+  const by = usePanelStore.getState().explorerSortOption;
+  return client.listDirectory(tree.workspaceRoot, path, undefined, {
+    sort: { by, ...(by === "name" ? { locale: EXPLORER_NAME_SORT_LOCALE } : {}) },
+  });
 }
 
 export function reloadWorkspaceExplorerDirectoryBatch(

@@ -4608,7 +4608,11 @@ test.each([false, true])("listDirectory sends a request with probeOnly=%s", asyn
   mock.triggerOpen();
   await connectPromise;
 
-  const responsePromise = client.listDirectory("/tmp/project", "src", "req-list", { probeOnly });
+  const sort = probeOnly ? undefined : { by: "name" as const, locale: "en-US" };
+  const responsePromise = client.listDirectory("/tmp/project", "src", "req-list", {
+    probeOnly,
+    sort,
+  });
 
   expect(JSON.parse(assertStr(mock.sent[0]))).toEqual({
     type: "session",
@@ -4618,6 +4622,7 @@ test.each([false, true])("listDirectory sends a request with probeOnly=%s", asyn
       path: "src",
       mode: "list",
       ...(probeOnly ? { probeOnly: true } : {}),
+      ...(sort ? { sort } : {}),
       requestId: "req-list",
     },
   });
@@ -4631,6 +4636,7 @@ test.each([false, true])("listDirectory sends a request with probeOnly=%s", asyn
         mode: "list",
         directory: {
           path: "src",
+          ...(sort ? { sort } : {}),
           entries: [
             {
               name: "index.ts",
@@ -4650,6 +4656,7 @@ test.each([false, true])("listDirectory sends a request with probeOnly=%s", asyn
 
   await expect(responsePromise).resolves.toEqual({
     path: "src",
+    ...(sort ? { sort } : {}),
     entries: [
       {
         name: "index.ts",

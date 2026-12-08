@@ -30,7 +30,11 @@ import {
   type TimelineSubscription,
 } from "./connection/index.js";
 import { CreationClient } from "./creation/index.js";
-import type { CreationSnapshot, QueuedAgentMessagePayload } from "@getpaseo/protocol/messages";
+import type {
+  CreationSnapshot,
+  FileExplorerSort,
+  QueuedAgentMessagePayload,
+} from "@getpaseo/protocol/messages";
 import { AgentQueueCollection } from "@getpaseo/protocol/sync/resources";
 import {
   type CollectionState,
@@ -6435,11 +6439,13 @@ export class DaemonClientCore {
       maxBytes,
       timeout,
       probeOnly,
+      sort,
     }: {
       acceptBinary?: boolean;
       maxBytes?: number;
       timeout?: number;
       probeOnly?: boolean;
+      sort?: FileExplorerSort;
     } = {},
   ): Promise<FileExplorerPayload> {
     return this.sendCorrelatedSessionRequest({
@@ -6452,6 +6458,7 @@ export class DaemonClientCore {
         ...(acceptBinary ? { acceptBinary: true } : {}),
         ...(maxBytes ? { maxBytes } : {}),
         ...(probeOnly ? { probeOnly: true } : {}),
+        ...(sort ? { sort } : {}),
       },
       responseType: "file_explorer_response",
       timeout,
@@ -6462,7 +6469,7 @@ export class DaemonClientCore {
     cwd: string,
     path: string,
     requestId?: string,
-    options?: { probeOnly?: boolean },
+    options?: { probeOnly?: boolean; sort?: FileExplorerSort },
   ): Promise<FileExplorerDirectoryPayload> {
     const payload = await this.requestFileExplorer(cwd, path, "list", requestId, options);
     if (payload.error) {
