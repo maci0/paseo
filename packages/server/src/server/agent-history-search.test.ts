@@ -95,6 +95,20 @@ describe("matchesAgentHistoryQuery", () => {
     expect(matches(candidate({ workspaceName: "Billing", title: "New invoice" }))).toBe(false);
   });
 
+  it("matches repeated titles against their own placement", () => {
+    const billing = candidate({ workspaceName: "Stripe billing", title: "Retry invoice" });
+    const other = candidate({ workspaceName: "Release builds", title: "Retry invoice" });
+    const matches = prepareAgentHistoryQuery("stripe invoice");
+
+    expect([billing, billing, other, other, billing].map(matches)).toEqual([
+      true,
+      true,
+      false,
+      false,
+      true,
+    ]);
+  });
+
   it("tolerates a typo", () => {
     expect(
       matchesAgentHistoryQuery("bulling", candidate({ workspaceName: "Add Stripe billing" })),

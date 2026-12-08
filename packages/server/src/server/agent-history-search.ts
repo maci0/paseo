@@ -20,20 +20,23 @@ export function prepareAgentHistoryQuery(query: string) {
   }));
   if (tokens.length === 0) return () => true;
   const titleTokensByPlacement = new Map<ProjectPlacementPayload, typeof tokens | null>();
+  let previousTokens: typeof tokens | undefined;
+  let previousTitle: string | null | undefined;
+  let previousMatch = false;
   return ({ agent, project }: AgentHistorySearchCandidate): boolean => {
     let titleTokens = titleTokensByPlacement.get(project);
     if (titleTokens === undefined) {
       if (titleTokensByPlacement.size === MAX_CACHED_PLACEMENTS) titleTokensByPlacement.clear();
       // Keep the early exits for placements that occur only once.
       titleTokensByPlacement.set(project, null);
-      const fields = [
-        project.workspaceName,
-        agent.title,
-        project.checkout.currentBranch,
-        project.projectName,
-      ];
+      const { workspaceName, projectName, checkout } = project;
+      const { title } = agent;
+      const { currentBranch } = checkout;
       for (const { token, options } of tokens) {
-        if (!fields.some((field) => field && scoreMatch(token, field, options))) return false;
+        if (workspaceName && scoreMatch(token, workspaceName, options)) continue;
+        if (title && scoreMatch(token, title, options)) continue;
+        if (currentBranch && scoreMatch(token, currentBranch, options)) continue;
+        if (!projectName || !scoreMatch(token, projectName, options)) return false;
       }
       return true;
     }
@@ -44,9 +47,24 @@ export function prepareAgentHistoryQuery(query: string) {
       );
       titleTokensByPlacement.set(project, titleTokens);
     }
-    for (const { token, options } of titleTokens) {
-      if (!agent.title || !scoreMatch(token, agent.title, options)) return false;
+    if (titleTokens.length === 0) return true;
+    const title = agent.title;
+    if (!title) return false;
+    if (previousTokens === titleTokens && previousTitle === title) return previousMatch;
+    previousTitle = title;
+    previousTokens = titleTokens;
+    if (titleTokens.length === 1) {
+      const { token, options } = titleTokens[0]!;
+      previousMatch = scoreMatch(token, title, options) !== null;
+      return previousMatch;
     }
+    for (const { token, options } of titleTokens) {
+      if (!scoreMatch(token, title, options)) {
+        previousMatch = false;
+        return false;
+      }
+    }
+    previousMatch = true;
     return true;
   };
 }
