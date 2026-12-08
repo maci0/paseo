@@ -47,19 +47,29 @@ export function createPersistJsonPartsStorage(
     return opening;
   }
 
+  async function readParts(key: string): Promise<ReadonlyMap<string, string> | null> {
+    const db = await open();
+    const store = db.transaction(PARTS_STORE).objectStore(PARTS_STORE);
+    const manifest: Manifest | undefined = await resultOf(store.get(key));
+    if (!manifest) return null;
+    const values = await Promise.all(manifest.ids.map((id) => resultOf(store.get([key, id]))));
+    if (!values.every((value) => typeof value === "string")) return null;
+    const parts = new Map<string, string>(manifest.ids.map((id, index) => [id, values[index]]));
+    saved.set(key, { revision: manifest.revision, parts });
+    return parts;
+  }
+
+  function hasParts(key: string) {
+    return getLocal().getItem(key) === PARTS_MARKER;
+  }
+
   return {
-    hasParts: (key: string) => getLocal().getItem(key) === PARTS_MARKER,
+    hasParts,
+    readParts,
     async getItem(key: string) {
-      if (getLocal().getItem(key) !== PARTS_MARKER) return fallback.getItem(key);
-      const db = await open();
-      const store = db.transaction(PARTS_STORE).objectStore(PARTS_STORE);
-      const manifest: Manifest | undefined = await resultOf(store.get(key));
-      if (!manifest) return null;
-      const values = await Promise.all(manifest.ids.map((id) => resultOf(store.get([key, id]))));
-      if (!values.every((value) => typeof value === "string")) return null;
-      const parts = new Map<string, string>(manifest.ids.map((id, index) => [id, values[index]]));
-      saved.set(key, { revision: manifest.revision, parts });
-      return values.join("");
+      if (!hasParts(key)) return fallback.getItem(key);
+      const parts = await readParts(key);
+      return parts ? [...parts.values()].join("") : null;
     },
     setItem: (key: string, value: string) => fallback.setItem(key, value),
     async writeParts(key: string, parts: ReadonlyMap<string, string>) {
