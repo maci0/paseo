@@ -538,3 +538,18 @@ test("queryAgents defaults to updated_at desc with cursor pagination without que
     await rm(sortHome, { recursive: true, force: true });
   }
 });
+
+test("memoized workspace ancestry keeps cycles unresolved", () => {
+  const first = {
+    id: "first",
+    workspaceId: "workspace",
+    labels: { "paseo.parent-agent-id": "second" },
+  } as Parameters<typeof resolveWorkspaceRootAgent>[0];
+  const second = { ...first, id: "second", labels: { "paseo.parent-agent-id": "first" } };
+  const descendant = { ...first, id: "descendant" };
+  const agents = new Map([first, second, descendant].map((agent) => [agent.id, agent]));
+  const roots = new Map();
+  expect(resolveWorkspaceRootAgent(first, agents, roots)).toBeNull();
+  expect(resolveWorkspaceRootAgent(second, agents, roots)).toBeNull();
+  expect(resolveWorkspaceRootAgent(descendant, agents, roots)).toBeNull();
+});
