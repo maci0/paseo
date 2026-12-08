@@ -341,22 +341,27 @@ async function sampleExplorerResize(
       await page.mouse.up();
     });
     await expect
-      .poll(async () => {
-        const width = (await explorer.boundingBox())?.width;
-        return width === undefined ? 0 : Math.abs(width - before.width);
-      })
-      .toBeGreaterThan(10);
-    const currentWidth = (await explorer.boundingBox())!.width;
-    await page.waitForFunction(
-      ({ key, width }) => {
-        const stored = localStorage.getItem("workspace-layout-state");
-        const persisted = stored && JSON.parse(stored).state.explorerSidebarWidthByWorkspace[key];
-        return typeof persisted === "number" && Math.abs(persisted - width) < 2;
-      },
-      { key: workspaceKey, width: currentWidth },
-      { timeout: 10_000 },
-    );
-    widths.push(currentWidth);
+      .poll(
+        async () => {
+          const persisted = await page.evaluate((key) => {
+            const stored = localStorage.getItem("workspace-layout-state");
+            return stored
+              ? (JSON.parse(stored).state.explorerSidebarWidthByWorkspace?.[key] ?? null)
+              : null;
+          }, workspaceKey);
+          const width = (await explorer.boundingBox())?.width;
+          return {
+            moved: width !== undefined && Math.abs(width - before.width) > 10,
+            saved:
+              width !== undefined &&
+              typeof persisted === "number" &&
+              Math.abs(persisted - width) < 2,
+          };
+        },
+        { timeout: 10_000 },
+      )
+      .toEqual({ moved: true, saved: true });
+    widths.push((await explorer.boundingBox())!.width);
   }
   return widths;
 }
