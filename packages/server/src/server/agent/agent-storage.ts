@@ -231,8 +231,17 @@ interface HistoryBatchBoundary {
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const historyCollation = new Intl.Collator().resolvedOptions();
-// Fixed-width lowercase UUIDs have identical binary and en-US order.
-const uuidOrderMatchesSql = historyCollation.locale === "en-US" && !historyCollation.numeric;
+// Canonical UUIDs and decimal IDs have binary order in standard en-US collation.
+const historyIdOrderMatchesSql =
+  historyCollation.locale === "en-US" &&
+  historyCollation.collation === "default" &&
+  !historyCollation.numeric &&
+  !historyCollation.ignorePunctuation &&
+  "1-9".localeCompare("10") < 0;
+
+function isSqlOrderedHistoryId(id: string): boolean {
+  return (id.length === 36 && UUID.test(id)) || (id.length > 0 && !/[^0-9]/.test(id));
+}
 
 export class AgentStorage {
   private cache: Map<string, StoredAgentRecord> = new Map();
@@ -360,18 +369,18 @@ export class AgentStorage {
       }
     }
     if (chronological) {
-      const uuidOrder = uuidOrderMatchesSql && !catalog.hasNonUuidHistoryIds();
+      const sqlIdOrder = historyIdOrderMatchesSql && !catalog.hasUnorderedHistoryIds();
       const cursorId = byUpdatedAt?.id;
       let boundary: HistoryBatchBoundary = { updatedAt: Infinity };
       const batches = (async function* () {
         let afterId =
-          uuidOrder && cursorId?.length === 36 && UUID.test(cursorId) ? cursorId : undefined;
+          sqlIdOrder && cursorId && isSqlOrderedHistoryId(cursorId) ? cursorId : undefined;
         let limit = 256;
         for (;;) {
           const rows = catalog.readHistoryBatch(before, afterId, through, limit);
           const last = rows.at(-1);
           if (!last) return;
-          boundary = { updatedAt: Date.parse(last.updated), id: uuidOrder ? last.id : undefined };
+          boundary = { updatedAt: Date.parse(last.updated), id: sqlIdOrder ? last.id : undefined };
           yield rows.map((row) => parseStoredAgentRecord(JSON.parse(row.record)));
           if (rows.length < limit) return;
           limit = batchSize;

@@ -643,6 +643,50 @@ test("archived listings leave subsequent scoped reads on the catalog", async () 
   }
 });
 
+test("History seeks across tied decimal and UUID IDs and falls back for other IDs", async () => {
+  const logger = createTestLogger();
+  const db = openDaemonDatabase({
+    path: ":memory:",
+    logger,
+    modules: [timelineSchema, agentCatalogSchema],
+  });
+  try {
+    const catalog = new SqliteAgentCatalog(db);
+    const stamp = "2026-01-01T00:00:00Z";
+    const uuid = "00000000-0000-4000-8000-000000000000";
+    const ids = ["000000001", "2", uuid, "0", "10", "11"];
+    const base = parseStoredAgentRecord({
+      id: "0",
+      cwd: "/repo",
+      provider: "codex",
+      createdAt: stamp,
+      updatedAt: stamp,
+    });
+    catalog.importSnapshot(ids.map((id) => ({ ...base, id })));
+    const storage = new AgentStorage("/unused", logger, catalog);
+    expect(catalog.hasUnorderedHistoryIds()).toBe(false);
+    const cursor = { through: Date.parse(stamp), id: "10" };
+    const batches = (await storage.archivedListingBatches(cursor))!;
+    const first = await batches[Symbol.asyncIterator]().next();
+    if (new Intl.Collator().resolvedOptions().locale === "en-US") {
+      const expected = ids
+        .filter((id) => id.localeCompare(cursor.id) > 0)
+        .sort((a, b) => a.localeCompare(b));
+      expect(first.value?.map((record: { id: string }) => record.id)).toEqual(expected);
+      expect(batches.historyBoundary?.().id).toBe("2");
+    }
+    catalog.upsert({ ...base, id: "legacy:some-name" });
+    expect(catalog.hasUnorderedHistoryIds()).toBe(true);
+    const fallback = (await storage.archivedListingBatches(cursor))!;
+    await fallback[Symbol.asyncIterator]().next();
+    expect(fallback.historyBoundary?.().id).toBeUndefined();
+    catalog.remove("legacy:some-name");
+    expect(catalog.hasUnorderedHistoryIds()).toBe(false);
+  } finally {
+    db.close();
+  }
+});
+
 test("History timestamp ties seek by UUID while preserving cursor order", async () => {
   const logger = createTestLogger();
   const db = openDaemonDatabase({
@@ -665,7 +709,7 @@ test("History timestamp ties seek by UUID while preserving cursor order", async 
         }),
       ),
     );
-    expect(catalog.hasNonUuidHistoryIds()).toBe(false);
+    expect(catalog.hasUnorderedHistoryIds()).toBe(false);
     const rows = catalog.readHistoryBatch("2026-01-01T00:00:00.000Z", id(300), 600, 3);
     expect(rows.map((row) => row.id)).toEqual([301, 302, 303].map(id));
     const storage = new AgentStorage("/tmp", logger, catalog);
