@@ -56,6 +56,7 @@ interface CollectOptions {
   getPlacement: PlacementLookup;
   filter?: AgentFilter;
   search?: string;
+  matchesSearch?: ReturnType<typeof prepareAgentHistoryQuery> | null;
   acceptsCandidate?: (candidate: AgentDirectoryCandidate) => boolean;
   onMatch?: (
     candidate: AgentDirectoryCandidate,
@@ -69,12 +70,13 @@ export async function collectAgentDirectorySearchPage<K extends string>({
   sort,
   cursor,
   ...options
-}: Omit<CollectOptions, "candidates" | "acceptsCandidate" | "onMatch"> & {
+}: Omit<CollectOptions, "candidates" | "acceptsCandidate" | "onMatch" | "matchesSearch"> & {
   candidates: readonly AgentDirectoryCandidate[];
   pager: SortablePager<AgentDirectoryCandidate, K>;
   sort: readonly SortSpec<K>[];
   cursor?: DecodedCursor<K>;
 }): Promise<Entry[]> {
+  const matchesSearch = options.search ? prepareAgentHistoryQuery(options.search) : null;
   const prefix = await pager.preparePrefix(
     candidates,
     sort,
@@ -84,10 +86,15 @@ export async function collectAgentDirectorySearchPage<K extends string>({
   if (!prefix) {
     return collectAgentDirectoryPage({
       ...options,
+      matchesSearch,
       candidates: pager.sorted(candidates, sort, cursor),
     });
   }
-  const first = await collectAgentDirectoryPage({ ...options, candidates: prefix.items });
+  const first = await collectAgentDirectoryPage({
+    ...options,
+    matchesSearch,
+    candidates: prefix.items,
+  });
   const remaining = options.limit + 1 - first.length;
   if (remaining === 0 || prefix.complete) return first;
 
@@ -99,6 +106,7 @@ export async function collectAgentDirectorySearchPage<K extends string>({
   let placements = new Map<AgentDirectoryCandidate, ProjectPlacementPayload>();
   await collectAgentDirectoryPage({
     ...options,
+    matchesSearch,
     candidates,
     acceptsCandidate(candidate) {
       const seen = prefixCounts.get(candidate);
@@ -131,7 +139,7 @@ export async function collectAgentDirectoryBatches<K extends string>({
   sort,
   cursor,
   ...options
-}: Omit<CollectOptions, "candidates" | "acceptsCandidate" | "onMatch"> & {
+}: Omit<CollectOptions, "candidates" | "acceptsCandidate" | "onMatch" | "matchesSearch"> & {
   batches: AsyncIterable<AgentDirectoryCandidate[]> & {
     historyBoundary?: () => { updatedAt: number; id?: string };
   };
@@ -142,11 +150,13 @@ export async function collectAgentDirectoryBatches<K extends string>({
   let ranked: AgentDirectoryCandidate[] = [];
   let placements = new Map<AgentDirectoryCandidate, ProjectPlacementPayload>();
   const size = options.limit + 1;
+  const matchesSearch = options.search ? prepareAgentHistoryQuery(options.search) : null;
   for await (const candidates of batches) {
     const previousSize = ranked.length;
     const ordered = !options.search;
     await collectAgentDirectoryPage({
       ...options,
+      matchesSearch,
       candidates: ordered ? pager.ordered(candidates, sort, size * 2, cursor) : candidates,
       acceptsCandidate:
         !ordered && cursor
@@ -188,10 +198,10 @@ export async function collectAgentDirectoryPage({
   getPlacement,
   filter,
   search,
+  matchesSearch = search ? prepareAgentHistoryQuery(search) : null,
   acceptsCandidate,
   onMatch,
 }: CollectOptions): Promise<Entry[]> {
-  const matchesSearch = search ? prepareAgentHistoryQuery(search) : null;
   const entries: Entry[] = [];
   const iterator = candidates[Symbol.iterator]();
   let candidatesThisTurn = 0;
