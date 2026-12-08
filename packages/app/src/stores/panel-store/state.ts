@@ -1,3 +1,4 @@
+import type { StorageValue } from "zustand/middleware";
 import { z } from "zod";
 import { cacheWriteValidation } from "../../storage/cache-write-validation";
 
@@ -154,6 +155,36 @@ export function createPanelWriteSchema() {
     diffCollapsedFoldersByWorkspace: pathsByWorkspace,
     collapsedFilePathsByWorkspace: pathsByWorkspace,
   });
+}
+
+export function createPanelSerializer() {
+  const encoded = new WeakMap<Record<string, string[]>, string>();
+
+  function encodePaths(key: string, paths: Record<string, string[]> | undefined) {
+    if (paths === undefined) return "";
+    let json = encoded.get(paths);
+    if (json === undefined) {
+      json = JSON.stringify(paths);
+      encoded.set(paths, json);
+    }
+    return `,"${key}":${json}`;
+  }
+
+  return ({ state, version }: StorageValue<z.infer<typeof PanelPersistedStateSchema>>) => {
+    const {
+      expandedPathsByWorkspace,
+      diffCollapsedFoldersByWorkspace,
+      collapsedFilePathsByWorkspace,
+      ...metadata
+    } = state;
+    const rest = JSON.stringify(metadata).slice(1, -1);
+    const paths =
+      encodePaths("expandedPathsByWorkspace", expandedPathsByWorkspace) +
+      encodePaths("diffCollapsedFoldersByWorkspace", diffCollapsedFoldersByWorkspace) +
+      encodePaths("collapsedFilePathsByWorkspace", collapsedFilePathsByWorkspace);
+    const versionField = version === undefined ? "" : `,"version":${version}`;
+    return `{"state":{${rest}${rest ? paths : paths.slice(1)}}${versionField}}`;
+  };
 }
 
 type MigratablePanelState = z.infer<typeof PanelPersistedStateSchema>;

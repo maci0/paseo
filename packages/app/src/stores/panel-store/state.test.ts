@@ -2,6 +2,7 @@ import { subscribeMobilePanelSelection } from "@/mobile-panels/selection";
 import { beforeEach, describe, expect, it } from "vitest";
 import { usePanelStore } from ".";
 import {
+  createPanelSerializer,
   createPanelWriteSchema,
   DEFAULT_TREE_RAIL_WIDTH,
   migratePanelState,
@@ -36,6 +37,20 @@ it("reuses validated panel paths and checks replacement arrays", () => {
   expect(
     schema.safeParse({ expandedPathsByWorkspace: { ...catalog, workspace: [1] } }).success,
   ).toBe(false);
+});
+
+it("preserves the JSON envelope when cached panel paths are reused or replaced", () => {
+  const serialize = createPanelSerializer();
+  const expandedPathsByWorkspace = { 'workspace"': ["src\nnext"] };
+  const collapsedFilePathsByWorkspace = { other: ["\\"] };
+  for (const value of [
+    { state: {} },
+    { state: { expandedPathsByWorkspace }, version: 0 },
+    { state: { expandedPathsByWorkspace, collapsedFilePathsByWorkspace, sidebarWidth: 400 } },
+    { state: { expandedPathsByWorkspace: {}, collapsedFilePathsByWorkspace }, version: 17 },
+  ]) {
+    expect(JSON.parse(serialize(value))).toEqual(value);
+  }
 });
 
 describe("panel-store migration", () => {
