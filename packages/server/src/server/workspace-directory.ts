@@ -139,7 +139,9 @@ export interface WorkspaceDirectoryDeps {
   workspaceLastUserMessageTimes(
     workspaceIds?: Iterable<string>,
   ): Promise<ReadonlyMap<string, string>>;
-  listProviderSubagentActivity(): Promise<ProviderSubagentWorkspaceActivity[]>;
+  listProviderSubagentActivity(
+    parentIds?: Iterable<string>,
+  ): Promise<ProviderSubagentWorkspaceActivity[]>;
   listTerminalActivityContributions(): Promise<
     Array<{ cwd: string; workspaceId?: string; activity: TerminalActivity | null }>
   >;
@@ -619,9 +621,13 @@ export class WorkspaceDirectory {
     contributingAgentsByWorkspaceId: Map<string, AgentSnapshotPayload[]>;
   }> {
     const requestedIds = new Set(input.records.map((workspace) => workspace.workspaceId));
+    const agentPayloads = this.deps.listAgentPayloads(requestedIds);
+    const providerActivity = agentPayloads.then((agents) =>
+      this.deps.listProviderSubagentActivity(agents.map((agent) => agent.id)),
+    );
     const [agents, providerSubagentActivity, terminalContributions] = await Promise.all([
-      this.deps.listAgentPayloads(requestedIds),
-      this.deps.listProviderSubagentActivity(),
+      agentPayloads,
+      providerActivity,
       this.deps.listTerminalActivityContributions(),
     ]);
 
