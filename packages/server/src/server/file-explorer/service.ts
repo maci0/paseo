@@ -163,13 +163,6 @@ interface ScopedPath {
   canonicalRoot: string;
 }
 
-interface EntryPayloadParams {
-  root: string;
-  canonicalRoot: string;
-  targetPath: string;
-  name: string;
-}
-
 export async function listDirectoryEntries({
   root,
   relativePath = ".",
@@ -191,6 +184,11 @@ export async function listDirectoryEntries({
     return { path: listedPath, entries: [] };
   }
 
+  const relativeParent = path.relative(expandUserPath(root), directoryPath.requestedPath);
+  const listedPrefix = relativeParent ? relativeParent + "/" : "";
+  const canonicalPrefix = directoryPath.canonicalRoot.endsWith(path.sep)
+    ? directoryPath.canonicalRoot
+    : directoryPath.canonicalRoot + path.sep;
   const order = sort ? resolveDirectoryOrder(sort) : undefined;
   const compare = order?.compare ?? compareDirectoryEntries;
   const pageSelection = page ? new DirectoryPage(page, compare) : undefined;
@@ -202,12 +200,23 @@ export async function listDirectoryEntries({
       batch.map(async (dirent) => {
         const targetPath = path.join(directoryPath.requestedPath, dirent.name);
         try {
-          return await buildEntryPayload({
-            root,
-            canonicalRoot: directoryPath.canonicalRoot,
-            targetPath,
+          const resolvedPath = await fs.realpath(targetPath);
+          if (!resolvedPath.startsWith(canonicalPrefix)) {
+            assertWithinWorkspace(directoryPath.canonicalRoot, resolvedPath);
+          }
+          const entryStats = await fs.stat(resolvedPath);
+          const kind: ExplorerEntryKind = entryStats.isDirectory() ? "directory" : "file";
+          return {
             name: dirent.name,
-          });
+            // The legacy path normalizer trims the end of the absolute path.
+            path:
+              path.sep === "/" && dirent.name.trimEnd() === dirent.name
+                ? listedPrefix + dirent.name
+                : normalizeRelativePath({ root, targetPath }),
+            kind,
+            size: entryStats.size,
+            modifiedAt: entryStats.mtime.toISOString(),
+          };
         } catch (error) {
           // Directories can contain dangling links (e.g. AGENTS.md -> CLAUDE.md).
           // Skip entries whose targets disappeared instead of failing the whole listing.
@@ -980,27 +989,6 @@ function assertWithinWorkspace(root: string, candidate: string): void {
 
 async function openFileForRead(filePath: string): Promise<FileHandle> {
   return fs.open(filePath, READ_FILE_OPEN_FLAGS);
-}
-
-async function buildEntryPayload({
-  root,
-  canonicalRoot,
-  targetPath,
-  name,
-}: EntryPayloadParams): Promise<FileExplorerEntry> {
-  const resolvedPath = await fs.realpath(targetPath);
-  assertWithinWorkspace(canonicalRoot, resolvedPath);
-  // Follow symlinks so a link to a directory (e.g. macOS /tmp -> private/tmp) lists as one,
-  // matching the size and modification time already read from the link target.
-  const stats = await fs.stat(resolvedPath);
-  const kind: ExplorerEntryKind = stats.isDirectory() ? "directory" : "file";
-  return {
-    name,
-    path: normalizeRelativePath({ root, targetPath }),
-    kind,
-    size: stats.size,
-    modifiedAt: stats.mtime.toISOString(),
-  };
 }
 
 function isMissingEntryError(error: unknown): boolean {
