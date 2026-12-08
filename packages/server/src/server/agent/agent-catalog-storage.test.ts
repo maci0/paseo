@@ -518,6 +518,64 @@ test("cold daemon execution lookup reads only its indexed owner and follows writ
   }
 });
 
+test("archive search skips untitled records only when placement cannot match", async () => {
+  const logger = createTestLogger();
+  const db = openDaemonDatabase({
+    path: ":memory:",
+    logger,
+    modules: [timelineSchema, agentCatalogSchema],
+  });
+  try {
+    const catalog = new SqliteAgentCatalog(db);
+    const stamp = "2026-01-01T00:00:00Z";
+    const base = parseStoredAgentRecord({
+      id: "untitled",
+      cwd: "/repo",
+      workspaceId: "one",
+      provider: "codex",
+      createdAt: stamp,
+      updatedAt: stamp,
+    });
+    catalog.importSnapshot([
+      base,
+      { ...base, id: "titled", title: "Needle" },
+      { ...base, id: "unassigned", workspaceId: undefined },
+    ]);
+    const storage = new AgentStorage("/unused", logger, catalog);
+    const read = async (testPlacement: (id: string | undefined) => Promise<boolean>) => {
+      const ids: string[] = [];
+      for await (const batch of (await storage.archivedListingBatches(undefined, testPlacement))!) {
+        for (const { id } of batch) ids.push(id);
+      }
+      return ids;
+    };
+    expect(await read(async () => false)).toEqual(["titled"]);
+    expect(await read(async (workspaceId) => workspaceId === "one")).toEqual([
+      "untitled",
+      "titled",
+      "unassigned",
+    ]);
+    expect(
+      await read(async (workspaceId) => {
+        if (workspaceId === "one") catalog.upsert({ ...base, workspaceId: "two" });
+        return false;
+      }),
+    ).toEqual(["untitled", "titled", "unassigned"]);
+    const batches = (await storage.archivedListingBatches(undefined, async () => false))!;
+    const iterator = batches[Symbol.asyncIterator]();
+    expect((await iterator.next()).value?.map((record: { id: string }) => record.id)).toEqual([
+      "titled",
+    ]);
+    catalog.upsert({ ...base, id: "unassigned", workspaceId: "now-matches" });
+    expect((await iterator.next()).value?.map((record: { id: string }) => record.id)).toEqual([
+      "unassigned",
+    ]);
+    expect((await iterator.next()).done).toBe(true);
+  } finally {
+    db.close();
+  }
+});
+
 test("archived listings leave subsequent scoped reads on the catalog", async () => {
   const home = mkdtempSync(join(tmpdir(), "agent-catalog-archive-"));
   const logger = createTestLogger();

@@ -329,10 +329,10 @@ export class AgentStorage {
     );
   }
 
-  async archivedListingBatches(byUpdatedAt?: {
-    through?: number;
-    id?: string;
-  }): Promise<
+  async archivedListingBatches(
+    byUpdatedAt?: { through?: number; id?: string },
+    untitledMayMatch?: (workspaceId: string | undefined) => Promise<boolean>,
+  ): Promise<
     (AsyncIterable<StoredAgentRecord[]> & { historyBoundary?: () => HistoryBatchBoundary }) | null
   > {
     await this.initialize();
@@ -340,9 +340,12 @@ export class AgentStorage {
     if (!catalog) return null;
     const batchSize = 2048;
     const through = catalog.lastPosition();
+    const titledVersion = untitledMayMatch
+      ? await this.prunableTitleVersion(catalog, through, untitledMayMatch)
+      : undefined;
     let chronological = false;
     let before = "9999-12-31T23:59:59.999Z";
-    if (byUpdatedAt && !catalog.hasLegacyHistoryDates()) {
+    if (titledVersion === undefined && byUpdatedAt && !catalog.hasLegacyHistoryDates()) {
       if (byUpdatedAt.through === undefined) chronological = true;
       else {
         const date = new Date(byUpdatedAt.through);
@@ -382,14 +385,34 @@ export class AgentStorage {
     return (async function* () {
       let after = 0;
       for (;;) {
-        const rows = catalog.readBatch(after, through, batchSize);
+        // A record may move to a matching workspace while the consumer handles a batch.
+        const titled = catalog.mutationVersion === titledVersion;
+        const rows = titled
+          ? catalog.readTitledBatch(after, through, batchSize)
+          : catalog.readBatch(after, through, batchSize);
         if (rows.length === 0) return;
         yield rows.map((row) => parseStoredAgentRecord(JSON.parse(row.record)));
-        if (rows.length < batchSize) return;
+        if (rows.length < batchSize && (!titled || catalog.mutationVersion === titledVersion))
+          return;
         after = rows[rows.length - 1]!.position;
         await setImmediate();
       }
     })();
+  }
+
+  private async prunableTitleVersion(
+    catalog: SqliteAgentCatalog,
+    through: number,
+    untitledMayMatch: (workspaceId: string | undefined) => Promise<boolean>,
+  ): Promise<number | undefined> {
+    if (!catalog.canPruneUntitledSearch(through)) return undefined;
+    const version = catalog.mutationVersion;
+    const workspaceIds = catalog.searchWorkspaceIds(through, 64);
+    if (!workspaceIds) return undefined;
+    for (const workspaceId of workspaceIds) {
+      if (await untitledMayMatch(workspaceId || undefined)) return undefined;
+    }
+    return version === catalog.mutationVersion ? version : undefined;
   }
 
   async visitActivePersistence(
