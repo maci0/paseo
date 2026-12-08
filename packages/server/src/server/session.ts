@@ -323,7 +323,6 @@ import {
   projectWorkspaceDescriptorRecord,
   resolveWorkspaceDescriptorName,
   resolveWorkspaceRootAgent,
-  summarizeFetchWorkspacesEntries,
   registeredWorkspaceIdsOnCheckout,
   WorkspaceDirectory,
   type WorkspaceUpdatesFilter,
@@ -7714,11 +7713,11 @@ export class Session {
           requestId: request.requestId,
           subscriptionId,
           pageInfo: payload.pageInfo,
-          payload: summarizeFetchWorkspacesEntries(payload.entries),
+          entryCount: payload.entries.length,
+          emptyProjectCount: payload.emptyProjects.length,
         },
         "fetch_workspaces_response_ready",
       );
-      const snapshot = this.buildBootstrapSnapshot(clientWorkspaces);
       if (subscription) {
         this.seedWorkspaceSubscriptionSnapshot(
           subscription,
@@ -7738,6 +7737,9 @@ export class Session {
 
       if (subscription) {
         await this.reconcileWorkspaceGitObservers();
+        const snapshot = subscription.pendingUpdatesByWorkspaceId.size
+          ? this.buildBootstrapSnapshot(clientWorkspaces, subscription.pendingUpdatesByWorkspaceId)
+          : undefined;
         this.flushBootstrappedWorkspaceUpdates(subscription, snapshot);
       }
     } catch (error) {
@@ -8065,7 +8067,7 @@ export class Session {
         ...result,
         entries: result.entries.filter(matchesVisibility),
       },
-      clientWorkspaces: allWorkspaces.filter(matchesVisibility),
+      clientWorkspaces: request.subscribe ? allWorkspaces.filter(matchesVisibility) : [],
     };
   }
 
@@ -8075,7 +8077,10 @@ export class Session {
   // so a status-only change (e.g. the unmask case), a statusEnteredAt-only
   // change (e.g. a fresh unmask time), AND a fresher activity all still
   // ship to the client.
-  private buildBootstrapSnapshot(entries: FetchWorkspacesResponseEntry[]): {
+  private buildBootstrapSnapshot(
+    entries: FetchWorkspacesResponseEntry[],
+    pending: ReadonlyMap<string, WorkspaceUpdatePayload>,
+  ): {
     snapshotByWorkspaceId: Map<
       string,
       { status: string; statusEnteredAt: string | null; activityAtMs: number | null }
@@ -8086,6 +8091,7 @@ export class Session {
       { status: string; statusEnteredAt: string | null; activityAtMs: number | null }
     >();
     for (const entry of entries) {
+      if (pending.get(entry.id)?.kind !== "upsert") continue;
       const parsedActivity = entry.activityAt ? Date.parse(entry.activityAt) : null;
       snapshotByWorkspaceId.set(entry.id, {
         status: entry.status,
