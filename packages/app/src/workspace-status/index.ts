@@ -36,22 +36,38 @@ export function deriveEffectiveWorkspaceStatus(input: {
   return { status: input.workspace.status, enteredAt: input.workspace.statusEnteredAt };
 }
 
+// Create-flow writes replace the snapshot and its changed entries.
+const pendingStartsBySnapshot = new WeakMap<
+  Readonly<Record<string, PendingCreateAttempt>>,
+  Map<string, Map<string, number>>
+>();
+
 function getPendingInitialAgentCreateStartedAt(input: {
   serverId: string;
   workspaceId: string;
   pendingCreateAttempts: Record<string, PendingCreateAttempt> | undefined;
 }): Date | null {
-  let latestStartedAt: Date | null = null;
-  for (const pending of Object.values(input.pendingCreateAttempts ?? {})) {
-    if (pending.serverId !== input.serverId) continue;
-    if (pending.workspaceId !== input.workspaceId) continue;
-    if (pending.lifecycle === "abandoned") continue;
-    const startedAt = new Date(pending.timestamp);
-    if (!latestStartedAt || startedAt > latestStartedAt) {
-      latestStartedAt = startedAt;
+  const snapshot = input.pendingCreateAttempts;
+  if (!snapshot) return null;
+  let byServer = pendingStartsBySnapshot.get(snapshot);
+  if (!byServer) {
+    byServer = new Map();
+    for (const pending of Object.values(snapshot)) {
+      if (pending.workspaceId === undefined || pending.lifecycle === "abandoned") continue;
+      let byWorkspace = byServer.get(pending.serverId);
+      if (!byWorkspace) {
+        byWorkspace = new Map();
+        byServer.set(pending.serverId, byWorkspace);
+      }
+      const startedAt = new Date(pending.timestamp).getTime();
+      const latest = byWorkspace.get(pending.workspaceId);
+      if (latest === undefined || startedAt > latest)
+        byWorkspace.set(pending.workspaceId, startedAt);
     }
+    pendingStartsBySnapshot.set(snapshot, byServer);
   }
-  return latestStartedAt;
+  const startedAt = byServer.get(input.serverId)?.get(input.workspaceId);
+  return startedAt === undefined ? null : new Date(startedAt);
 }
 
 export function useWorkspaceStatus(serverId: string, workspaceId: string) {

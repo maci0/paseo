@@ -836,6 +836,35 @@ describe("createSidebarProjectStatusSelector", () => {
   });
 });
 
+it("keeps pending create status scoped to the newest attempt on the workspace and host", () => {
+  const entry = projectWorkspace("ws-1", "done");
+  const attempt = {
+    draftId: "draft-a",
+    serverId: "srv",
+    workspaceId: entry.id,
+    agentId: null,
+    clientMessageId: "client",
+    text: "",
+    timestamp: 1000,
+    lifecycle: "active" as const,
+  };
+  const snapshot = {
+    older: attempt,
+    latest: { ...attempt, timestamp: 2000, lifecycle: "sent" as const },
+    abandoned: { ...attempt, timestamp: 3000, lifecycle: "abandoned" as const },
+    otherHost: { ...attempt, serverId: "other", timestamp: 4000 },
+  };
+  const read = (pendingCreateAttempts: typeof snapshot | {}, serverId = "srv") =>
+    createSidebarWorkspaceEntry({ serverId, workspace: entry, pendingCreateAttempts });
+  expect(read(snapshot)).toMatchObject({
+    statusBucket: "running",
+    statusEnteredAt: new Date(2000),
+  });
+  expect(read(snapshot, "other").statusEnteredAt).toEqual(new Date(4000));
+  expect(read({}).statusBucket).toBe("done");
+  expect(read(snapshot).statusEnteredAt).toEqual(new Date(2000));
+});
+
 describe("deriveProjectStatusBucket", () => {
   it("is done when the project has no workspaces", () => {
     expect(deriveProjectStatusBucket({ workspaces: [], sessions: {} })).toBe("done");
