@@ -1538,7 +1538,12 @@ export class Session {
       projectRegistry: this.projectRegistry,
       workspaceRegistry: this.workspaceRegistry,
       listAgentPayloads: (workspaceIds) =>
-        this.listAgentPayloads({ workspaceIds, includeBackground: true, includeAncestors: true }),
+        this.listAgentPayloads({
+          workspaceIds,
+          workspaceOrder: "storage",
+          includeBackground: true,
+          includeAncestors: true,
+        }),
       workspaceLastUserMessageTimes: (workspaceIds) =>
         this.agentDirectory.workspaceLastUserMessageTimes(workspaceIds),
       listProviderSubagentActivity: (parentIds) =>
