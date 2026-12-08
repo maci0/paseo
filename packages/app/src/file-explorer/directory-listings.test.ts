@@ -10,6 +10,7 @@ import {
   DIRECTORY_LISTING_INVALIDATED,
   invalidateExplorerDirectoryListings,
   loadExplorerDirectory,
+  reloadExplorerDirectoryBatch,
 } from "./directory-listings";
 
 function directory(path: string, names: string[]): ExplorerDirectory {
@@ -63,10 +64,52 @@ function explorer(directories = new Map([[".", directory(".", ["docs"])]])) {
       }),
     refresh: (retained: readonly string[]) =>
       invalidateExplorerDirectoryListings(updateState, retained),
+    reload: (
+      paths: readonly string[],
+      listDirectory: (path: string) => Promise<ExplorerDirectory>,
+    ) =>
+      reloadExplorerDirectoryBatch({
+        paths,
+        listDirectory,
+        updateState,
+        getState: () => state,
+        fallbackError: "Directory listing failed",
+      }),
   };
 }
 
 describe("directory listings across Refresh", () => {
+  it("keeps a newer individual listing when the folder batch finishes", async () => {
+    const model = explorer();
+    const old = deferred<ExplorerDirectory>();
+    const batch = model.reload(["docs", "src"], (path) =>
+      path === "docs" ? old.promise : Promise.resolve(directory("src", ["index.ts"])),
+    );
+    const current = directory("docs", ["NEW.md"]);
+    await model.load("docs", Promise.resolve(current));
+    old.resolve(directory("docs", ["OLD.md"]));
+    await batch;
+
+    expect(model.state().directories.get("docs")).toBe(current);
+    expect(model.state().directories.get("src")?.entries[0]?.name).toBe("index.ts");
+  });
+
+  it("stops issuing queued requests after another refresh invalidates a batch", async () => {
+    const model = explorer();
+    const pending = deferred<ExplorerDirectory>();
+    const listing = vi.fn(() => pending.promise);
+    const paths = Array.from({ length: 100 }, (_, index) => `folder-${index}`);
+    const batch = model.reload(paths, listing);
+
+    expect(listing).toHaveBeenCalledTimes(8);
+    model.refresh(["."]);
+    pending.resolve(directory("old", ["OLD.md"]));
+    await batch;
+
+    expect(listing).toHaveBeenCalledTimes(8);
+    expect(model.state().directories.has("old")).toBe(false);
+  });
+
   it("looks up retained folders without visiting the collapsed listing cache", () => {
     const root = directory(".", ["docs", "assets"]);
     const docs = directory("docs", ["guide.md"]);
@@ -183,6 +226,7 @@ it.each([false, true])(
       expandedPaths: saved,
       showHiddenFiles: hidden,
       invalidateDirectoryListings: model.refresh,
+      reloadDirectoryBatch: (paths) => model.reload(paths, async () => fresh),
       requestDirectoryListing: (path) =>
         model.load(path, Promise.resolve(path === "." ? root : fresh)),
     });

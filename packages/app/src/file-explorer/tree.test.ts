@@ -297,6 +297,9 @@ describe("refreshExplorerDirectories", () => {
     );
     return {
       directories,
+      reloadDirectoryBatch: async (paths: readonly string[]) => {
+        for (const path of paths) directories.set(path, makeListing(path, disk[path] ?? []));
+      },
       requestDirectoryListing: async (path: string) => {
         const listing = makeListing(path, disk[path] ?? []);
         directories.set(path, listing);
@@ -321,6 +324,7 @@ describe("refreshExplorerDirectories", () => {
       expandedPaths: new Set(["."]),
       showHiddenFiles: false,
       requestDirectoryListing: explorer.requestDirectoryListing,
+      reloadDirectoryBatch: explorer.reloadDirectoryBatch,
       invalidateDirectoryListings: explorer.invalidateDirectoryListings,
     });
 
@@ -340,6 +344,7 @@ describe("refreshExplorerDirectories", () => {
       expandedPaths: new Set([".", "src"]),
       showHiddenFiles: false,
       requestDirectoryListing: explorer.requestDirectoryListing,
+      reloadDirectoryBatch: explorer.reloadDirectoryBatch,
       invalidateDirectoryListings: explorer.invalidateDirectoryListings,
     });
 
