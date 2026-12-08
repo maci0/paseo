@@ -146,47 +146,50 @@ export class WorkspaceLabelService {
     return this.exclusive(async () => {
       const fromKey = workspaceLabelKey(requireName(input.name));
       const newName = input.newName === undefined ? null : requireName(input.newName);
-      const committed = await this.catalog.commit<UpdateCommit>((catalog, workspaces) => {
-        const existing = catalog.find((label) => workspaceLabelKey(label.name) === fromKey);
-        if (!existing) throw new WorkspaceLabelError("label_not_found", "Label not found");
-        // A label keeping its own key is not colliding with itself, so case-only edits pass.
-        if (newName !== null && workspaceLabelKey(newName) !== fromKey) {
-          const toKey = workspaceLabelKey(newName);
-          if (catalog.some((label) => workspaceLabelKey(label.name) === toKey)) {
-            throw new WorkspaceLabelError(
-              "label_name_taken",
-              "A label with that name already exists",
-            );
+      const committed = await this.catalog.commit<UpdateCommit>(
+        (catalog, workspaces) => {
+          const existing = catalog.find((label) => workspaceLabelKey(label.name) === fromKey);
+          if (!existing) throw new WorkspaceLabelError("label_not_found", "Label not found");
+          // A label keeping its own key is not colliding with itself, so case-only edits pass.
+          if (newName !== null && workspaceLabelKey(newName) !== fromKey) {
+            const toKey = workspaceLabelKey(newName);
+            if (catalog.some((label) => workspaceLabelKey(label.name) === toKey)) {
+              throw new WorkspaceLabelError(
+                "label_name_taken",
+                "A label with that name already exists",
+              );
+            }
           }
-        }
-        const nameChanged = newName !== null && newName !== existing.name;
-        const colorChanged = input.color !== undefined && input.color !== existing.color;
-        if (!nameChanged && !colorChanged) {
-          return {
-            labels: [...catalog],
-            workspaceUpdates: [],
-            result: { label: existing, affectedWorkspaceCount: 0, changed: false },
+          const nameChanged = newName !== null && newName !== existing.name;
+          const colorChanged = input.color !== undefined && input.color !== existing.color;
+          if (!nameChanged && !colorChanged) {
+            return {
+              labels: [...catalog],
+              workspaceUpdates: [],
+              result: { label: existing, affectedWorkspaceCount: 0, changed: false },
+            };
+          }
+          const label = {
+            name: nameChanged && newName !== null ? newName : existing.name,
+            color: input.color ?? existing.color,
           };
-        }
-        const label = {
-          name: nameChanged && newName !== null ? newName : existing.name,
-          color: input.color ?? existing.color,
-        };
-        // Workspaces store names, so only a rename rewrites assignments; a recolour is catalog-only.
-        const workspaceUpdates = nameChanged
-          ? rewriteAssignments(workspaces, fromKey, label.name)
-          : [];
-        return {
-          labels: catalog.map((candidate) => (candidate === existing ? label : candidate)),
-          workspaceUpdates,
-          result: {
-            label,
-            affectedWorkspaceCount: workspaceUpdates.length,
-            changed: true,
-            ...(nameChanged ? { previousName: existing.name } : {}),
-          },
-        };
-      });
+          // Workspaces store names, so only a rename rewrites assignments; a recolour is catalog-only.
+          const workspaceUpdates = nameChanged
+            ? rewriteAssignments(workspaces, fromKey, label.name)
+            : [];
+          return {
+            labels: catalog.map((candidate) => (candidate === existing ? label : candidate)),
+            workspaceUpdates,
+            result: {
+              label,
+              affectedWorkspaceCount: workspaceUpdates.length,
+              changed: true,
+              ...(nameChanged ? { previousName: existing.name } : {}),
+            },
+          };
+        },
+        newName === null ? undefined : fromKey,
+      );
       if (committed.changed) {
         this.sequence.publish({
           kind: "upsert",
@@ -222,7 +225,7 @@ export class WorkspaceLabelService {
             deletedName: existing.name,
           },
         };
-      });
+      }, key);
       if (committed.deletedName) {
         this.sequence.publish({ kind: "remove", name: committed.deletedName });
       }
