@@ -935,12 +935,30 @@ describe("WorkspaceDirectory empty projects", () => {
       }),
     ];
 
+    const projectScopedReads: string[] = [];
+    let fullReads = 0;
     const directory = new WorkspaceDirectory({
       getArchivingAt: () => null,
       logger: createTestLogger(),
-      projectRegistry: { list: async () => projects },
+      projectRegistry: {
+        list: async () => {
+          fullReads++;
+          return projects;
+        },
+        get: async (id) => {
+          projectScopedReads.push(`project:${id}`);
+          return projects.find((record) => record.projectId === id) ?? null;
+        },
+      },
       workspaceRegistry: {
-        listActive: async () => workspaces.filter((w) => !w.archivedAt),
+        listActive: async () => {
+          fullReads++;
+          return workspaces.filter((w) => !w.archivedAt);
+        },
+        listActiveForProject: async (id) => {
+          projectScopedReads.push(`workspaces:${id}`);
+          return workspaces.filter((w) => !w.archivedAt && w.projectId === id);
+        },
         get: async (id) => workspaces.find((w) => w.workspaceId === id) ?? null,
       },
       listAgentPayloads: async (workspaceIds) => {
@@ -1005,14 +1023,29 @@ describe("WorkspaceDirectory empty projects", () => {
 
     // 3. projectId filter: builds ONLY visible workspaces in that project and scopes emptyProjects.
     builtWorkspaceIds.length = 0;
+    fullReads = 0;
     const byProject = await directory.listFetchEntries({
       type: "fetch_workspaces_request",
       requestId: "r-project",
-      filter: { projectId: "prj_alpha" },
+      filter: { projectId: " prj_alpha " },
     });
     expect(byProject.entries.map((e) => e.id)).toEqual(["wks_alpha_1"]);
     expect(builtWorkspaceIds).toEqual(["wks_alpha_1"]);
     expect(byProject.emptyProjects).toEqual([]);
+    const emptyProject = await directory.listFetchEntries({
+      type: "fetch_workspaces_request",
+      requestId: "r-empty-project",
+      filter: { projectId: "prj_empty" },
+    });
+    expect(emptyProject.entries).toEqual([]);
+    expect(emptyProject.emptyProjects.map((record) => record.projectId)).toEqual(["prj_empty"]);
+    expect(fullReads).toBe(0);
+    expect(projectScopedReads).toEqual([
+      "workspaces:prj_alpha",
+      "project:prj_alpha",
+      "workspaces:prj_empty",
+      "project:prj_empty",
+    ]);
 
     // 4. Default listing (no includeBackground): skips building hidden background workspaces.
     builtWorkspaceIds.length = 0;

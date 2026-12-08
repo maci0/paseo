@@ -103,7 +103,7 @@ export interface WorkspaceDirectoryDeps {
   };
   workspaceRegistry: Pick<
     WorkspaceRegistry,
-    "listActive" | "get" | "getMany" | "isPublicationDeferred"
+    "listActive" | "listActiveForProject" | "get" | "getMany" | "isPublicationDeferred"
   >;
   getArchivingAt(workspaceId: string): string | null;
   listAgentPayloads(workspaceIds?: Iterable<string>): Promise<AgentSnapshotPayload[]>;
@@ -940,17 +940,27 @@ export class WorkspaceDirectory {
     );
   }
 
+  private readPageRecords(projectId: string | undefined) {
+    const { workspaceRegistry, projectRegistry } = this.deps;
+    return Promise.all([
+      projectId && workspaceRegistry.listActiveForProject
+        ? workspaceRegistry.listActiveForProject(projectId)
+        : workspaceRegistry.listActive(),
+      projectId && projectRegistry.get
+        ? projectRegistry.get(projectId).then((project) => (project ? [project] : []))
+        : projectRegistry.list(),
+    ]);
+  }
+
   async listFetchEntries(request: FetchWorkspacesRequestMessage): Promise<{
     entries: FetchWorkspacesResponseEntry[];
     emptyProjects: WorkspaceProjectDescriptor[];
     pageInfo: FetchWorkspacesResponsePageInfo;
   }> {
     const filter = request.filter;
+    const projectIdFilter = filter?.projectId?.trim();
     const sort = this.pager.normalizeSort(request.sort);
-    const [persistedWorkspaces, persistedProjects] = await Promise.all([
-      this.deps.workspaceRegistry.listActive(),
-      this.deps.projectRegistry.list(),
-    ]);
+    const [persistedWorkspaces, persistedProjects] = await this.readPageRecords(projectIdFilter);
     const activeRecords = activeWorkspaceRecords(persistedWorkspaces, persistedProjects).filter(
       (workspace) => !this.deps.workspaceRegistry.isPublicationDeferred?.(workspace.workspaceId),
     );
@@ -987,7 +997,6 @@ export class WorkspaceDirectory {
 
     // Project parents with no active workspaces ride only on the first page so
     // the sidebar can render them without duplicating them across pagination.
-    const projectIdFilter = filter?.projectId?.trim();
     const emptyProjects = cursorToken
       ? []
       : this.emptyProjectsFromRecords(persistedWorkspaces, persistedProjects, {
