@@ -227,11 +227,22 @@ function workspacePromptTime(record: StoredAgentRecord | undefined): string | un
     : undefined;
 }
 
+function* matchingWorkspaceIds(
+  requested: ReadonlySet<string>,
+  index: ReadonlyMap<string, unknown>,
+): Iterable<string> {
+  for (const id of index.keys()) {
+    if (requested.has(id)) yield id;
+  }
+}
+
 function workspaceIdsForSparseIndex(
   requested: Iterable<string>,
   index: ReadonlyMap<string, unknown>,
+  workspaceOrder?: "storage",
 ): Iterable<string> {
   if (!(requested instanceof Set) || requested.size <= index.size * 4) return requested;
+  if (workspaceOrder === "storage") return matchingWorkspaceIds(requested, index);
   let match: string | undefined;
   for (const id of index.keys()) {
     if (!requested.has(id)) continue;
@@ -484,7 +495,7 @@ export class AgentStorage {
 
   async listByWorkspaces(
     workspaceIds: Iterable<string>,
-    options?: { includeArchived?: boolean },
+    options?: { includeArchived?: boolean; workspaceOrder?: "storage" },
   ): Promise<StoredAgentRecord[]> {
     await this.initialize();
     const requested = workspaceIds instanceof Set ? workspaceIds : new Set(workspaceIds);
@@ -495,7 +506,7 @@ export class AgentStorage {
         requested.size > 64 &&
         catalog.hasAtMostActive(Math.min(4096, Math.floor(requested.size / 4)))
       ) {
-        return this.readSparseWorkspaceAgents(catalog, requested);
+        return this.readSparseWorkspaceAgents(catalog, requested, options?.workspaceOrder);
       }
       const records: StoredAgentRecord[] = [];
       const collect = (value: unknown) => records.push(parseStoredAgentRecord(value));
@@ -506,7 +517,8 @@ export class AgentStorage {
     }
     const records: StoredAgentRecord[] = [];
     const index = options?.includeArchived ? this.idsByWorkspace : this.activeIdsByWorkspace;
-    for (const workspaceId of workspaceIdsForSparseIndex(requested, index)) {
+    const candidates = workspaceIdsForSparseIndex(requested, index, options?.workspaceOrder);
+    for (const workspaceId of candidates) {
       const ids = index.get(workspaceId);
       if (!ids) continue;
       for (const id of ids) {
@@ -519,7 +531,16 @@ export class AgentStorage {
   private readSparseWorkspaceAgents(
     catalog: SqliteAgentCatalog,
     requested: ReadonlySet<string>,
+    workspaceOrder?: "storage",
   ): StoredAgentRecord[] {
+    if (workspaceOrder === "storage") {
+      const records: StoredAgentRecord[] = [];
+      catalog.readActive((value) => {
+        const record = parseStoredAgentRecord(value);
+        if (record.workspaceId && requested.has(record.workspaceId)) records.push(record);
+      });
+      return records;
+    }
     const byWorkspace = new Map<string, StoredAgentRecord[]>();
     catalog.readActive((value) => {
       const record = parseStoredAgentRecord(value);
@@ -543,12 +564,12 @@ export class AgentStorage {
 
   async lastUserMessageAtByWorkspace(
     workspaceIds?: Iterable<string>,
-    options?: { excludeAgentIds?: Iterable<string> },
+    options?: { excludeAgentIds?: Iterable<string>; workspaceOrder?: "storage" },
   ): Promise<ReadonlyMap<string, string>> {
     const excluded = new Set(options?.excludeAgentIds);
     await this.initialize();
     const catalog = this.unloadedCatalog;
-    if (catalog) return catalog.latestPromptTimes(workspaceIds, excluded);
+    if (catalog) return catalog.latestPromptTimes(workspaceIds, excluded, options?.workspaceOrder);
     const times = new Map<string, string>();
     const excludedLatest = new Map<string, number>();
     for (const id of excluded) {
@@ -560,7 +581,7 @@ export class AgentStorage {
       }
     }
     const ids = workspaceIds
-      ? workspaceIdsForSparseIndex(workspaceIds, this.promptTimes)
+      ? workspaceIdsForSparseIndex(workspaceIds, this.promptTimes, options?.workspaceOrder)
       : this.promptTimes.keys();
     for (const id of ids) {
       const latest = this.promptTimes.get(id);
