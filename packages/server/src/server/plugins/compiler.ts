@@ -30,15 +30,6 @@ interface TaskResult {
 }
 
 const IDLE_TIMEOUT_MS = 1_000;
-const source = import.meta.url.endsWith(".ts");
-const workerUrl = new URL(
-  source ? "./compiler-worker.ts" : "./compiler-worker.js",
-  import.meta.url,
-);
-const workerExecArgv = source
-  ? ["--import", pathToFileURL(createRequire(import.meta.url).resolve("tsx")).href]
-  : [];
-
 interface CompilerProcess {
   child: ChildProcess;
   exited: Promise<void>;
@@ -80,6 +71,14 @@ class PluginCompiler {
   }
 
   private startWorker(): CompilerProcess {
+    const source = import.meta.url.endsWith(".ts");
+    const workerUrl = new URL(
+      source ? "./compiler-worker.ts" : "./compiler-worker.js",
+      import.meta.url,
+    );
+    const workerExecArgv = source
+      ? ["--import", pathToFileURL(createRequire(import.meta.url).resolve("tsx")).href]
+      : [];
     const child = fork(workerUrl, [], {
       execArgv: workerExecArgv,
       serialization: "advanced",
