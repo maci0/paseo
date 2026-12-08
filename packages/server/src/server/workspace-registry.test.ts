@@ -143,6 +143,8 @@ test("chooses the cached scan for a dense project and keeps indexed order", asyn
       cwd: "/workspace/1",
       kind: "directory",
       projectId: "dense",
+      observationActivityMs: Date.parse(timestamp),
+      pinned: false,
     });
     expect(observation?.at(-1)?.workspaceId).toBe("workspace-8199");
     const abort = new AbortController();

@@ -1,5 +1,6 @@
 import { setImmediate } from "node:timers/promises";
 import type { DaemonDatabase, SchemaModule } from "./database/index.js";
+import { parseWorkspaceObservationTimestamp } from "./workspace-observation-time.js";
 import type { WorkspaceActivityRecord, WorkspaceObservationRecord } from "./workspace-registry.js";
 
 /** The first timeline schema version whose daemon can open a migrated workspace registry. */
@@ -181,6 +182,12 @@ export class SqliteWorkspaceRegistryStorage<T> {
   }
 
   readObservationRecords(signal?: AbortSignal): Promise<WorkspaceObservationRecord[] | null> {
+    let lastCreated: string | undefined;
+    let lastUpdated: string | undefined;
+    let lastCreatedMs = Number.NEGATIVE_INFINITY;
+    let lastUpdatedMs = Number.NEGATIVE_INFINITY;
+    // Projects are commonly shared by many workspace rows. Keep the interning cache bounded.
+    const projects = new Map<string, string>();
     return this.readActiveBatches<
       {
         id: string;
@@ -216,16 +223,31 @@ export class SqliteWorkspaceRegistryStorage<T> {
           !isWorkspaceBackgroundType(row.backgroundType)
         )
           return null;
+        if (row.createdAt !== lastCreated) {
+          lastCreated = row.createdAt;
+          lastCreatedMs = parseWorkspaceObservationTimestamp(lastCreated);
+        }
+        if (row.updatedAt !== lastUpdated) {
+          lastUpdated = row.updatedAt;
+          lastUpdatedMs =
+            lastUpdated === lastCreated
+              ? lastCreatedMs
+              : parseWorkspaceObservationTimestamp(lastUpdated);
+        }
+        let projectId = projects.get(row.projectId);
+        if (projectId === undefined) {
+          projectId = row.projectId;
+          if (projects.size === 4_096) projects.clear();
+          projects.set(projectId, projectId);
+        }
         return {
           workspaceId: row.id,
           cwd: row.cwd,
-          projectId: row.projectId,
+          projectId,
           kind: row.kind,
-          createdAt: row.createdAt,
-          updatedAt: row.updatedAt,
-          pinnedAt: row.pinnedAt,
+          pinned: Boolean(row.pinnedAt),
+          observationActivityMs: Math.max(lastCreatedMs, lastUpdatedMs),
           background: row.backgroundType === "true",
-          archivedAt: null,
         };
       },
       signal,
