@@ -2397,14 +2397,21 @@ function normalizeStringSet(values: Iterable<string>): Set<string> {
   return next;
 }
 
-function collectOpenTabIds(root: SplitNode): ReadonlySet<string> {
-  const openTabIds = new Set<string>();
+function findMissingParentEndpoints(
+  root: SplitNode,
+  links: readonly (readonly [string, string])[],
+): ReadonlySet<string> {
+  const missing = new Set<string>();
+  for (const [childId, parentId] of links) {
+    missing.add(childId);
+    missing.add(parentId);
+  }
   for (const pane of collectAllPanesIncludingHidden(root)) {
     for (const tab of (pane as SplitPaneInternal).tabs) {
-      openTabIds.add(tab.tabId);
+      if (missing.delete(tab.tabId) && missing.size === 0) return missing;
     }
   }
-  return openTabIds;
+  return missing;
 }
 
 function normalizeParentTabMap(input: {
@@ -2415,18 +2422,19 @@ function normalizeParentTabMap(input: {
     return undefined;
   }
 
-  const next: Record<string, string> = {};
-  const entries = Object.entries(input.raw);
-  const openTabIds = entries.length > 8 ? collectOpenTabIds(input.root) : null;
-  const isOpen = (tabId: string) =>
-    openTabIds?.has(tabId) ?? findPaneContainingTab(input.root, tabId) !== null;
-  for (const [rawChildId, rawParentId] of entries) {
+  const links: [string, string][] = [];
+  for (const [rawChildId, rawParentId] of Object.entries(input.raw)) {
     const childId = trimNonEmpty(rawChildId);
     const parentId = trimNonEmpty(typeof rawParentId === "string" ? rawParentId : null);
-    if (!childId || !parentId || childId === parentId || !isOpen(childId) || !isOpen(parentId)) {
-      continue;
-    }
-    next[childId] = parentId;
+    if (childId && parentId && childId !== parentId) links.push([childId, parentId]);
+  }
+
+  const missing = links.length > 8 ? findMissingParentEndpoints(input.root, links) : null;
+  const isOpen = (tabId: string) =>
+    missing ? !missing.has(tabId) : findPaneContainingTab(input.root, tabId) !== null;
+  const next: Record<string, string> = {};
+  for (const [childId, parentId] of links) {
+    if (isOpen(childId) && isOpen(parentId)) next[childId] = parentId;
   }
 
   return Object.keys(next).length > 0 ? next : undefined;
