@@ -425,11 +425,8 @@ async function searchChildren(input: SearchInput): Promise<RankedEntry[]> {
             : path.join(visibleParent, entry.name),
         depth: 1,
       };
-      if (!shouldSuggest(candidate, input)) continue;
-      const scored = blankQueryRank
-        ? { ...blankQueryRank, path: candidate.visiblePath, kind: candidate.kind }
-        : rank(candidate, input);
-      insertRankedChild(ranked, scored, input.limit);
+      const scored = rankSuggestion(candidate, input, blankQueryRank);
+      if (scored) insertRankedChild(ranked, scored, input.limit);
     }
   }
 }
@@ -480,8 +477,8 @@ async function searchTree(
   let hasConfidentMatch = false;
   for await (const entry of roundRobin(branches)) {
     scanned += 1;
-    if (shouldSuggest(entry, input)) {
-      const candidate = rank(entry, input);
+    const candidate = rankSuggestion(entry, input);
+    if (candidate) {
       ranked.push(candidate);
       if (
         threshold &&
@@ -599,14 +596,27 @@ function isGitIgnoredPath(absolutePath: string, input: SearchInput): boolean {
   return false;
 }
 
-function shouldSuggest(entry: TraversedEntry, input: SearchInput): boolean {
-  if (entry.name.startsWith(".")) return false;
-  if (entry.kind === "directory" && !input.includeDirectories) return false;
-  if (entry.kind === "file" && !input.includeFiles) return false;
-  if (!input.plan.normalizedQuery) return true;
-  if (input.matchMode === "suffix")
-    return suffixMatches(entry.visiblePath, input.root, input.plan.normalizedQuery);
-  return rank(entry, input).matchTier !== NO_MATCH_TIER;
+function rankSuggestion(
+  entry: TraversedEntry,
+  input: SearchInput,
+  blankQueryRank?: (RankFields & { depth: number }) | null,
+): RankedEntry | null {
+  if (entry.name.startsWith(".")) return null;
+  if (entry.kind === "directory" && !input.includeDirectories) return null;
+  if (entry.kind === "file" && !input.includeFiles) return null;
+  const query = input.plan.normalizedQuery;
+  if (blankQueryRank) return { ...blankQueryRank, path: entry.visiblePath, kind: entry.kind };
+  if (
+    query &&
+    input.matchMode === "suffix" &&
+    !suffixMatches(entry.visiblePath, input.root, query)
+  ) {
+    return null;
+  }
+  const ranked = rank(entry, input);
+  return query && input.matchMode !== "suffix" && ranked.matchTier === NO_MATCH_TIER
+    ? null
+    : ranked;
 }
 
 function rank(entry: TraversedEntry, input: SearchInput): RankedEntry {
