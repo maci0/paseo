@@ -64,10 +64,10 @@ export class PanelPathCatalog {
     return new PanelPathCatalog(groups);
   }
 
-  encode(): string | null {
-    if (this.encoded !== undefined) return this.encoded;
-    const fragments = [];
-    for (const group of this.groups.values()) {
+  fragments(): ReadonlyMap<number, string> | null {
+    if (this.encodedGroups !== undefined) return this.encodedGroups;
+    const fragments = new Map<number, string>();
+    for (const [id, group] of this.groups) {
       let groupFragment = groupJson.get(group);
       if (groupFragment === undefined) {
         const buckets = [];
@@ -79,19 +79,28 @@ export class PanelPathCatalog {
           }
           if (fragment === null) {
             groupJson.set(group, null);
-            return (this.encoded = null);
+            return (this.encodedGroups = null);
           }
           if (fragment) buckets.push(fragment);
         }
         groupFragment = buckets.join(",");
         groupJson.set(group, groupFragment);
       }
-      if (groupFragment === null) return (this.encoded = null);
-      if (groupFragment) fragments.push(groupFragment);
+      if (groupFragment === null) return (this.encodedGroups = null);
+      if (groupFragment) fragments.set(id, groupFragment);
     }
-    return (this.encoded = `{${fragments.join(",")}}`);
+    return (this.encodedGroups = fragments);
   }
 
+  encode(): string | null {
+    if (this.encoded === undefined) {
+      const fragments = this.fragments();
+      this.encoded = fragments ? `{${[...fragments.values()].join(",")}}` : null;
+    }
+    return this.encoded;
+  }
+
+  private encodedGroups?: ReadonlyMap<number, string> | null;
   private encoded?: string | null;
 }
 

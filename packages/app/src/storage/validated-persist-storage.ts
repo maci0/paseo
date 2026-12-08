@@ -8,6 +8,7 @@ export function createValidatedPersistStorage<State, WriteState = State>(
   options: {
     skipUnchanged?: boolean;
     writeSchema?: z.ZodType<WriteState>;
+    write?: (name: string, value: StorageValue<State | WriteState>) => unknown;
     serialize?: (value: StorageValue<State | WriteState>) => string;
   } = {},
 ): PersistStorage<State | WriteState> {
@@ -74,7 +75,8 @@ export function createValidatedPersistStorage<State, WriteState = State>(
       }
       if (options.skipUnchanged) accepted.set(name, value);
       try {
-        await backingStorage.setItem(name, (options.serialize ?? JSON.stringify)(result.data));
+        if (options.write) await options.write(name, result.data);
+        else await backingStorage.setItem(name, (options.serialize ?? JSON.stringify)(result.data));
       } catch (error) {
         if (accepted.get(name) === value) accepted.delete(name);
         throw error;
