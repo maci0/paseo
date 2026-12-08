@@ -7,6 +7,7 @@ import type { PersistedWorkspaceRecord } from "../../workspace-registry.js";
 
 interface WorkspaceLabelCompoundRegistry {
   blockAllMutationsUntilRestart(): void;
+  countLabelAssignments(key: string): Promise<number>;
   commitWorkspaceLabelMutation<TResult>(input: {
     stage: (records: ReadonlyMap<string, PersistedWorkspaceRecord>) => {
       updates: readonly PersistedWorkspaceRecord[];
@@ -17,6 +18,7 @@ interface WorkspaceLabelCompoundRegistry {
     afterWorkspaceWrite: () => Promise<void>;
     afterCommit: () => void;
     publish?: boolean;
+    labelKey?: string;
   }): Promise<TResult>;
 }
 
@@ -86,11 +88,18 @@ export class WorkspaceLabelCatalogStore {
     return this.labels.map((label) => ({ ...label }));
   }
 
+  async countAssignments(key: string): Promise<number> {
+    await this.initialize();
+    if (this.blocked) throw new WorkspaceLabelStorageUncertainError();
+    return this.workspaces.countLabelAssignments(key);
+  }
+
   async commit<TResult>(
     planner: (
       labels: readonly WorkspaceLabelDefinition[],
       workspaces: ReadonlyMap<string, PersistedWorkspaceRecord>,
     ) => WorkspaceLabelMutation<TResult>,
+    labelKey?: string,
   ): Promise<TResult> {
     await this.initialize();
     if (this.blocked) throw new WorkspaceLabelStorageUncertainError();
@@ -99,6 +108,7 @@ export class WorkspaceLabelCatalogStore {
     let transaction: WorkspaceLabelTransaction | null = null;
     const result = await this.workspaces
       .commitWorkspaceLabelMutation({
+        labelKey,
         stage: (workspaces) => {
           mutation = planner(this.labels, workspaces);
           transaction = transactionFor(this.labels, mutation, workspaces);

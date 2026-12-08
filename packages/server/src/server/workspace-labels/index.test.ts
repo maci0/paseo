@@ -277,6 +277,26 @@ describe("workspace labels", () => {
     expect(await labels.countAffectedWorkspaces("blocked")).toBe(1);
     expect(await labels.delete("Blocked")).toEqual({ affectedWorkspaceCount: 1 });
     expect((await registry.get("wks_one"))?.labels).toBeUndefined();
+    expect(await labels.countAffectedWorkspaces("blocked")).toBe(0);
+
+    await registry.update("wks_one", (workspace) => ({
+      ...workspace,
+      labels: ["Blocked", " blocked "],
+    }));
+    expect(await labels.countAffectedWorkspaces("blocked")).toBe(1);
+    await registry.update("wks_one", (workspace) => ({ ...workspace, archivedAt: null }));
+    await labels.setAssignment({
+      workspaceId: "wks_one",
+      label: { name: "Blocked", color: "red" },
+      assigned: true,
+    });
+    expect(await labels.update({ name: "blocked", newName: "Needs review" })).toMatchObject({
+      affectedWorkspaceCount: 1,
+    });
+    expect(await labels.countAffectedWorkspaces("blocked")).toBe(0);
+    expect(await labels.countAffectedWorkspaces("needs review")).toBe(1);
+    await registry.remove("wks_one");
+    expect(await labels.countAffectedWorkspaces("needs review")).toBe(0);
   });
 
   test("rejects name collisions without changing catalog or assignments", async () => {
@@ -772,6 +792,7 @@ describe("workspace labels", () => {
       label: { name: "Urgent", color: "red" },
       assigned: true,
     });
+    expect(await workspaceLabels.countAffectedWorkspaces("urgent")).toBe(1);
     const workspacePublications: unknown[] = [];
     const catalogPublications: unknown[] = [];
     lostAckRegistry.subscribeToMutations((mutation) => workspacePublications.push(mutation));
@@ -784,6 +805,8 @@ describe("workspace labels", () => {
       "lost workspace acknowledgement",
     );
     expect((await lostAckRegistry.get("wks_lost_ack"))?.labels).toEqual(["Urgent"]);
+    expect(await workspaceLabels.countAffectedWorkspaces("urgent")).toBe(1);
+    expect(await workspaceLabels.countAffectedWorkspaces("priority")).toBe(0);
     expect(workspacePublications).toEqual([]);
     expect(catalogPublications).toEqual([]);
 
