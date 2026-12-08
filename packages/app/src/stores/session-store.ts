@@ -254,22 +254,29 @@ function preserveMapIdentity<Key, Value>(
     return existing;
   }
 
-  const next = new Map<Key, Value>();
-  let changed = existing.size !== incoming.size;
+  let next = existing.size === incoming.size ? undefined : new Map<Key, Value>();
   const existingEntries = existing.entries();
+  let matchingPrefix = 0;
 
-  for (const [key, workspace] of incoming) {
-    const existingWorkspace = existing.get(key);
-    const nextWorkspace =
-      existingWorkspace && equal(existingWorkspace, workspace) ? existingWorkspace : workspace;
-    next.set(key, nextWorkspace);
-    const existingEntry = existingEntries.next().value;
-    if (!existingEntry || existingEntry[0] !== key || existingEntry[1] !== nextWorkspace) {
-      changed = true;
+  for (const [key, value] of incoming) {
+    const entry = next ? undefined : existingEntries.next().value;
+    const previous = entry && entry[0] === key ? entry[1] : existing.get(key);
+    const preserved = previous && equal(previous, value) ? previous : value;
+    if (!next) {
+      if (entry && entry[0] === key && entry[1] === preserved) {
+        matchingPrefix++;
+        continue;
+      }
+      next = new Map<Key, Value>();
+      for (const [prefixKey, prefixValue] of existing) {
+        if (matchingPrefix-- === 0) break;
+        next.set(prefixKey, prefixValue);
+      }
     }
+    next.set(key, preserved);
   }
 
-  return changed ? next : existing;
+  return next ?? existing;
 }
 
 function preserveAgentFieldIdentity(previous: Agent | undefined, incoming: Agent): Agent {
@@ -2199,8 +2206,7 @@ export const useSessionStore = create<SessionStore>()(
           if (!session || nextEntries.length === 0) {
             return prev;
           }
-          const next = new Map(session.workspaces);
-          let changed = false;
+          let next: Map<string, WorkspaceDescriptor> | undefined;
           // A descriptor arriving is the success signal for a pending restore:
           // clear it at the source so every entry point converges to "ready".
           let nextRestoring: Map<string, WorkspaceRestoreStatus> | null = null;
@@ -2208,17 +2214,15 @@ export const useSessionStore = create<SessionStore>()(
             if (session.restoringWorkspaces.has(workspace.id)) {
               nextRestoring ??= new Map(session.restoringWorkspaces);
               nextRestoring.delete(workspace.id);
-              changed = true;
             }
-            const existing = next.get(workspace.id);
+            const existing = (next ?? session.workspaces).get(workspace.id);
             const nextWorkspace = preserveWorkspaceDescriptorIdentity(workspace, existing);
             if (existing === nextWorkspace) {
               continue;
             }
-            next.set(workspace.id, nextWorkspace);
-            changed = true;
+            (next ??= new Map(session.workspaces)).set(workspace.id, nextWorkspace);
           }
-          if (!changed) {
+          if (!next && !nextRestoring) {
             return prev;
           }
           return {
@@ -2227,7 +2231,7 @@ export const useSessionStore = create<SessionStore>()(
               ...prev.sessions,
               [serverId]: {
                 ...session,
-                workspaces: next,
+                workspaces: next ?? session.workspaces,
                 restoringWorkspaces: nextRestoring ?? session.restoringWorkspaces,
               },
             },

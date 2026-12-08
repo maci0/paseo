@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import type { WorkspaceDescriptorPayload } from "@getpaseo/protocol/messages";
@@ -801,7 +801,13 @@ describe("mergeWorkspaces", () => {
     store.mergeWorkspaces("test-server", [workspace]);
     const first = getTestSessionReferences();
 
-    store.mergeWorkspaces("test-server", [{ ...workspace, scripts: [...workspace.scripts] }]);
+    const iterate = vi.spyOn(first.workspaces, Symbol.iterator);
+    try {
+      store.mergeWorkspaces("test-server", [{ ...workspace, scripts: [...workspace.scripts] }]);
+      expect(iterate).not.toHaveBeenCalled();
+    } finally {
+      iterate.mockRestore();
+    }
     const second = getTestSessionReferences();
 
     expect(second.sessions).toBe(first.sessions);
@@ -852,6 +858,29 @@ describe("mergeWorkspaces", () => {
 });
 
 describe("setWorkspaces", () => {
+  it("keeps the equal prefix and follows incoming order after a change", () => {
+    const store = useSessionStore.getState();
+    initializeTestSession();
+    const first = createWorkspace({ id: "/repo/a" });
+    const second = createWorkspace({ id: "/repo/b" });
+    const third = createWorkspace({ id: "/repo/c" });
+    store.setWorkspaces("test-server", new Map([first, second, third].map((row) => [row.id, row])));
+    const renamed = { ...second, name: "new name" };
+    store.setWorkspaces(
+      "test-server",
+      new Map([
+        [first.id, { ...first }],
+        [third.id, { ...third }],
+        [second.id, renamed],
+      ]),
+    );
+    const { workspaces } = getTestSessionReferences();
+    expect([...workspaces.keys()]).toEqual([first.id, third.id, second.id]);
+    expect(workspaces.get(first.id)).toBe(first);
+    expect(workspaces.get(third.id)).toBe(third);
+    expect(workspaces.get(second.id)).toBe(renamed);
+  });
+
   it("preserves identity when replacing workspaces with content-equal entries", () => {
     const store = useSessionStore.getState();
     initializeTestSession();
