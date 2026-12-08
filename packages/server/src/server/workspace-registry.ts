@@ -326,14 +326,21 @@ class FileBackedRegistry<TRecord extends RegistryRecord> {
     const collect = (record: TRecord | undefined) => {
       if (record && record.projectId === projectId && !record.archivedAt) records.push(record);
     };
-    if (this.loaded) {
-      this.storage.readActiveProjectIds(projectId, (id) => collect(this.cache.get(id)));
-    } else {
+    if (!this.loaded) {
       this.storage.readActiveProject(projectId, (json) =>
         collect(this.schema.parse(JSON.parse(json))),
       );
+    } else if (this.shouldScanCachedProject(projectId)) {
+      for (const id of this.activeIds) collect(this.cache.get(id));
+    } else {
+      this.storage.readActiveProjectIds(projectId, (id) => collect(this.cache.get(id)));
     }
     return records;
+  }
+
+  private shouldScanCachedProject(projectId: string): boolean {
+    const offset = Math.floor(this.activeIds.size / 8);
+    return offset >= 64 && this.storage?.hasActiveProjectAtOffset(projectId, offset) === true;
   }
 
   async get(id: string): Promise<TRecord | null> {

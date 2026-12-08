@@ -95,6 +95,49 @@ test("round-trips a large workspace record and rejects malformed snapshots", asy
   }
 });
 
+test("chooses the cached scan for a dense project and keeps indexed order", async () => {
+  const directory = mkdtempSync(path.join(os.tmpdir(), "workspace-dense-project-"));
+  const file = path.join(directory, "workspaces.json");
+  const logger = createTestLogger();
+  const database = openDaemonDatabase({
+    path: path.join(directory, "paseo.db"),
+    modules: [workspaceRegistrySchema],
+    logger,
+  });
+  const indexReads = vi.spyOn(SqliteWorkspaceRegistryStorage.prototype, "readActiveProjectIds");
+  const timestamp = "2026-01-01T00:00:00.000Z";
+  try {
+    const records = Array.from({ length: 520 }, (_, index) =>
+      createPersistedWorkspaceRecord({
+        workspaceId: `workspace-${index}`,
+        projectId: index === 519 ? "sparse" : "dense",
+        cwd: `/workspace/${index}`,
+        kind: "directory",
+        displayName: `Workspace ${index}`,
+        createdAt: timestamp,
+        updatedAt: timestamp,
+        archivedAt: index === 0 ? timestamp : null,
+      }),
+    );
+    writeFileSync(file, JSON.stringify(records));
+    const registry = new FileBackedWorkspaceRegistry(file, logger, { database });
+    await registry.listAll();
+    await registry.update("workspace-0", (record) => ({ ...record, archivedAt: null }));
+    expect((await registry.listActiveForProject("dense")).map((row) => row.workspaceId)).toEqual(
+      records.slice(0, -1).map((row) => row.workspaceId),
+    );
+    expect(indexReads).not.toHaveBeenCalled();
+    expect((await registry.listActiveForProject("sparse")).map((row) => row.workspaceId)).toEqual([
+      "workspace-519",
+    ]);
+    expect(indexReads).toHaveBeenCalledOnce();
+  } finally {
+    indexReads.mockRestore();
+    database.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test("decodes workspace JSON records across chunk and escaped string boundaries", async () => {
   async function* shards(output: string) {
     for (const piece of output) yield piece;

@@ -124,6 +124,18 @@ export class SqliteWorkspaceRegistryStorage<T> {
     });
   }
 
+  hasActiveProjectAtOffset(projectId: string, offset: number): boolean {
+    return this.database.read(
+      (sql) =>
+        sql.get(
+          `SELECT 1 FROM workspace_registry_records
+        WHERE ${ACTIVE_WORKSPACE} AND ${WORKSPACE_PROJECT} = ? LIMIT 1 OFFSET ?`,
+          projectId,
+          offset,
+        ) !== undefined,
+    );
+  }
+
   recordsAtPath(cwd: string): unknown[] {
     return this.database.read((sql) =>
       Array.from(
