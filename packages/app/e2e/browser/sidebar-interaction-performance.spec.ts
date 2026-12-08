@@ -56,6 +56,25 @@ async function observeActions(cdp: CDPSession, testInfo: TestInfo) {
     await cdp.send("Profiler.start");
   }
   const byAction: Record<string, Awaited<ReturnType<typeof measure>>[]> = {};
+  const gcCheckpoints = process.env.PASEO_SIDEBAR_INTERACTION_GC_CHECKPOINTS === "1";
+  async function recordGcCheckpoint(action: string) {
+    const before = await metrics(cdp);
+    await cdp.send("HeapProfiler.collectGarbage");
+    const after = await metrics(cdp);
+    await appendFile(
+      testInfo.outputPath("interaction-memory-checkpoints.jsonl"),
+      JSON.stringify({
+        action,
+        heapBeforeBytes: before.JSHeapUsedSize,
+        heapAfterBytes: after.JSHeapUsedSize,
+        nodesBefore: before.Nodes,
+        nodesAfter: after.Nodes,
+        documentsBefore: before.Documents,
+        documentsAfter: after.Documents,
+      }) + "\n",
+    );
+  }
+  if (gcCheckpoints) await recordGcCheckpoint("ready");
   async function saveCpuProfile(name: string) {
     const { profile } = await cdp.send("Profiler.stop");
     const path = testInfo.outputPath(name);
@@ -76,6 +95,13 @@ async function observeActions(cdp: CDPSession, testInfo: TestInfo) {
       JSON.stringify({ action, sample: results.length, measurement }) + "\n",
     );
     if (capture) await saveCpuProfile(`${action}-${results.length}.cpuprofile`);
+    if (
+      gcCheckpoints &&
+      results.length === 1 &&
+      /^(explorer-resize-drag|workspace-switch|history-scroll|settings-back)$/.test(action)
+    ) {
+      await recordGcCheckpoint(action);
+    }
   }
 
   function finish() {
