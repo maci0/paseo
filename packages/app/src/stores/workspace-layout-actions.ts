@@ -1766,7 +1766,7 @@ export function closeTabInLayout(input: CloseTabInLayoutInput): WorkspaceLayout 
   const closeSuccessorTabId = resolveTabDepartureSuccessor("close", {
     pane,
     departingTabId: input.tabId,
-    openTabIds: new Set(collectAllTabs(internalLayout.root).map((tab) => tab.tabId)),
+    openTabIds: { has: (tabId) => findPaneContainingTab(internalLayout.root, tabId) !== null },
     parentTabIdByTabId: input.layout.parentTabIdByTabId,
   });
   const fallbackPaneId = findNearestSiblingPaneId(internalLayout.root, pane.id);
@@ -1774,9 +1774,9 @@ export function closeTabInLayout(input: CloseTabInLayoutInput): WorkspaceLayout 
     tabId: input.tabId,
     preserveEmptyPaneId,
   }).root;
-  const parentTabIdByTabId = normalizeParentTabMap({
-    raw: input.layout.parentTabIdByTabId,
-    openTabIds: new Set(collectAllTabs(nextRoot).map((tab) => tab.tabId)),
+  const parentTabIdByTabId = normalizeLayoutParentTabMap({
+    ...input.layout,
+    root: nextRoot,
   });
   const nextFocusedPaneId = getFocusedPaneIdAfterTabClose({
     root: nextRoot,
@@ -2157,7 +2157,6 @@ export function splitPaneInLayout(input: SplitPaneInLayoutInput): SplitPaneInLay
   const replacementFocusedTabId = resolveTabDepartureSuccessor("relocate", {
     pane: sourcePane,
     departingTabId: input.tabId,
-    openTabIds: new Set(collectAllTabs(layout.root).map((tab) => tab.tabId)),
     parentTabIdByTabId: input.layout.parentTabIdByTabId,
     paneFocusHistory: input.paneFocusHistory,
   });
@@ -2249,11 +2248,10 @@ export function moveTabToPaneInLayout(input: MoveTabToPaneInLayoutInput): Worksp
     return null;
   }
 
-  const sourceTab = collectAllTabs(layout.root).find((tab) => tab.tabId === input.tabId);
   const isMovingSoleNewTab =
     sourcePane.id !== input.toPaneId &&
     sourcePane.tabIds.length === 1 &&
-    sourceTab?.target.kind === "new_tab";
+    (sourcePane as SplitPaneInternal).tabs[0]?.target.kind === "new_tab";
   if (isMovingSoleNewTab && input.toPaneId !== input.explorerSidebarPaneId) {
     return sourcePane.id === input.explorerSidebarPaneId
       ? setPaneHiddenInLayout({ layout, paneId: sourcePane.id, hidden: true })
@@ -2270,7 +2268,6 @@ export function moveTabToPaneInLayout(input: MoveTabToPaneInLayoutInput): Worksp
       : resolveTabDepartureSuccessor("relocate", {
           pane: sourcePane,
           departingTabId: input.tabId,
-          openTabIds: new Set(collectAllTabs(layout.root).map((tab) => tab.tabId)),
           parentTabIdByTabId: input.layout.parentTabIdByTabId,
           paneFocusHistory: input.paneFocusHistory,
         });
