@@ -1274,7 +1274,7 @@ test("Git observation targets exclude archived records without hydrating app des
     buildWorkspaceDescriptor: unexpectedHydration,
     isProviderVisibleToClient: () => true,
   });
-  expect(await directory.listObservationTargets()).toEqual([
+  expect(Array.from(await directory.listObservationTargets())).toEqual([
     { id: "observed", workspaceDirectory: "/workspace/observed", workspaceKind: "local_checkout" },
   ]);
 });
@@ -1392,7 +1392,7 @@ test("listObservationTargets orders non-background, pinned, and most recently up
     isProviderVisibleToClient: () => true,
   });
 
-  expect((await directory.listObservationTargets()).map((target) => target.id)).toEqual([
+  expect(Array.from(await directory.listObservationTargets(), (target) => target.id)).toEqual([
     "pinned-older",
     "newest",
     "middle",
