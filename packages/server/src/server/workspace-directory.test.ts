@@ -198,6 +198,10 @@ class WorkspaceStatus {
     this.workspaces.push(this.worktreeWorkspace);
   }
 
+  addNamedWorkspace(id: string, name: string): void {
+    this.workspaces.push({ ...this.workspace, workspaceId: id, displayName: name });
+  }
+
   hasDelegatedAgentInWorktree(input: AgentState): void {
     this.agents.push(
       createAgent({
@@ -310,6 +314,21 @@ class WorkspaceStatus {
     return entry;
   }
 }
+
+test("paginates large previews across tied sort keys without repeats", async () => {
+  const scenario = new WorkspaceStatus(true);
+  for (const id of ["z", "a", "f", "c", "b"]) scenario.addNamedWorkspace(id, "duplicate");
+  const ids: string[] = [];
+  let cursor: string | undefined;
+  for (let i = 0; i < 6; i++) {
+    const page = await scenario.workspacePage(cursor);
+    expect(page.entries).toHaveLength(1);
+    ids.push(page.entries[0]!.id);
+    expect(page.pageInfo.hasMore).toBe(i < 5);
+    cursor = page.pageInfo.nextCursor ?? undefined;
+  }
+  expect(ids).toEqual(["a", "b", "c", "f", "z", "workspace-1"]);
+});
 
 test("reads workspace scripts only for the selected page", async () => {
   const scenario = new WorkspaceStatus();
