@@ -162,10 +162,23 @@ function sharedFilesystemCall<T>(key: string, call: () => Promise<T>): Promise<T
   return started;
 }
 
-function readdir(directory: string): Promise<Dirent[]> {
-  return sharedFilesystemCall(`readdir:${directory}`, () =>
-    fs.readdir(directory, { withFileTypes: true }),
-  );
+function readSortedChildren(directory: string, info: Stats): Promise<RawChildEntry[]> {
+  return sharedFilesystemCall(`children:${info.mtimeMs}:${info.ctimeMs}:${directory}`, async () => {
+    const entries: RawChildEntry[] = [];
+    for (const dirent of await fs.readdir(directory, { withFileTypes: true })) {
+      const entry = toRawChildEntry(dirent);
+      if (entry) entries.push(entry);
+    }
+    entries.sort((left, right) => left.name.localeCompare(right.name));
+    if (CAN_VALIDATE_DIRECTORY_CACHE_FROM_METADATA) {
+      directoryListCache.set(directory, {
+        modifiedAtMs: info.mtimeMs,
+        changedAtMs: info.ctimeMs,
+        entries,
+      });
+    }
+    return entries;
+  });
 }
 
 function realpath(target: string): Promise<string> {
@@ -898,18 +911,7 @@ async function* readChildren(directory: string): AsyncGenerator<ChildEntry> {
   ) {
     rawEntries = cached.entries;
   } else {
-    const dirents = await readdir(directory).catch(() => [] as Dirent[]);
-    rawEntries = dirents
-      .map(toRawChildEntry)
-      .filter((entry): entry is RawChildEntry => entry !== null)
-      .sort((left, right) => left.name.localeCompare(right.name));
-    if (CAN_VALIDATE_DIRECTORY_CACHE_FROM_METADATA) {
-      directoryListCache.set(directory, {
-        modifiedAtMs: directoryInfo.mtimeMs,
-        changedAtMs: directoryInfo.ctimeMs,
-        entries: rawEntries,
-      });
-    }
+    rawEntries = await readSortedChildren(directory, directoryInfo).catch(() => []);
   }
 
   for (const rawEntry of rawEntries) {
