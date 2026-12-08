@@ -1084,6 +1084,36 @@ export function WorkspaceDesktopTabsRow(props: WorkspaceDesktopTabsRowProps) {
   );
 }
 
+function useTabsContainerWidth() {
+  const [tabsContainerWidth, setTabsContainerWidth] = useState(0);
+  const tabsContainerRef = useRef<View>(null);
+  const observeTabsContainer = isWeb && typeof ResizeObserver !== "undefined";
+  useLayoutEffect(() => {
+    const element = tabsContainerRef.current as unknown as HTMLElement | null;
+    if (!observeTabsContainer || !element) return;
+    // Only the width is needed. Use the observer's size rather than measuring ancestor offsets.
+    const observer = new ResizeObserver(([entry]) => {
+      if (!entry) return;
+      const nextWidth = Math.round(entry.borderBoxSize?.[0]?.inlineSize ?? entry.contentRect.width);
+      setTabsContainerWidth((current) => retainWorkspaceTabMeasuredWidth(current, nextWidth));
+    });
+    observer.observe(element, { box: "border-box" });
+    return () => observer.disconnect();
+  }, [observeTabsContainer]);
+
+  const handleTabsContainerLayout = useCallback((event: LayoutChangeEvent) => {
+    updateMeasuredWidth(setTabsContainerWidth, event);
+  }, []);
+
+  return [
+    tabsContainerWidth,
+    {
+      ref: tabsContainerRef,
+      onLayout: observeTabsContainer ? undefined : handleTabsContainerLayout,
+    },
+  ] as const;
+}
+
 function ResolvedWorkspaceDesktopTabsRow({
   host = "main",
   launchPurpose = "primary",
@@ -1120,7 +1150,7 @@ function ResolvedWorkspaceDesktopTabsRow({
   const { t } = useTranslation();
   const isCompact = useIsCompactFormFactor();
   const newTabKeys = useShortcutKeys("paseo/workspace.tab.menu.open");
-  const [tabsContainerWidth, setTabsContainerWidth] = useState<number>(0);
+  const [tabsContainerWidth, tabsContainerMeasurement] = useTabsContainerWidth();
   const [exitFocusModeWidth, setExitFocusModeWidth] = useState<number>(0);
   const tabScrollBoundary = useHorizontalScrollBoundary();
   const measurementCache = useContext(TabMeasurementCache);
@@ -1131,10 +1161,6 @@ function ResolvedWorkspaceDesktopTabsRow({
     for (const [key, value] of labelMeasurements) measurementCache.set(key, value);
   }, [measurementCache, labelMeasurements]);
   const [trackSnapshot, setTrackSnapshot] = useState<WorkspaceTabTrackSnapshot | null>(null);
-
-  const handleTabsContainerLayout = useCallback((event: LayoutChangeEvent) => {
-    updateMeasuredWidth(setTabsContainerWidth, event);
-  }, []);
 
   const handleExitFocusModeLayout = useCallback((event: LayoutChangeEvent) => {
     updateMeasuredWidth(setExitFocusModeWidth, event);
@@ -1417,7 +1443,7 @@ function ResolvedWorkspaceDesktopTabsRow({
     <View
       style={[styles.tabsContainer, onSidebar && styles.tabsContainerSidebar]}
       testID="workspace-tabs-row"
-      onLayout={handleTabsContainerLayout}
+      {...tabsContainerMeasurement}
     >
       <View
         style={styles.tabLabelMeasurements}
