@@ -6,6 +6,7 @@ const requested = process.argv[2];
 const entries = {
   "supervisor-entrypoint.js": "packages/server/dist/scripts/supervisor-entrypoint.js",
   "daemon-worker.js": "packages/server/dist/server/server/daemon-worker.js",
+  "plugin-process.js": "packages/server/dist/server/server/plugins/plugin-process.js",
   "compiler-worker.js": "packages/server/dist/server/server/plugins/compiler-worker.js",
   "worker-process.js":
     "packages/server/dist/server/server/speech/providers/local/worker-process.js",
@@ -36,6 +37,9 @@ if (requested === "ui-host") {
       break;
     case "daemon-worker.js":
       await import("./packages/server/dist/server/server/daemon-worker.js");
+      break;
+    case "plugin-process.js":
+      await import("./packages/server/dist/server/server/plugins/plugin-process.js");
       break;
     case "compiler-worker.js":
       await import("./packages/server/dist/server/server/plugins/compiler-worker.js");
