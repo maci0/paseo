@@ -35,6 +35,8 @@ const NON_UUID_HISTORY_ID = `length(id) != 36 OR id GLOB '*[^0-9a-f-]*'
   OR substr(id, 9, 1) != '-' OR substr(id, 14, 1) != '-'
   OR substr(id, 19, 1) != '-' OR substr(id, 24, 1) != '-'
   OR length(replace(id, '-', '')) != 32 OR instr(id, char(0)) != 0`;
+const UNORDERED_HISTORY_ID = `(${NON_UUID_HISTORY_ID})
+  AND (id = '' OR id GLOB '*[^0-9]*' OR instr(id, char(0)) != 0)`;
 
 export const agentCatalogSchema: SchemaModule = {
   name: "agent_catalog",
@@ -147,6 +149,11 @@ export const agentCatalogSchema: SchemaModule = {
       up: (sql) =>
         sql.exec(`CREATE INDEX agent_catalog_titled ON agent_catalog_records (position)
           WHERE ${TITLED}`),
+    },
+    {
+      up: (sql) =>
+        sql.exec(`CREATE INDEX agent_catalog_history_unordered_id ON agent_catalog_records (position)
+          WHERE ${UNORDERED_HISTORY_ID}`),
     },
   ],
 };
@@ -350,11 +357,11 @@ export class SqliteAgentCatalog {
     );
   }
 
-  hasNonUuidHistoryIds(): boolean {
+  hasUnorderedHistoryIds(): boolean {
     return this.database.read((sql) =>
       Boolean(
-        sql.get(`SELECT 1 FROM agent_catalog_records INDEXED BY agent_catalog_history_non_uuid
-        WHERE ${NON_UUID_HISTORY_ID} LIMIT 1`),
+        sql.get(`SELECT 1 FROM agent_catalog_records INDEXED BY agent_catalog_history_unordered_id
+        WHERE ${UNORDERED_HISTORY_ID} LIMIT 1`),
       ),
     );
   }
