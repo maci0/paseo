@@ -280,6 +280,17 @@ async function seedProfileWorkspace(
   }
 }
 
+async function sampleCachedLayoutRestore(page: Page, initialChat: ReturnType<Page["getByTestId"]>) {
+  const timings: number[] = [];
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const restoreStart = performance.now();
+    await page.reload({ waitUntil: "commit" });
+    await expect(initialChat).toHaveAttribute("aria-selected", "true", { timeout: 90_000 });
+    timings.push(performance.now() - restoreStart);
+  }
+  return timings;
+}
+
 test("profile populated sidebar interactions", async ({ page }, testInfo) => {
   test.skip(!enabled, "Run with PASEO_SIDEBAR_INTERACTION_PERF_E2E=1");
   if (!Number.isSafeInteger(workload) || workload < 4)
@@ -320,6 +331,7 @@ test("profile populated sidebar interactions", async ({ page }, testInfo) => {
     const initialChat = page.getByTestId(`workspace-tab-agent_${agents[0]!.id}`).first();
     await expect(initialChat).toHaveAttribute("aria-selected", "true", { timeout: 90_000 });
     const cachedLayoutPrefix = `${localCachedLayouts ? getServerId() : "srv_unconnected"}:wks_cached_`;
+    let cachedLayoutRestoreMs: number[] = [];
     if (cachedLayouts > 0) {
       const layoutKey = `${getServerId()}:${workspace.workspaceId}`;
       await page.waitForFunction((key) => {
@@ -352,9 +364,12 @@ test("profile populated sidebar interactions", async ({ page }, testInfo) => {
         },
         { count: cachedLayouts, prefix: cachedLayoutPrefix },
       );
-      await page.reload({ waitUntil: "commit" });
-      await expect(initialChat).toHaveAttribute("aria-selected", "true", { timeout: 90_000 });
+      cachedLayoutRestoreMs = await sampleCachedLayoutRestore(page, initialChat);
     }
+    const restoredChatTabs = await page
+      .getByTestId("workspace-tabs-scroll")
+      .getByTestId(/^workspace-tab-agent_/)
+      .count();
     const rowPrefix = `sidebar-workspace-row-${getServerId()}:`;
     const rows = page.getByTestId(new RegExp(`^${rowPrefix}`));
     await expect(rows.first()).toBeVisible({ timeout: 90_000 });
@@ -446,7 +461,7 @@ test("profile populated sidebar interactions", async ({ page }, testInfo) => {
       });
     }
 
-    const historyOpenTimings = await sampleHistoryNavigation(page, agents[0]!.id, sample);
+    const historyOpenTimings = await sampleHistoryNavigation(page, sample);
     await sampleSettingsNavigation(page, sample);
     const globalNewWorkspaceVisibleMs = await sampleGlobalNewWorkspace(page, sample);
     await sampleProjectWorkspace(page, sample);
@@ -471,6 +486,8 @@ test("profile populated sidebar interactions", async ({ page }, testInfo) => {
         seedWorkspacesMs,
         cachedLayouts,
         localCachedLayouts,
+        cachedLayoutRestoreMs,
+        restoredChatTabs,
         grouping: statusGrouping ? "status" : "project",
         visibleRows: targets.length,
         byAction,
