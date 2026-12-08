@@ -302,7 +302,9 @@ describe("searchDirectoryEntries", () => {
     const root = path.join(searchRoot, "browse-order");
     mkdirSync(root);
     writeFileSync(path.join(root, "a.txt"), "");
-    writeFileSync(path.join(root, "b.txt"), "");
+    for (let index = 0; index < 150; index++) {
+      writeFileSync(path.join(root, `b-${index}.txt`), "");
+    }
     mkdirSync(path.join(root, "z-directory"));
 
     await expect(

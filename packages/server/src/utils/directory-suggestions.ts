@@ -1,4 +1,4 @@
-import type { Dirent, Stats } from "node:fs";
+import type { Dir, Dirent, Stats } from "node:fs";
 import * as fs from "node:fs/promises";
 import path from "node:path";
 import pLimit from "p-limit";
@@ -106,6 +106,7 @@ const DEFAULT_LIMIT = 30;
 const MAX_LIMIT = 100;
 const DEFAULT_MAX_DEPTH = 12;
 const DEFAULT_MAX_ENTRIES_SCANNED = 20_000;
+const BROWSE_BATCH_SIZE = 128;
 const DIRECTORY_LIST_CACHE_TTL_MS = 8_000;
 const DIRECTORY_LIST_CACHE_MAX_ENTRIES = 4_000;
 const GIT_IGNORED_PATHS_CACHE_TTL_MS = 8_000;
@@ -126,6 +127,26 @@ const NO_MATCH_TIER = 5;
 // thread between them instead of both.
 const filesystemCalls = pLimit(2);
 const pendingFilesystemCalls = new Map<string, Promise<unknown>>();
+const browseFilesystemCalls = new Map<string, ReturnType<typeof pLimit>>();
+
+function browseFilesystemCall<T>(directory: string, call: () => Promise<T>): Promise<T> {
+  let queue = browseFilesystemCalls.get(directory);
+  if (!queue) {
+    queue = pLimit(1);
+    browseFilesystemCalls.set(directory, queue);
+  }
+  const current = queue;
+  // Concurrent browsers of one stalled directory should occupy only one shared slot.
+  return current(() => filesystemCalls(call)).finally(() => {
+    if (
+      current.activeCount === 0 &&
+      current.pendingCount === 0 &&
+      browseFilesystemCalls.get(directory) === current
+    ) {
+      browseFilesystemCalls.delete(directory);
+    }
+  });
+}
 
 function sharedFilesystemCall<T>(key: string, call: () => Promise<T>): Promise<T> {
   const pending = pendingFilesystemCalls.get(key);
@@ -347,39 +368,100 @@ interface SearchInput {
 
 async function searchChildren(input: SearchInput): Promise<RankedEntry[]> {
   const typedParent = path.resolve(input.root, input.plan.parentPart || ".");
-  const parent = await realpath(typedParent).catch(() => null);
-  if (!parent || !isPathInsideRoot(input.root, parent)) return [];
+  const resolvedParent = await realpath(typedParent).catch(() => null);
+  if (!resolvedParent || !isPathInsideRoot(input.root, resolvedParent)) return [];
+  const parent = resolvedParent;
   if (isGitIgnoredPath(parent, input)) return [];
   const visibleParent = await withResolvedSpelling(typedParent, parent);
   // Browsing inside an excluded path is explicit: the caller typed it, so list what is there.
   const discoveryInput = isInsideExcludedPath(parent, input)
     ? { ...input, excludedDiscoveryPaths: new Set<string>() }
     : input;
+  const relativeParent = normalizeRelativePath(input.root, visibleParent);
+  const blankQueryRank = input.plan.normalizedQuery
+    ? null
+    : {
+        ...rankPathMatch(null),
+        depth: relativeParent === "." ? 1 : relativeParent.split("/").length + 1,
+      };
   const ranked: RankedEntry[] = [];
-  for await (const entry of readChildren(parent)) {
-    if (!staysInsideRoot(entry, input.root) || !shouldDiscover(entry, discoveryInput)) continue;
-    const candidate: TraversedEntry = {
-      ...entry,
-      visiblePath: path.join(visibleParent, entry.name),
-      depth: 1,
-    };
-    if (!shouldSuggest(candidate, input)) continue;
-    insertRankedChild(ranked, rank(candidate, input), input.limit);
+  const dir = await browseFilesystemCall(parent, () =>
+    fs.opendir(parent, { bufferSize: BROWSE_BATCH_SIZE }),
+  ).catch(() => null);
+  if (!dir) return [];
+  try {
+    while (true) {
+      const batch = await browseFilesystemCall(parent, () => readBrowseBatch(dir)).catch(
+        () => null,
+      );
+      if (!batch) return [];
+      await rankBatch(batch);
+      if (batch.length < BROWSE_BATCH_SIZE) return ranked;
+    }
+  } finally {
+    await dir.close().catch(() => undefined);
   }
-  return ranked;
+
+  async function rankBatch(batch: Dirent[]): Promise<void> {
+    for (const dirent of batch) {
+      const raw = toRawChildEntry(dirent);
+      if (!raw) continue;
+      const entry =
+        raw.kind === "symlink"
+          ? await resolveChild(parent, raw)
+          : {
+              name: raw.name,
+              kind: raw.kind,
+              resolvedPath: path.join(parent, raw.name),
+              viaSymlink: false,
+            };
+      if (!entry || !staysInsideRoot(entry, input.root) || !shouldDiscover(entry, discoveryInput))
+        continue;
+      const candidate: TraversedEntry = {
+        ...entry,
+        visiblePath:
+          parent === visibleParent && !entry.viaSymlink
+            ? entry.resolvedPath
+            : path.join(visibleParent, entry.name),
+        depth: 1,
+      };
+      if (!shouldSuggest(candidate, input)) continue;
+      const scored = blankQueryRank
+        ? { ...blankQueryRank, path: candidate.visiblePath, kind: candidate.kind }
+        : rank(candidate, input);
+      insertRankedChild(ranked, scored, input.limit);
+    }
+  }
+}
+
+async function readBrowseBatch(dir: Dir): Promise<Dirent[]> {
+  const entries: Dirent[] = [];
+  while (entries.length < BROWSE_BATCH_SIZE) {
+    const dirent = await dir.read();
+    if (!dirent) break;
+    entries.push(dirent);
+  }
+  return entries;
 }
 
 function insertRankedChild(ranked: RankedEntry[], candidate: RankedEntry, limit: number): void {
-  if (ranked.length === limit && compareRank(candidate, ranked[limit - 1]!) >= 0) return;
+  if (ranked.length === limit && compareBrowseRank(candidate, ranked[limit - 1]!) >= 0) return;
   let low = 0;
   let high = ranked.length;
   while (low < high) {
     const middle = (low + high) >>> 1;
-    if (compareRank(candidate, ranked[middle]!) < 0) high = middle;
+    if (compareBrowseRank(candidate, ranked[middle]!) < 0) high = middle;
     else low = middle + 1;
   }
   ranked.splice(low, 0, candidate);
   if (ranked.length > limit) ranked.pop();
+}
+
+function compareBrowseRank(left: RankedEntry, right: RankedEntry): number {
+  // A stable rank tie previously inherited the input's name ordering.
+  return (
+    compareRank(left, right) || path.basename(left.path).localeCompare(path.basename(right.path))
+  );
 }
 
 async function searchTree(
