@@ -2397,6 +2397,16 @@ function normalizeStringSet(values: Iterable<string>): Set<string> {
   return next;
 }
 
+function collectOpenTabIds(root: SplitNode): ReadonlySet<string> {
+  const openTabIds = new Set<string>();
+  for (const pane of collectAllPanesIncludingHidden(root)) {
+    for (const tab of (pane as SplitPaneInternal).tabs) {
+      openTabIds.add(tab.tabId);
+    }
+  }
+  return openTabIds;
+}
+
 function normalizeParentTabMap(input: {
   raw: unknown;
   root: SplitNode;
@@ -2407,8 +2417,7 @@ function normalizeParentTabMap(input: {
 
   const next: Record<string, string> = {};
   const entries = Object.entries(input.raw);
-  const openTabIds =
-    entries.length > 8 ? new Set(collectAllTabs(input.root).map((tab) => tab.tabId)) : null;
+  const openTabIds = entries.length > 8 ? collectOpenTabIds(input.root) : null;
   const isOpen = (tabId: string) =>
     openTabIds?.has(tabId) ?? findPaneContainingTab(input.root, tabId) !== null;
   for (const [rawChildId, rawParentId] of entries) {
