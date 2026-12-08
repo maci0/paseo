@@ -1103,40 +1103,48 @@ export class WorkspaceDirectory {
     if (project?.archivedAt) return undefined;
     const projects = project ? [project] : [];
     const cursor = request.page?.cursor ?? null;
-    const { listedCount, records } = this.selectVisibleActivityRecords(
+    const { listedCount, requested } = await this.selectVisibleActivityRecords(
       projected,
       request.filter?.includeBackground === true,
     );
     if (listedCount <= limit) return undefined;
-    const page = await this.selectWorkspacePage(this.activityPager, records, sort, limit, cursor);
-    const requested = await collectWorkspaceIds(records);
+    const page = await this.selectWorkspacePage(this.activityPager, projected, sort, limit, cursor);
     const selected = await workspaceRegistry.getMany(
       page.pagedEntries.map((row) => row.workspaceId),
     );
     if (!this.matchesProjectedPage(page.pagedEntries, selected)) return undefined;
 
-    const previews = records.length
-      ? await this.buildPagePreviews(selected, projects, requested, false, records)
+    const previews = projected.length
+      ? await this.buildPagePreviews(selected, projects, requested, false, projected)
       : [];
     return {
       entries: await this.hydratePage(previews, selected, false, true),
-      emptyProjects: cursor || records.length ? [] : this.emptyProjectsFromRecords([], projects),
+      emptyProjects: cursor || projected.length ? [] : this.emptyProjectsFromRecords([], projects),
       pageInfo: { nextCursor: page.nextCursor, prevCursor: cursor, hasMore: page.hasMore },
     };
   }
 
-  private selectVisibleActivityRecords(
+  private async selectVisibleActivityRecords(
     projected: WorkspaceActivityRecord[],
     includeBackground: boolean,
   ) {
-    const records: WorkspaceActivityRecord[] = [];
+    const requested = new Set<string>();
     let listedCount = 0;
-    for (const row of projected) {
-      if (this.deps.workspaceRegistry.isPublicationDeferred?.(row.workspaceId)) continue;
-      listedCount++;
-      if (includeBackground || !row.background) records.push(row);
+    let visibleCount = 0;
+    for (let start = 0; start < projected.length; start += WORKSPACE_ID_BATCH_SIZE) {
+      if (start > 0) await setImmediate();
+      const end = Math.min(projected.length, start + WORKSPACE_ID_BATCH_SIZE);
+      for (let index = start; index < end; index++) {
+        const row = projected[index]!;
+        if (this.deps.workspaceRegistry.isPublicationDeferred?.(row.workspaceId)) continue;
+        listedCount++;
+        if (!includeBackground && row.background) continue;
+        projected[visibleCount++] = row;
+        requested.add(row.workspaceId);
+      }
     }
-    return { records, listedCount };
+    projected.length = visibleCount;
+    return { requested, listedCount };
   }
 
   private matchesProjectedPage(
@@ -1225,14 +1233,15 @@ export class WorkspaceDirectory {
   }
 }
 
+const WORKSPACE_ID_BATCH_SIZE = 8_192;
+
 async function collectWorkspaceIds(
   records: readonly WorkspaceActivityRecord[],
 ): Promise<Set<string>> {
   const ids = new Set<string>();
-  const batchSize = 8_192;
-  for (let start = 0; start < records.length; start += batchSize) {
+  for (let start = 0; start < records.length; start += WORKSPACE_ID_BATCH_SIZE) {
     if (start > 0) await setImmediate();
-    const end = Math.min(records.length, start + batchSize);
+    const end = Math.min(records.length, start + WORKSPACE_ID_BATCH_SIZE);
     for (let index = start; index < end; index++) ids.add(records[index]!.workspaceId);
   }
   return ids;
