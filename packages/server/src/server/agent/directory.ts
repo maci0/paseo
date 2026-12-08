@@ -525,6 +525,7 @@ export class AgentDirectory {
         workspaceId: string | undefined,
       ) => ProjectPlacementPayload | null | Promise<ProjectPlacementPayload | null>;
     },
+    signal?: AbortSignal,
   ): Promise<
     | (AsyncIterable<AgentDirectoryCandidate[]> & {
         historyBoundary?: () => { updatedAt: number; id?: string };
@@ -536,10 +537,12 @@ export class AgentDirectory {
       byUpdatedAt,
       search && matches
         ? async (workspaceId) => {
+            signal?.throwIfAborted();
             const project = await search.getPlacement(workspaceId);
             return project !== null && matches({ agent: {}, project });
           }
         : undefined,
+      signal,
     );
     if (!records) return null;
     const candidates = this.selectCandidateBatches(records, filter, null);
