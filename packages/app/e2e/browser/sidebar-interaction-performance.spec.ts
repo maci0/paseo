@@ -1,8 +1,9 @@
 import { writeFile } from "node:fs/promises";
-import type { CDPSession, Page } from "@playwright/test";
+import type { CDPSession, Page, TestInfo } from "@playwright/test";
 import { test, expect } from "../support/fixtures";
 import { openAgentRoute } from "../support/helpers/mock-agent";
-import { seedWorkspace, type SeededWorkspace } from "../support/helpers/seed-client";
+import { connectSeedClient } from "../support/helpers/seed-client";
+import { createTempGitRepo } from "../support/helpers/workspace";
 import { getServerId } from "../support/helpers/server-id";
 import { selectSidebarStatusGrouping } from "../support/helpers/sidebar";
 
@@ -33,6 +34,43 @@ async function measure(cdp: CDPSession, action: () => Promise<void>) {
     styleMs: ms("RecalcStyleDuration"),
     automationWallMs,
   };
+}
+
+async function observeActions(cdp: CDPSession, testInfo: TestInfo) {
+  const collectCpuProfile = process.env.PASEO_SIDEBAR_INTERACTION_CPU_PROFILE === "1";
+  const profiledAction = process.env.PASEO_SIDEBAR_INTERACTION_PROFILE_ACTION;
+  if (collectCpuProfile || profiledAction) await cdp.send("Profiler.enable");
+  if (collectCpuProfile && !profiledAction) {
+    await cdp.send("Profiler.start");
+  }
+  const byAction: Record<string, Awaited<ReturnType<typeof measure>>[]> = {};
+  async function saveCpuProfile(name: string) {
+    const { profile } = await cdp.send("Profiler.stop");
+    const path = testInfo.outputPath(name);
+    await writeFile(path, JSON.stringify(profile));
+    await testInfo.attach(name, { path, contentType: "application/json" });
+  }
+
+  async function sample(action: string, operation: () => Promise<void>) {
+    const results = (byAction[action] ??= []);
+    const capture = action === profiledAction;
+    if (capture) await cdp.send("Profiler.start");
+    results.push(await measure(cdp, operation));
+    if (capture) await saveCpuProfile(`${action}-${results.length}.cpuprofile`);
+  }
+
+  function finish() {
+    if (profiledAction) {
+      expect(
+        byAction[profiledAction]?.length ?? 0,
+        `No samples for ${profiledAction}`,
+      ).toBeGreaterThan(0);
+    } else if (collectCpuProfile) {
+      return saveCpuProfile("sidebar-interaction.cpuprofile");
+    }
+  }
+
+  return { byAction, sample, finish };
 }
 
 async function point(page: Page, testId: string) {
@@ -219,23 +257,48 @@ async function sampleGlobalNewWorkspace(
   return outcomes;
 }
 
+async function seedProfileWorkspace(
+  client: Awaited<ReturnType<typeof connectSeedClient>>,
+  index: number,
+) {
+  const repo = await createTempGitRepo(`sidebar-perf-${index}-`);
+  try {
+    const { workspace, error } = await client.createWorkspace({
+      source: { kind: "directory", path: repo.path },
+    });
+    if (!workspace) throw new Error(error ?? `Failed to create workspace ${index}`);
+    return {
+      workspaceId: workspace.id,
+      projectId: workspace.projectId,
+      repoPath: repo.path,
+      cleanup: repo.cleanup,
+    };
+  } catch (error) {
+    await repo.cleanup();
+    throw error;
+  }
+}
+
 test("profile populated sidebar interactions", async ({ page }, testInfo) => {
   test.skip(!enabled, "Run with PASEO_SIDEBAR_INTERACTION_PERF_E2E=1");
-  test.setTimeout(180_000);
   if (!Number.isSafeInteger(workload) || workload < 4)
     throw Error("Expected at least four workspaces");
+  test.setTimeout(Math.max(180_000, workload * 1_000));
   if (!Number.isSafeInteger(cachedLayouts) || cachedLayouts < 0) {
     throw Error("Expected a nonnegative saved layout count");
   }
-  const workspaces: SeededWorkspace[] = [];
+  const client = await connectSeedClient();
+  const workspaces: Awaited<ReturnType<typeof seedProfileWorkspace>>[] = [];
   try {
+    const started = performance.now();
     for (let index = 0; index < workload; index++) {
-      workspaces.push(await seedWorkspace({ repoPrefix: `sidebar-perf-${index}-` }));
+      workspaces.push(await seedProfileWorkspace(client, index));
     }
+    const seedWorkspacesMs = performance.now() - started;
     const workspace = workspaces.at(-1)!;
     const agents = await Promise.all(
       Array.from({ length: 8 }, (_, index) =>
-        workspace.client.createAgent({
+        client.createAgent({
           provider: "mock",
           modeId: "load-test",
           model: "ten-second-stream",
@@ -301,15 +364,7 @@ test("profile populated sidebar interactions", async ({ page }, testInfo) => {
     );
     const cdp = await page.context().newCDPSession(page);
     await cdp.send("Performance.enable");
-    const collectCpuProfile = process.env.PASEO_SIDEBAR_INTERACTION_CPU_PROFILE === "1";
-    if (collectCpuProfile) {
-      await cdp.send("Profiler.enable");
-      await cdp.send("Profiler.start");
-    }
-    const byAction: Record<string, Awaited<ReturnType<typeof measure>>[]> = {};
-    async function sample(action: string, operation: () => Promise<void>) {
-      (byAction[action] ??= []).push(await measure(cdp, operation));
-    }
+    const { byAction, sample, finish } = await observeActions(cdp, testInfo);
 
     for (let index = 0; index < samples; index++) {
       const target = targets[index % targets.length]!;
@@ -379,15 +434,7 @@ test("profile populated sidebar interactions", async ({ page }, testInfo) => {
     await sampleProjectWorkspace(page, sample);
     await sampleNewChat(page, sample);
 
-    if (collectCpuProfile) {
-      const { profile } = await cdp.send("Profiler.stop");
-      const path = testInfo.outputPath("sidebar-interaction.cpuprofile");
-      await writeFile(path, JSON.stringify(profile));
-      await testInfo.attach("sidebar-interaction.cpuprofile", {
-        path,
-        contentType: "application/json",
-      });
-    }
+    await finish();
 
     if (cachedLayouts > 0) {
       const retained = await page.evaluate((prefix) => {
@@ -402,6 +449,7 @@ test("profile populated sidebar interactions", async ({ page }, testInfo) => {
     const data = JSON.stringify(
       {
         workspaces: workload,
+        seedWorkspacesMs,
         cachedLayouts,
         localCachedLayouts,
         grouping: statusGrouping ? "status" : "project",
@@ -419,6 +467,8 @@ test("profile populated sidebar interactions", async ({ page }, testInfo) => {
       contentType: "application/json",
     });
   } finally {
-    await Promise.all(workspaces.map((workspace) => workspace.cleanup()));
+    await Promise.allSettled(workspaces.map(({ projectId }) => client.removeProject(projectId)));
+    await client.close().catch(() => undefined);
+    await Promise.allSettled(workspaces.map((workspace) => workspace.cleanup()));
   }
 });

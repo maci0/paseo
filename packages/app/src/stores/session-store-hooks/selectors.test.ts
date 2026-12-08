@@ -5,6 +5,7 @@ import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import {
   composeWorkspaceStructure,
   createWorkspaceStructureProjectsSelector,
+  getHostCatalogSelector,
   selectHasWorkspaces,
   selectHydratedWorkspaceServerIds,
   selectWorkspaceDirectoryServerIds,
@@ -335,6 +336,28 @@ describe("selectWorkspaceFields", () => {
 });
 
 describe("workspace structure composition", () => {
+  it("reuses the host catalog across mounts and invalidates it when projects change", () => {
+    const workspace = createWorkspace({ id: "workspace-a" });
+    const workspaces = new Map([[workspace.id, workspace]]);
+    const project = projectDescriptorFromTestWorkspace(workspace);
+    const projects = new Map([[workspace.projectId, project]]);
+    const before = getHostCatalogSelector([SERVER_ID])({
+      sessions: { [SERVER_ID]: { workspaces, projects } },
+    });
+
+    const reopened = getHostCatalogSelector([SERVER_ID]);
+    expect(reopened({ sessions: { [SERVER_ID]: { workspaces, projects } } })).toBe(before);
+    const renamed = new Map([[workspace.projectId, { ...project, projectDisplayName: "Renamed" }]]);
+    expect(
+      reopened({ sessions: { [SERVER_ID]: { workspaces, projects: renamed } } })[0]?.projectName,
+    ).toBe("Renamed");
+    expect(
+      getHostCatalogSelector(["other-server"])({
+        sessions: { [SERVER_ID]: { workspaces, projects } },
+      }),
+    ).toEqual([]);
+  });
+
   it("reuses structure when unrelated session state changes", () => {
     const workspace = createWorkspace({ id: "workspace-a" });
     const workspaces = new Map([[workspace.id, workspace]]);
@@ -632,4 +655,75 @@ it("applies manual order only when requested without mutating the automatic base
     "h:b",
     "h:a",
   ]);
+  expect(composeWorkspaceStructure(input).projects).toBe(input.projects);
 });
+
+it.skipIf(process.env.PASEO_BENCH_WORKSPACE_COMPOSE !== "1")(
+  "measures automatic composition across one million projects",
+  () => {
+    const projects = Array.from({ length: 1_000_000 }, (_, index) => ({
+      viewKey: String(index),
+      projectKey: "fixture",
+      projectName: "Fixture",
+      projectKind: "git" as const,
+      iconWorkingDir: "/fixture",
+      hosts: [],
+      workspaceKeys: [],
+    }));
+    const input = { projects, projectOrder: [] };
+    const manual = { ...input, workspaceOrderByProject: {} };
+    const arrayCopy: number[] = [];
+    const reuse: number[] = [];
+    for (let iteration = 0; iteration < 100; iteration++) {
+      let start = performance.now();
+      const copied = composeWorkspaceStructure(manual);
+      arrayCopy.push(performance.now() - start);
+      start = performance.now();
+      const reused = composeWorkspaceStructure(input);
+      reuse.push(performance.now() - start);
+      expect(copied.projects.length).toBe(projects.length);
+      expect(reused.projects).toBe(projects);
+    }
+    for (const [path, samples] of Object.entries({ arrayCopy, reuse })) {
+      samples.sort((a, b) => a - b);
+      process.stdout.write(
+        JSON.stringify({ path, medianMs: samples[50], p95Ms: samples[94] }) + "\n",
+      );
+    }
+  },
+  30_000,
+);
+
+it.skipIf(process.env.PASEO_BENCH_HOST_CATALOG !== "1")(
+  "measures reopening the same 100,000-project host catalog",
+  () => {
+    const workspaces = new Map<string, WorkspaceDescriptor>();
+    const projects = new Map<string, ProjectDescriptor>();
+    for (let index = 0; index < 100_000; index++) {
+      const id = `project-${index}`;
+      const workspace = createWorkspace({ id, projectId: id, projectDisplayName: id });
+      workspaces.set(id, workspace);
+      projects.set(id, projectDescriptorFromTestWorkspace(workspace));
+    }
+    const state = { sessions: { [SERVER_ID]: { workspaces, projects } } };
+    const warmed = getHostCatalogSelector([SERVER_ID])(state);
+    const rebuild: number[] = [];
+    const reuse: number[] = [];
+    for (let sample = 0; sample < 12; sample++) {
+      let start = performance.now();
+      const fresh = createWorkspaceStructureProjectsSelector([SERVER_ID])(state);
+      rebuild.push(performance.now() - start);
+      start = performance.now();
+      const reopened = getHostCatalogSelector([SERVER_ID])(state);
+      reuse.push(performance.now() - start);
+      expect(fresh.length).toBe(warmed.length);
+      expect(reopened).toBe(warmed);
+    }
+    for (const [path, samples] of Object.entries({ rebuild, reuse })) {
+      samples.sort((a, b) => a - b);
+      const medianMs = (samples[5] + samples[6]) / 2;
+      process.stdout.write(JSON.stringify({ path, medianMs }) + "\n");
+    }
+  },
+  30_000,
+);
