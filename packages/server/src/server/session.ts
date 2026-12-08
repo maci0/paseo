@@ -320,9 +320,9 @@ import {
 } from "../services/github-service.js";
 import type { ForgeService } from "../services/forge-service.js";
 import {
-  compareWorkspaceObservationPriority,
   projectWorkspaceDescriptorRecord,
   resolveWorkspaceDescriptorName,
+  sortWorkspaceObservationTargets,
   resolveWorkspaceRootAgent,
   registeredWorkspaceIdsOnCheckout,
   WorkspaceDirectory,
@@ -8118,13 +8118,13 @@ export class Session {
     const all = this.wantsEvent("checkout_status_update")
       ? await this.workspaceDirectory.listObservationTargets()
       : [];
-    const entries = [...this.workspaceUpdatesSubscriptions.values()]
-      .flatMap((subscription) =>
-        [...subscription.lastEmittedByWorkspaceId.values()].flatMap((update) =>
-          update.kind === "upsert" ? [update.workspace] : [],
-        ),
-      )
-      .sort(compareWorkspaceObservationPriority);
+    const targets: WorkspaceDescriptorPayload[] = [];
+    for (const subscription of this.workspaceUpdatesSubscriptions.values()) {
+      for (const update of subscription.lastEmittedByWorkspaceId.values()) {
+        if (update.kind === "upsert") targets.push(update.workspace);
+      }
+    }
+    const entries = sortWorkspaceObservationTargets(targets);
     this.workspaceGitObserver.reconcileObservers(
       this.wantsEvent("checkout_status_update") ? [...entries, ...all] : entries,
     );
