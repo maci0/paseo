@@ -82,6 +82,24 @@ export class SqliteWorkspaceRegistryStorage<T> {
     });
   }
 
+  readRecordsById(ids: readonly string[]): Map<string, unknown> {
+    return this.database.read((sql) => {
+      const records = new Map<string, unknown>();
+      const batchSize = 512;
+      for (let offset = 0; offset < ids.length; offset += batchSize) {
+        const batch = ids.slice(offset, offset + batchSize);
+        const parameters = batch.map(() => "?").join(", ");
+        for (const row of sql.iterate<{ id: string; record: string }>(
+          `SELECT id, record FROM workspace_registry_records WHERE id IN (${parameters})`,
+          ...batch,
+        )) {
+          records.set(row.id, JSON.parse(row.record));
+        }
+      }
+      return records;
+    });
+  }
+
   readActiveProject(projectId: string, read: (id: string, json: string) => void): void {
     this.database.read((sql) => {
       for (const row of sql.iterate<{ id: string; record: string }>(

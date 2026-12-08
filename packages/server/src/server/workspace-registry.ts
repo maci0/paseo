@@ -197,6 +197,7 @@ export interface WorkspaceRegistry {
   listActiveForProject?(projectId: string): Promise<PersistedWorkspaceRecord[]>;
   listAtPath?(cwd: string): Promise<PersistedWorkspaceRecord[]>;
   get(workspaceId: string): Promise<PersistedWorkspaceRecord | null>;
+  getMany?(workspaceIds: readonly string[]): Promise<PersistedWorkspaceRecord[]>;
   update(
     workspaceId: string,
     updater: (record: PersistedWorkspaceRecord) => PersistedWorkspaceRecord,
@@ -334,6 +335,31 @@ class FileBackedRegistry<TRecord extends RegistryRecord> {
     if (storage) return this.readStoredRecord(storage, id);
     await this.load();
     return this.cache.get(id) ?? null;
+  }
+
+  async getMany(ids: readonly string[]): Promise<TRecord[]> {
+    if (ids.length === 0) return [];
+    if (ids.length === 1) {
+      const record = await this.get(ids[0]!);
+      return record ? [record] : [];
+    }
+    const uniqueIds = [...new Set(ids)];
+    const storage = this.coldStorage();
+    const records: TRecord[] = [];
+    if (storage) {
+      const found = storage.readRecordsById(uniqueIds);
+      for (const id of uniqueIds) {
+        const record = found.get(id);
+        if (record !== undefined) records.push(this.schema.parse(record));
+      }
+      return records;
+    }
+    await this.load();
+    for (const id of uniqueIds) {
+      const record = this.cache.get(id);
+      if (record) records.push(record);
+    }
+    return records;
   }
 
   protected async readAtPath(
