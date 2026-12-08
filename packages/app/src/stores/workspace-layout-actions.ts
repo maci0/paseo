@@ -1449,7 +1449,7 @@ export function getFocusedBrowserId(layout: WorkspaceLayout | null | undefined):
   if (!focusedPane?.focusedTabId || focusedPane.hidden === true) {
     return null;
   }
-  const focusedTab = collectAllTabs(layout.root).find(
+  const focusedTab = (focusedPane as SplitPaneInternal).tabs.find(
     (tab) => tab.tabId === focusedPane.focusedTabId,
   );
   return focusedTab?.target.kind === "browser" ? focusedTab.target.browserId : null;
