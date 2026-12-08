@@ -553,6 +553,9 @@ test("archive search skips untitled records only when placement cannot match", a
     expect(await read(async (workspaceId) => workspaceId === "one")).toEqual([
       "untitled",
       "titled",
+    ]);
+    expect(await read(async (workspaceId) => workspaceId === undefined)).toEqual([
+      "titled",
       "unassigned",
     ]);
     expect(
@@ -571,6 +574,12 @@ test("archive search skips untitled records only when placement cannot match", a
       "unassigned",
     ]);
     expect((await iterator.next()).done).toBe(true);
+    for (let index = 0; index < 4097; index++) {
+      catalog.upsert({ ...base, id: `dense-${index}`, workspaceId: "dense" });
+    }
+    const dense = await read(async (workspaceId) => workspaceId === "dense");
+    expect(dense).toHaveLength(4100);
+    expect(dense[0]).toBe("untitled");
   } finally {
     db.close();
   }
