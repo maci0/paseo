@@ -28,6 +28,7 @@ import {
 } from "./state";
 import { isWeb } from "@/constants/platform";
 import { createValidatedPersistStorage } from "@/storage/validated-persist-storage";
+import { createPersistOverflowStorage } from "@/storage/persist-overflow";
 import { deferWebPersistWrites } from "@/storage/deferred-web-persist-storage";
 export type {
   DesktopSidebarState,
@@ -146,8 +147,13 @@ const projectPanelState = (() => {
   };
 })();
 
+const browser = isWeb && typeof window !== "undefined";
+const panelBackingStorage =
+  browser && typeof indexedDB !== "undefined"
+    ? createPersistOverflowStorage(() => window.localStorage, indexedDB)
+    : AsyncStorage;
 const validatedPanelStorage = createValidatedPersistStorage(
-  AsyncStorage,
+  panelBackingStorage,
   PanelPersistedStateSchema,
   {
     skipUnchanged: true,
@@ -155,10 +161,9 @@ const validatedPanelStorage = createValidatedPersistStorage(
     serialize: createPanelSerializer(),
   },
 );
-const panelStorage =
-  isWeb && typeof window !== "undefined"
-    ? deferWebPersistWrites(validatedPanelStorage, window)
-    : validatedPanelStorage;
+const panelStorage = browser
+  ? deferWebPersistWrites(validatedPanelStorage, window)
+  : validatedPanelStorage;
 
 export const usePanelStore = create<PanelState>()(
   persist(
