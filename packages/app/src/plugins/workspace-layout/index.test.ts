@@ -777,7 +777,7 @@ describe("panels", () => {
           ?.selectedEntryPath,
       ).toBe("src/a.ts"),
     );
-    expect(usePanelStore.getState().expandedPathsByWorkspace[stateKey]).toContain("src");
+    expect(usePanelStore.getState().expandedPathsByWorkspace.get(stateKey)).toContain("src");
   });
 
   const rejected: PluginPanelTarget[] = [

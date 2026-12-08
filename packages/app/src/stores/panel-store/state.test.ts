@@ -1,7 +1,11 @@
+import { PanelPathCatalog } from "./path-catalog";
 import { subscribeMobilePanelSelection } from "@/mobile-panels/selection";
 import { beforeEach, describe, expect, it } from "vitest";
 import { usePanelStore } from ".";
 import {
+  createPanelPersistenceSchemas,
+  createPanelSerializer,
+  createPanelWriteSchema,
   DEFAULT_TREE_RAIL_WIDTH,
   migratePanelState,
   selectIsAgentListOpen,
@@ -20,6 +24,76 @@ function makePanelState(overrides: Partial<PanelCoreState> = {}): PanelCoreState
     ...overrides,
   };
 }
+
+it("reuses validated panel paths and checks replacement arrays", () => {
+  const schema = createPanelWriteSchema();
+  const paths = ["src"];
+  const catalog = { workspace: paths };
+  const original = schema.parse({ expandedPathsByWorkspace: catalog });
+  const resized = schema.parse({ expandedPathsByWorkspace: catalog, sidebarWidth: 400 });
+  expect(resized.expandedPathsByWorkspace).toBe(original.expandedPathsByWorkspace);
+  const changed = schema.parse({ expandedPathsByWorkspace: { ...catalog, other: ["docs"] } });
+  expect(changed.expandedPathsByWorkspace?.workspace).toBe(
+    original.expandedPathsByWorkspace?.workspace,
+  );
+  expect(
+    schema.safeParse({ expandedPathsByWorkspace: { ...catalog, workspace: [1] } }).success,
+  ).toBe(false);
+});
+
+it("reuses validated path catalogs after reading storage", () => {
+  const { readSchema, writeSchema } = createPanelPersistenceSchemas();
+  const read = readSchema.parse({ expandedPathsByWorkspace: { workspace: ["src"] } });
+  const updated = writeSchema.parse({ ...read, sidebarWidth: 420 });
+  expect(updated.expandedPathsByWorkspace).toBe(read.expandedPathsByWorkspace);
+  expect(readSchema.safeParse({ expandedPathsByWorkspace: { workspace: [1] } }).success).toBe(
+    false,
+  );
+});
+
+it("preserves the JSON envelope when cached panel paths are reused or replaced", () => {
+  const serialize = createPanelSerializer();
+  const expandedPathsByWorkspace = { 'workspace"': ["src\nnext"] };
+  const collapsedFilePathsByWorkspace = { other: ["\\"] };
+  for (const value of [
+    { state: {} },
+    { state: { expandedPathsByWorkspace }, version: 0 },
+    { state: { expandedPathsByWorkspace, collapsedFilePathsByWorkspace, sidebarWidth: 400 } },
+    { state: { expandedPathsByWorkspace: {}, collapsedFilePathsByWorkspace }, version: 17 },
+  ]) {
+    expect(JSON.parse(serialize(value))).toEqual(value);
+  }
+});
+
+it("round-trips changed path buckets without mutating earlier snapshots", () => {
+  const restored = PanelPathCatalog.fromRecord({ workspace: ["src"], other: ["docs"] });
+  const changed = restored.set("workspace", ["lib"]).set("__proto__", ["special"]);
+  expect(changed.get("other")).toBe(restored.get("other"));
+  expect(restored.get("workspace")).toEqual(["src"]);
+  expect(
+    PanelPathCatalog.fromRecord(JSON.parse(JSON.stringify(changed.toRecord()))).get("__proto__"),
+  ).toEqual(["special"]);
+  expect(changed.toRecord()).toEqual({
+    workspace: ["lib"],
+    other: ["docs"],
+    ["__proto__"]: ["special"],
+  });
+});
+
+it("skips repeated workspace paths while saving real changes", () => {
+  const panels = usePanelStore.getState();
+  const workspace = "repeat-path-fixture";
+  panels.setExpandedPathsForWorkspace(workspace, [".", "src"]);
+  panels.setDiffCollapsedFoldersForWorkspace(workspace, ["src"]);
+  panels.setCollapsedFilePathsForWorkspace(workspace, ["file"]);
+  const saved = usePanelStore.getState();
+  panels.setExpandedPathsForWorkspace(workspace, (paths) => [...paths]);
+  panels.setDiffCollapsedFoldersForWorkspace(workspace, ["src"]);
+  panels.setCollapsedFilePathsForWorkspace(workspace, ["file"]);
+  expect(usePanelStore.getState()).toBe(saved);
+  panels.setExpandedPathsForWorkspace(workspace, ["."]);
+  expect(usePanelStore.getState().expandedPathsByWorkspace.get(workspace)).toEqual(["."]);
+});
 
 describe("panel-store migration", () => {
   it("defaults hidden-file visibility to showing hidden files", () => {
