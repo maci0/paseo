@@ -6,6 +6,7 @@ import { connectSeedClient } from "../support/helpers/seed-client";
 import { createTempGitRepo } from "../support/helpers/workspace";
 import { getServerId } from "../support/helpers/server-id";
 import { selectSidebarStatusGrouping } from "../support/helpers/sidebar";
+import { ensureExplorerSidebar } from "../support/helpers/workspace-tabs";
 
 const enabled = process.env.PASEO_SIDEBAR_INTERACTION_PERF_E2E === "1";
 const workload = Number(process.env.PASEO_SIDEBAR_INTERACTION_WORKSPACES ?? 24);
@@ -307,6 +308,49 @@ async function seedProfileWorkspace(
   }
 }
 
+async function sampleExplorerResize(
+  page: Page,
+  workspaceKey: string,
+  sample: Awaited<ReturnType<typeof observeActions>>["sample"],
+) {
+  const explorer = await ensureExplorerSidebar(page);
+  const separator = page
+    .getByTestId("workspace-explorer-sidebar-resize-handle")
+    .getByRole("separator");
+  const widths: number[] = [];
+  for (const delta of [-60, 30, -30, 60]) {
+    const before = await explorer.boundingBox();
+    const bounds = await separator.boundingBox({ timeout: 10_000 });
+    if (!before || !bounds) throw Error("Explorer resize handle is unavailable");
+    const x = bounds.x + bounds.width / 2;
+    const y = bounds.y + bounds.height / 2;
+    await sample("explorer-resize-drag", async () => {
+      await page.mouse.move(x, y);
+      await page.mouse.down();
+      await page.mouse.move(x + delta, y, { steps: 12 });
+      await page.mouse.up();
+    });
+    await expect
+      .poll(async () => {
+        const width = (await explorer.boundingBox())?.width;
+        return width === undefined ? 0 : Math.abs(width - before.width);
+      })
+      .toBeGreaterThan(10);
+    const currentWidth = (await explorer.boundingBox())!.width;
+    await page.waitForFunction(
+      ({ key, width }) => {
+        const stored = localStorage.getItem("workspace-layout-state");
+        const persisted = stored && JSON.parse(stored).state.explorerSidebarWidthByWorkspace[key];
+        return typeof persisted === "number" && Math.abs(persisted - width) < 2;
+      },
+      { key: workspaceKey, width: currentWidth },
+      { timeout: 10_000 },
+    );
+    widths.push(currentWidth);
+  }
+  return widths;
+}
+
 async function sampleCachedLayoutRestore(page: Page, tabTestId: string) {
   await page.addInitScript((testId) => {
     const navigation = performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming;
@@ -503,6 +547,12 @@ test("profile populated sidebar interactions", async ({ page }, testInfo) => {
       });
     }
 
+    const explorerResizeWidths = await sampleExplorerResize(
+      page,
+      `${getServerId()}:${workspace.workspaceId}`,
+      sample,
+    );
+
     for (const row of targets.slice(0, 4)) {
       const target = await point(page, row.id);
       const workspaceId = row.id.slice(rowPrefix.length);
@@ -543,6 +593,7 @@ test("profile populated sidebar interactions", async ({ page }, testInfo) => {
         visibleRows: targets.length,
         byAction,
         historyOpenTimings,
+        explorerResizeWidths,
         globalNewWorkspaceVisibleMs,
       },
       null,
