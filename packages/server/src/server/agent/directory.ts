@@ -20,6 +20,7 @@ import { prepareAgentHistoryQuery } from "../agent-history-search.js";
 export type BackgroundVisibility = boolean | "workspaces";
 
 interface AgentDirectoryFilter {
+  /** An existing set is borrowed for the duration of the request. */
   workspaceIds?: Iterable<string>;
   /** Include parent chains by ID for workspace root classification. */
   includeAncestors?: boolean;
@@ -110,7 +111,8 @@ export class AgentDirectory {
   async workspaceLastUserMessageTimes(
     workspaceIds?: Iterable<string>,
   ): Promise<Map<string, string>> {
-    const requested = workspaceIds ? new Set(workspaceIds) : undefined;
+    const requested =
+      workspaceIds instanceof Set ? workspaceIds : workspaceIds && new Set(workspaceIds);
     const live = this.deps.manager.listAgents();
     const times = new Map(
       await this.deps.storage.lastUserMessageAtByWorkspace(requested, {
@@ -143,13 +145,14 @@ export class AgentDirectory {
     selectedLive: ManagedAgent[],
     records: StoredAgentRecord[],
   ): Promise<void> {
-    const selectedIds = new Set([...selectedLive, ...records].map((agent) => agent.id));
-    const liveById = new Map(live.map((agent) => [agent.id, agent]));
     const pending = [...selectedLive, ...records];
+    const selectedIds = new Set(pending.map((agent) => agent.id));
+    let liveById: Map<string, ManagedAgent> | undefined;
     for (const agent of pending) {
       const parentId = getParentAgentIdFromLabels(agent.labels);
       if (!parentId || selectedIds.has(parentId)) continue;
       selectedIds.add(parentId);
+      liveById ??= new Map(live.map((entry) => [entry.id, entry]));
       const liveParent = liveById.get(parentId);
       if (liveParent) {
         pending.push(liveParent);
@@ -195,12 +198,19 @@ export class AgentDirectory {
   }
 
   async listCandidates(filter?: AgentDirectoryFilter): Promise<AgentDirectoryCandidate[]> {
-    const requested = filter?.workspaceIds ? new Set(filter.workspaceIds) : null;
+    const workspaceIds = filter?.workspaceIds;
+    const requested =
+      workspaceIds instanceof Set ? workspaceIds : workspaceIds && new Set(workspaceIds);
     const live = this.deps.manager.listAgents();
     const records = requested
       ? await this.deps.storage.listByWorkspaces(requested, filter)
       : await this.deps.storage.listActive(filter);
-    for await (const batch of this.selectCandidateBatches([records], filter, requested, live))
+    for await (const batch of this.selectCandidateBatches(
+      [records],
+      filter,
+      requested ?? null,
+      live,
+    ))
       return batch;
     return [];
   }

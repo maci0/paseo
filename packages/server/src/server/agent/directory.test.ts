@@ -212,3 +212,17 @@ test("memoized workspace ancestry keeps cycles unresolved", () => {
   expect(resolveWorkspaceRootAgent(second, agents, roots)).toBeNull();
   expect(resolveWorkspaceRootAgent(descendant, agents, roots)).toBeNull();
 });
+
+test("reuses workspace ID sets for scoped agents and prompt recency", async () => {
+  const scope = new Set(["open"]);
+  const list = vi.spyOn(storage, "listByWorkspaces");
+  const prompts = vi.spyOn(storage, "lastUserMessageAtByWorkspace");
+
+  expect((await directory.list({ workspaceIds: scope })).map((agent) => agent.id)).toEqual([
+    "visible",
+  ]);
+  expect(list.mock.calls[0]?.[0]).toBe(scope);
+
+  await directory.workspaceLastUserMessageTimes(scope);
+  expect(prompts.mock.calls[0]?.[0]).toBe(scope);
+});
