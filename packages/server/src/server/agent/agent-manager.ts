@@ -2128,11 +2128,15 @@ export class AgentManager {
   }
 
   /** The children each loaded public agent's current runtime reports running. */
-  async listProviderSubagentActivity(): Promise<ProviderSubagentDescriptor[]> {
+  async listProviderSubagentActivity(
+    parentIds: Iterable<string> = this.runningProviderSubagents.keys(),
+  ): Promise<ProviderSubagentDescriptor[]> {
     const children: Promise<ProviderSubagentDescriptor[]>[] = [];
-    for (const [parentId, running] of this.runningProviderSubagents) {
+    for (const parentId of parentIds) {
+      const running = this.runningProviderSubagents.get(parentId);
+      if (!running?.size) continue;
       const parent = this.agents.get(parentId);
-      if (!parent || parent.internal || running.size === 0) continue;
+      if (!parent || parent.internal) continue;
       children.push(
         this.providerSubagents
           .list(parentId, running)

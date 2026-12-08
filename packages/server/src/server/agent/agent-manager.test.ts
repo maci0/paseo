@@ -14018,6 +14018,11 @@ test("a child an earlier runtime reported running is live activity only once the
     expect(await next.listProviderSubagentActivity()).toEqual([
       expect.objectContaining({ id: "provider-child", parentAgentId: parent.id }),
     ]);
+    expect(await next.listProviderSubagentActivity([])).toEqual([]);
+    expect(await next.listProviderSubagentActivity(["unrelated"])).toEqual([]);
+    expect(await next.listProviderSubagentActivity([parent.id])).toEqual([
+      expect.objectContaining({ id: "provider-child", parentAgentId: parent.id }),
+    ]);
     expect(runtimeIsCollectable(next, parent.id)).toBe(false);
 
     nextClient.sessions[0]!.pushEvent(childReport("completed"));
