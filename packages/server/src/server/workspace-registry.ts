@@ -127,16 +127,8 @@ export type WorkspaceActivityRecord = Pick<
 
 export type WorkspaceObservationRecord = Pick<
   PersistedWorkspaceRecord,
-  | "workspaceId"
-  | "projectId"
-  | "cwd"
-  | "kind"
-  | "background"
-  | "pinnedAt"
-  | "createdAt"
-  | "updatedAt"
-  | "archivedAt"
->;
+  "workspaceId" | "projectId" | "cwd" | "kind" | "background"
+> & { pinned: boolean; observationActivityMs: number };
 
 export interface WorkspaceMutation {
   kind: "upsert" | "archive" | "remove";
