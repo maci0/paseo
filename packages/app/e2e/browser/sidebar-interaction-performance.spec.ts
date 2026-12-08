@@ -124,7 +124,6 @@ async function trackHistoryOpen(page: Page) {
 
 async function sampleHistoryNavigation(
   page: Page,
-  firstSeededAgentId: string,
   sample: (action: string, operation: () => Promise<void>) => Promise<void>,
 ): Promise<HistoryOpenTiming[]> {
   const historyButton = page.getByTestId("sidebar-sessions");
@@ -149,12 +148,25 @@ async function sampleHistoryNavigation(
     await page.waitForTimeout(750);
     outcomes.push({ cached, ...outcome, mountedRows: await chatRows.count() });
     if (index === 3 && chatCount >= 100) {
-      const oldRow = page.getByTestId(`agent-row-${getServerId()}-${firstSeededAgentId}`);
-      await chatRows.first().hover();
-      await sample("history-scroll-to-older-row", async () => {
-        await page.mouse.wheel(0, 12_000);
-        await oldRow.scrollIntoViewIfNeeded();
-        await expect(oldRow).toBeInViewport();
+      const firstRow = chatRows.first();
+      const previousId = await firstRow.getAttribute("data-testid");
+      const bounds = await firstRow.boundingBox();
+      if (!bounds) throw Error("History row has no visible bounds");
+      const scrollPoint = { x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2 };
+      await page.mouse.move(scrollPoint.x, scrollPoint.y);
+      await sample("history-scroll", async () => {
+        await page.mouse.wheel(0, 1_000);
+        await expect
+          .poll(() =>
+            page.evaluate(
+              ({ x, y, selector, originalId }) => {
+                const row = document.elementFromPoint(x, y)?.closest(selector);
+                return Boolean(row && row.getAttribute("data-testid") !== originalId);
+              },
+              { ...scrollPoint, selector: HISTORY_ROW, originalId: previousId },
+            ),
+          )
+          .toBe(true);
       });
     }
     await page.goBack({ waitUntil: "commit" });
@@ -295,6 +307,17 @@ async function seedProfileWorkspace(
   }
 }
 
+async function sampleCachedLayoutRestore(page: Page, initialChat: ReturnType<Page["getByTestId"]>) {
+  const timings: number[] = [];
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const restoreStart = performance.now();
+    await page.reload({ waitUntil: "commit" });
+    await expect(initialChat).toHaveAttribute("aria-selected", "true", { timeout: 90_000 });
+    timings.push(performance.now() - restoreStart);
+  }
+  return timings;
+}
+
 test("profile populated sidebar interactions", async ({ page }, testInfo) => {
   test.skip(!enabled, "Run with PASEO_SIDEBAR_INTERACTION_PERF_E2E=1");
   if (!Number.isSafeInteger(workload) || workload < 4)
@@ -335,6 +358,7 @@ test("profile populated sidebar interactions", async ({ page }, testInfo) => {
     const initialChat = page.getByTestId(`workspace-tab-agent_${agents[0]!.id}`).first();
     await expect(initialChat).toHaveAttribute("aria-selected", "true", { timeout: 90_000 });
     const cachedLayoutPrefix = `${localCachedLayouts ? getServerId() : "srv_unconnected"}:wks_cached_`;
+    let cachedLayoutRestoreMs: number[] = [];
     if (cachedLayouts > 0) {
       const layoutKey = `${getServerId()}:${workspace.workspaceId}`;
       await page.waitForFunction((key) => {
@@ -367,9 +391,12 @@ test("profile populated sidebar interactions", async ({ page }, testInfo) => {
         },
         { count: cachedLayouts, prefix: cachedLayoutPrefix },
       );
-      await page.reload({ waitUntil: "commit" });
-      await expect(initialChat).toHaveAttribute("aria-selected", "true", { timeout: 90_000 });
+      cachedLayoutRestoreMs = await sampleCachedLayoutRestore(page, initialChat);
     }
+    const restoredChatTabs = await page
+      .getByTestId("workspace-tabs-scroll")
+      .getByTestId(/^workspace-tab-agent_/)
+      .count();
     const rowPrefix = `sidebar-workspace-row-${getServerId()}:`;
     const rows = page.getByTestId(new RegExp(`^${rowPrefix}`));
     await expect(rows.first()).toBeVisible({ timeout: 90_000 });
@@ -461,7 +488,7 @@ test("profile populated sidebar interactions", async ({ page }, testInfo) => {
       });
     }
 
-    const historyOpenTimings = await sampleHistoryNavigation(page, agents[0]!.id, sample);
+    const historyOpenTimings = await sampleHistoryNavigation(page, sample);
     await sampleSettingsNavigation(page, sample);
     const globalNewWorkspaceVisibleMs = await sampleGlobalNewWorkspace(page, sample);
     await sampleProjectWorkspace(page, sample);
@@ -486,6 +513,8 @@ test("profile populated sidebar interactions", async ({ page }, testInfo) => {
         seedWorkspacesMs,
         cachedLayouts,
         localCachedLayouts,
+        cachedLayoutRestoreMs,
+        restoredChatTabs,
         grouping: statusGrouping ? "status" : "project",
         visibleRows: targets.length,
         byAction,
