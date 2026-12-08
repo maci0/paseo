@@ -135,6 +135,19 @@ function createImportWorkspace(
   };
 }
 
+function importListingStorage(
+  records: StoredAgentRecord[],
+): Pick<AgentStorage, "visitActivePersistence" | "get"> {
+  return {
+    visitActivePersistence: async (visit) => {
+      for (const record of records) {
+        if (!record.archivedAt) visit(record);
+      }
+    },
+    get: async (id) => records.find((record) => record.id === id) ?? null,
+  };
+}
+
 function makeRequest(
   overrides: Partial<FetchRecentProviderSessionsRequestMessage> = {},
 ): FetchRecentProviderSessionsRequestMessage {
@@ -219,18 +232,16 @@ test("listImportableProviderSessions filters, sorts, limits, and projects import
       ] as ManagedAgent[],
     listImportableSessions,
   } satisfies Pick<AgentManager, "listAgents" | "listImportableSessions">;
-  const agentStorage = {
-    listAll: async () => [
-      {
+  const agentStorage = importListingStorage([
+    {
+      provider: "codex",
+      persistence: {
         provider: "codex",
-        persistence: {
-          provider: "codex",
-          sessionId: "stored-session",
-          nativeHandle: "stored-handle",
-        },
-      } as StoredAgentRecord,
-    ],
-  } satisfies Pick<AgentStorage, "listAll">;
+        sessionId: "stored-session",
+        nativeHandle: "stored-handle",
+      },
+    } as StoredAgentRecord,
+  ]);
 
   const result = await listImportableProviderSessions({
     request: makeRequest({
@@ -301,16 +312,14 @@ test("listImportableProviderSessions excludes sessions recorded in active previo
       listAgents: () => [],
       listImportableSessions,
     },
-    agentStorage: {
-      listAll: async () => [
-        {
-          id: "agent-switched",
-          provider: "codex",
-          persistence: { provider: "codex", sessionId: "codex-after-switch" },
-          previousSessions: [{ provider: "claude", sessionId: "claude-before-switch" }],
-        } as StoredAgentRecord,
-      ],
-    },
+    agentStorage: importListingStorage([
+      {
+        id: "agent-switched",
+        provider: "codex",
+        persistence: { provider: "codex", sessionId: "codex-after-switch" },
+        previousSessions: [{ provider: "claude", sessionId: "claude-before-switch" }],
+      } as StoredAgentRecord,
+    ]),
     providerSnapshotManager: { getProviderLabel: () => "Claude" },
   });
 
@@ -342,14 +351,12 @@ test("listImportableProviderSessions looks past already-imported rows to fill th
       listAgents: () => [],
       listImportableSessions,
     },
-    agentStorage: {
-      listAll: async () => [
-        {
-          provider: "claude",
-          persistence: { provider: "claude", sessionId: "already-imported" },
-        } as StoredAgentRecord,
-      ],
-    },
+    agentStorage: importListingStorage([
+      {
+        provider: "claude",
+        persistence: { provider: "claude", sessionId: "already-imported" },
+      } as StoredAgentRecord,
+    ]),
     providerSnapshotManager: { getProviderLabel: () => "Claude Code" },
   });
 
@@ -400,7 +407,7 @@ test("listImportableProviderSessions requests a bounded deep scan for search res
   const result = await listImportableProviderSessions({
     request: makeRequest({ query: "INVOICE", limit: 10 }),
     agentManager: { listAgents: () => [], listImportableSessions },
-    agentStorage: { listAll: async () => [] },
+    agentStorage: importListingStorage([]),
     providerSnapshotManager: { getProviderLabel: (provider) => provider },
   });
 
@@ -436,18 +443,16 @@ test("listImportableProviderSessions includes a provider session after its Paseo
       listAgents: () => [],
       listImportableSessions: async () => makeImportableSessionsResult([archivedSession]),
     },
-    agentStorage: {
-      listAll: async () => [
-        {
+    agentStorage: importListingStorage([
+      {
+        provider: "claude",
+        archivedAt: "2026-04-30T12:01:00.000Z",
+        persistence: {
           provider: "claude",
-          archivedAt: "2026-04-30T12:01:00.000Z",
-          persistence: {
-            provider: "claude",
-            sessionId: "archived-session",
-          },
-        } as StoredAgentRecord,
-      ],
-    },
+          sessionId: "archived-session",
+        },
+      } as StoredAgentRecord,
+    ]),
     providerSnapshotManager: { getProviderLabel: () => "Claude" },
   });
 
@@ -480,19 +485,17 @@ test("listImportableProviderSessions includes an archived provider session still
       ],
       listImportableSessions: async () => makeImportableSessionsResult([archivedSession]),
     },
-    agentStorage: {
-      listAll: async () => [
-        {
-          id: agentId,
+    agentStorage: importListingStorage([
+      {
+        id: agentId,
+        provider: "claude",
+        archivedAt: "2026-04-30T12:01:00.000Z",
+        persistence: {
           provider: "claude",
-          archivedAt: "2026-04-30T12:01:00.000Z",
-          persistence: {
-            provider: "claude",
-            sessionId: "archived-live-session",
-          },
-        } as StoredAgentRecord,
-      ],
-    },
+          sessionId: "archived-live-session",
+        },
+      } as StoredAgentRecord,
+    ]),
     providerSnapshotManager: { getProviderLabel: () => "Claude" },
   });
 
@@ -528,9 +531,7 @@ test("listImportableProviderSessions filters out metadata generation sessions", 
       listAgents: () => [],
       listImportableSessions: async () => makeImportableSessionsResult(sessions),
     } satisfies Pick<AgentManager, "listAgents" | "listImportableSessions">,
-    agentStorage: {
-      listAll: async () => [],
-    } satisfies Pick<AgentStorage, "listAll">,
+    agentStorage: importListingStorage([]),
     providerSnapshotManager: { getProviderLabel: () => "Codex" },
   });
 
@@ -564,9 +565,7 @@ test("listImportableProviderSessions keeps realpath-equivalent cwd matches", asy
           }),
         ]),
     } satisfies Pick<AgentManager, "listAgents" | "listImportableSessions">,
-    agentStorage: {
-      listAll: async () => [],
-    } satisfies Pick<AgentStorage, "listAll">,
+    agentStorage: importListingStorage([]),
     providerSnapshotManager: { getProviderLabel: () => "Pi" },
   });
 
@@ -581,9 +580,7 @@ test("listImportableProviderSessions rejects invalid since values", async () => 
         listAgents: () => [],
         listImportableSessions: async () => makeImportableSessionsResult([]),
       } satisfies Pick<AgentManager, "listAgents" | "listImportableSessions">,
-      agentStorage: {
-        listAll: async () => [],
-      } satisfies Pick<AgentStorage, "listAll">,
+      agentStorage: importListingStorage([]),
       providerSnapshotManager: { getProviderLabel: () => "" },
     }),
   ).rejects.toMatchObject(

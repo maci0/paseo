@@ -58,6 +58,13 @@ describe("ProviderSubagentStore", () => {
         updatedAt: "2026-07-12T10:00:02.000Z",
       }),
     ]);
+    expect(await subagents.get("parent-a", "child-1")).toMatchObject({ title: "Explore" });
+    expect(await subagents.get("parent-b", "child-1")).toMatchObject({ title: "Review" });
+    expect(await subagents.get("parent-a", "missing")).toBeNull();
+    expect(await subagents.list("parent-a", new Set(["child-1", "missing"]))).toMatchObject([
+      { id: "child-1", parentAgentId: "parent-a" },
+    ]);
+    expect(await subagents.list("parent-a", new Set())).toEqual([]);
     expect((await subagents.fetchTimeline("parent-a", "child-1")).rows).toMatchObject([
       {
         seq: 1,
@@ -135,6 +142,9 @@ describe("ProviderSubagentStore", () => {
       retiredChildIds: ["rewound", "grandchild"],
     });
     expect((await subagents.list("parent-a")).map((subagent) => subagent.id)).toEqual(["kept"]);
+
+    expect(await subagents.get("parent-a", "rewound")).toBeNull();
+    expect(await subagents.list("parent-a", new Set(["rewound"]))).toEqual([]);
 
     // The retired child's history stays stored; a late event neither revives nor extends it.
     expect(

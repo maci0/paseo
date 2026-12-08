@@ -1,7 +1,7 @@
 import type { ParsedDiffFile } from "../messages.js";
 
 // Opcodes 0x40–0x4f are reserved for diff revisions. Plugins own 0x20–0x2f.
-export const DiffOpcode = { Begin: 0x40, Bodies: 0x41, End: 0x42 } as const;
+export const DiffOpcode = { Begin: 0x40, Bodies: 0x41, End: 0x42, Manifest: 0x43 } as const;
 export const DIFF_HIGHLIGHT_STYLES = [
   null,
   "keyword",
@@ -91,18 +91,35 @@ export interface DiffEnd {
   omitted: string[];
   error: { code: NonNullable<(typeof ERRORS)[number]>; message: string } | null;
 }
-export type DiffFrame = DiffBegin | DiffBodies | DiffEnd;
+export interface DiffManifest {
+  opcode: typeof DiffOpcode.Manifest;
+  slot: number;
+  revision: number;
+  entries: DiffEntry[];
+  omitted: string[];
+}
+export type DiffFrame = DiffBegin | DiffBodies | DiffEnd | DiffManifest;
 export class InvalidDiffFrameError extends Error {}
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 class Writer {
-  private bytes: number[] = [];
+  private bytes = new Uint8Array(256);
+  private length = 0;
+
+  private reserve(additional: number): void {
+    const required = this.length + additional;
+    if (required <= this.bytes.length) return;
+    const buffer = new Uint8Array(Math.max(required, this.bytes.length * 2));
+    buffer.set(this.bytes);
+    this.bytes = buffer;
+  }
   byte(value: number): void {
     if (!Number.isInteger(value) || value < 0 || value > 255)
       throw new InvalidDiffFrameError("Invalid byte");
-    this.bytes.push(value);
+    this.reserve(1);
+    this.bytes[this.length++] = value;
   }
   uint(value: number): void {
     if (!Number.isSafeInteger(value) || value < 0)
@@ -114,12 +131,18 @@ class Writer {
     } while (value);
   }
   str(value: string): void {
+    if (!value.length) {
+      this.uint(0);
+      return;
+    }
     const bytes = textEncoder.encode(value);
     this.uint(bytes.length);
-    for (const byte of bytes) this.byte(byte);
+    this.reserve(bytes.length);
+    this.bytes.set(bytes, this.length);
+    this.length += bytes.length;
   }
   finish(): Uint8Array {
-    return Uint8Array.from(this.bytes);
+    return this.bytes.slice(0, this.length);
   }
 }
 class Reader {
@@ -205,6 +228,51 @@ function readLine(reader: Reader): DiffStreamLine {
   validateRuns(line);
   return line;
 }
+function writeEntries(writer: Writer, entries: DiffEntry[]): void {
+  writer.uint(entries.length);
+  for (const entry of entries) {
+    if (entry.content === "binary" && entry.body)
+      throw new InvalidDiffFrameError("Binary entry has a body");
+    writer.str(entry.path);
+    writer.str(entry.oldPath ?? "");
+    writer.byte(CHANGES.indexOf(entry.change));
+    writer.byte(CONTENTS.indexOf(entry.content));
+    writer.uint(entry.additions);
+    writer.uint(entry.deletions);
+    writer.byte(Number(entry.body));
+  }
+}
+
+function readEntries(reader: Reader): DiffEntry[] {
+  const count = reader.count();
+  const entries: DiffEntry[] = [];
+  for (let index = 0; index < count; index++) {
+    const path = reader.str();
+    const oldPath = reader.str() || null;
+    const change = enumAt(CHANGES, reader.byte());
+    const content = enumAt(CONTENTS, reader.byte());
+    const additions = reader.uint();
+    const deletions = reader.uint();
+    const bodyByte = reader.byte();
+    if (bodyByte > 1 || (content === "binary" && bodyByte))
+      throw new InvalidDiffFrameError("Invalid entry body");
+    entries.push({ path, oldPath, change, content, additions, deletions, body: bodyByte === 1 });
+  }
+  return entries;
+}
+
+function writePaths(writer: Writer, paths: string[]): void {
+  writer.uint(paths.length);
+  for (const path of paths) writer.str(path);
+}
+
+function readPaths(reader: Reader): string[] {
+  const count = reader.count();
+  const paths: string[] = [];
+  for (let index = 0; index < count; index++) paths.push(reader.str());
+  return paths;
+}
+
 export function encodeDiffFrame(frame: DiffFrame): Uint8Array {
   const writer = new Writer();
   writer.byte(frame.opcode);
@@ -216,18 +284,7 @@ export function encodeDiffFrame(frame: DiffFrame): Uint8Array {
     writer.str(frame.baseSha);
     writer.str(frame.headSha);
     writer.str(frame.mergeBaseSha);
-    writer.uint(frame.entries.length);
-    for (const entry of frame.entries) {
-      if (entry.content === "binary" && entry.body)
-        throw new InvalidDiffFrameError("Binary entry has a body");
-      writer.str(entry.path);
-      writer.str(entry.oldPath ?? "");
-      writer.byte(CHANGES.indexOf(entry.change));
-      writer.byte(CONTENTS.indexOf(entry.content));
-      writer.uint(entry.additions);
-      writer.uint(entry.deletions);
-      writer.byte(Number(entry.body));
-    }
+    writeEntries(writer, frame.entries);
   } else if (frame.opcode === DiffOpcode.Bodies) {
     writer.uint(frame.files.length);
     for (const file of frame.files) {
@@ -242,15 +299,81 @@ export function encodeDiffFrame(frame: DiffFrame): Uint8Array {
         for (const line of hunk.lines) writeLine(writer, line);
       }
     }
+  } else if (frame.opcode === DiffOpcode.Manifest) {
+    writeEntries(writer, frame.entries);
+    writePaths(writer, frame.omitted);
   } else {
     writer.byte(Number(frame.diffTooLarge));
-    writer.uint(frame.omitted.length);
-    for (const path of frame.omitted) writer.str(path);
+    writePaths(writer, frame.omitted);
     writer.byte(frame.error ? ERRORS.indexOf(frame.error.code) : 0);
     writer.str(frame.error ? frame.error.message : "");
   }
   return writer.finish();
 }
+
+const MANIFEST_CHUNK_COUNT = 8192;
+const MANIFEST_CHUNK_BYTES = 1024 * 1024;
+
+export function* encodeDiffFrameChunks(frame: DiffFrame): Generator<Uint8Array> {
+  if (
+    (frame.opcode === DiffOpcode.Begin && frame.entries.length <= MANIFEST_CHUNK_COUNT) ||
+    (frame.opcode === DiffOpcode.End && frame.omitted.length <= MANIFEST_CHUNK_COUNT)
+  ) {
+    const bytes = encodeDiffFrame(frame);
+    if (bytes.length <= MANIFEST_CHUNK_BYTES) {
+      yield bytes;
+      return;
+    }
+  }
+  const header = {
+    opcode: DiffOpcode.Manifest,
+    slot: frame.slot,
+    revision: frame.revision,
+  } as const;
+  if (frame.opcode === DiffOpcode.Begin) {
+    yield encodeDiffFrame({ ...frame, entries: [] });
+    for (let start = 0; start < frame.entries.length; start += MANIFEST_CHUNK_COUNT) {
+      yield* encodeManifestChunk({
+        ...header,
+        entries: frame.entries.slice(start, start + MANIFEST_CHUNK_COUNT),
+        omitted: [],
+      });
+    }
+  } else if (frame.opcode === DiffOpcode.End) {
+    for (let start = 0; start < frame.omitted.length; start += MANIFEST_CHUNK_COUNT) {
+      yield* encodeManifestChunk({
+        ...header,
+        entries: [],
+        omitted: frame.omitted.slice(start, start + MANIFEST_CHUNK_COUNT),
+      });
+    }
+    yield encodeDiffFrame({ ...frame, omitted: [] });
+  } else {
+    yield encodeDiffFrame(frame);
+  }
+}
+
+function* encodeManifestChunk(frame: DiffManifest): Generator<Uint8Array> {
+  const bytes = encodeDiffFrame(frame);
+  if (bytes.length <= MANIFEST_CHUNK_BYTES) {
+    yield bytes;
+    return;
+  }
+  const length = Math.max(frame.entries.length, frame.omitted.length);
+  if (length <= 1) throw new InvalidDiffFrameError("Diff manifest item exceeds the frame budget");
+  const middle = Math.floor(length / 2);
+  yield* encodeManifestChunk({
+    ...frame,
+    entries: frame.entries.slice(0, middle),
+    omitted: frame.omitted.slice(0, middle),
+  });
+  yield* encodeManifestChunk({
+    ...frame,
+    entries: frame.entries.slice(middle),
+    omitted: frame.omitted.slice(middle),
+  });
+}
+
 export function decodeDiffFrame(bytes: Uint8Array): DiffFrame {
   const reader = new Reader(bytes);
   const opcode = reader.byte();
@@ -263,20 +386,7 @@ export function decodeDiffFrame(bytes: Uint8Array): DiffFrame {
     const baseSha = reader.str();
     const headSha = reader.str();
     const mergeBaseSha = reader.str();
-    const count = reader.count();
-    const entries: DiffEntry[] = [];
-    for (let index = 0; index < count; index++) {
-      const path = reader.str();
-      const oldPath = reader.str() || null;
-      const change = enumAt(CHANGES, reader.byte());
-      const content = enumAt(CONTENTS, reader.byte());
-      const additions = reader.uint();
-      const deletions = reader.uint();
-      const bodyByte = reader.byte();
-      if (bodyByte > 1 || (content === "binary" && bodyByte))
-        throw new InvalidDiffFrameError("Invalid entry body");
-      entries.push({ path, oldPath, change, content, additions, deletions, body: bodyByte === 1 });
-    }
+    const entries = readEntries(reader);
     frame = { opcode, slot, revision, baseRevision, baseSha, headSha, mergeBaseSha, entries };
   } else if (opcode === DiffOpcode.Bodies) {
     const count = reader.count();
@@ -298,12 +408,12 @@ export function decodeDiffFrame(bytes: Uint8Array): DiffFrame {
       files.push({ path, hunks });
     }
     frame = { opcode, slot, revision, files };
+  } else if (opcode === DiffOpcode.Manifest) {
+    frame = { opcode, slot, revision, entries: readEntries(reader), omitted: readPaths(reader) };
   } else if (opcode === DiffOpcode.End) {
     const flags = reader.byte();
     if (flags > 1) throw new InvalidDiffFrameError("Unknown flags");
-    const count = reader.count();
-    const omitted: string[] = [];
-    for (let index = 0; index < count; index++) omitted.push(reader.str());
+    const omitted = readPaths(reader);
     const code = enumAt(ERRORS, reader.byte());
     const message = reader.str();
     frame = {
