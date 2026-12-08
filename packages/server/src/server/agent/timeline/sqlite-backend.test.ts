@@ -295,6 +295,10 @@ describe("SQLite timeline durability", () => {
     expect(await timeline.listChildren("agent")).toEqual([
       { subagentId: "child", descriptor: descriptor("child", "spawn"), retired: false },
     ]);
+    expect(await timeline.listChildren("agent", new Set(["child"]))).toEqual(
+      await timeline.listChildren("agent"),
+    );
+    expect(await timeline.listChildren("agent", new Set(["missing"]))).toEqual([]);
     expect((await timeline.readRows(child)).map((row) => row.item)).toEqual([
       { type: "assistant_message", text: "kid" },
     ]);
