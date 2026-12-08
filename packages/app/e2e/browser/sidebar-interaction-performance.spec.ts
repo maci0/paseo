@@ -87,10 +87,13 @@ interface HistoryOpenTiming {
   cached: boolean;
   searchFieldMs: number | null;
   firstRowMs: number;
+  mountedRows: number;
 }
 
-async function trackHistoryOpen(page: Page, rowId: string) {
-  await page.getByTestId("sidebar-sessions").evaluate((button, id) => {
+const HISTORY_ROW = '[role="button"][data-testid^="agent-row-"]';
+
+async function trackHistoryOpen(page: Page) {
+  await page.getByTestId("sidebar-sessions").evaluate((button, rowSelector) => {
     Reflect.deleteProperty(window, "__paseoHistoryOpen");
     button.addEventListener(
       "click",
@@ -104,7 +107,7 @@ async function trackHistoryOpen(page: Page, rowId: string) {
           ) {
             searchFieldMs = performance.now() - start;
           }
-          const row = document.querySelector(`[data-testid="${CSS.escape(id)}"]`);
+          const row = document.querySelector(rowSelector);
           if (!row) return;
           observer.disconnect();
           Reflect.set(window, "__paseoHistoryOpen", {
@@ -116,35 +119,47 @@ async function trackHistoryOpen(page: Page, rowId: string) {
       },
       { capture: true, once: true },
     );
-  }, rowId);
+  }, HISTORY_ROW);
 }
 
 async function sampleHistoryNavigation(
   page: Page,
-  agentId: string,
+  firstSeededAgentId: string,
   sample: (action: string, operation: () => Promise<void>) => Promise<void>,
 ): Promise<HistoryOpenTiming[]> {
   const historyButton = page.getByTestId("sidebar-sessions");
-  const rowId = `agent-row-${getServerId()}-${agentId}`;
-  const chatRow = page.getByTestId(rowId);
+  const chatRows = page.locator(HISTORY_ROW);
   const outcomes: HistoryOpenTiming[] = [];
   for (let index = 0; index < 4; index++) {
     const target = await point(page, "sidebar-sessions");
-    await trackHistoryOpen(page, rowId);
+    await trackHistoryOpen(page);
     const cached = index > 0;
     await sample(cached ? "history-open-cached" : "history-open-first", async () => {
       await page.mouse.click(target.x, target.y);
-      await expect(chatRow).toBeVisible();
+      await expect(chatRows.first()).toBeVisible();
     });
     const outcome = await page.evaluate(
       () =>
-        Reflect.get(window, "__paseoHistoryOpen") as Omit<HistoryOpenTiming, "cached"> | undefined,
+        Reflect.get(window, "__paseoHistoryOpen") as
+          | Omit<HistoryOpenTiming, "cached" | "mountedRows">
+          | undefined,
     );
     if (!outcome) throw Error("History opened without an observed row insertion");
-    outcomes.push({ cached, ...outcome });
+    // Measure the mounted render window after the list has filled its initial batches.
+    await page.waitForTimeout(750);
+    outcomes.push({ cached, ...outcome, mountedRows: await chatRows.count() });
+    if (index === 3 && chatCount >= 100) {
+      const oldRow = page.getByTestId(`agent-row-${getServerId()}-${firstSeededAgentId}`);
+      await chatRows.first().hover();
+      await sample("history-scroll-to-older-row", async () => {
+        await page.mouse.wheel(0, 12_000);
+        await oldRow.scrollIntoViewIfNeeded();
+        await expect(oldRow).toBeInViewport();
+      });
+    }
     await page.goBack({ waitUntil: "commit" });
     await expect(historyButton).toBeVisible();
-    await expect(chatRow).toHaveCount(0);
+    await expect(chatRows).toHaveCount(0);
   }
   return outcomes;
 }
