@@ -222,8 +222,10 @@ function* matchingWorkspaceIds(
 function workspaceIdsForSparseIndex(
   requested: Iterable<string>,
   index: ReadonlyMap<string, unknown>,
+  workspaceOrder?: "storage",
 ): Iterable<string> {
   if (!(requested instanceof Set) || requested.size <= index.size * 4) return requested;
+  if (workspaceOrder === "storage") return matchingWorkspaceIds(requested, index);
   let match: string | undefined;
   for (const id of index.keys()) {
     if (!requested.has(id)) continue;
@@ -498,10 +500,7 @@ export class AgentStorage {
     }
     const records: StoredAgentRecord[] = [];
     const index = options?.includeArchived ? this.idsByWorkspace : this.activeIdsByWorkspace;
-    const candidates =
-      options?.workspaceOrder === "storage" && requested.size > index.size * 4
-        ? matchingWorkspaceIds(requested, index)
-        : workspaceIdsForSparseIndex(requested, index);
+    const candidates = workspaceIdsForSparseIndex(requested, index, options?.workspaceOrder);
     for (const workspaceId of candidates) {
       const ids = index.get(workspaceId);
       if (!ids) continue;
@@ -548,12 +547,12 @@ export class AgentStorage {
 
   async lastUserMessageAtByWorkspace(
     workspaceIds?: Iterable<string>,
-    options?: { excludeAgentIds?: Iterable<string> },
+    options?: { excludeAgentIds?: Iterable<string>; workspaceOrder?: "storage" },
   ): Promise<ReadonlyMap<string, string>> {
     const excluded = new Set(options?.excludeAgentIds);
     await this.initialize();
     const catalog = this.unloadedCatalog;
-    if (catalog) return catalog.latestPromptTimes(workspaceIds, excluded);
+    if (catalog) return catalog.latestPromptTimes(workspaceIds, excluded, options?.workspaceOrder);
     const times = new Map<string, string>();
     const excludedLatest = new Map<string, number>();
     for (const id of excluded) {
@@ -565,7 +564,7 @@ export class AgentStorage {
       }
     }
     const ids = workspaceIds
-      ? workspaceIdsForSparseIndex(workspaceIds, this.promptTimes)
+      ? workspaceIdsForSparseIndex(workspaceIds, this.promptTimes, options?.workspaceOrder)
       : this.promptTimes.keys();
     for (const id of ids) {
       const latest = this.promptTimes.get(id);
