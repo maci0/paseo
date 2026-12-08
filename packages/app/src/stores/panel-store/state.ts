@@ -147,6 +147,21 @@ export const PanelPersistedStateSchema = z.strictObject({
   fileTreeVisible: z.boolean().optional(),
 });
 
+export function updatePanelPathCatalog(
+  catalog: Record<string, string[]>,
+  workspaceKey: string,
+  paths: string[],
+): Record<string, string[]> | undefined {
+  const previous = catalog[workspaceKey];
+  if (
+    previous === paths ||
+    (previous?.length === paths.length && paths.every((path, index) => path === previous[index]))
+  ) {
+    return undefined;
+  }
+  return { ...catalog, [workspaceKey]: paths };
+}
+
 export function createPanelWriteSchema(accepted?: WeakMap<object, Record<string, string[]>>) {
   const paths = cacheWriteValidation(z.array(z.string()));
   const pathsByWorkspace = cacheWriteValidation(z.record(z.string(), paths), accepted).optional();
