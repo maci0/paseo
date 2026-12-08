@@ -154,14 +154,28 @@ describe("directory listings across Refresh", () => {
     const model = explorer(directories);
 
     await model.load(".", Promise.resolve(structuredClone(root)));
-    expect(model.state().directories).toBe(directories);
+    const afterRoot = model.state().directories;
+    expect(afterRoot.get(".")?.entries).toBe(root.entries);
     await model.reload(["docs"], async () => structuredClone(docs));
-    expect(model.state().directories).toBe(directories);
+    expect(model.state().directories).toBe(afterRoot);
 
     const changed = structuredClone(docs);
     changed.entries[0]!.modifiedAt = "2026-02-01T00:00:00.000Z";
     await model.reload(["docs"], async () => changed);
     expect(model.state().directories.get("docs")).toBe(changed);
+  });
+
+  it("keeps a newer unchanged individual listing ahead of an older batch", async () => {
+    const docs = directory("docs", ["README.md"]);
+    const model = explorer(new Map([["docs", docs]]));
+    const old = deferred<ExplorerDirectory>();
+    const batch = model.reload(["docs"], () => old.promise);
+    await model.load("docs", Promise.resolve(structuredClone(docs)));
+    const current = model.state().directories.get("docs");
+    expect(current?.entries).toBe(docs.entries);
+    old.resolve(directory("docs", ["OLD.md"]));
+    await batch;
+    expect(model.state().directories.get("docs")).toBe(current);
   });
 
   it("keeps a newer individual listing when the folder batch finishes", async () => {

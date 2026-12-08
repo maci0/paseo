@@ -177,12 +177,11 @@ export async function loadExplorerDirectory({
       if (state.listingGeneration !== generation) return state;
       accepted = true;
       const previous = state.directories.get(directory.path);
-      directory = reuseUnchangedListing(previous, directory);
-      let directories = state.directories;
-      if (directory !== previous) {
-        directories = new Map(directories);
-        directories.set(directory.path, directory);
-      }
+      const reused = reuseUnchangedListing(previous, directory);
+      // Keep the reply identity so an older batch cannot overwrite this individual result.
+      if (reused !== directory) directory = { ...directory, entries: reused.entries };
+      const directories = new Map(state.directories);
+      directories.set(directory.path, directory);
       return { ...state, directories, isLoading: false, lastError: null, pendingRequest: null };
     });
     return accepted ? directory : DIRECTORY_LISTING_INVALIDATED;
