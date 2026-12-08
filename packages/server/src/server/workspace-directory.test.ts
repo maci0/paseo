@@ -84,9 +84,10 @@ class WorkspaceStatus {
   readonly nameReads: string[] = [];
   readonly promptReads: Array<string[] | undefined> = [];
   readonly archiveReads: string[] = [];
+  readonly hydratedWorkspaceIds: string[] = [];
   private readonly directory: WorkspaceDirectory;
 
-  constructor(preview = false) {
+  constructor(preview = false, projectProjection = false) {
     this.directory = new WorkspaceDirectory({
       workspacePagePreview: preview,
       getArchivingAt: (id) => {
@@ -94,10 +95,31 @@ class WorkspaceStatus {
         return null;
       },
       logger: createTestLogger(),
-      projectRegistry: { list: async () => [this.project] },
+      projectRegistry: {
+        list: async () => [this.project],
+        get: async (id) => (id === this.project.projectId ? this.project : null),
+      },
       workspaceRegistry: {
         listActive: async () => this.workspaces.filter((w) => !w.archivedAt),
         get: async (id) => this.workspaces.find((w) => w.workspaceId === id) ?? null,
+        getMany: async (ids) => {
+          this.hydratedWorkspaceIds.push(...ids);
+          return ids.flatMap((id) => {
+            const workspace = this.workspaces.find((row) => row.workspaceId === id);
+            return workspace ? [workspace] : [];
+          });
+        },
+        listColdProjectActivity: projectProjection
+          ? (requestedProjectId) =>
+              this.workspaces
+                .filter((row) => row.projectId === requestedProjectId && !row.archivedAt)
+                .map(({ workspaceId, projectId, background, createdAt }) => ({
+                  workspaceId,
+                  projectId,
+                  background,
+                  createdAt,
+                }))
+          : undefined,
       },
       listAgentPayloads: async () => this.agents,
       workspaceLastUserMessageTimes: async (workspaceIds) => {
@@ -204,6 +226,19 @@ class WorkspaceStatus {
 
   addNamedWorkspace(id: string, name: string): void {
     this.workspaces.push({ ...this.workspace, workspaceId: id, displayName: name });
+  }
+
+  addBackgroundWorkspace(id: string): void {
+    this.workspaces.push({ ...this.workspace, workspaceId: id, background: true });
+  }
+
+  projectActivityPage(cursor?: string, includeBackground = false) {
+    return this.directory.listFetchEntries({
+      type: "fetch_workspaces_request",
+      requestId: "project-activity",
+      filter: { projectId: this.project.projectId, includeBackground },
+      page: { limit: 1, cursor },
+    });
   }
 
   hasDelegatedAgentInWorktree(input: AgentState): void {
@@ -358,6 +393,26 @@ test("only materializes selected previews for the activity cursor", async () => 
   );
   expect(scenario.archiveReads).toEqual(["a", "b"]);
   expect(scenario.descriptorReads).toEqual(["a", "b"]);
+});
+
+test("cold project activity pages hydrate only the returned records", async () => {
+  const projected = new WorkspaceStatus(true, true);
+  const full = new WorkspaceStatus(true);
+  for (const scenario of [projected, full]) {
+    scenario.addBackgroundWorkspace("a");
+    scenario.addNamedWorkspace("b", "foreground");
+  }
+  const first = await projected.projectActivityPage();
+  expect(first).toEqual(await full.projectActivityPage());
+  expect(first.entries.map(({ id }) => id)).toEqual(["b"]);
+  const cursor = first.pageInfo.nextCursor!;
+  expect(await projected.projectActivityPage(cursor)).toEqual(
+    await full.projectActivityPage(cursor),
+  );
+  expect(await projected.projectActivityPage(undefined, true)).toEqual(
+    await full.projectActivityPage(undefined, true),
+  );
+  expect(projected.hydratedWorkspaceIds).toEqual(["b", "workspace-1", "a"]);
 });
 
 test("reads workspace scripts only for the selected page", async () => {
