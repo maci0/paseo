@@ -77,6 +77,14 @@ it("round-trips changed path buckets without mutating earlier snapshots", () => 
   expect(JSON.parse(restored.encode()!)).toEqual({ workspace: ["src"], other: ["docs"] });
 });
 
+it("rejects invalid paths while importing browser fragments", async () => {
+  expect(await PanelPathCatalog.fromFragments(['"first":["src"]', '"second":[1]'])).toBeNull();
+  expect(await PanelPathCatalog.fromFragments(['"incomplete":'])).toBeNull();
+  const restored = await PanelPathCatalog.fromFragments(['"first":["src"]', '"second":["docs"]']);
+  expect(restored?.get("first")).toEqual(["src"]);
+  expect(restored?.get("second")).toEqual(["docs"]);
+});
+
 it("restores a fragmented browser panel snapshot into path catalogs", async () => {
   const indexed = new IDBFactory();
   const values = new Map<string, string>();

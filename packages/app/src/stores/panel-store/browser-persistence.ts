@@ -1,4 +1,3 @@
-import { z } from "zod";
 import type { StorageValue } from "zustand/middleware";
 import { createPersistJsonPartsStorage } from "../../storage/persist-json-parts";
 import { createPersistOverflowStorage } from "../../storage/persist-overflow";
@@ -6,7 +5,6 @@ import { PanelPathCatalog } from "./path-catalog";
 import { createPanelSerializer, PANEL_STATE_VERSION, type WritablePanelState } from "./state";
 
 const PARTS_THRESHOLD = 2_000_000;
-const pathRecord = z.record(z.string(), z.array(z.string()));
 const catalogFields = [
   "expandedPathsByWorkspace",
   "diffCollapsedFoldersByWorkspace",
@@ -26,11 +24,11 @@ function* decodeCatalog(field: string, parts: ReadonlyMap<string, string>) {
     if (!key.startsWith(field + ":")) continue;
     const group = key.slice(field.length + 1);
     if (!/^\d+$/.test(group)) continue;
-    yield pathRecord.parse(parseJson(`{${part}}`));
+    yield part;
   }
 }
 
-function decodeParts(parts: ReadonlyMap<string, string>): unknown {
+async function decodeParts(parts: ReadonlyMap<string, string>): Promise<unknown> {
   const header = parts.get("header");
   const footer = parts.get("footer");
   if (header === undefined || footer === undefined) return undefined;
@@ -41,14 +39,11 @@ function decodeParts(parts: ReadonlyMap<string, string>): unknown {
   if (!metadata?.state || typeof metadata.state !== "object" || Array.isArray(metadata.state)) {
     return undefined;
   }
-  try {
-    for (const field of catalogFields) {
-      if (parts.has(field))
-        metadata.state[field] = PanelPathCatalog.fromRecords(decodeCatalog(field, parts));
-    }
-  } catch (error) {
-    if (error instanceof z.ZodError) return undefined;
-    throw error;
+  for (const field of catalogFields) {
+    if (!parts.has(field)) continue;
+    const catalog = await PanelPathCatalog.fromFragments(decodeCatalog(field, parts));
+    if (!catalog) return undefined;
+    metadata.state[field] = catalog;
   }
   return metadata;
 }
