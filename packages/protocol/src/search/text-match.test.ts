@@ -244,6 +244,16 @@ describe("scoreTextFields", () => {
     expect(scoreTextFields("stripe main", ["add stripe billing", "main"])).not.toBeNull();
   });
 
+  it("keeps scoring other tokens after an exact field match", () => {
+    const fields = ["stripe tools", "STRIPE", "billing", "stripe"];
+    expect(scoreTextFields("stripe billing", fields)).toEqual({
+      tier: 0,
+      offset: 0,
+      spread: 13,
+    });
+    expect(scoreTextFields("stripe missing", fields)).toBeNull();
+  });
+
   it("carries typo tolerance down to each token", () => {
     expect(
       scoreTextFields("stipe bulling", ["add stripe billing"], { typoTolerant: true }),
