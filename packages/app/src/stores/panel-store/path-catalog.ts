@@ -6,7 +6,7 @@ interface EncodedGroup {
   json?: string;
   fetch?: () => Promise<string>;
   loading?: Promise<void>;
-  parsed?: Record<string, unknown>;
+  entries?: Map<string, EncodedEntry | null | undefined>;
 }
 type Groups = Map<number, Buckets | EncodedGroup>;
 
@@ -19,11 +19,54 @@ function parseFragment(fragment: string): Record<string, unknown> | undefined {
 }
 
 function isPathList(value: unknown): value is string[] {
-  return Array.isArray(value) && value.every((path) => typeof path === "string");
+  if (!Array.isArray(value)) return false;
+  for (const path of value) {
+    if (typeof path !== "string") return false;
+  }
+  return true;
 }
 
-function parseGroup(group: EncodedGroup): Record<string, unknown> {
-  return (group.parsed ??= parseFragment(group.json ?? "") ?? {});
+interface EncodedEntry {
+  start: number;
+  end: number;
+  paths: string[];
+}
+
+function findEncodedEntry(json: string, key: string): EncodedEntry | null | undefined {
+  const prefix = JSON.stringify(key) + ":";
+  let position = json.indexOf(prefix);
+  // Compact JSON only places an unescaped key after a comma or at the fragment start.
+  while (position > 0 && json[position - 1] !== ",") {
+    position = json.indexOf(prefix, position + prefix.length);
+  }
+  if (position < 0) return undefined;
+  const start = position + prefix.length;
+  if (json[start] !== "[") return null;
+  let inString = false;
+  for (let index = start + 1; index < json.length; index++) {
+    const char = json[index];
+    if (inString && char === "\\") index++;
+    else if (char === '"') inString = !inString;
+    else if (!inString && char === "]") {
+      const end = index + 1;
+      if (end < json.length && json[end] !== ",") return null;
+      try {
+        const paths: unknown = JSON.parse(json.slice(start, end));
+        return isPathList(paths) ? { start, end, paths } : null;
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+function groupEntry(group: EncodedGroup, key: string) {
+  const entries = (group.entries ??= new Map());
+  if (!entries.has(key)) {
+    entries.set(key, findEncodedEntry(group.json ?? "", key));
+  }
+  return entries.get(key);
 }
 
 const bucketJson = new WeakMap<PathRecord, string | null>();
@@ -143,9 +186,7 @@ export class PanelPathCatalog {
     if (!group) return undefined;
     if (!(group instanceof Map)) {
       if (group.json === undefined) return undefined;
-      const record = parseGroup(group);
-      const paths = Object.hasOwn(record, key) ? record[key] : undefined;
-      return key !== "__proto__" && isPathList(paths) ? paths : undefined;
+      return key === "__proto__" ? undefined : groupEntry(group, key)?.paths;
     }
     const bucket = group.get((hash >>> 8) & 255);
     return bucket && Object.hasOwn(bucket, key) ? bucket[key] : undefined;
@@ -165,13 +206,33 @@ export class PanelPathCatalog {
     ) {
       return this;
     }
+    const groups = new Map(this.groups);
+    if (
+      originalGroup &&
+      !(originalGroup instanceof Map) &&
+      key !== "__proto__" &&
+      isPathList(paths)
+    ) {
+      const json = originalGroup.json ?? "";
+      const entry = groupEntry(originalGroup, key);
+      if (entry) {
+        const encoded = JSON.stringify(paths);
+        const next = json.slice(0, entry.start) + encoded + json.slice(entry.end);
+        groups.set(groupId, {
+          json: next,
+          entries: new Map([
+            [key, { start: entry.start, end: entry.start + encoded.length, paths }],
+          ]),
+        });
+        return new PanelPathCatalog(groups);
+      }
+    }
     const group =
       originalGroup instanceof Map
         ? new Map(originalGroup)
         : this.decodeGroup(groupId, originalGroup);
     const bucket = group.get(bucketId);
     group.set(bucketId, { ...bucket, [key]: paths });
-    const groups = new Map(this.groups);
     groups.set(groupId, group);
     return new PanelPathCatalog(groups);
   }
@@ -179,7 +240,7 @@ export class PanelPathCatalog {
   private decodeGroup(id: number, group: EncodedGroup | undefined): Buckets {
     const decoded = new Map<number, Buckets>();
     if (group) {
-      const record = parseGroup(group);
+      const record = parseFragment(group.json ?? "") ?? {};
       for (const key in record) {
         if (!Object.hasOwn(record, key) || key === "__proto__") continue;
         const paths = record[key];
