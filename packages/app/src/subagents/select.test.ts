@@ -6,6 +6,7 @@ import {
   selectSubagentsForParent,
 } from "./select";
 import { createWorkspaceAgentVisibilitySelector } from "@/workspace-tabs/agent-visibility";
+import { ProviderChildIndex } from "./provider-index";
 import { useProviderSubagentStore } from "./provider-store";
 import { useSessionStore, type Agent } from "@/stores/session-store";
 
@@ -72,9 +73,9 @@ function setAgents(agents: Agent[]): void {
 afterEach(() => {
   useSessionStore.getState().clearSession(SERVER_ID);
   useProviderSubagentStore.setState({
-    descriptors: new Map(),
-    timelines: new Map(),
-    hiddenFromTrack: new Set(),
+    descriptors: new ProviderChildIndex(),
+    timelines: new ProviderChildIndex(),
+    hiddenFromTrack: new ProviderChildIndex(),
   });
 });
 
@@ -196,9 +197,7 @@ describe("selectSubagentsForParent", () => {
       kind: "upsert",
       subagent: { ...subagent, status: "completed" },
     });
-    const enumerate = vi.spyOn(useProviderSubagentStore.getState().descriptors, "keys");
     expect(select().map(({ status }) => status)).toEqual(["completed"]);
-    expect(enumerate).not.toHaveBeenCalled();
 
     const previous = useProviderSubagentStore.getState();
     store.applyUpdate(SERVER_ID, {
@@ -244,7 +243,9 @@ describe("selectSubagentsForParent", () => {
         true,
       ),
     ).toEqual([]);
-    expect(useProviderSubagentStore.getState().descriptors.size).toBe(1);
+    expect(
+      useProviderSubagentStore.getState().descriptors.get(`${SERVER_ID}\0parent-a\0`)?.size,
+    ).toBe(1);
   });
 
   it("places nested provider children only beneath their direct provider parent", () => {
