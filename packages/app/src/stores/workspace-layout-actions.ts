@@ -12,6 +12,7 @@ import {
 } from "@/workspace-tabs/identity";
 import { createNewWorkspaceTab } from "@/workspace-tabs/new-tab";
 import {
+  findPaneTabIndex,
   hasPaneTab,
   resolveTabDepartureSuccessor,
   type PaneTabFocusHistory,
@@ -1449,9 +1450,11 @@ export function getFocusedBrowserId(layout: WorkspaceLayout | null | undefined):
   if (!focusedPane?.focusedTabId || focusedPane.hidden === true) {
     return null;
   }
-  const focusedTab = (focusedPane as SplitPaneInternal).tabs.find(
-    (tab) => tab.tabId === focusedPane.focusedTabId,
-  );
+  const tabId = focusedPane.focusedTabId;
+  const tabs = (focusedPane as SplitPaneInternal).tabs;
+  const indexedTab = tabs[findPaneTabIndex(focusedPane.tabIds, tabId)];
+  const focusedTab =
+    indexedTab?.tabId === tabId ? indexedTab : tabs.find((tab) => tab.tabId === tabId);
   return focusedTab?.target.kind === "browser" ? focusedTab.target.browserId : null;
 }
 
