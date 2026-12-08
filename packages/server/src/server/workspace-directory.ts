@@ -819,24 +819,47 @@ export class WorkspaceDirectory {
 
   async listObservationTargets(
     signal?: AbortSignal,
-  ): Promise<Pick<WorkspaceDescriptorPayload, "id" | "workspaceDirectory" | "workspaceKind">[]> {
+  ): Promise<
+    Iterable<Pick<WorkspaceDescriptorPayload, "id" | "workspaceDirectory" | "workspaceKind">>
+  > {
     const { workspaceRegistry, projectRegistry } = this.deps;
     const [projected, projects] = await Promise.all([
       workspaceRegistry.listColdObservationRecords?.(signal),
       projectRegistry.list(),
     ]);
-    const workspaces = projected ?? (await workspaceRegistry.listActive());
-    const candidates = activeWorkspaceRecords<
-      WorkspaceObservationRecord | PersistedWorkspaceRecord
-    >(workspaces, projects).filter(
-      (workspace) => !this.deps.workspaceRegistry.isPublicationDeferred?.(workspace.workspaceId),
+    const workspaces: (WorkspaceObservationRecord | PersistedWorkspaceRecord)[] =
+      projected ?? (await workspaceRegistry.listActive());
+    const archivedProjects = new Set(
+      projects.filter((project) => project.archivedAt).map((project) => project.projectId),
     );
+    const candidates: typeof workspaces = projected ?? [];
+    let retained = 0;
+    for (let start = 0; start < workspaces.length; start += OBSERVATION_SORT_BATCH_SIZE) {
+      signal?.throwIfAborted();
+      const end = Math.min(workspaces.length, start + OBSERVATION_SORT_BATCH_SIZE);
+      for (let index = start; index < end; index++) {
+        const workspace = workspaces[index]!;
+        if (
+          ("archivedAt" in workspace && workspace.archivedAt) ||
+          archivedProjects.has(workspace.projectId) ||
+          workspaceRegistry.isPublicationDeferred?.(workspace.workspaceId)
+        )
+          continue;
+        candidates[retained++] = workspace;
+      }
+      if (end < workspaces.length) await setImmediate();
+    }
+    candidates.length = retained;
     const ordered = await prepareWorkspaceObservationTargets(candidates, signal);
-    return ordered.map((workspace) => ({
-      id: workspace.workspaceId,
-      workspaceDirectory: workspace.cwd,
-      workspaceKind: workspace.kind,
-    }));
+    return (function* () {
+      for (const workspace of ordered) {
+        yield {
+          id: workspace.workspaceId,
+          workspaceDirectory: workspace.cwd,
+          workspaceKind: workspace.kind,
+        };
+      }
+    })();
   }
 
   // Every active workspace, background ones included. Callers that answer a
