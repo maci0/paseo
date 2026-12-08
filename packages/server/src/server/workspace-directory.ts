@@ -253,6 +253,17 @@ export class WorkspaceDirectory {
     },
   });
 
+  private readonly activityPager = new SortablePager<
+    PersistedWorkspaceRecord,
+    FetchWorkspacesRequestSort["key"]
+  >({
+    validKeys: FETCH_WORKSPACES_SORT_KEYS,
+    defaultSort: [{ key: "activity_at", direction: "desc" }],
+    label: "fetch_workspaces",
+    getId: (workspace) => workspace.workspaceId,
+    getSortValue: () => null,
+  });
+
   constructor(private readonly deps: WorkspaceDirectoryDeps) {}
 
   async buildDescriptorMap(options: {
@@ -404,7 +415,10 @@ export class WorkspaceDirectory {
     const nowIso = new Date().toISOString();
     const hasContributingAgents = contributingAgentsByWorkspaceId.size > 0;
     const hasActivityEntries = activityEntriesByWorkspaceId.size > 0;
-    return (workspaceId: string, descriptor: WorkspacePageFields) => {
+    return (
+      workspaceId: string,
+      descriptor: Pick<WorkspacePageFields, "status" | "createdAt" | "statusEnteredAt">,
+    ) => {
       const contributingAgents = hasContributingAgents
         ? contributingAgentsByWorkspaceId.get(workspaceId)
         : undefined;
@@ -437,6 +451,7 @@ export class WorkspaceDirectory {
     persistedProjects: PersistedProjectRecord[],
     requestedIds: Set<string> | undefined,
     resolveNames: boolean,
+    selectedRecords?: PersistedWorkspaceRecord[],
   ): Promise<WorkspacePagePreview[]> {
     const activity = await this.readWorkspaceActivity(requestedIds);
     const projects = activeProjectsById(persistedProjects);
@@ -451,7 +466,7 @@ export class WorkspaceDirectory {
       return status;
     });
     const hasStatuses = statuses.size > 0;
-    return records.map((record) => {
+    const toPreview = (record: PersistedWorkspaceRecord): WorkspacePagePreview => {
       const id = record.workspaceId;
       const preview: WorkspacePagePreview = {
         id,
@@ -468,9 +483,34 @@ export class WorkspaceDirectory {
         record,
         projectRecord: projects.get(record.projectId) ?? null,
       };
-      updateStatus(id, preview);
       return preview;
-    });
+    };
+    if (!selectedRecords) {
+      return records.map((record) => {
+        const preview = toPreview(record);
+        updateStatus(preview.id, preview);
+        return preview;
+      });
+    }
+
+    const page = selectedRecords.map(toPreview);
+    const byId = new Map(page.map((row) => [row.id, row]));
+    const scratch: Pick<WorkspacePageFields, "status" | "createdAt" | "statusEnteredAt"> = {
+      status: "done",
+      statusEnteredAt: null,
+    };
+    for (const record of records) {
+      const preview = byId.get(record.workspaceId);
+      if (preview) {
+        updateStatus(record.workspaceId, preview);
+      } else {
+        scratch.status =
+          (hasStatuses ? statuses.get(record.workspaceId)?.status : undefined) ?? "done";
+        scratch.createdAt = record.createdAt;
+        updateStatus(record.workspaceId, scratch);
+      }
+    }
+    return page;
   }
 
   private applyProviderSubagentContributions(params: {
@@ -814,21 +854,29 @@ export class WorkspaceDirectory {
     });
   }
 
-  private async listCandidateDescriptors(input: {
+  private async readCandidatePage(input: {
     activeRecords: PersistedWorkspaceRecord[];
     persistedProjects: PersistedProjectRecord[];
     filter: FetchWorkspacesRequestFilter | undefined;
     deferScripts: boolean;
     preview: boolean;
     sort: readonly FetchWorkspacesRequestSort[];
-  }): Promise<WorkspacePageCandidate[]> {
-    const { activeRecords, persistedProjects, filter, deferScripts, preview, sort } = input;
+    limit: number;
+    cursorToken?: string | null;
+  }) {
+    const {
+      activeRecords,
+      persistedProjects,
+      filter,
+      deferScripts,
+      preview,
+      sort,
+      limit,
+      cursorToken,
+    } = input;
     const candidateRecords = activeRecords.filter((workspace) =>
       this.matchesRecordFilter({ workspace, filter }),
     );
-    if (candidateRecords.length === 0) {
-      return [];
-    }
     const hasQuery = Boolean(filter?.query?.trim());
     const isScoped =
       Boolean(filter?.projectId?.trim()) ||
@@ -837,26 +885,53 @@ export class WorkspaceDirectory {
     const requestedIds = isScoped
       ? new Set(candidateRecords.map((workspace) => workspace.workspaceId))
       : undefined;
-    if (preview) {
-      const resolveNames = hasQuery || sort.some(({ key }) => key === "name");
-      return this.buildPagePreviews(
+    if (preview && !hasQuery && sort.length === 1 && sort[0]?.key === "activity_at") {
+      // Workspace previews have a null activity key. Rank persisted IDs before allocating previews.
+      const page = await this.selectWorkspacePage(
+        this.activityPager,
         candidateRecords,
-        persistedProjects,
-        requestedIds,
-        resolveNames,
+        sort,
+        limit,
+        cursorToken,
       );
+      const pagedEntries = candidateRecords.length
+        ? await this.buildPagePreviews(
+            candidateRecords,
+            persistedProjects,
+            requestedIds,
+            false,
+            page.pagedEntries,
+          )
+        : [];
+      return { ...page, pagedEntries, filteredCount: candidateRecords.length };
     }
-    return Array.from(
-      (
-        await this.buildDescriptorsForRecords({
-          activeRecords: candidateRecords,
-          persistedProjects,
-          includeGitData: true,
-          includeScripts: !deferScripts,
-          requestedIds,
-        })
-      ).values(),
-    );
+
+    let entries: WorkspacePageCandidate[] = [];
+    if (candidateRecords.length) {
+      entries = preview
+        ? await this.buildPagePreviews(
+            candidateRecords,
+            persistedProjects,
+            requestedIds,
+            hasQuery || sort.some(({ key }) => key === "name"),
+          )
+        : Array.from(
+            (
+              await this.buildDescriptorsForRecords({
+                activeRecords: candidateRecords,
+                persistedProjects,
+                includeGitData: true,
+                includeScripts: !deferScripts,
+                requestedIds,
+              })
+            ).values(),
+          );
+    }
+    if (!preview || hasQuery) {
+      entries = entries.filter((workspace) => this.matchesFilter({ workspace, filter }));
+    }
+    const page = await this.selectWorkspacePage(this.pager, entries, sort, limit, cursorToken);
+    return { ...page, filteredCount: entries.length };
   }
 
   private async hydratePageScripts(
@@ -924,27 +999,24 @@ export class WorkspaceDirectory {
     ]);
   }
 
-  private async selectWorkspacePage(
-    entries: WorkspacePageCandidate[],
+  private async selectWorkspacePage<T>(
+    pager: SortablePager<T, FetchWorkspacesRequestSort["key"]>,
+    entries: T[],
     sort: readonly FetchWorkspacesRequestSort[],
     limit: number,
     cursorToken?: string | null,
   ) {
-    const cursor = cursorToken ? this.pager.decode(cursorToken, sort) : undefined;
-    const prefix = await this.pager.preparePrefix(entries, sort, limit + 1, cursor);
+    const cursor = cursorToken ? pager.decode(cursorToken, sort) : undefined;
+    const prefix = await pager.preparePrefix(entries, sort, limit + 1, cursor);
     if (!prefix && cursor) {
-      entries = entries.filter(
-        (workspace) => this.pager.compareWithCursor(workspace, cursor, sort) > 0,
-      );
+      entries = entries.filter((workspace) => pager.compareWithCursor(workspace, cursor, sort) > 0);
     }
 
-    const pagedEntries = prefix
-      ? prefix.items.slice(0, limit)
-      : this.pager.take(entries, sort, limit);
+    const pagedEntries = prefix ? prefix.items.slice(0, limit) : pager.take(entries, sort, limit);
     const hasMore = (prefix?.items.length ?? entries.length) > limit;
     const nextCursor =
       hasMore && pagedEntries.length > 0
-        ? this.pager.encode(pagedEntries[pagedEntries.length - 1], sort)
+        ? pager.encode(pagedEntries[pagedEntries.length - 1], sort)
         : null;
 
     return { pagedEntries, hasMore, nextCursor };
@@ -967,27 +1039,17 @@ export class WorkspaceDirectory {
     // Scripts do not affect sorting or filtering and off-page configs need no read.
     const deferScripts = listedCount > limit && this.deps.workspaceScriptsSnapshot !== undefined;
     const preview = listedCount > limit && this.deps.workspacePagePreview === true;
-    let entries = await this.listCandidateDescriptors({
+    const cursorToken = request.page?.cursor;
+    const { pagedEntries, hasMore, nextCursor, filteredCount } = await this.readCandidatePage({
       activeRecords,
       persistedProjects,
       filter,
       deferScripts,
       preview,
       sort,
-    });
-    // A preview without a name query has already applied the same visibility and project filter.
-    if (!preview || filter?.query?.trim()) {
-      entries = entries.filter((workspace) => this.matchesFilter({ workspace, filter }));
-    }
-    const filteredCount = entries.length;
-
-    const cursorToken = request.page?.cursor;
-    const { pagedEntries, hasMore, nextCursor } = await this.selectWorkspacePage(
-      entries,
-      sort,
       limit,
       cursorToken,
-    );
+    });
 
     // Project parents with no active workspaces ride only on the first page so
     // the sidebar can render them without duplicating them across pagination.

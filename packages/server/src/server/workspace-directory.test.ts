@@ -83,12 +83,16 @@ class WorkspaceStatus {
   readonly descriptorReads: string[] = [];
   readonly nameReads: string[] = [];
   readonly promptReads: Array<string[] | undefined> = [];
+  readonly archiveReads: string[] = [];
   private readonly directory: WorkspaceDirectory;
 
   constructor(preview = false) {
     this.directory = new WorkspaceDirectory({
       workspacePagePreview: preview,
-      getArchivingAt: () => null,
+      getArchivingAt: (id) => {
+        this.archiveReads.push(id);
+        return null;
+      },
       logger: createTestLogger(),
       projectRegistry: { list: async () => [this.project] },
       workspaceRegistry: {
@@ -292,7 +296,11 @@ class WorkspaceStatus {
     });
   }
 
-  workspacePage(cursor?: string, key: "name" | "status_priority" = "name", query?: string) {
+  workspacePage(
+    cursor?: string,
+    key: "name" | "status_priority" | "activity_at" = "name",
+    query?: string,
+  ) {
     return this.directory.listFetchEntries({
       type: "fetch_workspaces_request",
       requestId: "workspace-page",
@@ -328,6 +336,28 @@ test("paginates large previews across tied sort keys without repeats", async () 
     cursor = page.pageInfo.nextCursor ?? undefined;
   }
   expect(ids).toEqual(["a", "b", "c", "f", "z", "workspace-1"]);
+});
+
+test("only materializes selected previews for the activity cursor", async () => {
+  const scenario = new WorkspaceStatus(true);
+  for (const id of ["z", "a", "f", "c", "b"]) scenario.addNamedWorkspace(id, "duplicate");
+  const first = await scenario.workspacePage(undefined, "activity_at");
+  expect(first.entries.map(({ id }) => id)).toEqual(["a"]);
+  const transitionStartedAt = Date.now();
+  scenario.hasStampedRootAgent({
+    id: "off-page-agent",
+    workspaceId: "b",
+    status: "running",
+    updatedAt: "2026-03-01T12:01:00.000Z",
+  });
+  const second = await scenario.workspacePage(first.pageInfo.nextCursor!, "activity_at");
+  expect(second.entries.map(({ id }) => id)).toEqual(["b"]);
+  expect(second.entries[0]?.status).toBe("running");
+  expect(Date.parse(second.entries[0]?.statusEnteredAt ?? "")).toBeGreaterThanOrEqual(
+    transitionStartedAt,
+  );
+  expect(scenario.archiveReads).toEqual(["a", "b"]);
+  expect(scenario.descriptorReads).toEqual(["a", "b"]);
 });
 
 test("reads workspace scripts only for the selected page", async () => {
