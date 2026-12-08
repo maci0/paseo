@@ -1,5 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
+  findPaneTabIndex,
   hasPaneTab,
   resolveTabDepartureSuccessor,
   syncPaneTabFocusHistory,
@@ -10,7 +11,6 @@ describe("workspace tab departure focus policy", () => {
     const successor = resolveTabDepartureSuccessor("relocate", {
       pane: { id: "main", tabIds: ["a", "b", "file"], focusedTabId: "file" },
       departingTabId: "file",
-      openTabIds: new Set(["a", "b", "file"]),
       parentTabIdByTabId: { file: "b" },
       paneFocusHistory: { main: ["file", "a", "b"] },
     });
@@ -22,7 +22,6 @@ describe("workspace tab departure focus policy", () => {
     const successor = resolveTabDepartureSuccessor("relocate", {
       pane: { id: "main", tabIds: ["a", "b", "file"], focusedTabId: "file" },
       departingTabId: "file",
-      openTabIds: new Set(["a", "b", "file"]),
       parentTabIdByTabId: { file: "a" },
     });
 
@@ -33,7 +32,6 @@ describe("workspace tab departure focus policy", () => {
     const successor = resolveTabDepartureSuccessor("relocate", {
       pane: { id: "main", tabIds: ["a", "b", "file"], focusedTabId: "file" },
       departingTabId: "file",
-      openTabIds: new Set(["other-pane-parent", "a", "b", "file"]),
       parentTabIdByTabId: { file: "other-pane-parent" },
     });
 
@@ -78,6 +76,33 @@ describe("workspace tab departure focus policy", () => {
         openTabIds: new Set(["a", "b", "file"]),
       }),
     ).toBeNull();
+  });
+
+  it("reuses positions from membership checks without retaining every visited tab", () => {
+    const ids = Array.from({ length: 300 }, (_, index) => String(index));
+    const scan = vi.spyOn(ids, "indexOf");
+    expect(hasPaneTab(ids, "299")).toBe(true);
+    expect(findPaneTabIndex(ids, "299")).toBe(299);
+    expect(scan).toHaveBeenCalledTimes(1);
+
+    for (let index = 0; index < 32; index++) {
+      expect(findPaneTabIndex(ids, String(index))).toBe(index);
+    }
+    expect(findPaneTabIndex(ids, "299")).toBe(299);
+    expect(scan).toHaveBeenCalledTimes(34);
+    expect(findPaneTabIndex(ids.slice(1), "299")).toBe(298);
+  });
+
+  it("reuses only the latest missing lookup per large tab list", () => {
+    const ids = Array<string>(300).fill("open");
+    const scan = vi.spyOn(ids, "indexOf");
+    expect(hasPaneTab(ids, "first")).toBe(false);
+    expect(hasPaneTab(ids, "first")).toBe(false);
+    expect(scan).toHaveBeenCalledTimes(1);
+    expect(hasPaneTab(ids, "second")).toBe(false);
+    expect(hasPaneTab(ids, "first")).toBe(false);
+    expect(scan).toHaveBeenCalledTimes(3);
+    expect(hasPaneTab([...ids, "first"], "first")).toBe(true);
   });
 
   it("rechecks membership when a pane gains a previously missing tab", () => {
