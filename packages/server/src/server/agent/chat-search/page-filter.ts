@@ -15,7 +15,9 @@ function grams(text: string, width: 3 | 5, visit: (gram: number) => void): void 
   let length = 0;
   for (let index = 0; index < text.length; index++) {
     const char = text.charCodeAt(index);
-    const value = char >= 97 && char <= 122 ? char - 97 : char >= 48 && char <= 57 ? char - 22 : -1;
+    let value = -1;
+    if (char >= 97 && char <= 122) value = char - 97;
+    else if (char >= 48 && char <= 57) value = char - 22;
     if (value < 0) {
       rolling = 0;
       length = 0;

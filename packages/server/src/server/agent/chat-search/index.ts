@@ -90,6 +90,14 @@ function countMatches(text: string, pattern: RegExp): number {
   return count;
 }
 
+function countMessageMatches(raw: string, type: string, pattern: RegExp): number {
+  // Single-line letters, digits, and spaces cannot introduce markup, and
+  // stripping an indented code block's leading spaces cannot change a trimmed query.
+  return type === "assistant_message" && /[^a-zA-Z0-9 ]/.test(raw)
+    ? searchableBlocks(raw).reduce((sum, block) => sum + countMatches(block, pattern), 0)
+    : countMatches(raw, pattern);
+}
+
 export async function searchTimeline(input: SearchInput) {
   const { query, cursor = 0, pageSize = PAGE_SIZE } = input;
   const locations: SearchLocation[] = [];
@@ -120,12 +128,7 @@ export async function searchTimeline(input: SearchInput) {
         lastYield = performance.now();
       }
       if (!candidate) continue;
-      // Single-line letters, digits, and spaces cannot introduce markup, and
-      // stripping an indented code block's leading spaces cannot change a trimmed query.
-      const count =
-        item.type === "assistant_message" && /[^a-zA-Z0-9 ]/.test(raw)
-          ? searchableBlocks(raw).reduce((sum, block) => sum + countMatches(block, pattern), 0)
-          : countMatches(raw, pattern);
+      const count = countMessageMatches(raw, item.type, pattern);
       if (!count) continue;
       if (locations.length === pageSize) {
         return { locations, nextCursor: locations[pageSize - 1]!.seq };
