@@ -56,6 +56,16 @@ type Isolation = "local" | "worktree";
 export type IsolationChoice = Isolation | "existing";
 type RenderOption = NonNullable<ComboboxProps["renderOption"]>;
 
+// Keep the picker mounted after first use so its close and focus effects still run.
+function DeferredPicker(props: ComboboxProps & { open: boolean }) {
+  const [hasOpened, setHasOpened] = useState(props.open);
+  if (!hasOpened) {
+    if (!props.open) return null;
+    setHasOpened(true);
+  }
+  return <Combobox {...props} />;
+}
+
 interface PickerControl {
   anchorRef: RefObject<View | null>;
   open: () => void;
@@ -563,7 +573,7 @@ export function useNewWorkspaceForm(props: NewWorkspaceFormProps): ReactElement 
 
   const pickers = (
     <>
-      <Combobox
+      <DeferredPicker
         options={project.options}
         value={project.selectedOptionId}
         onSelect={project.onSelect}
@@ -581,7 +591,7 @@ export function useNewWorkspaceForm(props: NewWorkspaceFormProps): ReactElement 
         renderOption={projectPicker.renderOption}
         footer={projectPicker.footer}
       />
-      <Combobox
+      <DeferredPicker
         options={isolationPicker.options}
         value={choice}
         onSelect={isolationPicker.onSelect}
@@ -595,7 +605,7 @@ export function useNewWorkspaceForm(props: NewWorkspaceFormProps): ReactElement 
         desktopMinWidth={280}
         renderOption={isolationPicker.renderOption}
       />
-      <Combobox
+      <DeferredPicker
         options={refPicker.options}
         value={base.selectedOptionId}
         onSelect={refPicker.onSelect}
@@ -614,7 +624,7 @@ export function useNewWorkspaceForm(props: NewWorkspaceFormProps): ReactElement 
         toolbar={refPicker.toolbar}
         renderOption={refPicker.renderOption}
       />
-      <Combobox
+      <DeferredPicker
         options={worktreePicker.options}
         value={worktreePicker.selected?.path ?? ""}
         onSelect={worktreePicker.onSelect}
