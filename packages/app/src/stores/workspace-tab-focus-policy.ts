@@ -31,7 +31,9 @@ export interface TabDepartureContext {
 type TabSuccessorRule = (context: TabDepartureContext) => string | null;
 
 function isRemainingInSourcePane(context: TabDepartureContext, tabId: string | null): boolean {
-  return Boolean(tabId && tabId !== context.departingTabId && context.pane.tabIds.includes(tabId));
+  return Boolean(
+    tabId && tabId !== context.departingTabId && hasPaneTab(context.pane.tabIds, tabId),
+  );
 }
 
 const mostRecentlyFocusedInSourcePane: TabSuccessorRule = (context) => {
@@ -54,7 +56,7 @@ const parentTabInSourcePane: TabSuccessorRule = (context) => {
 };
 
 const adjacentNeighborInSourcePane: TabSuccessorRule = (context) => {
-  const tabIndex = context.pane.tabIds.indexOf(context.departingTabId);
+  const tabIndex = findPaneTabIndex(context.pane.tabIds, context.departingTabId);
   if (tabIndex < 0) {
     return null;
   }
@@ -99,6 +101,30 @@ function mapRenamedTabId(
 // Focus preserves the immutable tab ID array, so membership can be shared across clicks.
 const tabMembership = new WeakMap<readonly string[], ReadonlySet<string>>();
 const checkedTabMembership = new WeakMap<readonly string[], Map<string, boolean>>();
+const checkedTabPositions = new WeakMap<readonly string[], Map<string, number>>();
+const MAX_CHECKED_POSITIONS = 32;
+
+function rememberTabPosition(tabIds: readonly string[], tabId: string, index: number) {
+  if (index < 0 || tabIds.length <= 256) return;
+  let positions = checkedTabPositions.get(tabIds);
+  if (!positions) {
+    positions = new Map();
+    checkedTabPositions.set(tabIds, positions);
+  }
+  if (positions.size >= MAX_CHECKED_POSITIONS) {
+    const oldest = positions.keys().next().value;
+    if (oldest !== undefined) positions.delete(oldest);
+  }
+  positions.set(tabId, index);
+}
+
+export function findPaneTabIndex(tabIds: readonly string[], tabId: string): number {
+  const previous = checkedTabPositions.get(tabIds)?.get(tabId);
+  if (previous !== undefined) return previous;
+  const index = tabIds.indexOf(tabId);
+  rememberTabPosition(tabIds, tabId, index);
+  return index;
+}
 
 export function hasPaneTab(tabIds: readonly string[], tabId: string): boolean {
   const complete = tabMembership.get(tabIds);
@@ -106,7 +132,7 @@ export function hasPaneTab(tabIds: readonly string[], tabId: string): boolean {
   const checked = checkedTabMembership.get(tabIds);
   const prior = checked?.get(tabId);
   if (prior !== undefined) return prior;
-  const open = tabIds.includes(tabId);
+  const open = findPaneTabIndex(tabIds, tabId) >= 0;
   if (open && checked) checked.set(tabId, true);
   else if (open && tabIds.length > 256) checkedTabMembership.set(tabIds, new Map([[tabId, true]]));
   return open;
@@ -126,7 +152,7 @@ function findOpenHistoryTabs(tabIds: readonly string[], candidates: readonly str
   }
 
   // Sparse first focus avoids allocating a membership index for the whole pane.
-  for (const tabId of missing) checked.set(tabId, tabIds.includes(tabId));
+  for (const tabId of missing) checked.set(tabId, findPaneTabIndex(tabIds, tabId) >= 0);
   checkedTabMembership.set(tabIds, checked);
   return (tabId: string) => checked.get(tabId) === true;
 }
