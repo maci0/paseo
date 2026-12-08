@@ -125,6 +125,23 @@ function directoryHasEntry(
   return entries.some((entry) => entry.path === path && (!kind || entry.kind === kind));
 }
 
+function findSparseFolderPositions(
+  entries: readonly ExplorerEntry[],
+  paths: ReadonlySet<string>,
+  restored?: ReadonlySet<string>,
+): number[] | null {
+  if (paths.size > 16) return null;
+  const positions: number[] = [];
+  for (const path of paths) {
+    if (path === "." || restored?.has(path)) continue;
+    const index = findNameOrderedEntry(entries, path, 0, entries.length, "directory");
+    // Fall back when a legacy path differs from the name used as its sort key.
+    if (index < 0) return null;
+    positions.push(index);
+  }
+  return positions.sort((left, right) => left - right);
+}
+
 const folderPositions = new WeakMap<DirectoryRows, ReadonlyMap<string, number>>();
 
 function expandedChildPositions(
@@ -139,20 +156,9 @@ function expandedChildPositions(
   )
     return [];
   let positions = folderPositions.get(rows);
-  if (!positions && nameOrdered && expandedPaths.size <= 16) {
-    const found: number[] = [];
-    let complete = true;
-    for (const path of expandedPaths) {
-      if (path === ".") continue;
-      const index = findNameOrderedEntry(rows.entries, path, 0, rows.entries.length, "directory");
-      if (index >= 0) found.push(index);
-      else {
-        // A legacy listing can give the entry a path whose basename differs from its sort key.
-        complete = false;
-        break;
-      }
-    }
-    if (complete) return found.sort((left, right) => left - right);
+  if (!positions && nameOrdered) {
+    const found = findSparseFolderPositions(rows.entries, expandedPaths);
+    if (found) return found;
   }
   if (!positions) {
     const folders = new Map<string, number>();
@@ -257,6 +263,17 @@ export function indexExplorerTree({
   }
 }
 
+function restoreCandidates(
+  directory: ExplorerDirectory,
+  persisted: ReadonlySet<string>,
+  restored: ReadonlySet<string>,
+): readonly ExplorerEntry[] {
+  const { entries, sort } = directory;
+  if (sort?.by !== "name" || sort.locale !== EXPLORER_NAME_SORT_LOCALE) return entries;
+  const positions = findSparseFolderPositions(entries, persisted, restored);
+  return positions?.map((index) => entries[index]!) ?? entries;
+}
+
 export async function restoreExpandedDirectories({
   rootDirectory,
   persistedExpandedPaths,
@@ -272,7 +289,7 @@ export async function restoreExpandedDirectories({
   for (let depth = 1; remaining > 0 && depth <= MAX_AUTO_EXPANDED_DIRECTORY_DEPTH; depth += 1) {
     const pathsToRequest: string[] = [];
     scanParents: for (const directory of parentDirectories) {
-      for (const entry of directory.entries) {
+      for (const entry of restoreCandidates(directory, persistedExpandedPaths, restoredPathSet)) {
         const isPersistedExpandedDirectory =
           entry.kind === "directory" &&
           persistedExpandedPaths.has(entry.path) &&
