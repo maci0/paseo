@@ -106,13 +106,14 @@ export class WorkspaceLabelCatalogStore {
 
     let mutation!: WorkspaceLabelMutation<TResult>;
     let transaction: WorkspaceLabelTransaction | null = null;
+    let catalogChanged = false;
     const result = await this.workspaces
       .commitWorkspaceLabelMutation({
         labelKey,
         stage: (workspaces) => {
           mutation = planner(this.labels, workspaces);
-          const forcePersist =
-            mutation.workspaceUpdates.length > 0 || !catalogsEqual(this.labels, mutation.labels);
+          catalogChanged = !catalogsEqual(this.labels, mutation.labels);
+          const forcePersist = mutation.workspaceUpdates.length > 0 || catalogChanged;
           if (forcePersist) transaction = transactionFor(this.labels, mutation, workspaces);
           return {
             updates: mutation.workspaceUpdates,
@@ -123,7 +124,7 @@ export class WorkspaceLabelCatalogStore {
         beforeWorkspaceWrite: async () => {
           if (!transaction) throw new Error("Workspace label transaction was not staged");
           await this.writeTransaction(this.transactionPath, transaction);
-          await this.writeCatalog(this.filePath, transaction.afterLabels);
+          if (catalogChanged) await this.writeCatalog(this.filePath, transaction.afterLabels);
         },
         afterWorkspaceWrite: async () => {
           if (!transaction) throw new Error("Workspace label transaction was not staged");
