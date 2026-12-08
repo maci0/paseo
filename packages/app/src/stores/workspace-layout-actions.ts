@@ -1244,16 +1244,17 @@ export function normalizeLayout(layout: unknown): WorkspaceLayout {
   });
 
   if (parentTabIdByTabId) {
-    // A duplicated id cannot identify either end of a parent relationship unambiguously.
-    for (const [childId, parentId] of Object.entries(parentTabIdByTabId)) {
-      if (ambiguousIds.has(childId) || ambiguousIds.has(parentId))
-        delete parentTabIdByTabId[childId];
+    if (ambiguousIds.size > 0) {
+      // Reject links to ambiguous endpoints after resolving normalized key collisions.
+      for (const [childId, parentId] of Object.entries(parentTabIdByTabId)) {
+        if (ambiguousIds.has(childId) || ambiguousIds.has(parentId))
+          delete parentTabIdByTabId[childId];
+      }
+      if (Object.keys(parentTabIdByTabId).length === 0) return normalizedLayout;
     }
-    if (Object.keys(parentTabIdByTabId).length > 0) {
-      const result = { ...normalizedLayout, parentTabIdByTabId };
-      validatedParentLinkLayouts.add(result);
-      return result;
-    }
+    const result = { ...normalizedLayout, parentTabIdByTabId };
+    validatedParentLinkLayouts.add(result);
+    return result;
   }
   return normalizedLayout;
 }
