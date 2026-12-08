@@ -1,4 +1,4 @@
-import { writeFile } from "node:fs/promises";
+import { appendFile, writeFile } from "node:fs/promises";
 import type { CDPSession, Page, TestInfo } from "@playwright/test";
 import { test, expect } from "../support/fixtures";
 import { openAgentRoute } from "../support/helpers/mock-agent";
@@ -41,6 +41,10 @@ async function measure(cdp: CDPSession, action: () => Promise<void>) {
     layoutMs: ms("LayoutDuration"),
     styleMs: ms("RecalcStyleDuration"),
     automationWallMs,
+    jsHeapBeforeBytes: before.JSHeapUsedSize,
+    jsHeapAfterBytes: after.JSHeapUsedSize,
+    domNodesAfter: after.Nodes,
+    documentsAfter: after.Documents,
   };
 }
 
@@ -52,6 +56,25 @@ async function observeActions(cdp: CDPSession, testInfo: TestInfo) {
     await cdp.send("Profiler.start");
   }
   const byAction: Record<string, Awaited<ReturnType<typeof measure>>[]> = {};
+  const gcCheckpoints = process.env.PASEO_SIDEBAR_INTERACTION_GC_CHECKPOINTS === "1";
+  async function recordGcCheckpoint(action: string) {
+    const before = await metrics(cdp);
+    await cdp.send("HeapProfiler.collectGarbage");
+    const after = await metrics(cdp);
+    await appendFile(
+      testInfo.outputPath("interaction-memory-checkpoints.jsonl"),
+      JSON.stringify({
+        action,
+        heapBeforeBytes: before.JSHeapUsedSize,
+        heapAfterBytes: after.JSHeapUsedSize,
+        nodesBefore: before.Nodes,
+        nodesAfter: after.Nodes,
+        documentsBefore: before.Documents,
+        documentsAfter: after.Documents,
+      }) + "\n",
+    );
+  }
+  if (gcCheckpoints) await recordGcCheckpoint("ready");
   async function saveCpuProfile(name: string) {
     const { profile } = await cdp.send("Profiler.stop");
     const path = testInfo.outputPath(name);
@@ -61,10 +84,24 @@ async function observeActions(cdp: CDPSession, testInfo: TestInfo) {
 
   async function sample(action: string, operation: () => Promise<void>) {
     const results = (byAction[action] ??= []);
+    const progress = testInfo.outputPath("interaction-progress.jsonl");
+    await appendFile(progress, JSON.stringify({ action, sample: results.length + 1 }) + "\n");
     const capture = action === profiledAction;
     if (capture) await cdp.send("Profiler.start");
-    results.push(await measure(cdp, operation));
+    const measurement = await measure(cdp, operation);
+    results.push(measurement);
+    await appendFile(
+      progress,
+      JSON.stringify({ action, sample: results.length, measurement }) + "\n",
+    );
     if (capture) await saveCpuProfile(`${action}-${results.length}.cpuprofile`);
+    if (
+      gcCheckpoints &&
+      results.length === 1 &&
+      /^(explorer-resize-drag|workspace-switch|history-scroll|settings-back)$/.test(action)
+    ) {
+      await recordGcCheckpoint(action);
+    }
   }
 
   function finish() {
@@ -167,8 +204,10 @@ async function sampleSettingsNavigation(
       await page.mouse.click(target.x, target.y);
       await expect(content).toBeVisible();
     });
-    await page.goBack({ waitUntil: "commit" });
-    await expect(content).toHaveCount(0);
+    await sample("settings-back", async () => {
+      await page.goBack({ waitUntil: "commit" });
+      await expect(content).toHaveCount(0);
+    });
   }
 }
 
@@ -374,7 +413,11 @@ async function sampleExplorerResize(
   return widths;
 }
 
-async function sampleCachedLayoutRestore(page: Page, tabTestId: string) {
+async function sampleCachedLayoutRestore(page: Page, tabTestId: string, testInfo: TestInfo) {
+  const layoutReloads = Number(process.env.PASEO_SIDEBAR_INTERACTION_LAYOUT_RELOADS ?? 3);
+  if (!Number.isSafeInteger(layoutReloads) || layoutReloads < 1) {
+    throw Error("Expected at least one cached layout reload");
+  }
   await page.addInitScript((testId) => {
     const navigation = performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming;
     if (navigation.type !== "reload") return;
@@ -392,7 +435,7 @@ async function sampleCachedLayoutRestore(page: Page, tabTestId: string) {
     });
   }, tabTestId);
   const timings: number[] = [];
-  for (let attempt = 0; attempt < 3; attempt++) {
+  for (let attempt = 0; attempt < layoutReloads; attempt++) {
     await page.reload({ waitUntil: "commit" });
     await page.waitForFunction(
       () => performance.getEntriesByName("paseo-restored-chat-selection").length,
@@ -404,6 +447,7 @@ async function sampleCachedLayoutRestore(page: Page, tabTestId: string) {
         () => performance.getEntriesByName("paseo-restored-chat-selection")[0]!.startTime,
       ),
     );
+    await writeFile(testInfo.outputPath("cached-layout-reloads.json"), JSON.stringify(timings));
   }
   return timings;
 }
@@ -482,7 +526,7 @@ test("profile populated sidebar interactions", async ({ page }, testInfo) => {
         },
         { count: cachedLayouts, prefix: cachedLayoutPrefix },
       );
-      cachedLayoutRestoreMs = await sampleCachedLayoutRestore(page, initialTabId);
+      cachedLayoutRestoreMs = await sampleCachedLayoutRestore(page, initialTabId, testInfo);
     }
     const restoredChatTabs = await page
       .getByTestId("workspace-tabs-scroll")
