@@ -805,6 +805,11 @@ function listChildren(sql: ReadSql, agentId: string, ids?: ReadonlySet<string>):
   const query =
     "SELECT descriptor, child_retired, subagent_id FROM timeline_scopes " +
     "WHERE agent_id = ? AND subagent_id IS NOT NULL";
+  if (ids?.size === 1) {
+    const subagentId = ids.values().next().value!;
+    const record = sql.get<ChildScopeRecord>(query + " AND subagent_id = ?", agentId, subagentId);
+    return record ? [toChild(subagentId, record)] : [];
+  }
   return sql
     .all<ChildScopeRecord & { subagent_id: string }>(
       ids ? query + " AND subagent_id IN (SELECT value FROM json_each(?))" : query,
