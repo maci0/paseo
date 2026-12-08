@@ -1,7 +1,8 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { ExplorerDirectory, ExplorerEntry } from "@/stores/session-store";
 import {
   MAX_AUTO_EXPANDED_DIRECTORY_DEPTH,
+  EXPLORER_NAME_SORT_LOCALE,
   indexExplorerTree,
   reconcileRestoredExpandedPaths,
   refreshExplorerDirectories,
@@ -28,6 +29,28 @@ function makeDirectoryEntry(name: string, path: string): ExplorerEntry {
 }
 
 describe("file explorer tree", () => {
+  it("reuses an acknowledged sort but still applies a newly selected order", () => {
+    const entries = [
+      { ...makeDirectoryEntry("a", "a"), kind: "file" as const, size: 1 },
+      { ...makeDirectoryEntry("b", "b"), kind: "file" as const, size: 2 },
+    ];
+    const slice = vi.spyOn(entries, "slice");
+    const input = {
+      directories: new Map<string, ExplorerDirectory>([
+        [".", { path: ".", entries, sort: { by: "name", locale: EXPLORER_NAME_SORT_LOCALE } }],
+      ]),
+      expandedPaths: new Set<string>(),
+      showHiddenFiles: true,
+    };
+    expect(
+      flattenExplorerTree({ ...input, sortOption: "name" }).map(({ entry }) => entry.name),
+    ).toEqual(["a", "b"]);
+    expect(slice).not.toHaveBeenCalled();
+    expect(
+      flattenExplorerTree({ ...input, sortOption: "size" }).map(({ entry }) => entry.name),
+    ).toEqual(["b", "a"]);
+  });
+
   it("sorts visible rows without mutating the directory listing", () => {
     const entries = ["z", ".hidden", "a"].map((name) => makeDirectoryEntry(name, name));
     const input = {

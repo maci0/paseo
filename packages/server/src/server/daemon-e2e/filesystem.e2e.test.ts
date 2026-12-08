@@ -552,6 +552,23 @@ describe("file explorer", () => {
     },
   );
 
+  test("lists directory contents in requested tree order", async () => {
+    const cwd = tmpCwd();
+    try {
+      mkdirSync(path.join(cwd, "z-folder"));
+      writeFileSync(path.join(cwd, "b.txt"), "");
+      writeFileSync(path.join(cwd, "a.txt"), "");
+      const sort = { by: "name", locale: "en-US" } as const;
+      const directory = await ctx.client.listDirectory(cwd, ".", undefined, { sort });
+
+      expect(directory.sort).toEqual(sort);
+      expect(directory.entries.map((entry) => entry.name)).toEqual(["z-folder", "a.txt", "b.txt"]);
+      expect((await ctx.client.listDirectory(cwd, ".")).sort).toBeUndefined();
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
   test("lists directory contents", async () => {
     const cwd = tmpCwd();
 

@@ -5,6 +5,7 @@ import { filterVisibleExplorerEntries, isHiddenExplorerPath } from "./visibility
 import { parentExplorerPath } from "@/utils/explorer-paths";
 
 export const MAX_AUTO_EXPANDED_DIRECTORY_DEPTH = 5;
+export const EXPLORER_NAME_SORT_LOCALE = new Intl.Collator().resolvedOptions().locale;
 const MAX_CACHED_DIRECTORY_ROWS = 2048;
 
 export interface ExplorerTreeRow {
@@ -277,11 +278,16 @@ function rowsForDirectory(
     return cached.rows;
   }
   const visibleEntries = filterVisibleExplorerEntries(directory.entries, showHiddenFiles);
+  const matchesServerOrder =
+    directory.sort?.by === sortOption &&
+    (sortOption !== "name" || directory.sort.locale === EXPLORER_NAME_SORT_LOCALE);
   const sortableEntries =
-    visibleEntries === directory.entries && sortOption !== "modified"
+    !matchesServerOrder && visibleEntries === directory.entries && sortOption !== "modified"
       ? visibleEntries.slice()
       : visibleEntries;
-  const entries = sortExplorerEntries(sortableEntries, sortOption);
+  const entries = matchesServerOrder
+    ? visibleEntries
+    : sortExplorerEntries(sortableEntries, sortOption);
   const visibleRows = new Map<number, ExplorerTreeRow>();
   const rows: DirectoryRows = {
     entries,

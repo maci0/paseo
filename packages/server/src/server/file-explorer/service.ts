@@ -5,6 +5,7 @@ import { randomUUID } from "crypto";
 import { setImmediate } from "node:timers/promises";
 import { expandUserPath, resolvePathFromBase } from "../path-utils.js";
 import { runGitCommand } from "../../utils/run-git-command.js";
+import type { FileExplorerSort } from "@getpaseo/protocol/messages";
 
 export type ExplorerEntryKind = "file" | "directory";
 export type ExplorerFileKind = "text" | "image" | "binary";
@@ -14,6 +15,7 @@ export interface ListDirectoryParams {
   root: string;
   relativePath?: string;
   probeOnly?: boolean;
+  sort?: FileExplorerSort;
   includeEntry?: (entry: FileExplorerEntry) => boolean;
 }
 
@@ -60,6 +62,7 @@ export interface FileExplorerEntry {
 export interface FileExplorerDirectory {
   path: string;
   entries: FileExplorerEntry[];
+  sort?: FileExplorerSort;
 }
 
 export interface FileExplorerFile {
@@ -164,6 +167,7 @@ export async function listDirectoryEntries({
   root,
   relativePath = ".",
   probeOnly,
+  sort,
   includeEntry,
 }: ListDirectoryParams): Promise<FileExplorerDirectory> {
   const directoryPath = await resolveScopedPath({ root, relativePath });
@@ -179,6 +183,7 @@ export async function listDirectoryEntries({
     return { path: listedPath, entries: [] };
   }
 
+  const order = sort ? resolveDirectoryOrder(sort) : undefined;
   const entries: FileExplorerEntry[] = [];
   const batch: Dirent[] = [];
   const appendBatch = async () => {
@@ -220,23 +225,55 @@ export async function listDirectoryEntries({
 
   return {
     path: listedPath,
-    entries: await sortDirectoryEntries(entries),
+    entries: await sortDirectoryEntries(entries, order?.compare ?? compareDirectoryEntries),
+    ...(order ? { sort: order.sort } : {}),
   };
 }
 
 function compareDirectoryEntries(left: FileExplorerEntry, right: FileExplorerEntry): number {
   // modifiedAt is generated with toISOString(), so compare it without parsing.
-  if (left.modifiedAt !== right.modifiedAt) return left.modifiedAt < right.modifiedAt ? 1 : -1;
+  if (left.modifiedAt !== right.modifiedAt) {
+    if (left.modifiedAt.length !== 24 || right.modifiedAt.length !== 24) {
+      return Date.parse(right.modifiedAt) - Date.parse(left.modifiedAt);
+    }
+    return left.modifiedAt < right.modifiedAt ? 1 : -1;
+  }
   return left.name.localeCompare(right.name);
 }
 
-async function sortDirectoryEntries(entries: FileExplorerEntry[]): Promise<FileExplorerEntry[]> {
-  if (entries.length <= DIRECTORY_SORT_BATCH_SIZE) return entries.sort(compareDirectoryEntries);
+const DEFAULT_DIRECTORY_SORT_LOCALE = new Intl.Collator().resolvedOptions().locale;
+
+function resolveDirectoryOrder(sort: FileExplorerSort): {
+  sort: FileExplorerSort;
+  compare: typeof compareDirectoryEntries;
+} {
+  let collator: Intl.Collator | undefined;
+  if (sort.by === "name") collator = new Intl.Collator(sort.locale);
+  const locale = collator?.resolvedOptions().locale;
+  const compareName =
+    collator && locale !== DEFAULT_DIRECTORY_SORT_LOCALE
+      ? collator.compare
+      : (left: string, right: string) => left.localeCompare(right);
+  return {
+    sort: { by: sort.by, ...(locale ? { locale } : {}) },
+    compare(left, right) {
+      if (left.kind !== right.kind) return left.kind === "directory" ? -1 : 1;
+      if (sort.by === "name")
+        return compareName(left.name, right.name) || compareDirectoryEntries(left, right);
+      if (sort.by === "size") return right.size - left.size || compareDirectoryEntries(left, right);
+      return compareDirectoryEntries(left, right);
+    },
+  };
+}
+
+async function sortDirectoryEntries(
+  entries: FileExplorerEntry[],
+  compare: typeof compareDirectoryEntries,
+): Promise<FileExplorerEntry[]> {
+  if (entries.length <= DIRECTORY_SORT_BATCH_SIZE) return entries.sort(compare);
 
   for (let start = 0; start < entries.length; start += DIRECTORY_SORT_BATCH_SIZE) {
-    const run = entries
-      .slice(start, start + DIRECTORY_SORT_BATCH_SIZE)
-      .sort(compareDirectoryEntries);
+    const run = entries.slice(start, start + DIRECTORY_SORT_BATCH_SIZE).sort(compare);
     for (let index = 0; index < run.length; index++) entries[start + index] = run[index]!;
     await setImmediate();
   }
@@ -251,10 +288,7 @@ async function sortDirectoryEntries(entries: FileExplorerEntry[]): Promise<FileE
       let right = middle;
       for (let index = start; index < end; index++) {
         // Equal entries retain enumeration order, as in the small stable Array.sort path.
-        if (
-          right >= end ||
-          (left < middle && compareDirectoryEntries(source[left]!, source[right]!) <= 0)
-        ) {
+        if (right >= end || (left < middle && compare(source[left]!, source[right]!) <= 0)) {
           target[index] = source[left++]!;
         } else {
           target[index] = source[right++]!;

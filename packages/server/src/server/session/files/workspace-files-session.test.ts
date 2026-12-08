@@ -7,6 +7,7 @@ import {
   realpathSync,
   rmSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -337,6 +338,39 @@ describe("WorkspaceFilesSession", () => {
     expect(message.payload.directory?.entries.map((entry) => entry.name)).toEqual(
       probeOnly ? [] : ["a.txt"],
     );
+  });
+
+  test.each([
+    ["name", ["z-folder", "a.txt", "b.txt", "c.txt"]],
+    ["modified", ["z-folder", "b.txt", "c.txt", "a.txt"]],
+    ["size", ["z-folder", "c.txt", "b.txt", "a.txt"]],
+  ] as const)("returns a dirs-first %s listing and acknowledges the order", async (by, names) => {
+    const cwd = makeDir("workspace-files-order-");
+    mkdirSync(join(cwd, "z-folder"));
+    writeFileSync(join(cwd, "a.txt"), "a");
+    writeFileSync(join(cwd, "b.txt"), "larger");
+    writeFileSync(join(cwd, "c.txt"), "the largest");
+    utimesSync(join(cwd, "a.txt"), 100, 100);
+    utimesSync(join(cwd, "b.txt"), 100, 300);
+    utimesSync(join(cwd, "c.txt"), 100, 200);
+    const { subsystem, emitted } = makeSubsystem();
+
+    await subsystem.handleFileExplorerRequest({
+      type: "file_explorer_request",
+      cwd,
+      mode: "list",
+      sort: { by, ...(by === "name" ? { locale: "en-US" } : {}) },
+      requestId: "req-sort",
+    });
+
+    const message = emitted[0];
+    if (message?.type !== "file_explorer_response") throw new Error("expected a file listing");
+    expect(message.payload.error).toBeNull();
+    expect(message.payload.directory?.sort).toEqual({
+      by,
+      ...(by === "name" ? { locale: "en-US" } : {}),
+    });
+    expect(message.payload.directory?.entries.map((entry) => entry.name)).toEqual(names);
   });
 
   test("reads file content inline when the client has no binary channel", async () => {
