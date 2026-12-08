@@ -453,8 +453,11 @@ export class AgentStorage {
     if (byWorkspace.size <= 1) return byWorkspace.values().next().value ?? [];
     const result: StoredAgentRecord[] = [];
     for (const id of requested) {
-      for (const record of byWorkspace.get(id) ?? []) result.push(record);
-      if (byWorkspace.delete(id) && byWorkspace.size === 0) break;
+      const group = byWorkspace.get(id);
+      if (!group) continue;
+      for (const record of group) result.push(record);
+      byWorkspace.delete(id);
+      if (byWorkspace.size === 0) break;
     }
     return result;
   }
