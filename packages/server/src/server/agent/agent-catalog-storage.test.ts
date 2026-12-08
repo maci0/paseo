@@ -438,6 +438,13 @@ test("active reads with many empty workspaces rank candidates in requested works
       "third",
     ]);
     expect(lookup).not.toHaveBeenCalled();
+    const singleMatch = new Set([...Array.from({ length: 100 }, (_, i) => String(i)), "a"]);
+    const iterateRequest = vi.spyOn(singleMatch, Symbol.iterator);
+    expect((await storage.listByWorkspaces(singleMatch)).map((record) => record.id)).toEqual([
+      "first",
+      "third",
+    ]);
+    expect(iterateRequest).not.toHaveBeenCalled();
     expect(
       (await storage.listByWorkspaces(requested, { includeArchived: true })).map(
         (record) => record.id,
