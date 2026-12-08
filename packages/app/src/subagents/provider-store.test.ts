@@ -1,4 +1,4 @@
-import { getProviderSubagentDescriptor } from "./provider-index";
+import { getProviderSubagentDescriptor, ProviderDescriptors } from "./provider-index";
 import { createHistoryStartPagination } from "@/agent-stream/history-start-pagination";
 import { DaemonConnectionError } from "@getpaseo/client/internal/daemon-client";
 import { afterEach, describe, expect, test, vi } from "vitest";
@@ -18,7 +18,7 @@ const SUBAGENT_ID = "child-1";
 
 afterEach(() => {
   useProviderSubagentStore.setState({
-    descriptors: new Map(),
+    descriptors: new ProviderDescriptors(),
     timelines: new Map(),
     hiddenFromTrack: new Set(),
     trackedParents: new Set(),
