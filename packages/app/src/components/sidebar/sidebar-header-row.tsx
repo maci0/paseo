@@ -3,6 +3,7 @@ import { useCallback, useState, type ComponentType, type ReactNode, type Ref } f
 import { Text, View } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
 import { HEADER_INNER_HEIGHT, HEADER_INNER_HEIGHT_MOBILE } from "@/constants/layout";
+import { isWeb } from "@/constants/platform";
 import { DensityIcon } from "@/components/ui/density-icon";
 import { Shortcut } from "@/components/ui/shortcut";
 import { density, densityIconBox } from "@/styles/density";
@@ -52,32 +53,20 @@ export function SidebarHeaderRow({
   trailing,
   rowRef,
 }: SidebarHeaderRowProps) {
-  const [isHovered, setIsHovered] = useState(false);
-  const handlePointerEnter = useCallback(() => setIsHovered(true), []);
-  const handlePointerLeave = useCallback(() => setIsHovered(false), []);
-  // The button and its trailing slot are siblings, so the row owns the pressed fill for both.
-  const [isPressed, setIsPressed] = useState(false);
-  const handlePressIn = useCallback(() => setIsPressed(true), []);
-  const handlePressOut = useCallback(() => setIsPressed(false), []);
-  const isHighlighted = isHovered || isActive;
+  const feedback = useHeaderRowFeedback(isActive, shortcutKeys, trailing);
   const iconSize = variant === "header" ? "md" : "sm";
-
-  let right = trailing ?? null;
-  if (right === null && shortcutKeys && isHovered) {
-    right = <Shortcut chord={shortcutKeys} />;
-  }
 
   return (
     <View ref={rowRef} collapsable={false} style={getContainerStyle(variant)}>
       <View
-        style={[styles.row, isHighlighted && styles.rowHighlighted, isPressed && styles.rowPressed]}
-        onPointerEnter={handlePointerEnter}
-        onPointerLeave={handlePointerLeave}
+        style={feedback.rowStyle}
+        onPointerEnter={feedback.onPointerEnter}
+        onPointerLeave={feedback.onPointerLeave}
       >
         <Pressable
           onPress={onPress}
-          onPressIn={handlePressIn}
-          onPressOut={handlePressOut}
+          onPressIn={feedback.onPressIn}
+          onPressOut={feedback.onPressOut}
           testID={testID}
           nativeID={nativeID}
           accessible
@@ -85,34 +74,67 @@ export function SidebarHeaderRow({
           accessibilityLabel={accessibilityLabel ?? label}
           accessibilityState={isActive ? SELECTED_STATE : undefined}
           aria-selected={isActive}
-          style={styles.button}
+          style={feedback.buttonStyle}
         >
           {icon ? (
-            <DensityIcon
-              icon={icon}
-              size={iconSize}
-              color={isHighlighted ? "foreground" : "foregroundMuted"}
-            />
+            <DensityIcon icon={icon} size={iconSize} color={feedback.iconColor} />
           ) : (
             <View style={variant === "header" ? styles.iconSpacer : styles.iconSpacerCompact} />
           )}
-          <Text style={[styles.label, isHighlighted && styles.labelHighlighted]}>{label}</Text>
+          <Text style={feedback.labelStyle}>{label}</Text>
         </Pressable>
-        {right === null ? null : (
+        {feedback.right === null ? null : (
           <Pressable
             onPress={onPress}
-            onPressIn={handlePressIn}
-            onPressOut={handlePressOut}
+            onPressIn={feedback.onPressIn}
+            onPressOut={feedback.onPressOut}
             accessible={false}
             focusable={false}
             style={styles.trailing}
           >
-            {right}
+            {feedback.right}
           </Pressable>
         )}
       </View>
     </View>
   );
+}
+
+function useHeaderRowFeedback(
+  isActive: boolean,
+  shortcutKeys: ShortcutKey[][] | null,
+  trailing: ReactNode,
+) {
+  const [isHovered, setIsHovered] = useState(false);
+  const onPointerEnter = useCallback(() => setIsHovered(true), []);
+  const onPointerLeave = useCallback(() => setIsHovered(false), []);
+  // Sibling press targets share the pressed fill on rows with trailing content.
+  const [isPressed, setIsPressed] = useState(false);
+  const onPressIn = useCallback(() => setIsPressed(true), []);
+  const onPressOut = useCallback(() => setIsPressed(false), []);
+
+  if (isWeb && !shortcutKeys && trailing == null) {
+    return {
+      rowStyle: [styles.row, isActive && styles.rowHighlighted, styles.rowWebFeedback(isActive)],
+      labelStyle: [styles.label, styles.inheritWebColor],
+      buttonStyle: [styles.button, styles.inheritWebColor],
+      iconColor: "currentColor" as const,
+      right: null,
+    };
+  }
+  const highlighted = isHovered || isActive;
+  const shortcut = shortcutKeys && isHovered ? <Shortcut chord={shortcutKeys} /> : null;
+  return {
+    rowStyle: [styles.row, highlighted && styles.rowHighlighted, isPressed && styles.rowPressed],
+    labelStyle: [styles.label, highlighted && styles.labelHighlighted],
+    buttonStyle: styles.button,
+    iconColor: highlighted ? ("foreground" as const) : ("foregroundMuted" as const),
+    onPointerEnter,
+    onPointerLeave,
+    onPressIn,
+    onPressOut,
+    right: trailing ?? shortcut,
+  };
 }
 
 const SELECTED_STATE = { selected: true } as const;
@@ -150,6 +172,16 @@ const styles = StyleSheet.create((theme) => ({
   rowHighlighted: {
     backgroundColor: theme.colors.surfaceSidebarHover,
   },
+  rowWebFeedback: (isActive: boolean) => ({
+    _web: {
+      color: isActive ? theme.colors.foreground : theme.colors.foregroundMuted,
+      _hover: {
+        backgroundColor: theme.colors.surfaceSidebarHover,
+        color: theme.colors.foreground,
+      },
+      _active: { backgroundColor: theme.colors.surfaceSidebarSelected },
+    },
+  }),
   // The workspace rows' pressed fill.
   rowPressed: {
     backgroundColor: theme.colors.surfaceSidebarSelected,
@@ -174,6 +206,7 @@ const styles = StyleSheet.create((theme) => ({
     fontWeight: theme.fontWeight.normal,
     color: theme.colors.foregroundMuted,
   },
+  inheritWebColor: { _web: { color: "inherit" } },
   labelHighlighted: {
     color: theme.colors.foreground,
   },
