@@ -287,6 +287,7 @@ export interface WorkspaceTabSnapshot {
   /** In the order their tabs open: oldest agent first. */
   autoOpenAgentIds: Iterable<string>;
   foreignAgentIds?: Iterable<string>;
+  isForeignAgent?: (agentId: string) => boolean;
   knownTerminalIds?: Iterable<string>;
   standaloneTerminalIds: Iterable<string>;
   hasActivePendingTerminalCreate?: boolean;
@@ -2699,7 +2700,11 @@ export function reconcileWorkspaceTabs(
       if (!snapshot.agentsHydrated) {
         return true;
       }
-      return !activeAgentIds.has(agentId) && !foreignAgentIds.has(agentId);
+      return (
+        !activeAgentIds.has(agentId) &&
+        !foreignAgentIds.has(agentId) &&
+        !snapshot.isForeignAgent?.(agentId)
+      );
     }),
   );
   const standaloneTerminalIds = normalizeStringSet(snapshot.standaloneTerminalIds);

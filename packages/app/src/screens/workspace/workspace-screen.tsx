@@ -176,6 +176,7 @@ import {
   buildWorkspaceTabSnapshot,
   createWorkspaceAgentVisibilitySelector,
   createWorkspacePendingDraftSelector,
+  hasForeignWorkspaceOwner,
   workspaceAgentVisibilityEqual,
 } from "@/workspace-tabs/agent-visibility";
 import { deriveWorkspacePaneState } from "@/screens/workspace/workspace-pane-state";
@@ -1191,6 +1192,7 @@ function WorkspaceScreenContent({
       createWorkspaceAgentVisibilitySelector({
         serverId: normalizedServerId,
         workspaceId: normalizedWorkspaceId,
+        lookupForeignAgents: true,
       }),
     [normalizedServerId, normalizedWorkspaceId],
   );
@@ -1556,9 +1558,9 @@ function WorkspaceScreenContent({
       return;
     }
 
-    reconcileWorkspaceTabs(
-      persistenceKey,
-      buildWorkspaceTabSnapshot({
+    const session = useSessionStore.getState().sessions[normalizedServerId];
+    reconcileWorkspaceTabs(persistenceKey, {
+      ...buildWorkspaceTabSnapshot({
         agentVisibility: workspaceAgentVisibility,
         agentsHydrated: hasHydratedAgents && !isArchiveUndoRunning,
         terminalsHydrated: terminalsQuery.isSuccess,
@@ -1568,7 +1570,9 @@ function WorkspaceScreenContent({
           createTerminalMutation.isPending || pendingTerminalCreateInput !== null,
         hasActivePendingDraftCreate: hasActivePendingDraftCreateInWorkspace,
       }),
-    );
+      isForeignAgent: (agentId) =>
+        hasForeignWorkspaceOwner(session, normalizedWorkspaceId, agentId),
+    });
   }, [
     hasHydratedAgents,
     isArchiveUndoRunning,
