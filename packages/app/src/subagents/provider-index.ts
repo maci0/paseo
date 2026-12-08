@@ -1,8 +1,11 @@
-import type { ProviderSubagentDescriptorPayload } from "@getpaseo/protocol/messages";
+type ParentBucket<T> = ReadonlyMap<string, T>;
+type ParentShard<T> = ReadonlyMap<string, ParentBucket<T>>;
+type ParentBranch<T> = readonly (ParentShard<T> | undefined)[];
 
-type DescriptorBucket = ReadonlyMap<string, ProviderSubagentDescriptorPayload>;
-type ParentShard = ReadonlyMap<string, DescriptorBucket>;
-type ParentBranch = readonly (ParentShard | undefined)[];
+function prefixForKey(key: string): string {
+  const separator = key.indexOf("\0", key.indexOf("\0") + 1);
+  return key.slice(0, separator + 1);
+}
 
 function hashPrefix(prefix: string): number {
   let hash = 2166136261;
@@ -12,15 +15,15 @@ function hashPrefix(prefix: string): number {
   return hash ^ (hash >>> 16);
 }
 
-export class ProviderDescriptors {
-  constructor(private readonly branches: readonly (ParentBranch | undefined)[] = []) {}
+export class ProviderChildIndex<T> {
+  constructor(private readonly branches: readonly (ParentBranch<T> | undefined)[] = []) {}
 
-  get(prefix: string): DescriptorBucket | undefined {
+  get(prefix: string): ParentBucket<T> | undefined {
     const hash = hashPrefix(prefix);
     return this.branches[hash & 255]?.[(hash >>> 8) & 255]?.get(prefix);
   }
 
-  withBucket(prefix: string, bucket: DescriptorBucket): ProviderDescriptors {
+  withBucket(prefix: string, bucket: ParentBucket<T>): ProviderChildIndex<T> {
     const hash = hashPrefix(prefix);
     const branchIndex = hash & 255;
     const shardIndex = (hash >>> 8) & 255;
@@ -35,28 +38,20 @@ export class ProviderDescriptors {
     branch[shardIndex] = shard.size > 0 ? shard : undefined;
     const branches = this.branches.slice();
     branches[branchIndex] = branch;
-    return new ProviderDescriptors(branches);
+    return new ProviderChildIndex(branches);
   }
-}
 
-export function getProviderSubagentDescriptor(
-  descriptors: ProviderDescriptors,
-  key: string,
-): ProviderSubagentDescriptorPayload | undefined {
-  const separator = key.indexOf("\0", key.indexOf("\0") + 1);
-  return descriptors.get(key.slice(0, separator + 1))?.get(key);
-}
+  getItem(key: string): T | undefined {
+    return this.get(prefixForKey(key))?.get(key);
+  }
 
-export function updateProviderDescriptor(
-  descriptors: ProviderDescriptors,
-  prefix: string,
-  key: string,
-  descriptor?: ProviderSubagentDescriptorPayload,
-): ProviderDescriptors {
-  const previous = descriptors.get(prefix);
-  if (previous?.get(key) === descriptor) return descriptors;
-  const bucket = new Map(previous);
-  if (descriptor) bucket.set(key, descriptor);
-  else bucket.delete(key);
-  return descriptors.withBucket(prefix, bucket);
+  withItem(key: string, item?: T): ProviderChildIndex<T> {
+    const prefix = prefixForKey(key);
+    const previous = this.get(prefix);
+    if (previous?.get(key) === item) return this;
+    const bucket = new Map(previous);
+    if (item === undefined) bucket.delete(key);
+    else bucket.set(key, item);
+    return this.withBucket(prefix, bucket);
+  }
 }
