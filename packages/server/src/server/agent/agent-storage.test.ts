@@ -1,4 +1,4 @@
-import { describe, expect, test, beforeEach, afterEach } from "vitest";
+import { describe, expect, test, beforeEach, afterEach, vi } from "vitest";
 import os from "node:os";
 import path from "node:path";
 import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
@@ -305,6 +305,20 @@ describe("AgentStorage", () => {
         ["two", latest],
       ]),
     );
+    const single = new Set([...Array.from({ length: 100 }, (_, index) => String(index)), "two"]);
+    const iterateSingle = vi.spyOn(single, Symbol.iterator);
+    expect((await storage.listByWorkspaces(single)).map(({ id }) => id)).toEqual(["first"]);
+    expect(await storage.lastUserMessageAtByWorkspace(single)).toEqual(new Map([["two", latest]]));
+    expect(iterateSingle).not.toHaveBeenCalled();
+    expect(
+      await storage.lastUserMessageAtByWorkspace(single, { excludeAgentIds: ["first"] }),
+    ).toEqual(new Map());
+    const both = new Set([...single, "one"]);
+    expect(Array.from((await storage.lastUserMessageAtByWorkspace(both)).keys())).toEqual([
+      "two",
+      "one",
+    ]);
+    expect((await storage.listByWorkspaces(both)).map(({ id }) => id)).toEqual(["first", "old"]);
     await storage.upsert({ ...base, id: "old", workspaceId: "one", lastUserMessageAt: latest });
     expect(await storage.lastUserMessageAtByWorkspace()).toEqual(
       new Map([

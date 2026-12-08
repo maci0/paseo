@@ -210,6 +210,20 @@ function workspacePromptTime(record: StoredAgentRecord | undefined): string | un
     : undefined;
 }
 
+function workspaceIdsForSparseIndex(
+  requested: Iterable<string>,
+  index: ReadonlyMap<string, unknown>,
+): Iterable<string> {
+  if (!(requested instanceof Set) || requested.size <= index.size * 4) return requested;
+  let match: string | undefined;
+  for (const id of index.keys()) {
+    if (!requested.has(id)) continue;
+    if (match !== undefined) return requested;
+    match = id;
+  }
+  return match === undefined ? [] : [match];
+}
+
 interface HistoryBatchBoundary {
   updatedAt: number;
   id?: string;
@@ -429,8 +443,10 @@ export class AgentStorage {
     }
     const records: StoredAgentRecord[] = [];
     const index = options?.includeArchived ? this.idsByWorkspace : this.activeIdsByWorkspace;
-    for (const workspaceId of requested) {
-      for (const id of index.get(workspaceId) ?? []) {
+    for (const workspaceId of workspaceIdsForSparseIndex(requested, index)) {
+      const ids = index.get(workspaceId);
+      if (!ids) continue;
+      for (const id of ids) {
         records.push(this.cache.get(id)!);
       }
     }
@@ -480,7 +496,10 @@ export class AgentStorage {
         excludedLatest.set(workspaceId, (excludedLatest.get(workspaceId) ?? 0) + 1);
       }
     }
-    for (const id of workspaceIds ?? this.promptTimes.keys()) {
+    const ids = workspaceIds
+      ? workspaceIdsForSparseIndex(workspaceIds, this.promptTimes)
+      : this.promptTimes.keys();
+    for (const id of ids) {
       const latest = this.promptTimes.get(id);
       if (!latest) continue;
       const at =
