@@ -1,4 +1,5 @@
 import type { AgentFileExplorerState, ExplorerDirectory } from "@/stores/session-store";
+import type { WorkspaceExplorerCache } from "./workspace-cache";
 
 export const DIRECTORY_LISTING_INVALIDATED = Symbol("directory-listing-invalidated");
 export type DirectoryListingResult =
@@ -12,6 +13,60 @@ const REFRESH_PUBLISH_INTERVAL_MS = 16;
 type UpdateExplorerState = (
   update: (state: AgentFileExplorerState) => AgentFileExplorerState,
 ) => AgentFileExplorerState | null;
+
+function createExplorerState(): AgentFileExplorerState {
+  return {
+    listingGeneration: 0,
+    directories: new Map(),
+    isLoading: false,
+    lastError: null,
+    pendingRequest: null,
+    currentPath: ".",
+    history: ["."],
+    lastVisitedPath: ".",
+    selectedEntryPath: null,
+  };
+}
+
+export function updateExplorerWorkspaceEntry(
+  workspaces: WorkspaceExplorerCache,
+  key: string,
+  update: (state: AgentFileExplorerState) => AgentFileExplorerState,
+): WorkspaceExplorerCache {
+  const current = workspaces.get(key);
+  const next = update(current ?? createExplorerState());
+  return next === current ? workspaces : workspaces.with(key, next);
+}
+
+function reuseUnchangedListing(
+  previous: ExplorerDirectory | undefined,
+  listing: ExplorerDirectory,
+): ExplorerDirectory {
+  if (previous === listing) return listing;
+  if (
+    !previous ||
+    previous.path !== listing.path ||
+    previous.hasHiddenEntries !== listing.hasHiddenEntries ||
+    previous.sort?.by !== listing.sort?.by ||
+    previous.sort?.locale !== listing.sort?.locale ||
+    previous.entries.length !== listing.entries.length
+  )
+    return listing;
+  for (let index = 0; index < listing.entries.length; index++) {
+    const before = previous.entries[index]!;
+    const after = listing.entries[index]!;
+    if (
+      before !== after &&
+      (before.name !== after.name ||
+        before.path !== after.path ||
+        before.kind !== after.kind ||
+        before.size !== after.size ||
+        before.modifiedAt !== after.modifiedAt)
+    )
+      return listing;
+  }
+  return previous;
+}
 
 export async function reloadExplorerDirectoryBatch({
   paths,
@@ -49,12 +104,13 @@ export async function reloadExplorerDirectoryBatch({
       let directories = state.directories;
       for (const [path, listing] of loaded) {
         const previous = published.get(path) ?? initialDirectories.get(path);
-        if (state.directories.get(path) === previous) {
+        if (listing !== previous && state.directories.get(path) === previous) {
           if (directories === state.directories) directories = new Map(directories);
           directories.set(path, listing);
           published.set(path, listing);
         }
       }
+      if (directories === state.directories && lastError === state.lastError) return state;
       return { ...state, directories, lastError };
     });
     loaded.clear();
@@ -65,7 +121,9 @@ export async function reloadExplorerDirectoryBatch({
       const path = paths[next++]!;
       try {
         const listing = await listDirectory(path);
-        loaded.set(listing.path, listing);
+        if (getState()?.listingGeneration !== generation) return;
+        const previous = published.get(listing.path) ?? initialDirectories.get(listing.path);
+        loaded.set(listing.path, reuseUnchangedListing(previous, listing));
         lastError = null;
       } catch (error) {
         lastError = error instanceof Error ? error.message : fallbackError;
@@ -113,11 +171,15 @@ export async function loadExplorerDirectory({
   if (!initial) return null;
   const generation = initial.listingGeneration;
   try {
-    const directory = await listDirectory();
+    let directory = await listDirectory();
     let accepted = false;
     updateState((state) => {
       if (state.listingGeneration !== generation) return state;
       accepted = true;
+      const previous = state.directories.get(directory.path);
+      const reused = reuseUnchangedListing(previous, directory);
+      // Keep the reply identity so an older batch cannot overwrite this individual result.
+      if (reused !== directory) directory = { ...directory, entries: reused.entries };
       const directories = new Map(state.directories);
       directories.set(directory.path, directory);
       return { ...state, directories, isLoading: false, lastError: null, pendingRequest: null };
@@ -162,7 +224,7 @@ export function invalidateExplorerDirectoryListings(
     return {
       ...state,
       listingGeneration: state.listingGeneration + 1,
-      directories,
+      directories: directories.size === state.directories.size ? state.directories : directories,
       isLoading: false,
       pendingRequest: null,
       lastError: null,
