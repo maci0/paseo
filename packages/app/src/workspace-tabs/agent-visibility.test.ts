@@ -567,6 +567,34 @@ describe("workspace agent visibility", () => {
       useSessionStore.getState().clearSession(SERVER_ID);
     });
 
+    it("reuses visibility across known nonstructural updates and refreshes after an archive", () => {
+      const agents = new Map([
+        [parent.id, parent],
+        [otherWorkspace.id, otherWorkspace],
+      ]);
+      seedSession(agents);
+      const store = useSessionStore.getState();
+      const select = createWorkspaceAgentVisibilitySelector({
+        serverId: SERVER_ID,
+        workspaceId: WORKSPACE_ID,
+      });
+      const before = select(useSessionStore.getState());
+      const withTitle = new IterationCountingMap(agents);
+      withTitle.set(otherWorkspace.id, { ...otherWorkspace, title: "Updated" });
+      store.setAgents(SERVER_ID, withTitle, otherWorkspace.id);
+      const withUsage = new IterationCountingMap(withTitle);
+      withUsage.set(parent.id, { ...parent, updatedAt: new Date() });
+      store.setAgents(SERVER_ID, withUsage, parent.id);
+      const iterations = withUsage.iterations;
+      expect(select(useSessionStore.getState())).toBe(before);
+      expect(withUsage.iterations).toBe(iterations);
+
+      const archived = new IterationCountingMap(withUsage);
+      archived.set(parent.id, { ...parent, archivedAt: new Date() });
+      store.setAgents(SERVER_ID, archived, parent.id);
+      expect(select(useSessionStore.getState()).activeAgentIds.has(parent.id)).toBe(false);
+    });
+
     it("returns the cached result without walking agents when a stream tick leaves them unchanged", () => {
       const agents = new IterationCountingMap<string, Agent>([
         [parent.id, parent],
