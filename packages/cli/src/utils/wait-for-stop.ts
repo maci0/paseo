@@ -1,6 +1,11 @@
 import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import type { CommandError } from "../output/index.js";
 
+// Bun's console writes do not emit the stdout error watched by streaming commands.
+export function writeFollowLine(text: string): void {
+  process.stdout.write(`${text}\n`);
+}
+
 export interface WaitForStopOptions {
   signal?: AbortSignal;
   client?: Pick<DaemonClient, "subscribeConnectionStatus">;
