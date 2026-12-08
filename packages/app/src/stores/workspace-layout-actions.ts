@@ -1240,7 +1240,7 @@ export function normalizeLayout(layout: unknown): WorkspaceLayout {
   };
   const parentTabIdByTabId = normalizeParentTabMap({
     raw: rawLayout.parentTabIdByTabId,
-    openTabIds: new Set(collectAllTabs(root).map((tab) => tab.tabId)),
+    root,
   });
 
   if (parentTabIdByTabId) {
@@ -2399,23 +2399,22 @@ function normalizeStringSet(values: Iterable<string>): Set<string> {
 
 function normalizeParentTabMap(input: {
   raw: unknown;
-  openTabIds: ReadonlySet<string>;
+  root: SplitNode;
 }): Record<string, string> | undefined {
   if (!input.raw || typeof input.raw !== "object" || Array.isArray(input.raw)) {
     return undefined;
   }
 
   const next: Record<string, string> = {};
-  for (const [rawChildId, rawParentId] of Object.entries(input.raw)) {
+  const entries = Object.entries(input.raw);
+  const openTabIds =
+    entries.length > 8 ? new Set(collectAllTabs(input.root).map((tab) => tab.tabId)) : null;
+  const isOpen = (tabId: string) =>
+    openTabIds?.has(tabId) ?? findPaneContainingTab(input.root, tabId) !== null;
+  for (const [rawChildId, rawParentId] of entries) {
     const childId = trimNonEmpty(rawChildId);
     const parentId = trimNonEmpty(typeof rawParentId === "string" ? rawParentId : null);
-    if (
-      !childId ||
-      !parentId ||
-      childId === parentId ||
-      !input.openTabIds.has(childId) ||
-      !input.openTabIds.has(parentId)
-    ) {
+    if (!childId || !parentId || childId === parentId || !isOpen(childId) || !isOpen(parentId)) {
       continue;
     }
     next[childId] = parentId;
@@ -2428,7 +2427,7 @@ function normalizeLayoutParentTabMap(layout: WorkspaceLayout): Record<string, st
   if (!layout.parentTabIdByTabId) return undefined;
   return normalizeParentTabMap({
     raw: layout.parentTabIdByTabId,
-    openTabIds: new Set(collectAllTabs(layout.root).map((tab) => tab.tabId)),
+    root: layout.root,
   });
 }
 
