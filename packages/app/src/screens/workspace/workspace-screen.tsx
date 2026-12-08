@@ -175,6 +175,7 @@ import type { WorkspaceRecoveryModel } from "@/workspace-recovery/model";
 import {
   buildWorkspaceTabSnapshot,
   createWorkspaceAgentVisibilitySelector,
+  createWorkspacePendingDraftSelector,
   workspaceAgentVisibilityEqual,
 } from "@/workspace-tabs/agent-visibility";
 import { deriveWorkspacePaneState } from "@/screens/workspace/workspace-pane-state";
@@ -1437,7 +1438,11 @@ function WorkspaceScreenContent({
   const hiddenAgentIds = useWorkspaceLayoutStore((state) =>
     persistenceKey ? (state.hiddenAgentIdsByWorkspace[persistenceKey] ?? EMPTY_SET) : EMPTY_SET,
   );
-  const pendingByDraftId = useCreateFlowStore((state) => state.pendingByDraftId);
+  const selectPendingWorkspaceDraft = useMemo(
+    () => createWorkspacePendingDraftSelector(uiTabs, normalizedServerId),
+    [uiTabs, normalizedServerId],
+  );
+  const hasActivePendingDraftCreateInWorkspace = useCreateFlowStore(selectPendingWorkspaceDraft);
   const closingTabIds = useClosingWorkspaceTabIds(persistenceKey);
 
   const focusedPaneTabState = useMemo(
@@ -1590,14 +1595,6 @@ function WorkspaceScreenContent({
       return;
     }
 
-    const hasActivePendingDraftCreateInWorkspace = uiTabs.some((tab) => {
-      if (tab.target.kind !== "draft") {
-        return false;
-      }
-      const pending = pendingByDraftId[tab.target.draftId];
-      return pending?.serverId === normalizedServerId && pending.lifecycle === "active";
-    });
-
     reconcileWorkspaceTabs(
       persistenceKey,
       buildWorkspaceTabSnapshot({
@@ -1620,7 +1617,7 @@ function WorkspaceScreenContent({
     isRouteFocused,
     normalizedServerId,
     normalizedWorkspaceId,
-    pendingByDraftId,
+    hasActivePendingDraftCreateInWorkspace,
     persistenceKey,
     reconcileWorkspaceTabs,
     knownTerminalIds,
