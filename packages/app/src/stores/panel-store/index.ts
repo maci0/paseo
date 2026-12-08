@@ -5,7 +5,7 @@ import AsyncStorage from "@react-native-async-storage/async-storage";
 import {
   clampTreeRailWidth,
   clampSidebarWidth,
-  createPanelWriteSchema,
+  createPanelPersistenceSchemas,
   createPanelSerializer,
   DEFAULT_TREE_RAIL_WIDTH,
   dropOverlayAgentList,
@@ -15,7 +15,6 @@ import {
   MIN_TREE_RAIL_WIDTH,
   MIN_SIDEBAR_WIDTH,
   migratePanelState,
-  PanelPersistedStateSchema,
   selectIsAgentListOpen,
   selectIsCompactFileExplorerOpen,
   setMobilePanelTarget,
@@ -149,15 +148,12 @@ const panelBackingStorage =
   browser && typeof indexedDB !== "undefined"
     ? createPersistOverflowStorage(() => window.localStorage, indexedDB)
     : AsyncStorage;
-const validatedPanelStorage = createValidatedPersistStorage(
-  panelBackingStorage,
-  PanelPersistedStateSchema,
-  {
-    skipUnchanged: true,
-    writeSchema: createPanelWriteSchema(),
-    serialize: createPanelSerializer(),
-  },
-);
+const { readSchema, writeSchema } = createPanelPersistenceSchemas();
+const validatedPanelStorage = createValidatedPersistStorage(panelBackingStorage, readSchema, {
+  skipUnchanged: true,
+  writeSchema,
+  serialize: createPanelSerializer(),
+});
 const panelStorage = browser
   ? deferWebPersistWrites(validatedPanelStorage, window)
   : validatedPanelStorage;
