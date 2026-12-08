@@ -1,4 +1,4 @@
-import { test } from "@playwright/test";
+import { timingTest as test } from "../support/helpers/ui-action-timing";
 import { buildHostAgentDetailRoute } from "@/utils/host-routes";
 import { expectRunningAgentChrome } from "../support/helpers/agent-stream";
 import { startLocalElixirRelay } from "../support/helpers/local-elixir-relay";
