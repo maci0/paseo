@@ -338,7 +338,10 @@ async function cacheSecondaryHostWorkspace(page: Page, serverId: string, workspa
 
 test.describe("Sidebar workspace list", () => {
   test("History clears only the selected workspace row and Back restores it", async ({ page }) => {
-    const selected = await seedMockAgentWorkspace({ repoPrefix: "sidebar-selected-history-" });
+    const selected = await seedMockAgentWorkspace({
+      repoPrefix: "sidebar-selected-history-",
+      title: "Selected History workspace",
+    });
     try {
       const other = await seedWorkspace({ repoPrefix: "sidebar-unselected-history-" });
       try {
