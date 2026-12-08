@@ -10,9 +10,9 @@
 
 import { spawn } from "child_process";
 import { $ } from "zx";
-import { mkdtemp, readdir, rm, writeFile } from "fs/promises";
+import { mkdir, mkdtemp, readdir, rm, symlink, writeFile } from "fs/promises";
 import { tmpdir } from "os";
-import { join, dirname, delimiter } from "path";
+import { join, dirname, delimiter, resolve as resolvePath } from "path";
 import { fileURLToPath } from "url";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -22,6 +22,9 @@ const repoRoot = join(__dirname, "..", "..", "..");
 // packages live in the root. Prepend it so `npx paseo` resolves locally.
 const rootNodeModulesBin = join(repoRoot, "node_modules", ".bin");
 const args = process.argv.slice(2);
+const testCli = process.env.PASEO_TEST_CLI
+  ? resolvePath(process.env.PASEO_TEST_CLI)
+  : undefined;
 const testEnvDefaults = {
   PASEO_LOCAL_SPEECH_AUTO_DOWNLOAD: process.env.PASEO_LOCAL_SPEECH_AUTO_DOWNLOAD ?? "0",
   PASEO_DICTATION_ENABLED: process.env.PASEO_DICTATION_ENABLED ?? "0",
@@ -199,16 +202,32 @@ async function runSingleTest(testFile: string): Promise<TestOutcome> {
   const osHome = await mkdtemp(join(tmpdir(), "paseo-cli-test-os-home-"));
 
   try {
+    const bin = join(osHome, "bin");
+    if (testCli) {
+      await mkdir(bin);
+      await symlink(testCli, join(bin, "paseo"));
+      // The shell tests use both forms. Keep npm available for other commands.
+      await writeFile(
+        join(bin, "npx"),
+        '#!/bin/sh\nif [ "$1" = paseo ]; then shift; exec paseo "$@"; fi\nPATH=${PATH#*:} exec npx "$@"\n',
+        { mode: 0o700 },
+      );
+    }
+    const runner = testCli ? process.execPath : "npx";
+    const runnerArgs = testCli ? ["--import", "tsx", testPath] : ["tsx", testPath];
     return await new Promise<TestOutcome>((resolve) => {
-      const proc = spawn("npx", ["tsx", testPath], {
+      const proc = spawn(runner, runnerArgs, {
         env: {
           ...Object.fromEntries(
             Object.entries(process.env).filter(([key]) => !key.startsWith("PASEO_")),
           ),
           HOME: osHome,
           USERPROFILE: osHome,
-          PATH: [rootNodeModulesBin, process.env.PATH].filter(Boolean).join(delimiter),
+          PATH: [testCli ? bin : undefined, rootNodeModulesBin, process.env.PATH]
+            .filter(Boolean)
+            .join(delimiter),
           npm_config_cache: npmCache,
+          ...(testCli ? { PASEO_TEST_CLI: testCli } : {}),
           PASEO_LOCAL_SPEECH_AUTO_DOWNLOAD: testEnvDefaults.PASEO_LOCAL_SPEECH_AUTO_DOWNLOAD,
           PASEO_DICTATION_ENABLED: testEnvDefaults.PASEO_DICTATION_ENABLED,
           PASEO_VOICE_MODE_ENABLED: testEnvDefaults.PASEO_VOICE_MODE_ENABLED,
