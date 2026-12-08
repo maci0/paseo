@@ -303,6 +303,7 @@ export class WorkspaceFilesSession {
         const directory = await listDirectoryEntries({
           root: cwd,
           relativePath: requestedPath,
+          probeOnly: request.probeOnly,
           includeEntry: (entry) => !this.reachesDaemonState(cwd, entry.path),
         });
 
