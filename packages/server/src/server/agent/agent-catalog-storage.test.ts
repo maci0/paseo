@@ -18,6 +18,47 @@ import {
   SqliteWorkspaceRegistryStorage,
 } from "../workspace-registry-storage.js";
 
+test("snapshot import rolls back completed batches and retains the last record for duplicate IDs", () => {
+  const root = mkdtempSync(join(tmpdir(), "agent-catalog-batches-"));
+  const database = openDaemonDatabase({
+    path: join(root, "paseo.db"),
+    logger: createTestLogger(),
+    modules: [timelineSchema, agentCatalogSchema],
+  });
+  try {
+    const catalog = new SqliteAgentCatalog(database);
+    const stamp = "2026-01-01T00:00:00Z";
+    const first = parseStoredAgentRecord({
+      id: "agent-0",
+      cwd: root,
+      provider: "codex",
+      createdAt: stamp,
+      updatedAt: stamp,
+    });
+    const records = Array.from({ length: 257 }, (_, index) => ({
+      ...first,
+      id: `agent-${index}`,
+    }));
+    function* interrupted() {
+      yield* records;
+      throw new Error("interrupted import");
+    }
+    expect(() => catalog.importSnapshot(interrupted())).toThrow("interrupted import");
+    expect(catalog.exists()).toBe(false);
+    expect(catalog.count()).toBe(0);
+
+    const large = { ...first, id: "large-agent", title: "x".repeat(1_048_576) };
+    expect(catalog.importSnapshot([...records, large, { ...first, title: "Updated" }])).toBe(true);
+    expect(catalog.count()).toBe(258);
+    expect(JSON.parse(catalog.find(large.id)!).title).toHaveLength(large.title.length);
+    expect(JSON.parse(catalog.find(first.id)!)).toMatchObject({ title: "Updated" });
+    expect(catalog.importSnapshot([])).toBe(false);
+  } finally {
+    database.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("dev-home seeding exports current catalog rows and leaves runtime state behind", async () => {
   const root = mkdtempSync(join(tmpdir(), "agent-catalog-dev-seed-"));
   const source = join(root, "source");
@@ -379,6 +420,7 @@ test("active reads with many empty workspaces rank candidates in requested works
       provider: "codex",
       createdAt: stamp,
       updatedAt: stamp,
+      lastUserMessageAt: stamp,
     });
     const catalog = new SqliteAgentCatalog(db);
     catalog.importSnapshot([
@@ -397,11 +439,38 @@ test("active reads with many empty workspaces rank candidates in requested works
       "third",
     ]);
     expect(lookup).not.toHaveBeenCalled();
+    const singleMatch = new Set([...Array.from({ length: 100 }, (_, i) => String(i)), "a"]);
+    const iterateRequest = vi.spyOn(singleMatch, Symbol.iterator);
+    expect((await storage.listByWorkspaces(singleMatch)).map((record) => record.id)).toEqual([
+      "first",
+      "third",
+    ]);
+    expect(iterateRequest).not.toHaveBeenCalled();
+    expect((await storage.lastUserMessageAtByWorkspace(singleMatch)).get("a")).toBe(stamp);
+    expect(iterateRequest).not.toHaveBeenCalled();
+    expect(
+      await storage.lastUserMessageAtByWorkspace(singleMatch, {
+        excludeAgentIds: ["first", "third"],
+      }),
+    ).toEqual(new Map());
+    expect(Array.from((await storage.lastUserMessageAtByWorkspace(requested)).keys())).toEqual([
+      "b",
+      "a",
+    ]);
     expect(
       (await storage.listByWorkspaces(requested, { includeArchived: true })).map(
         (record) => record.id,
       ),
     ).toEqual(["second", "archived", "first", "third"]);
+    for (let index = 0; index < 65; index++) {
+      catalog.upsert({ ...base, id: `dense-${index}`, workspaceId: `dense-${index}` });
+    }
+    const denseRequest = new Set([...requested, "other"]);
+    expect(Array.from((await storage.lastUserMessageAtByWorkspace(denseRequest)).keys())).toEqual([
+      "b",
+      "a",
+      "other",
+    ]);
   } finally {
     db.close();
     rmSync(home, { recursive: true, force: true });

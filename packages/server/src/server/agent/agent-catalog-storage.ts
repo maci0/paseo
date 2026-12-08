@@ -145,8 +145,13 @@ export const agentCatalogSchema: SchemaModule = {
   ],
 };
 
-const UPSERT = `INSERT INTO agent_catalog_records (id, record) VALUES (?, ?)
-  ON CONFLICT (id) DO UPDATE SET record = excluded.record`;
+const UPSERT_PREFIX = "INSERT INTO agent_catalog_records (id, record) VALUES ";
+const UPSERT_SUFFIX = " ON CONFLICT (id) DO UPDATE SET record = excluded.record";
+const UPSERT = UPSERT_PREFIX + "(?, ?)" + UPSERT_SUFFIX;
+const IMPORT_BATCH_SIZE = 256;
+const IMPORT_BATCH_CODE_UNITS = 1_048_576;
+const IMPORT_BATCH_UPSERT =
+  UPSERT_PREFIX + Array<string>(IMPORT_BATCH_SIZE).fill("(?, ?)").join(", ") + UPSERT_SUFFIX;
 
 interface HistoryCatalogRow {
   id: string;
@@ -164,7 +169,27 @@ export class SqliteAgentCatalog {
   importSnapshot(records: Iterable<StoredAgentRecord>): boolean {
     return this.database.write((sql) => {
       if (sql.get("SELECT 1 FROM agent_catalog_state")) return false;
-      for (const record of records) sql.run(UPSERT, record.id, JSON.stringify(record));
+      const params: string[] = [];
+      let codeUnits = 0;
+      const flushBatch = () => {
+        const rows = params.length / 2;
+        const statement =
+          rows === IMPORT_BATCH_SIZE
+            ? IMPORT_BATCH_UPSERT
+            : UPSERT_PREFIX + Array<string>(rows).fill("(?, ?)").join(", ") + UPSERT_SUFFIX;
+        sql.run(statement, ...params);
+        params.length = 0;
+        codeUnits = 0;
+      };
+      for (const record of records) {
+        const serialized = JSON.stringify(record);
+        params.push(record.id, serialized);
+        codeUnits += record.id.length + serialized.length;
+        if (params.length === IMPORT_BATCH_SIZE * 2 || codeUnits >= IMPORT_BATCH_CODE_UNITS) {
+          flushBatch();
+        }
+      }
+      if (params.length > 0) flushBatch();
       sql.run("INSERT INTO agent_catalog_state VALUES (1)");
       // Older daemons only read the legacy JSON files, which now hold the pre-migration state.
       sql.run(
@@ -351,32 +376,56 @@ export class SqliteAgentCatalog {
     excluded: ReadonlySet<string>,
   ): Map<string, string> {
     return this.database.read((sql) => {
-      const times = new Map<string, string>();
-      if (workspaceIds) {
-        for (const id of new Set(workspaceIds)) {
-          const at = this.findWorkspacePrompt(sql, id, excluded);
-          if (at) times.set(id, at);
+      const requested =
+        workspaceIds instanceof Set ? workspaceIds : workspaceIds && new Set(workspaceIds);
+      const known =
+        !requested || requested.size > 64
+          ? this.scanPromptWorkspaces(sql, requested, excluded)
+          : undefined;
+      if (known) {
+        if (!requested || known.size <= 1) return known;
+        const ordered = new Map<string, string>();
+        for (const id of requested) {
+          const at = known.get(id);
+          if (!at) continue;
+          ordered.set(id, at);
+          if (ordered.size === known.size) break;
         }
-        return times;
+        return ordered;
       }
-
-      // Seek past the entire previous workspace, even when it has many archived prompts.
-      let previous = "";
-      for (;;) {
-        const row = sql.get<{ workspaceId: string; id: string; at: string }>(
-          `SELECT ${WORKSPACE} AS workspaceId, id, ${PROMPT_TIME} AS at FROM agent_catalog_records
-            WHERE ${WORKSPACE} > ? AND ${VISIBLE_PROMPT}
-            ORDER BY ${WORKSPACE}, ${PROMPT_TIME} DESC LIMIT 1`,
-          previous,
-        );
-        if (!row) return times;
-        previous = row.workspaceId;
-        const at = excluded.has(row.id)
-          ? this.findWorkspacePrompt(sql, previous, excluded)
-          : row.at;
-        if (at) times.set(previous, at);
+      const times = new Map<string, string>();
+      for (const id of requested ?? []) {
+        const at = this.findWorkspacePrompt(sql, id, excluded);
+        if (at) times.set(id, at);
       }
+      return times;
     });
+  }
+
+  private scanPromptWorkspaces(
+    sql: ReadSql,
+    requested: ReadonlySet<string> | undefined,
+    excluded: ReadonlySet<string>,
+  ): Map<string, string> | undefined {
+    const times = new Map<string, string>();
+    const limit = requested ? Math.min(4096, Math.floor(requested.size / 4)) : Infinity;
+    let previous = "";
+    let visited = 0;
+    // Seek past the entire previous workspace, even when it has many archived prompts.
+    for (;;) {
+      const row = sql.get<{ workspaceId: string; id: string; at: string }>(
+        `SELECT ${WORKSPACE} AS workspaceId, id, ${PROMPT_TIME} AS at FROM agent_catalog_records
+          WHERE ${WORKSPACE} > ? AND ${VISIBLE_PROMPT}
+          ORDER BY ${WORKSPACE}, ${PROMPT_TIME} DESC LIMIT 1`,
+        previous,
+      );
+      if (!row) return times;
+      if (++visited > limit) return undefined;
+      previous = row.workspaceId;
+      if (requested && !requested.has(previous)) continue;
+      const at = excluded.has(row.id) ? this.findWorkspacePrompt(sql, previous, excluded) : row.at;
+      if (at) times.set(previous, at);
+    }
   }
 
   private findWorkspacePrompt(
