@@ -562,7 +562,12 @@ describe("file explorer", () => {
       const directory = await ctx.client.listDirectory(cwd, ".", undefined, { sort });
 
       expect(directory.sort).toEqual(sort);
+      expect(directory.hasHiddenEntries).toBe(false);
       expect(directory.entries.map((entry) => entry.name)).toEqual(["z-folder", "a.txt", "b.txt"]);
+      writeFileSync(path.join(cwd, ".hidden"), "");
+      expect((await ctx.client.listDirectory(cwd, ".", undefined, { sort })).hasHiddenEntries).toBe(
+        true,
+      );
       expect((await ctx.client.listDirectory(cwd, ".")).sort).toBeUndefined();
     } finally {
       rmSync(cwd, { recursive: true, force: true });

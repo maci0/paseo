@@ -386,6 +386,7 @@ export interface ExplorerEntry {
 export interface ExplorerDirectory {
   path: string;
   entries: ExplorerEntry[];
+  hasHiddenEntries?: boolean;
   sort?: import("@getpaseo/protocol/messages").FileExplorerSort;
 }
 

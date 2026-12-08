@@ -63,6 +63,7 @@ export interface FileExplorerDirectory {
   path: string;
   entries: FileExplorerEntry[];
   sort?: FileExplorerSort;
+  hasHiddenEntries?: boolean;
 }
 
 export interface FileExplorerFile {
@@ -185,6 +186,7 @@ export async function listDirectoryEntries({
 
   const order = sort ? resolveDirectoryOrder(sort) : undefined;
   const entries: FileExplorerEntry[] = [];
+  let hasHiddenEntries = false;
   const batch: Dirent[] = [];
   const appendBatch = async () => {
     const results = await Promise.all(
@@ -210,7 +212,9 @@ export async function listDirectoryEntries({
       }),
     );
     for (const entry of results) {
-      if (entry !== null && (!includeEntry || includeEntry(entry))) entries.push(entry);
+      if (entry === null || (includeEntry && !includeEntry(entry))) continue;
+      entries.push(entry);
+      hasHiddenEntries ||= entry.name.startsWith(".");
     }
     batch.length = 0;
   };
@@ -226,7 +230,7 @@ export async function listDirectoryEntries({
   return {
     path: listedPath,
     entries: await sortDirectoryEntries(entries, order?.compare ?? compareDirectoryEntries),
-    ...(order ? { sort: order.sort } : {}),
+    ...(order ? { sort: order.sort, hasHiddenEntries } : {}),
   };
 }
 
