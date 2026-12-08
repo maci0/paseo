@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { builtinPlugins } from "../packages/server/src/server/plugins/builtin/index";
+import { smokeDirectoryPlugin } from "./test-bun-plugin";
 
 const temporary = mkdtempSync(path.join(tmpdir(), "paseo-bun-test-"));
 const dist = path.resolve(import.meta.dir, "../dist");
@@ -40,6 +41,7 @@ writeFileSync(
   path.join(home, "config.json"),
   JSON.stringify({
     version: 1,
+    pluginsEnabled: true,
     daemon: { listen: address, relay: { enabled: false }, mcp: { enabled: false } },
     features: {
       webUi: { enabled: true },
@@ -171,6 +173,7 @@ try {
       `Built-in plugin failed: ${plugin}`,
     );
   }
+  smokeDirectoryPlugin(cli, temporary, address);
   const terminal = JSON.parse(
     cli([
       "--host",
@@ -207,7 +210,7 @@ try {
   cli(["--host", address, "terminal", "kill", terminal.id]);
   cli(["daemon", "stop", "--home", home, "--timeout", "10"]);
   console.log(
-    "PASS: relocated CLI, daemon/fork, provider listing, native PTY create/input/capture/kill retention across daemon restart, and shutdown",
+    "PASS: relocated CLI, daemon/fork, provider listing, directory plugin installation, native PTY create/input/capture/kill retention across daemon restart, and shutdown",
   );
 } catch (error) {
   console.error(`Test files: ${temporary}`);
