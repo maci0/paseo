@@ -319,6 +319,10 @@ describe("AgentStorage", () => {
       "one",
     ]);
     expect((await storage.listByWorkspaces(both)).map(({ id }) => id)).toEqual(["first", "old"]);
+    const iterateBoth = vi.spyOn(both, Symbol.iterator);
+    const unordered = await storage.listByWorkspaces(both, { workspaceOrder: "storage" });
+    expect(unordered.map(({ id }) => id).toSorted()).toEqual(["first", "old"]);
+    expect(iterateBoth).not.toHaveBeenCalled();
     await storage.upsert({ ...base, id: "old", workspaceId: "one", lastUserMessageAt: latest });
     expect(await storage.lastUserMessageAtByWorkspace()).toEqual(
       new Map([
