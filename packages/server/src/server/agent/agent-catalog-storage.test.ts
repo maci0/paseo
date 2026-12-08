@@ -156,20 +156,27 @@ test("imports legacy files, then keeps catalog updates and deletions across rest
   });
   try {
     writeFileSync(join(legacy, "first.json"), JSON.stringify(record));
-    const initial = new AgentStorage(legacy, logger, new SqliteAgentCatalog(db));
+    const catalog = new SqliteAgentCatalog(db);
+    const initial = new AgentStorage(legacy, logger, catalog);
     expect(await initial.get("first")).toMatchObject({ workspaceId: "workspace" });
     await initial.setTitle("first", "Updated");
-    await initial.upsert({ ...record, id: "second" });
-    await initial.setTitle("second", "Restored");
-    await initial.remove("first");
+
+    const cold = new AgentStorage(legacy, logger, catalog);
+    const find = vi.spyOn(catalog, "find");
+    await cold.upsert({ ...record, id: "second" });
+    expect(find).not.toHaveBeenCalled();
+    await Promise.all([
+      cold.upsert({ ...record, id: "second", workspaceId: "moved" }),
+      cold.setTitle("second", "Restored"),
+    ]);
+    expect(find).toHaveBeenCalledExactlyOnceWith("second");
+    await cold.remove("first");
     db.close();
     db = open();
     const reopened = new AgentStorage(legacy, logger, new SqliteAgentCatalog(db));
     expect(await reopened.get("first")).toBeNull();
-    expect(await reopened.get("second")).toMatchObject({ title: "Restored" });
-    expect((await reopened.listByWorkspace("workspace")).map((agent) => agent.id)).toEqual([
-      "second",
-    ]);
+    expect(await reopened.get("second")).toMatchObject({ title: "Restored", workspaceId: "moved" });
+    expect((await reopened.listByWorkspace("moved")).map((agent) => agent.id)).toEqual(["second"]);
     expect(() =>
       openDaemonDatabase({
         path,
