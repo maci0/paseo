@@ -441,6 +441,10 @@ async function sampleExplorerResize(
 }
 
 async function sampleCachedLayoutRestore(page: Page, tabTestId: string, testInfo: TestInfo) {
+  const layoutReloads = Number(process.env.PASEO_SIDEBAR_INTERACTION_LAYOUT_RELOADS ?? 3);
+  if (!Number.isSafeInteger(layoutReloads) || layoutReloads < 1) {
+    throw Error("Expected at least one cached layout reload");
+  }
   await page.addInitScript((testId) => {
     const navigation = performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming;
     if (navigation.type !== "reload") return;
@@ -458,7 +462,7 @@ async function sampleCachedLayoutRestore(page: Page, tabTestId: string, testInfo
     });
   }, tabTestId);
   const timings: number[] = [];
-  for (let attempt = 0; attempt < 3; attempt++) {
+  for (let attempt = 0; attempt < layoutReloads; attempt++) {
     await page.reload({ waitUntil: "commit" });
     await page.waitForFunction(
       () => performance.getEntriesByName("paseo-restored-chat-selection").length,
