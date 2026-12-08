@@ -47,10 +47,11 @@ interface Snapshot {
   /** Position across the whole chat: the search scope, not the selected message. */
   occurrence: number;
   count: number;
+  hasMore: boolean;
   failure: ChatFindFailure | null;
 }
 export interface ChatFindOperations {
-  search(query: string, cursor?: number): Promise<AgentTimelineSearchPayload>;
+  search(query: string, cursor?: number, pageSize?: number): Promise<AgentTimelineSearchPayload>;
   load(epoch: string, seq: number): Promise<unknown>;
   reveal(
     messageId: string,
@@ -69,6 +70,7 @@ export class ChatFindModel {
     selectedItemId: null,
     occurrence: 0,
     count: 0,
+    hasMore: false,
     failure: null,
   };
   private listeners = new Set<() => void>();
@@ -81,6 +83,9 @@ export class ChatFindModel {
   /** The latest rewind when the current result set's search started; undefined until a search starts. */
   private searchedRewindSeq: number | null | undefined = undefined;
   private locations: Location[] = [];
+  private orderedLocations = true;
+  private totalCount = 0;
+  private nextCursor: number | undefined;
   private resolved = new Map<Location, Target>();
   private current = -1;
   private inMessage = { occurrence: 0, count: 0 };
@@ -111,11 +116,23 @@ export class ChatFindModel {
   };
   readonly close = () => {
     this.cancel();
-    this.publish({ open: false, phase: "idle", selectedItemId: null, count: 0, failure: null });
+    this.locations = [];
+    this.resolved.clear();
+    this.publish({
+      open: false,
+      phase: "idle",
+      selectedItemId: null,
+      count: 0,
+      hasMore: false,
+      failure: null,
+    });
   };
   readonly setQuery = (query: string) => {
     this.cancel();
     this.locations = [];
+    this.orderedLocations = true;
+    this.totalCount = 0;
+    this.nextCursor = undefined;
     this.resultEpoch = null;
     this.searchedRewindSeq = undefined;
     this.resolved.clear();
@@ -127,6 +144,7 @@ export class ChatFindModel {
       selectedItemId: null,
       occurrence: 0,
       count: 0,
+      hasMore: false,
       failure: null,
     });
     if (!query.trim()) return;
@@ -148,28 +166,36 @@ export class ChatFindModel {
       failure: error instanceof ChatFindFailureError ? error.failure : "connection",
     });
   }
+  private async readPage(signal: AbortSignal, pageSize?: number) {
+    const cursor = this.nextCursor;
+    const result = await tagged(
+      "connection",
+      this.operations.search(this.state.query, cursor, pageSize),
+    );
+    if (signal.aborted) return;
+    const historyChanged = this.epoch !== null && result.epoch !== this.epoch;
+    const searchChanged = this.resultEpoch !== null && result.epoch !== this.resultEpoch;
+    if (historyChanged || searchChanged) throw new ChatFindFailureError("historyChanged");
+    if (result.nextCursor !== null && result.nextCursor <= (cursor ?? 0)) {
+      throw new ChatFindFailureError("connection");
+    }
+    this.resultEpoch = result.epoch;
+    for (const { seq, role, count: estimatedCount } of result.locations) {
+      // Hosts before v0.9.0 send no count.
+      const count = estimatedCount ?? 1;
+      const previous = this.locations[this.locations.length - 1];
+      if (previous && previous.seq > seq) this.orderedLocations = false;
+      this.locations.push({ seq, role, count });
+      this.totalCount += count;
+    }
+    this.nextCursor = result.nextCursor ?? undefined;
+  }
+
   private async search(signal: AbortSignal) {
     this.searchedRewindSeq = this.rewindSeq;
     try {
-      let cursor: number | undefined;
-      do {
-        const result = await tagged("connection", this.operations.search(this.state.query, cursor));
-        if (signal.aborted) return;
-        const historyChanged = this.epoch !== null && result.epoch !== this.epoch;
-        const searchChanged = this.resultEpoch !== null && result.epoch !== this.resultEpoch;
-        if (historyChanged || searchChanged) throw new ChatFindFailureError("historyChanged");
-        this.resultEpoch = result.epoch;
-        this.locations.push(
-          ...result.locations.map((location) => ({
-            seq: location.seq,
-            role: location.role,
-            // COMPAT(timelineSearchCount): hosts before v0.9.0 send no count; remove after 2027-09-22.
-            count: location.count ?? 1,
-          })),
-        );
-        cursor = result.nextCursor ?? undefined;
-      } while (cursor !== undefined);
-      await this.navigate(0, 1, signal);
+      await this.readPage(signal);
+      if (!signal.aborted) await this.navigate(0, 1, signal);
     } catch (error) {
       this.fail(error, signal);
     }
@@ -228,7 +254,16 @@ export class ChatFindModel {
     if (epoch === null) return;
     this.publish({ phase: "loading", failure: null });
     let remaining = this.locations.length;
-    while (remaining-- > 0 && this.locations.length) {
+    while (remaining > 0 || this.nextCursor !== undefined) {
+      const needsPage = direction === 1 ? index >= this.locations.length : index < 0;
+      if (needsPage && this.nextCursor !== undefined) {
+        const previousLength = this.locations.length;
+        await this.readPage(signal, direction === -1 ? 4096 : undefined);
+        if (signal.aborted) return;
+        remaining += this.locations.length - previousLength;
+        continue;
+      }
+      if (remaining-- <= 0 || !this.locations.length) break;
       index = (index + this.locations.length) % this.locations.length;
       const location = this.locations[index]!;
       const cached = this.resolved.get(location);
@@ -245,14 +280,27 @@ export class ChatFindModel {
       this.resolved.set(location, target);
       // Multiple source hits may belong to the same displayed message. Resolve that
       // here, using loaded client rows, without changing the timeline's data model.
-      this.locations = this.locations.filter(
-        (candidate) =>
-          candidate === location ||
-          candidate.role !== location.role ||
-          candidate.seq <= target.before ||
-          candidate.seq > target.seq,
-      );
-      index = this.locations.indexOf(location);
+      const previous = this.locations[index - 1];
+      const next = this.locations[index + 1];
+      if (
+        !this.orderedLocations ||
+        (previous && previous.seq > target.before) ||
+        (next && next.seq <= target.seq)
+      ) {
+        this.locations = this.locations.filter((candidate) => {
+          if (
+            candidate === location ||
+            candidate.role !== location.role ||
+            candidate.seq <= target.before ||
+            candidate.seq > target.seq
+          )
+            return true;
+          this.totalCount -= candidate.count;
+          this.resolved.delete(candidate);
+          return false;
+        });
+        index = this.locations.indexOf(location);
+      }
       this.publish({ selectedItemId: target.id });
       const result = await tagged(
         "reveal",
@@ -265,21 +313,29 @@ export class ChatFindModel {
         return;
       }
       this.locations.splice(index, 1);
+      this.totalCount -= location.count;
+      this.resolved.delete(location);
       if (direction === -1) index--;
     }
     this.operations.clear();
-    this.publish({ phase: "ready", selectedItemId: null, count: 0, occurrence: 0 });
+    this.publish({ phase: "ready", selectedItemId: null, count: 0, occurrence: 0, hasMore: false });
   }
   private position(location: Location, revealed: { occurrence: number; count: number }) {
     this.inMessage = revealed;
+    this.totalCount += revealed.count - location.count;
     location.count = revealed.count;
     let before = 0;
-    let total = 0;
-    for (const candidate of this.locations) {
-      if (candidate === location) before = total;
-      total += candidate.count;
+    if (this.current < this.locations.length / 2) {
+      for (let i = 0; i < this.current; i++) before += this.locations[i]!.count;
+    } else {
+      before = this.totalCount;
+      for (let i = this.current; i < this.locations.length; i++) before -= this.locations[i]!.count;
     }
-    return { occurrence: before + revealed.occurrence, count: total };
+    return {
+      occurrence: before + revealed.occurrence,
+      count: this.totalCount,
+      hasMore: this.nextCursor !== undefined,
+    };
   }
   private async move(direction: 1 | -1) {
     if (this.state.phase !== "ready" || !this.state.count) return;
