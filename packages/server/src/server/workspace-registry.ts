@@ -194,6 +194,7 @@ export interface WorkspaceRegistry {
   existsOnDisk(): Promise<boolean>;
   listAll(): Promise<PersistedWorkspaceRecord[]>;
   listActive(): Promise<PersistedWorkspaceRecord[]>;
+  listActiveForProject?(projectId: string): Promise<PersistedWorkspaceRecord[]>;
   listAtPath?(cwd: string): Promise<PersistedWorkspaceRecord[]>;
   get(workspaceId: string): Promise<PersistedWorkspaceRecord | null>;
   update(
@@ -232,6 +233,14 @@ export interface WorkspaceRegistry {
   ): () => void;
   /** Runs while a deferred workspace unarchive is still hidden so sessions can flush dependent agent updates first. */
   subscribeBeforePublish?(listener: (workspaceId: string) => void | Promise<void>): () => void;
+}
+
+export async function listActiveWorkspacesForProject(
+  registry: WorkspaceRegistry,
+  projectId: string,
+): Promise<PersistedWorkspaceRecord[]> {
+  if (registry.listActiveForProject) return registry.listActiveForProject(projectId);
+  return (await registry.listActive()).filter((workspace) => workspace.projectId === projectId);
 }
 
 type RegistryRecord = PersistedProjectRecord | PersistedWorkspaceRecord;
@@ -305,6 +314,19 @@ class FileBackedRegistry<TRecord extends RegistryRecord> {
     }
     await this.load();
     return Array.from(this.activeIds, (id) => this.cache.get(id)!);
+  }
+
+  async listActiveForProject(projectId: string): Promise<TRecord[]> {
+    if (!this.storage) {
+      return (await this.listActive()).filter((record) => record.projectId === projectId);
+    }
+    if (!this.coldStorage()) await this.load();
+    const records: TRecord[] = [];
+    this.storage.readActiveProject(projectId, (id, json) => {
+      const record = this.loaded ? this.cache.get(id) : this.schema.parse(JSON.parse(json));
+      if (record && record.projectId === projectId && !record.archivedAt) records.push(record);
+    });
+    return records;
   }
 
   async get(id: string): Promise<TRecord | null> {
