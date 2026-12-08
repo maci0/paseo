@@ -227,7 +227,11 @@ export class WorkspaceDirectory {
    * `buildDescriptorMap` calls inside the daemon process; reset on cold start.
    * Server-private; never crosses the wire.
    */
-  private readonly bucketHistoryByWorkspaceId = new Map<string, WorkspaceBucketHistoryEntry>();
+  // Inactive workspaces need only the timestamp of their current done bucket.
+  private readonly bucketHistoryByWorkspaceId = new Map<
+    string,
+    WorkspaceBucketHistoryEntry | string
+  >();
 
   private readonly pager = new SortablePager<
     WorkspacePageCandidate,
@@ -426,8 +430,16 @@ export class WorkspaceDirectory {
         ? activityEntriesByWorkspaceId.get(workspaceId)
         : undefined;
       const previous = this.bucketHistoryByWorkspaceId.get(workspaceId);
-      if (!contributingAgents && !activityEntries && previous?.bucket === "done") {
-        descriptor.statusEnteredAt = previous.enteredAt;
+      if (!contributingAgents?.length && !activityEntries?.length) {
+        if (typeof previous === "string") {
+          descriptor.statusEnteredAt = previous;
+          return;
+        }
+        const enteredAt = previous ? nowIso : descriptor.createdAt || null;
+        descriptor.statusEnteredAt = enteredAt;
+        if (enteredAt !== null) {
+          this.bucketHistoryByWorkspaceId.set(workspaceId, enteredAt);
+        }
         return;
       }
       const result = this.resolveStatusEnteredAt({
@@ -435,13 +447,20 @@ export class WorkspaceDirectory {
         winningBucket: descriptor.status,
         contributingAgents: contributingAgents ?? [],
         activityEntries: activityEntries ?? [],
-        previous: previous ?? null,
-        workspaceCreatedAt: descriptor.createdAt ?? null,
+        previous:
+          typeof previous === "string"
+            ? { bucket: "done", enteredAt: previous }
+            : (previous ?? null),
         nowIso,
       });
       descriptor.statusEnteredAt = result.statusEnteredAt;
       if (result.recordUpdate) {
-        this.bucketHistoryByWorkspaceId.set(workspaceId, result.recordUpdate);
+        this.bucketHistoryByWorkspaceId.set(
+          workspaceId,
+          result.recordUpdate.bucket === "done"
+            ? result.recordUpdate.enteredAt
+            : result.recordUpdate,
+        );
       }
     };
   }
@@ -651,39 +670,12 @@ export class WorkspaceDirectory {
     contributingAgents: AgentSnapshotPayload[];
     activityEntries: WorkspaceBucketTimestampEntry[];
     previous: WorkspaceBucketHistoryEntry | null;
-    workspaceCreatedAt: string | null;
     nowIso: string;
   }): {
     statusEnteredAt: string | null;
     recordUpdate?: WorkspaceBucketHistoryEntry;
   } {
-    const {
-      winningBucket,
-      contributingAgents,
-      activityEntries,
-      previous,
-      workspaceCreatedAt,
-      nowIso,
-    } = params;
-
-    if (contributingAgents.length === 0 && activityEntries.length === 0) {
-      if (!previous) {
-        if (!workspaceCreatedAt) {
-          return { statusEnteredAt: null };
-        }
-
-        return {
-          statusEnteredAt: workspaceCreatedAt,
-          recordUpdate: { bucket: "done", enteredAt: workspaceCreatedAt },
-        };
-      }
-
-      const enteredAt = previous.bucket === "done" ? previous.enteredAt : nowIso;
-      return {
-        statusEnteredAt: enteredAt,
-        recordUpdate: { bucket: "done", enteredAt },
-      };
-    }
+    const { winningBucket, contributingAgents, activityEntries, previous, nowIso } = params;
 
     if (!previous) {
       const newestInWinningBucket = this.findNewestTimestampInBucket(
