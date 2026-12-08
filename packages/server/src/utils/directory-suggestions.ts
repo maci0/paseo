@@ -411,18 +411,23 @@ async function searchChildren(input: SearchInput): Promise<RankedEntry[]> {
       depth: 1,
     };
     const scored = rankSuggestion(candidate, input);
-    if (scored) insertRankedChild(ranked, scored, input.limit);
+    if (scored) insertRankedEntry(ranked, scored, input.limit, compareBrowseRank);
   }
   return ranked;
 }
 
-function insertRankedChild(ranked: RankedEntry[], candidate: RankedEntry, limit: number): void {
-  if (ranked.length === limit && compareRank(candidate, ranked[limit - 1]!) >= 0) return;
+function insertRankedEntry(
+  ranked: RankedEntry[],
+  candidate: RankedEntry,
+  limit: number,
+  compare: typeof compareRank,
+): void {
+  if (ranked.length === limit && compare(candidate, ranked[limit - 1]!) >= 0) return;
   let low = 0;
   let high = ranked.length;
   while (low < high) {
     const middle = (low + high) >>> 1;
-    if (compareRank(candidate, ranked[middle]!) < 0) high = middle;
+    if (compare(candidate, ranked[middle]!) < 0) high = middle;
     else low = middle + 1;
   }
   ranked.splice(low, 0, candidate);
@@ -447,7 +452,8 @@ async function searchTree(
     scanned += 1;
     const candidate = rankSuggestion(entry, input);
     if (candidate) {
-      ranked.push(candidate);
+      // Every visited child has a unique visible path, including symlink aliases.
+      insertRankedEntry(ranked, candidate, input.limit, compareRank);
       if (
         threshold &&
         (candidate.matchTier < 4 ||
