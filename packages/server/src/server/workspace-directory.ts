@@ -144,9 +144,9 @@ export interface WorkspaceDirectoryDeps {
   listProviderSubagentActivity(
     parentIds?: Iterable<string>,
   ): Promise<ProviderSubagentWorkspaceActivity[]>;
-  listTerminalActivityContributions(): Promise<
-    Array<{ cwd: string; workspaceId?: string; activity: TerminalActivity | null }>
-  >;
+  listTerminalActivityContributions(
+    workspaceIds?: ReadonlySet<string>,
+  ): Promise<Array<{ cwd: string; workspaceId?: string; activity: TerminalActivity | null }>>;
   isProviderVisibleToClient(provider: string): boolean;
   resolveWorkspaceName(
     workspace: PersistedWorkspaceRecord,
@@ -618,7 +618,7 @@ export class WorkspaceDirectory {
     const [agents, providerSubagentActivity, terminalContributions] = await Promise.all([
       agentPayloads,
       providerActivity,
-      this.deps.listTerminalActivityContributions(),
+      this.deps.listTerminalActivityContributions(requestedIds),
     ]);
 
     // Background agents report to their creator; they never move the workspace's status.
