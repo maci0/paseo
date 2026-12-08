@@ -1,6 +1,6 @@
 import type { DiffState, OwnedSubscription, SubscriptionObserver } from "@getpaseo/client";
 import { QueryClient, QueryObserver, skipToken } from "@tanstack/react-query";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { MutableDaemonConfig, SessionOutboundMessage } from "@getpaseo/protocol/messages";
 import { deriveCheckoutDiffResult, type CheckoutDiffSnapshot } from "@/git/diff-snapshot";
 import { shareCheckoutDiff } from "@/git/diff-sharing";
@@ -294,6 +294,48 @@ function providerUpdate(generatedAt: string): ProvidersSnapshotUpdateMessage {
 }
 
 describe("server data push router", () => {
+  it("reconciles terminal observers without scanning retained queries", () => {
+    const large = process.env.PASEO_BENCH_PUSH_ROUTER === "1";
+    const inactiveCount = large ? 100_000 : 10;
+    const samples = large ? 333 : 2;
+    const queryClient = new QueryClient({ defaultOptions: { queries: { gcTime: Infinity } } });
+    const fake = createFakeClient();
+    const serverId = "server-1";
+    const cwd = "/repo";
+    const workspaceId = "workspace";
+    const queryKey = buildTerminalsQueryKey(serverId, cwd, workspaceId);
+    for (let index = 0; index < inactiveCount; index++) {
+      queryClient.setQueryData(["retained", index], index);
+    }
+    const unmount = mountServerDataPushRouter({ client: fake.client, queryClient, serverId });
+    const scans = vi.spyOn(queryClient.getQueryCache(), "getAll");
+    const observer = new QueryObserver(queryClient, {
+      queryKey,
+      queryFn: skipToken,
+      meta: workspaceTerminalsPushRoute({ enabled: true, serverId, cwd, workspaceId }),
+    });
+    try {
+      const start = performance.now();
+      for (let index = 0; index < samples; index++) {
+        observer.subscribe(() => undefined)();
+      }
+      const durationMs = performance.now() - start;
+      if (large) {
+        process.stdout.write(
+          JSON.stringify({ inactiveCount, samples, scans: scans.mock.calls.length, durationMs }) +
+            "\n",
+        );
+      }
+      expect(fake.subscribeTerminalCalls).toHaveLength(samples);
+      expect(fake.unsubscribeTerminalCalls).toHaveLength(samples);
+      expect(scans).not.toHaveBeenCalled();
+    } finally {
+      scans.mockRestore();
+      unmount();
+      queryClient.clear();
+    }
+  });
+
   it("keeps a visible diff subscribed when a hidden panel switches to the same comparison", () => {
     const queryClient = new QueryClient();
     const fake = createFakeClient();

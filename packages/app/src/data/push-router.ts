@@ -233,6 +233,10 @@ export async function applyProvidersSnapshotUpdate(input: {
 export function mountServerDataPushRouter(input: PushRouterInput): () => void {
   const activeCheckoutDiffSubscriptions = new Map<string, CheckoutDiffRegistration>();
   const activeTerminalSubscriptions = new Map<string, WorkspaceTerminalsRegistration>();
+  const queryCache = input.queryClient.getQueryCache();
+  const observedQueries = new Set(
+    queryCache.getAll().filter((query) => query.getObserversCount() > 0),
+  );
   let disposed = false;
 
   function reconcileSubscriptions(
@@ -247,7 +251,7 @@ export function mountServerDataPushRouter(input: PushRouterInput): () => void {
 
     const desiredCheckoutDiffSubscriptions = new Map<string, CheckoutDiffRoute>();
     const desiredTerminalSubscriptions = new Map<string, WorkspaceTerminalsRoute>();
-    for (const query of input.queryClient.getQueryCache().getAll()) {
+    for (const query of observedQueries) {
       const route = getActiveServerDataRoute(query, input.serverId, fallbackActive);
       if (!route) {
         continue;
@@ -274,6 +278,7 @@ export function mountServerDataPushRouter(input: PushRouterInput): () => void {
         applyTerminalsChanged({
           activeCheckoutDiffSubscriptions,
           activeTerminalSubscriptions,
+          queries: Array.from(observedQueries),
           queryClient: input.queryClient,
           serverId: input.serverId,
           route,
@@ -282,7 +287,13 @@ export function mountServerDataPushRouter(input: PushRouterInput): () => void {
     });
   }
 
-  const unsubscribeQueryCache = input.queryClient.getQueryCache().subscribe((event) => {
+  const unsubscribeQueryCache = queryCache.subscribe((event) => {
+    if (!canEventChangeDesiredSubscriptions(event.type)) return;
+    if (event.type !== "removed" && event.query.getObserversCount() > 0) {
+      observedQueries.add(event.query);
+    } else {
+      observedQueries.delete(event.query);
+    }
     if (
       !shouldReconcileSubscriptionsForCacheEvent(event, input.serverId, {
         checkoutDiff: activeCheckoutDiffSubscriptions,
@@ -324,6 +335,7 @@ export function mountServerDataPushRouter(input: PushRouterInput): () => void {
   return () => {
     disposed = true;
     unsubscribeQueryCache();
+    observedQueries.clear();
     void events.release().catch(console.error);
     for (const current of activeCheckoutDiffSubscriptions.values()) {
       void current.subscription.release().catch(console.error);
@@ -470,12 +482,13 @@ function setCheckoutDiffPayload(input: {
 function applyTerminalsChanged(input: {
   activeCheckoutDiffSubscriptions: Map<string, CheckoutDiffRoute>;
   activeTerminalSubscriptions: Map<string, WorkspaceTerminalsRoute>;
+  queries: readonly Query[];
   queryClient: QueryClient;
   serverId: string;
   message: TerminalsChangedMessage;
   route: WorkspaceTerminalsRoute;
 }): void {
-  for (const query of input.queryClient.getQueryCache().getAll()) {
+  for (const query of input.queries) {
     const route = getActiveServerDataRoute(query, input.serverId, {
       checkoutDiff: input.activeCheckoutDiffSubscriptions,
       workspaceTerminals: input.activeTerminalSubscriptions,
@@ -588,9 +601,6 @@ function shouldReconcileSubscriptionsForCacheEvent(
   serverId: string,
   active: ActiveServerDataSubscriptions,
 ): boolean {
-  if (!canEventChangeDesiredSubscriptions(event.type)) {
-    return false;
-  }
   const route = getServerDataRoute(event.query.meta);
   if (route?.serverId === serverId) {
     return true;
