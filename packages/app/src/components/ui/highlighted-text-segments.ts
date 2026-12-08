@@ -88,15 +88,18 @@ export function findHighlightRanges(
       for (const range of matchRanges(entry.token, text, score)) ranges.push(range);
     }
   }
+  if (ranges.length < 2) return ranges;
   ranges.sort((left, right) => left.start - right.start);
-  const merged: MatchRange[] = [];
-  for (const range of ranges) {
-    const last = merged.at(-1);
-    if (last && range.start <= last.start + last.length) {
+  let count = 1;
+  for (let index = 1; index < ranges.length; index++) {
+    const range = ranges[index]!;
+    const last = ranges[count - 1]!;
+    if (range.start <= last.start + last.length) {
       last.length = Math.max(last.length, range.start + range.length - last.start);
     } else {
-      merged.push({ ...range });
+      ranges[count++] = range;
     }
   }
-  return merged;
+  ranges.length = count;
+  return ranges;
 }

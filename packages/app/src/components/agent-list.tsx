@@ -48,6 +48,12 @@ interface AgentListProps {
 }
 
 const HISTORY_MATCH_OPTIONS = { typoTolerant: true } as const;
+const NO_HIGHLIGHTS = {
+  workspace: undefined,
+  title: undefined,
+  branch: undefined,
+  project: undefined,
+};
 
 type HistoryRow = ReturnType<typeof getHistoryDateRow<AggregatedAgent>>;
 const getHistoryRowCount = (data: ReturnType<typeof indexHistoryDateRows<AggregatedAgent>>) =>
@@ -155,16 +161,16 @@ function SessionRow({
   const workspaceName = agent.projectPlacement?.workspaceName ?? "";
   const ProviderIcon = useProviderIcon(agent.provider, agent.serverId);
   const pendingPermissionCount = agent.pendingPermissionCount ?? 0;
-  const ranges = useMemo(
-    () => ({
-      // History search matches typo-tolerantly on the daemon, so the marks do too.
-      workspace: findHighlightRanges(search ?? "", workspaceName, HISTORY_MATCH_OPTIONS),
-      title: findHighlightRanges(search ?? "", agent.title ?? "", HISTORY_MATCH_OPTIONS),
-      branch: findHighlightRanges(search ?? "", branch, HISTORY_MATCH_OPTIONS),
-      project: findHighlightRanges(search ?? "", projectName, HISTORY_MATCH_OPTIONS),
-    }),
-    [search, workspaceName, agent.title, branch, projectName],
-  );
+  const ranges = useMemo(() => {
+    if (!search) return NO_HIGHLIGHTS;
+    // History search matches typo-tolerantly on the daemon, so the marks do too.
+    return {
+      workspace: findHighlightRanges(search, workspaceName, HISTORY_MATCH_OPTIONS),
+      title: findHighlightRanges(search, agent.title ?? "", HISTORY_MATCH_OPTIONS),
+      branch: findHighlightRanges(search, branch, HISTORY_MATCH_OPTIONS),
+      project: findHighlightRanges(search, projectName, HISTORY_MATCH_OPTIONS),
+    };
+  }, [search, workspaceName, agent.title, branch, projectName]);
 
   const pressableStyle = useCallback(
     ({ pressed, hovered = false }: PressableStateCallbackType & { hovered?: boolean }) => [
