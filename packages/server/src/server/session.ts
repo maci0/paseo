@@ -6273,7 +6273,13 @@ export class Session {
       const activity = session.getActivity();
       if (activity) contributions.push({ cwd: session.cwd, workspaceId, activity });
     };
-    if (workspaceIds && manager.listTerminalSessions) {
+    const terminalCount = manager.terminalSessionCount?.();
+    if (terminalCount === 0) return contributions;
+    if (
+      workspaceIds &&
+      manager.listTerminalSessions &&
+      workspaceIds.size <= (terminalCount ?? Infinity)
+    ) {
       for (const id of workspaceIds) {
         for (const session of manager.listTerminalSessions(id)) append(session);
       }

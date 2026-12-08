@@ -995,6 +995,10 @@ export function createWorkerTerminalManager(
         : terminalsByWorkspace.list(workspaceId);
     },
 
+    terminalSessionCount(): number {
+      return recordsById.size;
+    },
+
     listDirectories(): string[] {
       return Array.from(terminalIdsByCwd.keys());
     },

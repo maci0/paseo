@@ -257,6 +257,13 @@ export function createTerminalWorkerPool(
       ];
     },
 
+    terminalSessionCount(): number {
+      return members().reduce(
+        (count, member) => count + (member.manager.terminalSessionCount?.() ?? Infinity),
+        0,
+      );
+    },
+
     listDirectories() {
       return [...new Set(members().flatMap((member) => member.manager.listDirectories()))];
     },

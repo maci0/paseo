@@ -9178,7 +9178,7 @@ test("same-cwd terminal activity updates only the workspace that owns the termin
     createdAt: "2026-03-01T12:00:00.000Z",
     updatedAt: "2026-03-01T12:00:00.000Z",
   });
-  const { terminalManager } = await createSessionWithTerminalManager({
+  const { session, terminalManager } = await createSessionWithTerminalManager({
     workspaces: [workspaceA, workspaceB],
     projects: [project],
     onMessage: (message) => emitted.push(message),
@@ -9212,6 +9212,20 @@ test("same-cwd terminal activity updates only the workspace that owns the termin
       update.payload.workspace.status === "running",
   );
   expect(siblingRunning).toBe(false);
+
+  terminalReads.mockClear();
+  emitted.length = 0;
+  await session.handleMessage({
+    type: "fetch_workspaces_request",
+    requestId: "terminal-sparse-project",
+    filter: { projectId: project.projectId },
+  });
+  expect(terminalReads).toHaveBeenCalledTimes(1);
+  expect(terminalReads).toHaveBeenCalledWith(undefined);
+  const page = findByType(emitted, "fetch_workspaces_response");
+  expect(page?.payload.entries.find(({ id }) => id === workspaceB.workspaceId)?.status).toBe(
+    "running",
+  );
 });
 
 test("a worktree terminal updates only the workspace that owns it", async () => {
