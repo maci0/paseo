@@ -136,6 +136,20 @@ test("chooses the cached scan for a dense project and keeps indexed order", asyn
       visibleLookupPlan.some(({ detail }) => detail.includes("workspace_registry_visible_project")),
     ).toBe(true);
     expect(await cold.hasVisibleWorkspaceForProject("missing")).toBe(false);
+    const observation = await cold.listColdObservationRecords();
+    expect(observation).toHaveLength(records.length - 1);
+    expect(observation?.[0]).toMatchObject({
+      workspaceId: "workspace-1",
+      cwd: "/workspace/1",
+      kind: "directory",
+      projectId: "dense",
+    });
+    expect(observation?.at(-1)?.workspaceId).toBe("workspace-8199");
+    const abort = new AbortController();
+    abort.abort();
+    await expect(cold.listColdObservationRecords(abort.signal)).rejects.toMatchObject({
+      name: "AbortError",
+    });
     expect(await cold.hasVisibleWorkspaceForProject("sparse")).toBe(true);
     await registry.update("workspace-8199", (record) => ({ ...record, background: true }));
     expect(await cold.hasVisibleWorkspaceForProject("sparse")).toBe(false);

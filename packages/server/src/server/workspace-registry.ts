@@ -125,6 +125,19 @@ export type WorkspaceActivityRecord = Pick<
   "workspaceId" | "projectId" | "createdAt" | "background"
 >;
 
+export type WorkspaceObservationRecord = Pick<
+  PersistedWorkspaceRecord,
+  | "workspaceId"
+  | "projectId"
+  | "cwd"
+  | "kind"
+  | "background"
+  | "pinnedAt"
+  | "createdAt"
+  | "updatedAt"
+  | "archivedAt"
+>;
+
 export interface WorkspaceMutation {
   kind: "upsert" | "archive" | "remove";
   workspaceId: string;
@@ -200,6 +213,7 @@ export interface WorkspaceRegistry {
   listActive(): Promise<PersistedWorkspaceRecord[]>;
   hasVisibleWorkspaceForProject?(projectId: string): Promise<boolean>;
   listActiveForProject?(projectId: string): Promise<PersistedWorkspaceRecord[]>;
+  listColdObservationRecords?(signal?: AbortSignal): Promise<WorkspaceObservationRecord[] | null>;
   listColdProjectActivity?(
     projectId: string,
     pageLimit: number,
@@ -350,6 +364,12 @@ class FileBackedRegistry<TRecord extends RegistryRecord> {
   private shouldScanCachedProject(projectId: string): boolean {
     const offset = Math.floor(this.activeIds.size / 8);
     return offset >= 64 && this.storage?.hasActiveProjectAtOffset(projectId, offset) === true;
+  }
+
+  async listColdObservationRecords(
+    signal?: AbortSignal,
+  ): Promise<WorkspaceObservationRecord[] | null> {
+    return this.coldStorage()?.readObservationRecords(signal) ?? null;
   }
 
   async listColdProjectActivity(
