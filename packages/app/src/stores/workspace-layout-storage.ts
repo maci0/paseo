@@ -162,22 +162,29 @@ export function createWorkspaceLayoutWriteSchema() {
 // Keep the existing JSON envelope while encoding each validated layout only once.
 export function createWorkspaceLayoutSerializer() {
   const serialized = new WeakMap<WorkspaceLayout, string>();
+  // Retain only the latest encoded catalog for metadata-only writes.
+  let lastCatalog: Record<string, WorkspaceLayout> | undefined;
+  let catalogJson = "";
   return ({
     state,
     version,
   }: StorageValue<z.infer<typeof WorkspaceLayoutPersistedStateSchema>>) => {
     const { layoutByWorkspace, ...metadata } = state;
-    const entries = [];
-    for (const [key, layout] of Object.entries(layoutByWorkspace)) {
-      let json = serialized.get(layout);
-      if (json === undefined) {
-        json = JSON.stringify(layout);
-        serialized.set(layout, json);
+    if (layoutByWorkspace !== lastCatalog) {
+      const entries = [];
+      for (const [key, layout] of Object.entries(layoutByWorkspace)) {
+        let json = serialized.get(layout);
+        if (json === undefined) {
+          json = JSON.stringify(layout);
+          serialized.set(layout, json);
+        }
+        entries.push(`${JSON.stringify(key)}:${json}`);
       }
-      entries.push(`${JSON.stringify(key)}:${json}`);
+      catalogJson = entries.join(",");
+      lastCatalog = layoutByWorkspace;
     }
     const rest = JSON.stringify(metadata).slice(1, -1);
     const versionField = version === undefined ? "" : `,"version":${version}`;
-    return `{"state":{"layoutByWorkspace":{${entries.join(",")}}${rest ? `,${rest}` : ""}}${versionField}}`;
+    return `{"state":{"layoutByWorkspace":{${catalogJson}}${rest ? `,${rest}` : ""}}${versionField}}`;
   };
 }
