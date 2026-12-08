@@ -202,39 +202,69 @@ export function deriveProjectStatusBucket(input: {
   sessions: Record<string, ProjectStatusSession | undefined>;
   pendingCreateAttempts?: Record<string, PendingCreateAttempt>;
 }): SidebarStateBucket {
-  const workspaceIdsByServer = new Map<string, string[]>();
-  for (const placement of input.workspaces) {
-    const existing = workspaceIdsByServer.get(placement.serverId);
-    if (existing) {
-      existing.push(placement.workspaceId);
-    } else {
-      workspaceIdsByServer.set(placement.serverId, [placement.workspaceId]);
-    }
-  }
-
-  const buckets: SidebarStateBucket[] = [];
-  for (const [serverId, workspaceIds] of workspaceIdsByServer) {
-    const session = input.sessions[serverId];
-    if (!session) continue;
-    for (const workspaceId of workspaceIds) {
+  function* workspaceStatuses(): Iterable<SidebarStateBucket> {
+    for (const { serverId, workspaceId } of input.workspaces) {
+      const session = input.sessions[serverId];
+      if (!session) continue;
       const workspaceKey = resolveWorkspaceMapKeyByIdentity({
         workspaces: session.workspaces,
         workspaceId,
       });
       const workspace = workspaceKey ? session.workspaces.get(workspaceKey) : undefined;
       if (!workspace) continue;
-      buckets.push(
-        deriveEffectiveWorkspaceStatus({
-          serverId,
-          workspace,
-          pendingCreateAttempts: input.pendingCreateAttempts,
-          workspaceAgentActivity: session.workspaceAgentActivity,
-        }).status,
-      );
+      yield deriveEffectiveWorkspaceStatus({
+        serverId,
+        workspace,
+        pendingCreateAttempts: input.pendingCreateAttempts,
+        workspaceAgentActivity: session.workspaceAgentActivity,
+      }).status;
     }
   }
+  return aggregateSidebarStateBuckets(workspaceStatuses());
+}
 
-  return aggregateSidebarStateBuckets(buckets);
+export function createSidebarProjectStatusSelector(
+  workspaces: readonly SidebarWorkspacePlacement[],
+  pendingCreateAttempts?: Record<string, PendingCreateAttempt>,
+) {
+  const serverIds = new Set<string>();
+  for (const { serverId } of workspaces) serverIds.add(serverId);
+  let previous: Map<string, ProjectStatusSession | undefined> | undefined;
+  let status: SidebarStateBucket = "done";
+  return (state: { sessions: Record<string, ProjectStatusSession | undefined> }) => {
+    let changed = previous === undefined;
+    if (previous) {
+      for (const serverId of serverIds) {
+        const old = previous.get(serverId);
+        const current = state.sessions[serverId];
+        if (
+          old?.workspaces !== current?.workspaces ||
+          old?.workspaceAgentActivity !== current?.workspaceAgentActivity
+        ) {
+          changed = true;
+          break;
+        }
+      }
+    }
+    if (changed) {
+      status = deriveProjectStatusBucket({
+        workspaces,
+        sessions: state.sessions,
+        pendingCreateAttempts,
+      });
+      previous = new Map();
+      for (const serverId of serverIds) {
+        const session = state.sessions[serverId];
+        if (session) {
+          previous.set(serverId, {
+            workspaces: session.workspaces,
+            workspaceAgentActivity: session.workspaceAgentActivity,
+          });
+        }
+      }
+    }
+    return status;
+  };
 }
 
 /** One bounded projection per sidebar; unchanged placements survive project reordering. */
