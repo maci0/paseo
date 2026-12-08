@@ -369,7 +369,7 @@ export class AgentStorage {
     const batchSize = 2048;
     const through = catalog.lastPosition();
     const searchPlan = untitledMayMatch
-      ? await this.planSparseArchiveSearch(catalog, through, untitledMayMatch)
+      ? await this.planSparseArchiveSearch(catalog, through, untitledMayMatch, signal)
       : undefined;
     let chronological = false;
     let before = "9999-12-31T23:59:59.999Z";
@@ -434,6 +434,7 @@ export class AgentStorage {
     catalog: SqliteAgentCatalog,
     through: number,
     untitledMayMatch: (workspaceId: string | undefined) => Promise<boolean>,
+    signal?: AbortSignal,
   ): Promise<{ version: number; placementMatches: number[] } | undefined> {
     if (!catalog.canPruneUntitledSearch(through)) return undefined;
     const version = catalog.mutationVersion;
@@ -442,13 +443,16 @@ export class AgentStorage {
     const placementMatches: number[] = [];
     const maxPlacementMatches = 4096;
     for (const workspaceId of workspaceIds) {
-      if (!(await untitledMayMatch(workspaceId || undefined))) continue;
+      const matches = await untitledMayMatch(workspaceId || undefined);
+      signal?.throwIfAborted();
+      if (version !== catalog.mutationVersion) return undefined;
+      if (!matches) continue;
       const remaining = maxPlacementMatches - placementMatches.length;
       const positions = catalog.searchWorkspacePositions(workspaceId, through, remaining + 1);
       if (positions.length > remaining) return undefined;
       placementMatches.push(...positions);
     }
-    return version === catalog.mutationVersion ? { version, placementMatches } : undefined;
+    return { version, placementMatches };
   }
 
   async visitActivePersistence(
