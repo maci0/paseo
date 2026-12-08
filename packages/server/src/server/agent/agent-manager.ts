@@ -2129,16 +2129,19 @@ export class AgentManager {
 
   /** The children each loaded public agent's current runtime reports running. */
   async listProviderSubagentActivity(): Promise<ProviderSubagentDescriptor[]> {
-    const publicParents = Array.from(this.agents.values()).filter((agent) => !agent.internal);
-    const children = await Promise.all(
-      publicParents.map(async (agent) => {
-        const running = this.runningProviderSubagents.get(agent.id);
-        if (!running?.size) return [];
-        const listed = await this.providerSubagents.list(agent.id, running);
-        return listed.filter((child) => this.runningProviderSubagents.get(agent.id)?.has(child.id));
-      }),
-    );
-    return children.flat();
+    const children: Promise<ProviderSubagentDescriptor[]>[] = [];
+    for (const [parentId, running] of this.runningProviderSubagents) {
+      const parent = this.agents.get(parentId);
+      if (!parent || parent.internal || running.size === 0) continue;
+      children.push(
+        this.providerSubagents
+          .list(parentId, running)
+          .then((listed) =>
+            listed.filter((child) => this.runningProviderSubagents.get(parentId)?.has(child.id)),
+          ),
+      );
+    }
+    return (await Promise.all(children)).flat();
   }
 
   async getProviderSubagent(
