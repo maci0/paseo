@@ -3,7 +3,9 @@ import { z } from "zod";
 type PathRecord = Record<string, string[]>;
 type Buckets = Map<number, PathRecord>;
 interface EncodedGroup {
-  json: string;
+  json?: string;
+  fetch?: () => Promise<string>;
+  loading?: Promise<void>;
   parsed?: Record<string, unknown>;
 }
 type Groups = Map<number, Buckets | EncodedGroup>;
@@ -21,7 +23,7 @@ function isPathList(value: unknown): value is string[] {
 }
 
 function parseGroup(group: EncodedGroup): Record<string, unknown> {
-  return (group.parsed ??= parseFragment(group.json) ?? {});
+  return (group.parsed ??= parseFragment(group.json ?? "") ?? {});
 }
 
 const bucketJson = new WeakMap<PathRecord, string | null>();
@@ -105,11 +107,42 @@ export class PanelPathCatalog {
     return new PanelPathCatalog(groups);
   }
 
+  static fromStoredGroups(
+    ids: Iterable<number>,
+    read: (id: number) => Promise<string>,
+  ): PanelPathCatalog {
+    const groups: Groups = new Map();
+    for (const id of ids) groups.set(id, { fetch: () => read(id) });
+    return new PanelPathCatalog(groups);
+  }
+
+  needsLoad(key: string): boolean {
+    const group = this.groups.get(hashWorkspaceKey(key) & 255);
+    return !!group && !(group instanceof Map) && group.json === undefined;
+  }
+
+  load(key: string): Promise<void> | undefined {
+    const group = this.groups.get(hashWorkspaceKey(key) & 255);
+    if (!group || group instanceof Map || group.json !== undefined || !group.fetch)
+      return undefined;
+    group.loading ??= group
+      .fetch()
+      .then((json) => {
+        group.json = json;
+        return undefined;
+      })
+      .finally(() => {
+        group.loading = undefined;
+      });
+    return group.loading;
+  }
+
   get(key: string): string[] | undefined {
     const hash = hashWorkspaceKey(key);
     const group = this.groups.get(hash & 255);
     if (!group) return undefined;
     if (!(group instanceof Map)) {
+      if (group.json === undefined) return undefined;
       const record = parseGroup(group);
       const paths = Object.hasOwn(record, key) ? record[key] : undefined;
       return key !== "__proto__" && isPathList(paths) ? paths : undefined;
@@ -123,6 +156,8 @@ export class PanelPathCatalog {
     const groupId = hash & 255;
     const bucketId = (hash >>> 8) & 255;
     const originalGroup = this.groups.get(groupId);
+    if (this.needsLoad(key))
+      throw new Error("Load saved panel workspace paths before editing them");
     const previous = this.get(key);
     if (
       previous === paths ||
@@ -156,12 +191,12 @@ export class PanelPathCatalog {
     return decoded.get(id) ?? new Map();
   }
 
-  fragments(): ReadonlyMap<number, string> | null {
+  fragments(): ReadonlyMap<number, string | undefined> | null {
     if (this.encodedGroups !== undefined) return this.encodedGroups;
-    const fragments = new Map<number, string>();
+    const fragments = new Map<number, string | undefined>();
     for (const [id, group] of this.groups) {
       if (!(group instanceof Map)) {
-        fragments.set(id, group.json);
+        fragments.set(id, group.fetch ? undefined : group.json);
         continue;
       }
       let groupFragment = groupJson.get(group);
@@ -191,12 +226,15 @@ export class PanelPathCatalog {
   encode(): string | null {
     if (this.encoded === undefined) {
       const fragments = this.fragments();
-      this.encoded = fragments ? `{${[...fragments.values()].join(",")}}` : null;
+      this.encoded =
+        fragments && [...fragments.values()].every((part) => part !== undefined)
+          ? `{${[...fragments.values()].join(",")}}`
+          : null;
     }
     return this.encoded;
   }
 
-  private encodedGroups?: ReadonlyMap<number, string> | null;
+  private encodedGroups?: ReadonlyMap<number, string | undefined> | null;
   private encoded?: string | null;
 }
 

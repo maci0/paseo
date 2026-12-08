@@ -175,6 +175,15 @@ function panelCatalogFromStorage(
   return catalog ? PanelPathCatalog.fromRecord(catalog) : current;
 }
 
+function afterPathGroupLoad(catalog: PanelPathCatalog, key: string, update: () => void): boolean {
+  const loading = catalog.load(key);
+  if (!loading) return false;
+  void loading
+    .then(update)
+    .catch((error: unknown) => console.warn("Failed to read saved panel paths", error));
+  return true;
+}
+
 export const usePanelStore = create<PanelState>()(
   persist(
     (set, get) => ({
@@ -286,6 +295,12 @@ export const usePanelStore = create<PanelState>()(
 
       setExpandedPathsForWorkspace: (workspaceKey, paths) => {
         const catalog = get().expandedPathsByWorkspace;
+        if (
+          afterPathGroupLoad(catalog, workspaceKey, () =>
+            get().setExpandedPathsForWorkspace(workspaceKey, paths),
+          )
+        )
+          return;
         const nextPaths =
           typeof paths === "function" ? paths(catalog.get(workspaceKey) ?? ["."]) : paths;
         const expandedPathsByWorkspace = catalog.set(workspaceKey, nextPaths);
@@ -293,11 +308,23 @@ export const usePanelStore = create<PanelState>()(
       },
       setDiffCollapsedFoldersForWorkspace: (workspaceKey, dirPaths) => {
         const catalog = get().diffCollapsedFoldersByWorkspace;
+        if (
+          afterPathGroupLoad(catalog, workspaceKey, () =>
+            get().setDiffCollapsedFoldersForWorkspace(workspaceKey, dirPaths),
+          )
+        )
+          return;
         const diffCollapsedFoldersByWorkspace = catalog.set(workspaceKey, dirPaths);
         if (diffCollapsedFoldersByWorkspace !== catalog) set({ diffCollapsedFoldersByWorkspace });
       },
       setCollapsedFilePathsForWorkspace: (workspaceKey, paths) => {
         const catalog = get().collapsedFilePathsByWorkspace;
+        if (
+          afterPathGroupLoad(catalog, workspaceKey, () =>
+            get().setCollapsedFilePathsForWorkspace(workspaceKey, paths),
+          )
+        )
+          return;
         const collapsedFilePathsByWorkspace = catalog.set(workspaceKey, paths);
         if (collapsedFilePathsByWorkspace !== catalog) set({ collapsedFilePathsByWorkspace });
       },

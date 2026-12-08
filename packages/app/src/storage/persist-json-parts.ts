@@ -31,7 +31,10 @@ export function createPersistJsonPartsStorage(
   fallback: StateStorage,
 ) {
   let opening: Promise<IDBDatabase> | undefined;
-  const saved = new Map<string, { revision: string; parts: ReadonlyMap<string, string> }>();
+  const saved = new Map<
+    string,
+    { revision: string; parts: ReadonlyMap<string, string | undefined> }
+  >();
 
   function open() {
     if (!opening) {
@@ -47,16 +50,21 @@ export function createPersistJsonPartsStorage(
     return opening;
   }
 
-  async function readParts(key: string): Promise<ReadonlyMap<string, string> | null> {
+  async function readSnapshot(key: string, select?: (ids: string[]) => string[]) {
     const db = await open();
     const store = db.transaction(PARTS_STORE).objectStore(PARTS_STORE);
     const manifest: Manifest | undefined = await resultOf(store.get(key));
     if (!manifest) return null;
-    const values = await Promise.all(manifest.ids.map((id) => resultOf(store.get([key, id]))));
+    const ids = select?.(manifest.ids) ?? manifest.ids;
+    const values = await Promise.all(ids.map((id) => resultOf(store.get([key, id]))));
     if (!values.every((value) => typeof value === "string")) return null;
-    const parts = new Map<string, string>(manifest.ids.map((id, index) => [id, values[index]]));
+    const parts = new Map<string, string>(ids.map((id, index) => [id, values[index]]));
     saved.set(key, { revision: manifest.revision, parts });
-    return parts;
+    return { ids: manifest.ids, parts };
+  }
+
+  async function readParts(key: string) {
+    return (await readSnapshot(key))?.parts ?? null;
   }
 
   function hasParts(key: string) {
@@ -66,13 +74,22 @@ export function createPersistJsonPartsStorage(
   return {
     hasParts,
     readParts,
+    readSnapshot,
+    async readPart(key: string, id: string): Promise<string> {
+      const db = await open();
+      const value: unknown = await resultOf(
+        db.transaction(PARTS_STORE).objectStore(PARTS_STORE).get([key, id]),
+      );
+      if (typeof value !== "string") throw new Error("Missing saved panel snapshot part");
+      return value;
+    },
     async getItem(key: string) {
       if (!hasParts(key)) return fallback.getItem(key);
       const parts = await readParts(key);
       return parts ? [...parts.values()].join("") : null;
     },
     setItem: (key: string, value: string) => fallback.setItem(key, value),
-    async writeParts(key: string, parts: ReadonlyMap<string, string>) {
+    async writeParts(key: string, parts: ReadonlyMap<string, string | undefined>) {
       const local = getLocal();
       const before = local.getItem(key);
       const db = await open();
@@ -82,9 +99,16 @@ export function createPersistJsonPartsStorage(
       const manifest: Manifest | undefined = await resultOf(store.get(key));
       const last = saved.get(key);
       const previous = last?.revision === manifest?.revision ? last?.parts : undefined;
+      const availableIds = new Set(manifest?.ids);
+      for (const [id, part] of parts) {
+        if (part === undefined && !availableIds.has(id)) {
+          transaction.abort();
+          throw new Error("Saved panel snapshot changed before a referenced part could be written");
+        }
+      }
       const revision = Array.from(crypto.getRandomValues(new Uint32Array(4))).join("-");
       for (const [id, part] of parts) {
-        if (previous?.get(id) !== part) store.put(part, [key, id]);
+        if (part !== undefined && previous?.get(id) !== part) store.put(part, [key, id]);
       }
       for (const id of manifest?.ids ?? []) {
         if (!parts.has(id)) store.delete([key, id]);

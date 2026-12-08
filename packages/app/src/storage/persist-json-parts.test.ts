@@ -36,6 +36,21 @@ it("keeps unchanged parts and handles a stale tab publishing a new snapshot", as
     ]),
   );
   expect(await first.getItem("panel")).toBe("AD");
+  const indexedOnly = await second.readSnapshot("panel", (ids) =>
+    ids.filter((id) => id === "right"),
+  );
+  expect(indexedOnly?.parts.get("left")).toBeUndefined();
+  expect(await second.readPart("panel", "left")).toBe("A");
+  await second.writeParts(
+    "panel",
+    new Map<string, string | undefined>([
+      ["left", undefined],
+      ["right", "E"],
+    ]),
+  );
+  expect(await first.getItem("panel")).toBe("AE");
+  await expect(second.writeParts("panel", new Map([["missing", undefined]]))).rejects.toThrow();
+  expect(await first.getItem("panel")).toBe("AE");
   await second.removeItem("panel");
   expect(await first.getItem("panel")).toBeNull();
 });

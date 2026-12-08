@@ -79,6 +79,7 @@ import {
   type FileFilterMatch,
 } from "@/file-explorer/filter";
 import { usePanelStore, type ExpandedPathsUpdate, type SortOption } from "@/stores/panel-store";
+import { PanelPathCatalog } from "@/stores/panel-store/path-catalog";
 import {
   DIRECTORY_LISTING_INVALIDATED,
   type DirectoryListingResult,
@@ -559,9 +560,25 @@ export function FileExplorerPane({
   const toggleExplorerShowHiddenFiles = usePanelStore(
     (state) => state.toggleExplorerShowHiddenFiles,
   );
-  const expandedPathsArray = usePanelStore((state) =>
-    workspaceStateKey ? state.expandedPathsByWorkspace.get(workspaceStateKey) : undefined,
-  );
+  const savedPaths = usePanelStore((state) => {
+    if (!workspaceStateKey) return undefined;
+    const catalog = state.expandedPathsByWorkspace;
+    return catalog.needsLoad(workspaceStateKey) ? catalog : catalog.get(workspaceStateKey);
+  });
+  const [, setPathGroupVersion] = useState(0);
+  const pendingSavedPaths = savedPaths instanceof PanelPathCatalog;
+  useEffect(() => {
+    if (!workspaceStateKey || !(savedPaths instanceof PanelPathCatalog)) return;
+    let mounted = true;
+    void savedPaths
+      .load(workspaceStateKey)
+      ?.then(() => (mounted ? setPathGroupVersion((version) => version + 1) : undefined))
+      .catch((error: unknown) => console.warn("Failed to read saved explorer paths", error));
+    return () => {
+      mounted = false;
+    };
+  }, [savedPaths, workspaceStateKey]);
+  const expandedPathsArray = pendingSavedPaths ? undefined : savedPaths;
   const setExpandedPathsForWorkspace = usePanelStore((state) => state.setExpandedPathsForWorkspace);
   const expandedPaths = useMemo(
     () => new Set(expandedPathsArray && expandedPathsArray.length > 0 ? expandedPathsArray : ["."]),
@@ -597,7 +614,8 @@ export function FileExplorerPane({
   useEffect(() => {
     const reconnected = !wasCanFetchRef.current && canFetch;
     wasCanFetchRef.current = canFetch;
-    if (!canFetch) {
+    if (pendingSavedPaths) hasInitializedRef.current = false;
+    if (!canFetch || pendingSavedPaths) {
       return;
     }
     if (
@@ -618,6 +636,7 @@ export function FileExplorerPane({
     });
   }, [
     canFetch,
+    pendingSavedPaths,
     client,
     expandedPaths,
     hasWorkspaceScope,
