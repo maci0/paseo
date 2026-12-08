@@ -321,6 +321,25 @@ describe("file explorer tree", () => {
     expect(expandedPaths).toEqual([".", ...paths.slice(0, 5)]);
   });
 
+  it("restores sparse name-ordered folders in listing order and skips hidden ones", async () => {
+    const requested: string[] = [];
+    const restored = await restoreExpandedDirectories({
+      rootDirectory: {
+        path: ".",
+        entries: [".internal", "a", "b"].map((name) => makeDirectoryEntry(name, name)),
+        sort: { by: "name", locale: new Intl.Collator().resolvedOptions().locale },
+      },
+      persistedExpandedPaths: new Set(["b", ".internal", "a"]),
+      showHiddenFiles: false,
+      requestDirectoryListing: async (path) => {
+        requested.push(path);
+        return { path, entries: [] };
+      },
+    });
+    expect(requested).toEqual(["a", "b"]);
+    expect(restored).toEqual([".", "a", "b"]);
+  });
+
   it("does not inspect the root listing if only the root is expanded", async () => {
     const rootDirectory = {
       path: ".",
