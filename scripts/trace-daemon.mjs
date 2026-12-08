@@ -184,7 +184,8 @@ async function main() {
   const { dir: ptyNativeDir } = terminalRequire(ptyLoader).loadNativeModule(
     process.platform === "win32" ? "conpty" : "pty",
   );
-  const ptyNativeRoot = path.resolve(path.dirname(ptyLoader), ptyNativeDir);
+  const ptyLibrary = path.dirname(ptyLoader);
+  const ptyNativeRoot = path.resolve(ptyLibrary, ptyNativeDir);
   const ptyNativeFiles = (await readdir(ptyNativeRoot, { withFileTypes: true })).map((entry) =>
     path.join(ptyNativeRoot, entry.name, ...(entry.isDirectory() ? ["**"] : [])),
   );
@@ -227,9 +228,9 @@ async function main() {
     ...ptyNativeFiles,
     ...(traceBun && process.platform === "win32"
       ? [
-          "packages/server/node_modules/node-pty/lib/worker/**",
-          "packages/server/node_modules/node-pty/lib/shared/**",
-          "packages/server/node_modules/node-pty/lib/conpty_console_list_agent.js",
+          path.join(ptyLibrary, "worker/**"),
+          path.join(ptyLibrary, "shared/**"),
+          path.join(ptyLibrary, "conpty_console_list_agent.js"),
         ]
       : []),
     // Resolve native speech packages from the same modules as the runtime.

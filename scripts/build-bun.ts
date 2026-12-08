@@ -13,6 +13,7 @@ import {
 import path from "node:path";
 import { rebaseModuleUrl } from "./aot-module-path";
 import { createHash } from "node:crypto";
+import { createRequire } from "node:module";
 import { precompressAssets } from "./precompress-assets.mjs";
 
 const root = path.resolve(import.meta.dir, "..");
@@ -85,9 +86,17 @@ cpSync(
   path.join(output, "packages/server/dist/server/terminal-worker"),
   { recursive: true },
 );
+// Resolve from the runtime importer so npm can hoist node-pty without changing packaging.
+const terminalRequire = createRequire(
+  path.join(root, "packages/server/dist/server/terminal/terminal.js"),
+);
+const ptyLibraryRelative = path
+  .relative(root, path.dirname(terminalRequire.resolve("node-pty/lib/utils")))
+  .split(path.sep)
+  .join("/");
+const ptyLibrary = path.join(output, ptyLibraryRelative);
 // dsh-bun's PTY adapter retries EAGAIN instead of closing an idle terminal.
 if (process.platform !== "win32") {
-  const ptyLibrary = path.join(output, "packages/server/node_modules/node-pty/lib");
   const unixTerminal = path.join(ptyLibrary, "unixTerminal.js");
   const source = readFileSync(unixTerminal, "utf8");
   if (!source.includes("new tty.ReadStream(term.fd)"))
@@ -105,8 +114,7 @@ if (process.platform !== "win32") {
   );
 }
 if (process.platform === "win32") {
-  const library = path.join(output, "packages/server/node_modules/node-pty/lib");
-  const connection = path.join(library, "windowsConoutConnection.js");
+  const connection = path.join(ptyLibrary, "windowsConoutConnection.js");
   const source = readFileSync(connection, "utf8");
   const anchor =
     "var scriptPath = __dirname.replace('node_modules.asar', 'node_modules.asar.unpacked');";
@@ -115,10 +123,10 @@ if (process.platform === "win32") {
     connection,
     source.replace(
       anchor,
-      `var scriptPath = globalThis.paseoModuleUrl ? require("node:path").dirname(require("node:url").fileURLToPath(globalThis.paseoModuleUrl("packages/server/node_modules/node-pty/lib/windowsConoutConnection.js"))) : __dirname;`,
+      `var scriptPath = globalThis.paseoModuleUrl ? require("node:path").dirname(require("node:url").fileURLToPath(globalThis.paseoModuleUrl(${JSON.stringify(ptyLibraryRelative + "/windowsConoutConnection.js")}))) : __dirname;`,
     ),
   );
-  const agent = path.join(library, "windowsPtyAgent.js");
+  const agent = path.join(ptyLibrary, "windowsPtyAgent.js");
   const agentSource = readFileSync(agent, "utf8");
   const agentPath = "path.join(__dirname, 'conpty_console_list_agent')";
   if (!agentSource.includes(agentPath)) throw new Error("node-pty console helper path changed");
@@ -126,7 +134,7 @@ if (process.platform === "win32") {
     agent,
     agentSource.replace(
       agentPath,
-      `(globalThis.paseoModuleUrl ? require("node:url").fileURLToPath(globalThis.paseoModuleUrl("packages/server/node_modules/node-pty/lib/conpty_console_list_agent.js")) : path.join(__dirname, 'conpty_console_list_agent.js'))`,
+      `(globalThis.paseoModuleUrl ? require("node:url").fileURLToPath(globalThis.paseoModuleUrl(${JSON.stringify(ptyLibraryRelative + "/conpty_console_list_agent.js")})) : path.join(__dirname, 'conpty_console_list_agent.js'))`,
     ),
   );
 }
