@@ -164,6 +164,26 @@ export class SqliteAgentCatalog {
     this.readWhere(visit, "");
   }
 
+  lastPosition(): number {
+    return this.database.read(
+      (sql) =>
+        sql.get<{ position: number }>(
+          "SELECT coalesce(max(position), 0) AS position FROM agent_catalog_records",
+        )!.position,
+    );
+  }
+
+  readBatch(after: number, through: number, limit: number) {
+    return this.database.read((sql) =>
+      sql.all<{ position: number; record: string }>(
+        "SELECT position, record FROM agent_catalog_records WHERE position > ? AND position <= ? ORDER BY position LIMIT ?",
+        after,
+        through,
+        limit,
+      ),
+    );
+  }
+
   readActive(visit: (value: unknown) => void): void {
     this.readWhere(visit, ACTIVE);
   }

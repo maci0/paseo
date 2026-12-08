@@ -85,7 +85,8 @@ export class AgentDirectory {
       storage: Pick<
         AgentStorage,
         "get" | "listActive" | "listByWorkspaces" | "lastUserMessageAtByWorkspace"
-      >;
+      > &
+        Partial<Pick<AgentStorage, "archivedListingBatches">>;
       workspaces: Pick<WorkspaceRegistry, "get">;
       projectLive(agent: ManagedAgent): Promise<AgentSnapshotPayload>;
       projectStored(
@@ -188,23 +189,36 @@ export class AgentDirectory {
   async listCandidates(filter?: AgentDirectoryFilter): Promise<AgentDirectoryCandidate[]> {
     const requested = filter?.workspaceIds ? new Set(filter.workspaceIds) : null;
     const live = this.deps.manager.listAgents();
-    const liveIds = new Set(live.map((agent) => agent.id));
-    const labels = Object.entries(filter?.labels ?? {});
-    const visibility = filter?.includeBackground ?? false;
     const records = requested
       ? await this.deps.storage.listByWorkspaces(requested, filter)
       : await this.deps.storage.listActive(filter);
+    for await (const batch of this.selectCandidateBatches([records], filter, requested, live))
+      return batch;
+    return [];
+  }
+
+  async archivedCandidateBatches(
+    filter: AgentDirectoryFilter,
+  ): Promise<AsyncIterable<AgentDirectoryCandidate[]> | null> {
+    const records = await this.deps.storage.archivedListingBatches?.();
+    return records ? this.selectCandidateBatches(records, filter, null) : null;
+  }
+
+  private async *selectCandidateBatches(
+    batches: Iterable<StoredAgentRecord[]> | AsyncIterable<StoredAgentRecord[]>,
+    filter: AgentDirectoryFilter | undefined,
+    requested: Set<string> | null,
+    live = this.deps.manager.listAgents(),
+  ): AsyncIterable<AgentDirectoryCandidate[]> {
+    const liveIds = new Set(live.map((agent) => agent.id));
+    const labels = Object.entries(filter?.labels ?? {});
+    const visibility = filter?.includeBackground ?? false;
     const selectedLive = requested
       ? live.filter((agent) => requested.has(agent.workspaceId ?? ""))
       : live;
-    if (filter?.includeAncestors && requested) {
-      await this.appendAncestors(live, selectedLive, records);
-    }
-
-    const backgroundWorkspaceIds =
-      visibility === false ? await this.readBackgroundWorkspaces([selectedLive, records]) : null;
     const matches = (
       agent: DiscoverableAgent & { archivedAt?: string | null; labels?: Record<string, string> },
+      backgroundWorkspaceIds: ReadonlySet<string> | null,
     ) =>
       (filter?.includeArchived || !agent.archivedAt) &&
       admits(
@@ -217,21 +231,47 @@ export class AgentDirectory {
     const storedProviderVisible = (provider: string) =>
       this.deps.isProviderVisible(provider) &&
       (filter?.includeUnavailablePersisted || providers.has(provider));
-    const candidates: AgentDirectoryCandidate[] = [];
     const projectStored = (record: StoredAgentRecord) => this.deps.projectStored(record, providers);
-    for (const record of records) {
-      if (liveIds.has(record.id) || !matches(record) || !storedProviderVisible(record.provider)) {
-        continue;
+    const projectVisibleLive = async (background: ReadonlySet<string> | null) => {
+      const active = await Promise.all(
+        selectedLive
+          .filter((agent) => matches(agent, background))
+          .map((agent) => this.deps.projectLive(agent)),
+      );
+      return active.filter(
+        (agent) => matches(agent, background) && this.deps.isProviderVisible(agent.provider),
+      );
+    };
+    // The array-backed path can deduplicate live and stored workspace lookups.
+    let sentLive = false;
+    for await (const records of batches) {
+      if (filter?.includeAncestors && requested) {
+        await this.appendAncestors(live, selectedLive, records);
       }
-      candidates.push(new StoredCandidate(record, projectStored));
+      const background =
+        visibility === false
+          ? await this.readBackgroundWorkspaces([sentLive ? [] : selectedLive, records])
+          : null;
+      const candidates: AgentDirectoryCandidate[] = sentLive
+        ? []
+        : await projectVisibleLive(background);
+      sentLive = true;
+      for (const record of records) {
+        if (
+          !liveIds.has(record.id) &&
+          matches(record, background) &&
+          storedProviderVisible(record.provider)
+        ) {
+          candidates.push(new StoredCandidate(record, projectStored));
+        }
+      }
+      yield candidates;
     }
-    const active = await Promise.all(
-      selectedLive.filter(matches).map((agent) => this.deps.projectLive(agent)),
-    );
-    const visible = active.filter(
-      (agent) => matches(agent) && this.deps.isProviderVisible(agent.provider),
-    );
-    return visible.length === 0 ? candidates : [...visible, ...candidates];
+    if (!sentLive) {
+      const background =
+        visibility === false ? await this.readBackgroundWorkspaces([selectedLive]) : null;
+      yield await projectVisibleLive(background);
+    }
   }
 }
 

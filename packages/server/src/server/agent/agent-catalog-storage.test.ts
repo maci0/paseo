@@ -477,6 +477,12 @@ test("archived listings leave subsequent scoped reads on the catalog", async () 
     const readWorkspace = vi.spyOn(catalog, "readWorkspace");
     expect((await storage.listByWorkspaces(["one"])).map(({ id }) => id)).toEqual(["active"]);
     expect(readWorkspace).toHaveBeenCalledOnce();
+
+    const batches = await storage.archivedListingBatches();
+    catalog.upsert({ ...active, id: "added-after-scan-start" });
+    const ids: string[] = [];
+    for await (const batch of batches!) ids.push(...batch.map(({ id }) => id));
+    expect(ids).toEqual(["active", "archived"]);
   } finally {
     db.close();
     rmSync(home, { recursive: true, force: true });

@@ -97,6 +97,7 @@ import { SortablePager, type SortSpec } from "./pagination/sortable-pager.js";
 import {
   cacheAgentPagePlacements,
   collectAgentDirectoryPage,
+  collectAgentDirectorySearchBatches,
   collectAgentDirectorySearchPage,
 } from "./agent/directory-page.js";
 import type { SpeechToTextProvider, TextToSpeechProvider } from "./speech/speech-provider.js";
@@ -6463,47 +6464,23 @@ export class Session {
     const sort = this.agentsPager.normalizeSort(request.sort);
 
     const activeWorkspaces = scope === "active" ? await this.listActiveProjectWorkspaces() : null;
-    let agents = await this.agentDirectory.listCandidates({
-      workspaceIds: activeWorkspaces?.keys(),
-      labels: filter?.labels,
-      includeArchived: activeWorkspaces ? false : filter?.includeArchived,
-      includeBackground: backgroundVisibility,
-      includeUnavailablePersisted: request.type === "fetch_agent_history_request",
-    });
-    if (activeWorkspaces) {
-      agents = agents.filter((candidate) => {
-        const agent = "stored" in candidate ? candidate.stored : candidate;
-        return (
-          !agent.archivedAt && agent.workspaceId != null && activeWorkspaces.has(agent.workspaceId)
-        );
-      });
-    }
-
     const getPlacement = this.createAgentPagePlacementLookup(activeWorkspaces);
     const search = agentDirectorySearchQuery(request);
     const { cursor: cursorToken, limit = 200 } = request.page ?? {};
     const cursor = cursorToken ? this.decodeAgentCursor(cursorToken, sort) : undefined;
     const options = { getPlacement, limit, filter, search };
-    const matchedEntries = search
-      ? await collectAgentDirectorySearchPage({
-          ...options,
-          candidates: agents,
-          pager: this.agentsPager,
-          sort,
-          cursor,
-        })
-      : await collectAgentDirectoryPage({
-          ...options,
-          candidates:
-            agents.length > (limit + 1) * 4
-              ? await this.agentsPager.prepareOrdered(
-                  agents,
-                  sort,
-                  Math.max(25, (limit + 1) * 2),
-                  cursor,
-                )
-              : this.agentsPager.sorted(agents, sort, cursor),
-        });
+    const directoryFilter = {
+      workspaceIds: activeWorkspaces?.keys(),
+      labels: filter?.labels,
+      includeArchived: activeWorkspaces ? false : filter?.includeArchived,
+      includeBackground: backgroundVisibility,
+      includeUnavailablePersisted: request.type === "fetch_agent_history_request",
+    };
+    const matchedEntries = await this.collectFetchAgentsEntries(
+      { ...options, pager: this.agentsPager, sort, cursor },
+      directoryFilter,
+      activeWorkspaces,
+    );
 
     const pagedEntries = matchedEntries.slice(0, limit);
     const hasMore = matchedEntries.length > limit;
@@ -6520,6 +6497,38 @@ export class Session {
         hasMore,
       },
     };
+  }
+
+  private async collectFetchAgentsEntries(
+    options: Omit<
+      Parameters<typeof collectAgentDirectorySearchPage<FetchAgentsRequestSort["key"]>>[0],
+      "candidates"
+    >,
+    directoryFilter: NonNullable<Parameters<AgentDirectory["listCandidates"]>[0]>,
+    activeWorkspaces: Awaited<ReturnType<Session["listActiveProjectWorkspaces"]>> | null,
+  ): Promise<FetchAgentsResponseEntry[]> {
+    const { search, pager, sort, cursor, limit } = options;
+    if (search && directoryFilter.includeUnavailablePersisted && directoryFilter.includeArchived) {
+      const batches = await this.agentDirectory.archivedCandidateBatches(directoryFilter);
+      if (batches) return collectAgentDirectorySearchBatches({ ...options, batches });
+    }
+    let agents = await this.agentDirectory.listCandidates(directoryFilter);
+    if (activeWorkspaces) {
+      agents = agents.filter((candidate) => {
+        const agent = "stored" in candidate ? candidate.stored : candidate;
+        return (
+          !agent.archivedAt && agent.workspaceId != null && activeWorkspaces.has(agent.workspaceId)
+        );
+      });
+    }
+    if (search) return collectAgentDirectorySearchPage({ ...options, candidates: agents });
+    return collectAgentDirectoryPage({
+      ...options,
+      candidates:
+        agents.length > (limit + 1) * 4
+          ? await pager.prepareOrdered(agents, sort, Math.max(25, (limit + 1) * 2), cursor)
+          : pager.sorted(agents, sort, cursor),
+    });
   }
 
   private readonly agentsPager = new SortablePager<

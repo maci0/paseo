@@ -6,6 +6,7 @@ import type { AgentDirectoryCandidate } from "./directory.js";
 import {
   cacheAgentPagePlacements,
   collectAgentDirectoryPage,
+  collectAgentDirectorySearchBatches,
   collectAgentDirectorySearchPage,
 } from "./directory-page.js";
 
@@ -128,6 +129,21 @@ test("selective search keeps exact cursor order when the ranked prefix has too f
     sort,
     cursor,
   });
+  async function* batches() {
+    for (let offset = 0; offset < candidates.length; offset += 17) {
+      yield candidates.slice(offset, offset + 17);
+    }
+  }
+  expect(
+    await collectAgentDirectorySearchBatches({
+      ...options,
+      filter: { statuses: [...options.filter.statuses] },
+      batches: batches(),
+      pager,
+      sort,
+      cursor,
+    }),
+  ).toEqual(expected);
   expect(result).toEqual(expected);
 });
 

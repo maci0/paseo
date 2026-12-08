@@ -173,7 +173,10 @@ interface SessionTestAccess {
   handleArchiveAgentRequest(agentId: string, requestId: string): Promise<unknown>;
   handleMessage(message: unknown, source?: object): Promise<unknown>;
   handleCreatePaseoWorktreeRequest(params: unknown): Promise<unknown>;
-  agentDirectory: { listCandidates(...args: unknown[]): Promise<unknown[]> };
+  agentDirectory: {
+    listCandidates(...args: unknown[]): Promise<unknown[]>;
+    archivedCandidateBatches(...args: unknown[]): Promise<AsyncIterable<unknown[]> | null>;
+  };
   listAgentPayloads(...args: unknown[]): Promise<unknown[]>;
   listFetchWorkspacesEntries(params: unknown): Promise<ListFetchResult>;
   listFetchAgentsEntries(params: unknown): Promise<ListFetchResult>;
@@ -3191,7 +3194,7 @@ test("fetch_agent_history_request pages archived historical rows separately", as
   expect(session.agentUpdates.hasSubscription()).toBe(false);
 });
 
-test("fetch_agent_history_request filters across history and paginates chronologically", async () => {
+test.each([false, true])("History search pagination (batched=%s)", async (batched) => {
   const emitted: SessionOutboundMessage[] = [];
   const session = createSessionForWorkspaceTests();
   const historyCwd = path.resolve("/tmp/history-search");
@@ -3259,6 +3262,14 @@ test("fetch_agent_history_request filters across history and paginates chronolog
       title: "Add Stripe billing",
     },
   ];
+
+  session.agentDirectory.archivedCandidateBatches = async () =>
+    batched
+      ? (async function* () {
+          const rows = await session.agentDirectory.listCandidates();
+          for (const row of rows.toReversed()) yield [row];
+        })()
+      : null;
 
   await session.handleMessage({
     type: "fetch_agent_history_request",

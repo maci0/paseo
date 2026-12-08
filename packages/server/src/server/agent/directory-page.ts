@@ -118,6 +118,44 @@ export async function collectAgentDirectorySearchPage<K extends string>({
   ];
 }
 
+export async function collectAgentDirectorySearchBatches<K extends string>({
+  batches,
+  pager,
+  sort,
+  cursor,
+  ...options
+}: Omit<CollectOptions, "candidates" | "acceptsCandidate" | "onMatch"> & {
+  batches: AsyncIterable<AgentDirectoryCandidate[]>;
+  pager: SortablePager<AgentDirectoryCandidate, K>;
+  sort: readonly SortSpec<K>[];
+  cursor?: DecodedCursor<K>;
+}): Promise<Entry[]> {
+  let ranked: AgentDirectoryCandidate[] = [];
+  let placements = new Map<AgentDirectoryCandidate, ProjectPlacementPayload>();
+  const size = options.limit + 1;
+  for await (const candidates of batches) {
+    const previousSize = ranked.length;
+    await collectAgentDirectoryPage({
+      ...options,
+      candidates,
+      acceptsCandidate: cursor
+        ? (candidate) => pager.compareWithCursor(candidate, cursor, sort) > 0
+        : undefined,
+      onMatch(candidate, project) {
+        ranked.push(candidate);
+        placements.set(candidate, project);
+      },
+    });
+    if (ranked.length === previousSize) continue;
+    ranked = pager.take(ranked, sort, size);
+    placements = new Map(ranked.map((candidate) => [candidate, placements.get(candidate)!]));
+  }
+  return ranked.map((candidate) => ({
+    agent: candidateSnapshot(candidate),
+    project: placements.get(candidate)!,
+  }));
+}
+
 export async function collectAgentDirectoryPage({
   candidates,
   limit,

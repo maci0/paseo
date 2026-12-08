@@ -1,5 +1,6 @@
 import { promises as fs, type Dirent } from "node:fs";
 import path from "node:path";
+import { setImmediate } from "node:timers/promises";
 import { z } from "zod";
 import type { Logger } from "pino";
 import type { JsonValue } from "@getpaseo/protocol/agent-types";
@@ -302,6 +303,25 @@ export class AgentStorage {
       options?.includeArchived ? this.cache.keys() : this.activeIds,
       (id) => this.cache.get(id)!,
     );
+  }
+
+  async archivedListingBatches(): Promise<AsyncIterable<StoredAgentRecord[]> | null> {
+    await this.initialize();
+    const catalog = this.catalogReady ? this.catalog : undefined;
+    if (!catalog) return null;
+    const batchSize = 2048;
+    const through = catalog.lastPosition();
+    return (async function* () {
+      let after = 0;
+      for (;;) {
+        const rows = catalog.readBatch(after, through, batchSize);
+        if (rows.length === 0) return;
+        yield rows.map((row) => parseStoredAgentRecord(JSON.parse(row.record)));
+        if (rows.length < batchSize) return;
+        after = rows[rows.length - 1]!.position;
+        await setImmediate();
+      }
+    })();
   }
 
   async visitActivePersistence(
