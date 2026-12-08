@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
+import { shallow } from "zustand/shallow";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import {
   clampTreeRailWidth,
@@ -115,6 +116,29 @@ function dockAgentListPatch(state: PanelState): Pick<PanelState, "desktop" | "mo
     mobilePanel: dropOverlayAgentList(state.mobilePanel),
   };
 }
+
+const projectPanelState = (() => {
+  function persistedFields(state: PanelState) {
+    return {
+      desktop: state.desktop,
+      expandedPathsByWorkspace: state.expandedPathsByWorkspace,
+      diffCollapsedFoldersByWorkspace: state.diffCollapsedFoldersByWorkspace,
+      collapsedFilePathsByWorkspace: state.collapsedFilePathsByWorkspace,
+      sidebarWidth: state.sidebarWidth,
+      explorerSortOption: state.explorerSortOption,
+      explorerShowHiddenFiles: state.explorerShowHiddenFiles,
+      treeRailWidth: state.treeRailWidth,
+      fileTreeVisible: state.fileTreeVisible,
+    };
+  }
+  let previous: ReturnType<typeof persistedFields> | undefined;
+  return (state: PanelState) => {
+    const next = persistedFields(state);
+    if (previous && shallow(previous, next)) return previous;
+    previous = next;
+    return next;
+  };
+})();
 
 export const usePanelStore = create<PanelState>()(
   persist(
@@ -260,19 +284,11 @@ export const usePanelStore = create<PanelState>()(
     {
       name: "panel-state",
       version: 17,
-      storage: createValidatedPersistStorage(AsyncStorage, PanelPersistedStateSchema),
-      migrate: (persistedState, version) => migratePanelState(persistedState, version),
-      partialize: (state) => ({
-        desktop: state.desktop,
-        expandedPathsByWorkspace: state.expandedPathsByWorkspace,
-        diffCollapsedFoldersByWorkspace: state.diffCollapsedFoldersByWorkspace,
-        collapsedFilePathsByWorkspace: state.collapsedFilePathsByWorkspace,
-        sidebarWidth: state.sidebarWidth,
-        explorerSortOption: state.explorerSortOption,
-        explorerShowHiddenFiles: state.explorerShowHiddenFiles,
-        treeRailWidth: state.treeRailWidth,
-        fileTreeVisible: state.fileTreeVisible,
+      storage: createValidatedPersistStorage(AsyncStorage, PanelPersistedStateSchema, {
+        skipUnchanged: true,
       }),
+      migrate: (persistedState, version) => migratePanelState(persistedState, version),
+      partialize: projectPanelState,
     },
   ),
 );

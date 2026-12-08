@@ -25,6 +25,7 @@ import { usageCopy } from "./copy";
 import {
   applyPushedReport,
   markUsageRefreshFailure,
+  mergeStreamedReports,
   nextUsagePollDelayMs,
   replaceReport,
   resolveAgentUsageView,
@@ -35,7 +36,6 @@ import {
   type UsageQueryState,
   type AgentUsageView,
   type UsageRefresh,
-  upsertReport,
 } from "./model";
 import type { UsageReportEntry, UsageView } from "./types";
 
@@ -93,16 +93,39 @@ async function streamReports(input: {
   signal?: AbortSignal;
 }): Promise<UsageReportEntry[]> {
   const { queryClient, queryKey, serverId, agentId, forceRefresh = false, signal } = input;
-  const { reports } = await requireClient(serverId).listUsageReports(
-    { agentId, forceRefresh },
-    (report) => {
-      if (signal?.aborted) return;
-      queryClient.setQueryData<UsageReportEntry[]>(queryKey, (current) =>
-        upsertReport(current, report),
-      );
-    },
-  );
-  return settleReports(queryClient.getQueryData<UsageReportEntry[]>(queryKey), reports);
+  let pending: UsageReportEntry[] = [];
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let received = false;
+  const flush = () => {
+    if (timer !== undefined) clearTimeout(timer);
+    timer = undefined;
+    const batch = pending;
+    pending = [];
+    if (signal?.aborted || batch.length === 0) return;
+    queryClient.setQueryData<UsageReportEntry[]>(queryKey, (current) =>
+      mergeStreamedReports(current, batch),
+    );
+  };
+  try {
+    const { reports } = await requireClient(serverId).listUsageReports(
+      { agentId, forceRefresh },
+      (report) => {
+        if (signal?.aborted) return;
+        pending.push(report);
+        if (!received) {
+          received = true;
+          flush();
+        } else {
+          timer ??= setTimeout(flush, 16);
+        }
+      },
+    );
+    flush();
+    return settleReports(queryClient.getQueryData<UsageReportEntry[]>(queryKey), reports);
+  } finally {
+    // Keep reports that arrived before a stream error, but discard cancelled work.
+    flush();
+  }
 }
 
 async function listReports(

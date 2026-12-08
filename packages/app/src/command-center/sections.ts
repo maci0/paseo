@@ -1,6 +1,7 @@
 import type { CommandCenterContribution, CommandCenterSublist } from "./contributions";
 import {
   buildContributionSections,
+  compareByRecency,
   LEADING_SECTION_BAND,
   PINNED_SECTION_BAND,
   type CommandCenterFileResult,
@@ -49,17 +50,52 @@ export interface CommandCenterSectionsInput {
   titles: CommandCenterSectionTitles;
 }
 
+export function takeRecentWorkspaces(
+  workspaces: Iterable<CommandCenterWorkspaceResult>,
+  currentWorkspaceId: string | null,
+  limit = RECENT_WORKSPACE_LIMIT,
+): CommandCenterWorkspaceResult[] {
+  const recent: CommandCenterWorkspaceResult[] = [];
+  for (const workspace of workspaces) {
+    if (workspace.id === currentWorkspaceId || workspace.background) continue;
+    const worst = recent[limit - 1];
+    if (worst && compareByRecency(workspace, worst) >= 0) continue;
+    const index = recent.findIndex((other) => compareByRecency(workspace, other) < 0);
+    recent.splice(index === -1 ? recent.length : index, 0, workspace);
+    if (recent.length > limit) recent.pop();
+  }
+  return recent;
+}
+
+const recentByCatalog = new WeakMap<
+  readonly CommandCenterWorkspaceResult[],
+  readonly CommandCenterWorkspaceResult[]
+>();
+
+export function recentWorkspacesForCatalog(
+  workspaces: readonly CommandCenterWorkspaceResult[],
+  currentWorkspaceId: string | null,
+): CommandCenterWorkspaceResult[] {
+  let candidates = recentByCatalog.get(workspaces);
+  if (!candidates) {
+    // Keep one extra candidate so opening any of these workspaces only filters four rows.
+    candidates = takeRecentWorkspaces(workspaces, null, RECENT_WORKSPACE_LIMIT + 1);
+    recentByCatalog.set(workspaces, candidates);
+  }
+  const visible = candidates.filter((workspace) => workspace.id !== currentWorkspaceId);
+  if (visible.length < RECENT_WORKSPACE_LIMIT && candidates.length > RECENT_WORKSPACE_LIMIT) {
+    return takeRecentWorkspaces(workspaces, currentWorkspaceId);
+  }
+  return visible.slice(0, RECENT_WORKSPACE_LIMIT);
+}
+
 function recentWorkspacesSection(input: CommandCenterSectionsInput): CommandCenterResultSection {
-  const recent = input
-    .rankWorkspaces(input.workspaces, "")
-    .filter((workspace) => workspace.id !== input.currentWorkspaceId && !workspace.background)
-    .slice(0, RECENT_WORKSPACE_LIMIT);
   return {
     id: "recent-workspaces",
     band: LEADING_SECTION_BAND,
     rank: 0,
     title: input.titles.recentWorkspaces,
-    results: recent,
+    results: recentWorkspacesForCatalog(input.workspaces, input.currentWorkspaceId),
   };
 }
 

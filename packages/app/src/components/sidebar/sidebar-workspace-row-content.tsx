@@ -1,5 +1,6 @@
-import { memo, useMemo, useCallback, useState, type ReactNode } from "react";
+import { memo, useMemo, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { Text, View, type ViewStyle } from "react-native";
+import { isWeb } from "@/constants/platform";
 import { useTranslation } from "react-i18next";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
 import Check from "lucide-react-native/icons/check";
@@ -58,6 +59,47 @@ const ThemedCheck = withUnistyles(Check);
 const ThemedCircleAlert = withUnistyles(CircleAlert);
 const ThemedLoadingSpinner = withUnistyles(LoadingSpinner);
 
+/** CSS paints the highlight while a resting pointer reveals the action buttons. */
+export function useSidebarRowHover(delayMs = 60) {
+  const [isHovered, setIsHovered] = useState(false);
+  const [contextMenuOpen, setContextMenuOpen] = useState(false);
+  const hoverTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const cancelHover = useCallback(() => {
+    if (hoverTimer.current === null) return;
+    clearTimeout(hoverTimer.current);
+    hoverTimer.current = null;
+  }, []);
+  const onPointerEnter = useCallback(() => {
+    if (contextMenuOpen) return;
+    cancelHover();
+    if (isWeb && delayMs > 0) {
+      hoverTimer.current = setTimeout(() => {
+        hoverTimer.current = null;
+        setIsHovered(true);
+      }, delayMs);
+    } else {
+      setIsHovered(true);
+    }
+  }, [cancelHover, contextMenuOpen, delayMs]);
+  const onPointerLeave = useCallback(() => {
+    cancelHover();
+    setIsHovered(false);
+  }, [cancelHover]);
+  const onContextMenuOpenChange = useCallback(
+    (open: boolean) => {
+      setContextMenuOpen(open);
+      if (open) onPointerLeave();
+    },
+    [onPointerLeave],
+  );
+  useEffect(() => cancelHover, [cancelHover]);
+  const hoverHandlers = useMemo(
+    () => ({ onPointerEnter, onPointerLeave }),
+    [onPointerEnter, onPointerLeave],
+  );
+  return { isHovered, contextMenuOpen, onContextMenuOpenChange, hoverHandlers };
+}
+
 export function SidebarWorkspaceRowFrame({
   workspace,
   isDragging = false,
@@ -80,20 +122,8 @@ export function SidebarWorkspaceRowFrame({
     hoverHandlers: { onPointerEnter: () => void; onPointerLeave: () => void };
   }) => ReactNode;
 }) {
-  const [isHovered, setIsHovered] = useState(false);
-  const [contextMenuOpen, setContextMenuOpen] = useState(false);
-  const handlePointerEnter = useCallback(() => {
-    if (!contextMenuOpen) setIsHovered(true);
-  }, [contextMenuOpen]);
-  const handlePointerLeave = useCallback(() => setIsHovered(false), []);
-  const handleContextMenuOpenChange = useCallback((open: boolean) => {
-    setContextMenuOpen(open);
-    if (open) setIsHovered(false);
-  }, []);
-  const hoverHandlers = useMemo(
-    () => ({ onPointerEnter: handlePointerEnter, onPointerLeave: handlePointerLeave }),
-    [handlePointerEnter, handlePointerLeave],
-  );
+  const { isHovered, contextMenuOpen, onContextMenuOpenChange, hoverHandlers } =
+    useSidebarRowHover();
 
   return (
     <WorkspaceHoverCard
@@ -105,7 +135,7 @@ export function SidebarWorkspaceRowFrame({
       {children({
         isHovered: isHovered && !contextMenuOpen && !isDragging && !isEditingTitle,
         contextMenuOpen,
-        onContextMenuOpenChange: handleContextMenuOpenChange,
+        onContextMenuOpenChange,
         hoverHandlers,
       })}
     </WorkspaceHoverCard>
@@ -358,6 +388,14 @@ function getStatusDotColorStyle(bucket: SidebarStateBucket) {
 }
 
 export const sidebarWorkspaceRowStyles = StyleSheet.create((theme) => ({
+  rowHoverWeb: {
+    _web: {
+      _hover: {
+        backgroundColor: theme.colors.surfaceSidebarHover,
+        "--sidebar-timestamp-hover-color": theme.colors.foregroundSidebarHover,
+      },
+    },
+  },
   // How far a workspace row sits inside the group header above it — a project row or a
   // status group header. Both groupings share this one indent, so every grouped workspace row
   // in the sidebar sits on the same rail regardless of how the list is grouped. Pinned rows

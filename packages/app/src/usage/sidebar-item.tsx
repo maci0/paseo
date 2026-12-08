@@ -16,7 +16,7 @@ import type { Theme } from "@/styles/theme";
 import { useRetainedPanelActive } from "@/components/retained-panel";
 import { useAppVisible } from "@/hooks/use-app-visible";
 import { builtinSidebarNavLabelKey } from "@/sidebar-nav/model";
-import { useUsageDisplay } from "./display";
+import { useAppSettings } from "@/hooks/use-settings";
 import { useUsageInSidebar } from "./in-sidebar";
 import { useUsageHostId } from "./hosts";
 import { useUsageHostReports } from "./queries";
@@ -47,7 +47,9 @@ export function useUsageSummary(): readonly PinnedUsageSource[] {
     serverId: inSidebar ? serverId : null,
     shouldPoll: active && inSidebar && isAppVisible,
   });
-  const { preferences } = useUsageDisplay(reports);
+  const {
+    settings: { usage: preferences },
+  } = useAppSettings();
   return useMemo(() => resolvePinnedUsage(reports, preferences, t), [preferences, reports, t]);
 }
 

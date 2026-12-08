@@ -20,6 +20,7 @@ export interface DraggableListHandleProps {
   /** Names the keyboard-reorderable handle on web. Native leaves the handle out of accessibility. */
   accessibilityLabel: string;
   testID?: string;
+  dataSet?: Record<string, string>;
   style?: StyleProp<ViewStyle>;
   children: ReactNode;
 }

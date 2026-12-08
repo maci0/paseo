@@ -87,7 +87,7 @@ import { openWorkspacePullRequest } from "@/workspace-tabs/open-supporting-view"
 import { traceInstant } from "@/performance/native-trace";
 import { useSessionStore, type WorkspaceDescriptor } from "@/stores/session-store";
 import {
-  collectAllTabs,
+  selectWorkspaceTabSnapshot,
   DEFAULT_PANE_ID,
   findPaneById,
   getFocusedBrowserId,
@@ -1350,7 +1350,7 @@ function WorkspaceScreenContent({
     supportsSetupObservation,
   );
   const uiTabs = useMemo(
-    () => (workspaceLayout ? collectAllTabs(workspaceLayout.root) : EMPTY_UI_TABS),
+    () => (workspaceLayout ? selectWorkspaceTabSnapshot(workspaceLayout) : EMPTY_UI_TABS),
     [workspaceLayout],
   );
   useOpenAgentTabLabels({
@@ -1763,7 +1763,6 @@ function WorkspaceScreenContent({
     handleOpenFileFromChat(request.location, parentTabId);
   });
 
-  const [hoveredCloseTabKey, setHoveredCloseTabKey] = useState<string | null>(null);
   const { handleRenameTab, renamingTab, handleRenameModalSubmit, handleRenameModalClose } =
     useWorkspaceTabRename({
       client,
@@ -1902,19 +1901,11 @@ function WorkspaceScreenContent({
     [persistenceKey, splitWorkspacePaneEmpty],
   );
 
-  const clearCloseHover = useCallback((closedTabIds: readonly string[]) => {
-    setHoveredCloseTabKey((current) =>
-      current && closedTabIds.includes(current) ? null : current,
-    );
-  }, []);
-
   const handleCloseTabById = useCallback(
     async (tabId: string) => {
-      if (persistenceKey && (await closeWorkspaceTab(persistenceKey, tabId))) {
-        clearCloseHover([tabId]);
-      }
+      if (persistenceKey) await closeWorkspaceTab(persistenceKey, tabId);
     },
-    [clearCloseHover, persistenceKey],
+    [persistenceKey],
   );
 
   const handleCopyAgentId = useCallback(
@@ -2066,11 +2057,9 @@ function WorkspaceScreenContent({
         return;
       }
       const tabIds = tabsToClose.map((tab) => tab.tabId);
-      if (await closeWorkspaceTabs(persistenceKey, tabIds, scope)) {
-        clearCloseHover(tabIds);
-      }
+      await closeWorkspaceTabs(persistenceKey, tabIds, scope);
     },
-    [clearCloseHover, persistenceKey],
+    [persistenceKey],
   );
 
   const handleCloseTabsToLeftInPane = useCallback(
@@ -2131,14 +2120,9 @@ function WorkspaceScreenContent({
       if (!persistenceKey) {
         return;
       }
-      const closingIds = workspaceLayout
-        ? (findPaneById(workspaceLayout.root, paneId)?.tabIds ?? [])
-        : [];
-      if (await closeWorkspacePane(persistenceKey, paneId)) {
-        clearCloseHover(closingIds);
-      }
+      await closeWorkspacePane(persistenceKey, paneId);
     },
-    [clearCloseHover, persistenceKey, workspaceLayout],
+    [persistenceKey],
   );
 
   const handleWorkspacePanelOpenAction = useCallback(
@@ -2777,10 +2761,9 @@ function WorkspaceScreenContent({
       tabs.map((tab) => ({
         tab,
         isActive: tab.tabId === activeTabDescriptor?.tabId,
-        isCloseHovered: hoveredCloseTabKey === tab.key,
         isClosingTab: closingTabIds.has(tab.tabId),
       })),
-    [activeTabDescriptor?.tabId, closingTabIds, hoveredCloseTabKey, tabs],
+    [activeTabDescriptor?.tabId, closingTabIds, tabs],
   );
 
   const handleSplitPane = useCallback(
@@ -3150,8 +3133,6 @@ function WorkspaceScreenContent({
         normalizedWorkspaceId={normalizedWorkspaceId}
         isWorkspaceFocused={isPaneRouteFocused}
         uiTabs={uiTabs}
-        hoveredCloseTabKey={hoveredCloseTabKey}
-        setHoveredCloseTabKey={setHoveredCloseTabKey}
         closingTabIds={closingTabIds}
         onNavigateTab={navigateToTabId}
         onCloseTab={handleCloseTabById}
@@ -3186,7 +3167,6 @@ function WorkspaceScreenContent({
     normalizedWorkspaceId,
     isPaneRouteFocused,
     uiTabs,
-    hoveredCloseTabKey,
     closingTabIds,
     navigateToTabId,
     handleCloseTabById,
@@ -3268,7 +3248,6 @@ function WorkspaceScreenContent({
                 tabs={desktopTabRowItems}
                 normalizedServerId={normalizedServerId}
                 normalizedWorkspaceId={normalizedWorkspaceId}
-                setHoveredCloseTabKey={setHoveredCloseTabKey}
                 onNavigateTab={navigateToTabId}
                 onCloseTab={handleCloseTabById}
                 onCopyResumeCommand={handleCopyResumeCommand}
@@ -3319,8 +3298,6 @@ function WorkspaceScreenContent({
         isWorkspaceFocused={isPaneRouteFocused}
         paneFocusSuspended={effectivePaneFocusSuspended}
         closingTabIds={closingTabIds}
-        hoveredCloseTabKey={hoveredCloseTabKey}
-        setHoveredCloseTabKey={setHoveredCloseTabKey}
         onSelectTab={selectTabInPane}
         onCloseTab={handleCloseTabById}
         onCreateNewTab={handleCreateNewTab}
@@ -3361,7 +3338,6 @@ function WorkspaceScreenContent({
     effectivePaneFocusSuspended,
     isExplorerSidebarShowing,
     closingTabIds,
-    hoveredCloseTabKey,
     selectTabInPane,
     handleCloseTabById,
     handleCreateNewTab,

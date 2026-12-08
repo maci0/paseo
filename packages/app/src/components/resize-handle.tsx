@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useMemo, useRef, useState, type CSSProperties } from "react";
 import { View, type PointerEvent as RNPointerEvent } from "react-native";
 import { Gesture, GestureDetector } from "react-native-gesture-handler";
 import { StyleSheet, useUnistyles } from "react-native-unistyles";
@@ -54,10 +54,10 @@ export function ResizeHandle({
   const { theme } = useUnistyles();
   const { finePointer } = usePointerCapabilities();
   const interaction = resolveResizeHandleInteraction({ finePointer, isWeb });
+  const webPointer = interaction === "web-pointer";
   const pointerStatesRef = useRef(new Map<number, PointerState>());
   const touchStateRef = useRef<PointerState | null>(null);
   const cursorBeforeDragRef = useRef<string | null>(null);
-  const hoverTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [active, setActive] = useState(false);
   const [dragging, setDragging] = useState(false);
   const highlighted = active || dragging;
@@ -194,16 +194,10 @@ export function ResizeHandle({
   }, [containerSize, direction, groupId, index, onPreviewResizeSplit, onResizeSplit, sizes]);
 
   const handlePointerEnter = useCallback(() => {
-    hoverTimerRef.current = setTimeout(() => {
-      setActive(true);
-    }, 150);
+    setActive(true);
   }, []);
 
   const handlePointerLeave = useCallback(() => {
-    if (hoverTimerRef.current) {
-      clearTimeout(hoverTimerRef.current);
-      hoverTimerRef.current = null;
-    }
     setActive(false);
   }, []);
 
@@ -211,17 +205,19 @@ export function ResizeHandle({
     () => [
       styles.handle,
       direction === "horizontal" ? styles.handleHorizontal : styles.handleVertical,
+      webPointer && styles.handlePointerHover,
       { backgroundColor: theme.colors.border },
     ],
-    [direction, theme.colors.border],
+    [direction, theme.colors.border, webPointer],
   );
   const highlightStyle = useMemo(
     () => [
       styles.highlight,
       direction === "horizontal" ? styles.highlightHorizontal : styles.highlightVertical,
+      webPointer && !dragging && styles.highlightOnHover,
       { backgroundColor: theme.colors.accent },
     ],
-    [direction, theme.colors.accent],
+    [direction, dragging, theme.colors.accent, webPointer],
   );
   const hitAreaStyle = useMemo(
     () => [
@@ -265,34 +261,31 @@ export function ResizeHandle({
   );
 
   const ariaOrientation = direction === "horizontal" ? "vertical" : "horizontal";
-  const separatorHitArea =
-    interaction === "web-pointer" ? (
+  const separatorHitArea = webPointer ? (
+    <View
+      role="separator"
+      aria-orientation={ariaOrientation}
+      style={hitAreaStyle}
+      onPointerDown={handlePointerDown}
+    />
+  ) : (
+    <GestureDetector gesture={touchGesture}>
       <View
         role="separator"
         aria-orientation={ariaOrientation}
-        style={hitAreaStyle}
-        onPointerDown={handlePointerDown}
-        onPointerEnter={handlePointerEnter}
-        onPointerLeave={handlePointerLeave}
-      />
-    ) : (
-      <GestureDetector gesture={touchGesture}>
-        <View
-          role="separator"
-          aria-orientation={ariaOrientation}
-          collapsable={false}
-          style={interaction === "native-pointer" ? hitAreaStyle : touchHitAreaStyle}
-          onPointerEnter={interaction === "native-pointer" ? handlePointerEnter : undefined}
-          onPointerLeave={interaction === "native-pointer" ? handlePointerLeave : undefined}
-        >
-          {interaction === "touch" ? <View pointerEvents="none" style={touchGripStyle} /> : null}
-        </View>
-      </GestureDetector>
-    );
+        collapsable={false}
+        style={interaction === "native-pointer" ? hitAreaStyle : touchHitAreaStyle}
+        onPointerEnter={interaction === "native-pointer" ? handlePointerEnter : undefined}
+        onPointerLeave={interaction === "native-pointer" ? handlePointerLeave : undefined}
+      >
+        {interaction === "touch" ? <View pointerEvents="none" style={touchGripStyle} /> : null}
+      </View>
+    </GestureDetector>
+  );
 
   return (
     <View style={handleStyle} testID={testID}>
-      {highlighted && (
+      {(webPointer || highlighted) && (
         <View
           pointerEvents="none"
           style={highlightStyle}
@@ -310,6 +303,13 @@ const styles = StyleSheet.create((_theme) => ({
     flexShrink: 0,
     zIndex: 10,
   },
+  handlePointerHover: {
+    _web: {
+      _hover: { "--split-resize-highlight-opacity": "1" } as CSSProperties & {
+        "--split-resize-highlight-opacity": string;
+      },
+    },
+  },
   handleHorizontal: {
     width: 1,
     alignSelf: "stretch",
@@ -321,6 +321,9 @@ const styles = StyleSheet.create((_theme) => ({
   highlight: {
     position: "absolute",
     zIndex: 5,
+  },
+  highlightOnHover: {
+    _web: { opacity: "var(--split-resize-highlight-opacity, 0)" },
   },
   highlightHorizontal: {
     top: 0,

@@ -121,6 +121,8 @@ import {
 import { useLimitedSidebarGroup } from "@/components/sidebar/use-limited-sidebar-group";
 import {
   SidebarWorkspaceRowFrame,
+  useSidebarRowHover,
+  sidebarWorkspaceRowStyles,
   SidebarWorkspaceRowContent,
   SidebarWorkspaceShortcutBadge,
   resolveTrailingActionVisibility,
@@ -386,14 +388,18 @@ function getProjectWorkspaceRowStyle({
   isDragging,
   selected,
   isHovered,
+  hoverEnabled,
 }: {
   isDragging: boolean;
   selected: boolean;
   isHovered: boolean;
+  hoverEnabled: boolean;
 }) {
   return [
     styles.workspaceRow,
-    isHovered && styles.workspaceRowHovered,
+    platformIsWeb && hoverEnabled && !selected && !isDragging
+      ? sidebarWorkspaceRowStyles.rowHoverWeb
+      : !platformIsWeb && isHovered && styles.workspaceRowHovered,
     selected && styles.sidebarRowSelected,
     isDragging && styles.workspaceRowDragging,
   ];
@@ -769,14 +775,16 @@ function NewWorktreeButton({
     [onPress],
   );
 
+  // The slot controls hit testing so hover can change during a press without disabling it.
   return (
     <View style={styles.projectTrailingControlSlot} pointerEvents={visible ? "auto" : "none"}>
       <Tooltip delayDuration={0} enabledOnDesktop enabledOnMobile={false}>
-        <TooltipTrigger asChild disabled={!visible}>
+        <TooltipTrigger asChild>
           <Pressable
             style={pressableStyle}
             onPress={handlePress}
             disabled={loading}
+            tabIndex={visible && !loading ? 0 : -1}
             accessibilityRole={platformIsWeb ? undefined : "button"}
             accessibilityLabel={t("sidebar.workspace.actions.createWorkspaceFor", {
               projectName: displayName,
@@ -897,9 +905,9 @@ function ProjectHeaderRow({
   removeProjectStatus = "idle",
   dragHandleProps,
 }: ProjectHeaderRowProps) {
-  const [isHovered, setIsHovered] = useState(false);
+  const { isHovered, contextMenuOpen, onContextMenuOpenChange, hoverHandlers } =
+    useSidebarRowHover(0);
   const [isHighlighted, setIsHighlighted] = useState(false);
-  const [contextMenuOpen, setContextMenuOpen] = useState(false);
   const localDaemonServerId = useLocalDaemonServerId();
   const projectPath = resolveSidebarProjectLocalPath(project, localDaemonServerId);
   const settingsTarget = project.hosts[0] ?? null;
@@ -936,23 +944,16 @@ function ProjectHeaderRow({
     onPress();
   }, [interaction.didLongPressRef, onPress]);
 
-  const handlePointerEnter = useCallback(() => {
-    if (!contextMenuOpen) setIsHovered(true);
-  }, [contextMenuOpen]);
-  const handlePointerLeave = useCallback(() => setIsHovered(false), []);
-  const handleContextMenuOpenChange = useCallback((open: boolean) => {
-    setContextMenuOpen(open);
-    if (open) setIsHovered(false);
-  }, []);
-
   const projectRowStyle = useMemo(
     () => [
       styles.projectRow,
       isDragging && styles.projectRowDragging,
       selected && styles.sidebarRowSelected,
-      isHovered && styles.projectRowHovered,
+      platformIsWeb && !isDragging && !selected && !isHighlighted && !contextMenuOpen
+        ? sidebarWorkspaceRowStyles.rowHoverWeb
+        : !platformIsWeb && isHovered && styles.projectRowHovered,
     ],
-    [isDragging, selected, isHovered],
+    [isDragging, selected, isHovered, isHighlighted, contextMenuOpen],
   );
 
   const rowChildren = (
@@ -1000,8 +1001,7 @@ function ProjectHeaderRow({
         {...dragAttributes}
         {...dragHandleProps?.listeners}
         ref={dragHandleProps?.setActivatorNodeRef as unknown as Ref<View>}
-        onPointerEnter={handlePointerEnter}
-        onPointerLeave={handlePointerLeave}
+        {...hoverHandlers}
       >
         <PressHighlight
           accessibilityRole="button"
@@ -1021,13 +1021,12 @@ function ProjectHeaderRow({
   }
 
   return (
-    <ContextMenu open={contextMenuOpen} onOpenChange={handleContextMenuOpenChange}>
+    <ContextMenu open={contextMenuOpen} onOpenChange={onContextMenuOpenChange}>
       <View
         {...dragAttributes}
         {...dragHandleProps?.listeners}
         ref={dragHandleProps?.setActivatorNodeRef as unknown as Ref<View>}
-        onPointerEnter={handlePointerEnter}
-        onPointerLeave={handlePointerLeave}
+        {...hoverHandlers}
       >
         <ContextMenuTrigger
           enabledOnMobile={false}
@@ -1148,6 +1147,7 @@ function WorkspaceRowInner({
           isDragging,
           selected: rowSelected,
           isHovered,
+          hoverEnabled: !isTouchPlatform && !contextMenuOpen && !isEditingTitle && !isHighlighted,
         });
         const backdrop = getSidebarRowBackdrop({
           isDragging,

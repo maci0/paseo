@@ -1,3 +1,4 @@
+import type { StorageValue } from "zustand/middleware";
 import { z } from "zod";
 import type { SplitNode, WorkspaceLayout } from "./workspace-layout-actions";
 
@@ -129,3 +130,50 @@ export const WorkspaceLayoutPersistedStateSchema = z.strictObject({
   // and ignored so upgrading does not discard the layout. Remove after 2027-08-20.
   acknowledgedPullRequestByWorkspace: z.record(z.string(), z.string()).optional(),
 });
+
+// The persist projection reuses normalized layout objects only for unchanged workspaces.
+// Cache write validation by projection identity. Disk reads always use the strict schema above.
+export function createWorkspaceLayoutWriteSchema() {
+  const validated = new WeakMap<object, WorkspaceLayout>();
+  const layout = z.unknown().transform((value, context) => {
+    if (typeof value === "object" && value !== null) {
+      const existing = validated.get(value);
+      if (existing) return existing;
+    }
+    const result = WorkspaceLayoutStorageSchema.safeParse(value);
+    if (!result.success) {
+      for (const issue of result.error.issues) {
+        context.addIssue({ code: "custom", path: issue.path, message: issue.message });
+      }
+      return z.NEVER;
+    }
+    if (typeof value === "object" && value !== null) validated.set(value, result.data);
+    return result.data;
+  });
+  return WorkspaceLayoutPersistedStateSchema.extend({
+    layoutByWorkspace: z.record(z.string(), layout),
+  });
+}
+
+// Keep the existing JSON envelope while encoding each validated layout only once.
+export function createWorkspaceLayoutSerializer() {
+  const serialized = new WeakMap<WorkspaceLayout, string>();
+  return ({
+    state,
+    version,
+  }: StorageValue<z.infer<typeof WorkspaceLayoutPersistedStateSchema>>) => {
+    const { layoutByWorkspace, ...metadata } = state;
+    const entries = [];
+    for (const [key, layout] of Object.entries(layoutByWorkspace)) {
+      let json = serialized.get(layout);
+      if (json === undefined) {
+        json = JSON.stringify(layout);
+        serialized.set(layout, json);
+      }
+      entries.push(`${JSON.stringify(key)}:${json}`);
+    }
+    const rest = JSON.stringify(metadata).slice(1, -1);
+    const versionField = version === undefined ? "" : `,"version":${version}`;
+    return `{"state":{"layoutByWorkspace":{${entries.join(",")}}${rest ? `,${rest}` : ""}}${versionField}}`;
+  };
+}

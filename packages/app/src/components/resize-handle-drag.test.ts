@@ -31,6 +31,21 @@ describe("startResizeHandleDrag", () => {
     expect(commit.mock.calls[0]?.[0][0]).toBeCloseTo(0.6, 10);
     expect(commit.mock.calls[0]?.[0][1]).toBeCloseTo(0.4, 10);
   });
+
+  it("skips repeated previews at the pane limit and resumes when the pointer returns", () => {
+    const preview = vi.fn();
+    const commit = vi.fn();
+    const drag = startResizeHandleDrag({ sizes: [0.5, 0.5], index: 0, preview, commit });
+
+    drag.move(1);
+    drag.move(2);
+    drag.move(0.25);
+    drag.move(0.25);
+    drag.finish();
+
+    expect(preview).toHaveBeenCalledTimes(2);
+    expect(commit).toHaveBeenCalledExactlyOnceWith([0.75, 0.25]);
+  });
 });
 
 describe("resolveResizeHandleInteraction", () => {

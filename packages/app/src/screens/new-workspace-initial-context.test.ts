@@ -118,6 +118,25 @@ describe("resolveNewWorkspaceInitialServerId", () => {
     ).toBe("host-b");
   });
 
+  it("uses a selectable replacement for an unsupported remembered project", () => {
+    const remembered = projectFor("host-b", "remembered");
+    remembered.hosts[0] = { ...remembered.hosts[0]!, worktreeSupport: "unsupported" };
+    const replacement = {
+      ...projectFor("host-b", "replacement"),
+      projectKey: remembered.projectKey,
+    };
+    expect(
+      resolveNewWorkspaceInitialServerId({
+        allServerIds: ["host-a", "host-b"],
+        routeServerId: null,
+        lastActiveProject: remembered,
+        projects: [projectFor("host-a"), replacement],
+        hostConnectionStatusByServerId: statuses({ "host-a": "online", "host-b": "online" }),
+        workspaceMultiplicityByServerId: multiplicity(),
+      }),
+    ).toBe("host-b");
+  });
+
   it("falls back to the only online host even before projects have hydrated", () => {
     expect(
       resolveNewWorkspaceInitialServerId({
@@ -167,6 +186,30 @@ describe("resolveNewWorkspaceInitialServerId", () => {
         workspaceMultiplicityByServerId: multiplicity(),
       }),
     ).toBe("project-online-a");
+  });
+
+  it("counts directory-only projects only when the host supports workspace multiplicity", () => {
+    const directory = projectFor("directory");
+    directory.hosts[0] = { ...directory.hosts[0]!, worktreeSupport: "unsupported" };
+    const input = {
+      allServerIds: ["directory", "git"],
+      routeServerId: null,
+      lastActiveProject: null,
+      projects: [directory, projectFor("git")],
+      hostConnectionStatusByServerId: statuses({ directory: "online", git: "online" }),
+    };
+    expect(
+      resolveNewWorkspaceInitialServerId({
+        ...input,
+        workspaceMultiplicityByServerId: multiplicity(),
+      }),
+    ).toBe("git");
+    expect(
+      resolveNewWorkspaceInitialServerId({
+        ...input,
+        workspaceMultiplicityByServerId: multiplicity({ directory: true }),
+      }),
+    ).toBe("directory");
   });
 
   it("uses the only host with selectable projects even before runtime status is online", () => {

@@ -1,13 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { computeResizeHandleSizes } from "@/components/resize-handle-sizes";
+import { prepareResizeHandleSizes } from "@/components/resize-handle-sizes";
 
-describe("computeResizeHandleSizes", () => {
+describe("prepareResizeHandleSizes", () => {
   it("clamps right-edge drags to the adjacent pane minimum", () => {
-    const sizes = computeResizeHandleSizes({
-      sizes: [0.25, 0.5, 0.25],
-      index: 1,
-      deltaRatio: 0.5,
-    });
+    const sizes = prepareResizeHandleSizes([0.25, 0.5, 0.25], 1)(0.5);
 
     expect(sizes[0]).toBe(0.25);
     expect(sizes[1]).toBe(0.65);
@@ -15,11 +11,7 @@ describe("computeResizeHandleSizes", () => {
   });
 
   it("clamps left-edge drags to the adjacent pane minimum", () => {
-    const sizes = computeResizeHandleSizes({
-      sizes: [0.25, 0.5, 0.25],
-      index: 1,
-      deltaRatio: -0.5,
-    });
+    const sizes = prepareResizeHandleSizes([0.25, 0.5, 0.25], 1)(-0.5);
 
     expect(sizes[0]).toBe(0.25);
     expect(sizes[1]).toBe(0.1);
@@ -27,11 +19,7 @@ describe("computeResizeHandleSizes", () => {
   });
 
   it("moves adjacent pane sizes without clamping", () => {
-    const sizes = computeResizeHandleSizes({
-      sizes: [0.25, 0.5, 0.25],
-      index: 1,
-      deltaRatio: 0.05,
-    });
+    const sizes = prepareResizeHandleSizes([0.25, 0.5, 0.25], 1)(0.05);
 
     expect(sizes[0]).toBe(0.25);
     expect(sizes[1]).toBe(0.55);
@@ -39,29 +27,13 @@ describe("computeResizeHandleSizes", () => {
   });
 
   it("splits tiny adjacent pairs evenly when the configured minimum cannot fit", () => {
-    expect(
-      computeResizeHandleSizes({
-        sizes: [0.45, 0.05, 0.05, 0.45],
-        index: 1,
-        deltaRatio: 0.05,
-      }),
-    ).toEqual([0.45, 0.05, 0.05, 0.45]);
+    expect(prepareResizeHandleSizes([0.45, 0.05, 0.05, 0.45], 1)(0.05)).toEqual([
+      0.45, 0.05, 0.05, 0.45,
+    ]);
   });
 
   it("leaves sizes unchanged when the adjacent pair is invalid", () => {
-    expect(
-      computeResizeHandleSizes({
-        sizes: [0.25, 0.5, 0.25],
-        index: 3,
-        deltaRatio: 0.25,
-      }),
-    ).toEqual([0.25, 0.5, 0.25]);
-    expect(
-      computeResizeHandleSizes({
-        sizes: [0.25, 0, 0, 0.75],
-        index: 1,
-        deltaRatio: 0.25,
-      }),
-    ).toEqual([0.25, 0, 0, 0.75]);
+    expect(prepareResizeHandleSizes([0.25, 0.5, 0.25], 3)(0.25)).toEqual([0.25, 0.5, 0.25]);
+    expect(prepareResizeHandleSizes([0.25, 0, 0, 0.75], 1)(0.25)).toEqual([0.25, 0, 0, 0.75]);
   });
 });

@@ -1,9 +1,8 @@
 import {
   canCreateWorkspaceForHostProject,
-  filterWorkspaceProjectsForHost,
-  resolveHostProjectCandidate,
+  getHostProjectId,
   type HostProjectListItem,
-} from "@/projects/host-projects";
+} from "@/projects/host-project-model";
 import type { HostRuntimeConnectionStatus } from "@/runtime/host-runtime";
 
 export interface NewWorkspaceInitialServerInput {
@@ -33,26 +32,21 @@ function canUseProjectForServer(input: {
   serverId: string;
   workspaceMultiplicityByServerId: ReadonlyMap<string, boolean>;
 }) {
-  const allowAllProjects = supportsAllProjects(
-    input.workspaceMultiplicityByServerId,
-    input.serverId,
+  const { project, projects, serverId, workspaceMultiplicityByServerId } = input;
+  const allowAllProjects = supportsAllProjects(workspaceMultiplicityByServerId, serverId);
+  if (canCreateWorkspaceForHostProject({ project, serverId, allowAllProjects })) return true;
+
+  const placementId = getHostProjectId(project, serverId);
+  const projectKey = project.projectKey;
+  if (!placementId && projectKey === null) return false;
+
+  // Any eligible exact or equivalent replacement suffices when choosing the host.
+  return projects.some(
+    (candidate) =>
+      ((projectKey !== null && candidate.projectKey === projectKey) ||
+        (placementId && getHostProjectId(candidate, serverId) === placementId)) &&
+      canCreateWorkspaceForHostProject({ project: candidate, serverId, allowAllProjects }),
   );
-  const selectableProjects = filterWorkspaceProjectsForHost({
-    projects: input.projects,
-    serverId: input.serverId,
-    allowAllProjects,
-  });
-  const project =
-    resolveHostProjectCandidate({
-      candidate: input.project,
-      projects: selectableProjects,
-      serverId: input.serverId,
-    }) ?? input.project;
-  return canCreateWorkspaceForHostProject({
-    project,
-    serverId: input.serverId,
-    allowAllProjects,
-  });
 }
 
 function findLastActiveProjectServerId(input: {
@@ -89,12 +83,15 @@ function hasSelectableProject(input: {
   serverId: string;
   workspaceMultiplicityByServerId: ReadonlyMap<string, boolean>;
 }) {
+  const allowAllProjects = supportsAllProjects(
+    input.workspaceMultiplicityByServerId,
+    input.serverId,
+  );
   return input.projects.some((project) =>
-    canUseProjectForServer({
+    canCreateWorkspaceForHostProject({
       project,
-      projects: input.projects,
       serverId: input.serverId,
-      workspaceMultiplicityByServerId: input.workspaceMultiplicityByServerId,
+      allowAllProjects,
     }),
   );
 }
@@ -121,24 +118,6 @@ export function resolveNewWorkspaceInitialServerId(input: NewWorkspaceInitialSer
     return routeServerId;
   }
 
-  const onlineServerIds = input.allServerIds.filter((serverId) =>
-    isOnline(input.hostConnectionStatusByServerId, serverId),
-  );
-  const onlineServerIdsWithProjects = onlineServerIds.filter((serverId) =>
-    hasSelectableProject({
-      projects: input.projects,
-      serverId,
-      workspaceMultiplicityByServerId: input.workspaceMultiplicityByServerId,
-    }),
-  );
-  const serverIdsWithProjects = input.allServerIds.filter((serverId) =>
-    hasSelectableProject({
-      projects: input.projects,
-      serverId,
-      workspaceMultiplicityByServerId: input.workspaceMultiplicityByServerId,
-    }),
-  );
-
   const lastActiveProjectServerId = findLastActiveProjectServerId({
     serverIds,
     lastActiveProject: input.lastActiveProject,
@@ -152,17 +131,20 @@ export function resolveNewWorkspaceInitialServerId(input: NewWorkspaceInitialSer
     return lastActiveProjectServerId;
   }
 
-  if (onlineServerIdsWithProjects.length > 0) {
-    return onlineServerIdsWithProjects[0] ?? "";
-  }
-  if (onlineServerIds.length === 1) {
-    return onlineServerIds[0] ?? "";
-  }
-
+  const onlineServerIds = input.allServerIds.filter((serverId) =>
+    isOnline(input.hostConnectionStatusByServerId, serverId),
+  );
+  const canSelectProject = (serverId: string) =>
+    hasSelectableProject({
+      projects: input.projects,
+      serverId,
+      workspaceMultiplicityByServerId: input.workspaceMultiplicityByServerId,
+    });
   if (onlineServerIds.length > 0) {
-    return onlineServerIds[0] ?? "";
+    return onlineServerIds.find(canSelectProject) ?? onlineServerIds[0]!;
   }
 
+  const serverIdsWithProjects = input.allServerIds.filter(canSelectProject);
   const reachableServerIdsWithProjects = serverIdsWithProjects.filter(
     (serverId) => !isKnownUnreachable(input.hostConnectionStatusByServerId, serverId),
   );

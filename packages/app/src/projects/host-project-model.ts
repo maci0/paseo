@@ -164,20 +164,26 @@ export function resolveExactHostProjectCandidate(input: {
   projects: readonly HostProjectListItem[];
   serverId: string;
 }): HostProjectListItem | null {
-  const candidatePlacement = getHostProjectId(input.candidate, input.serverId);
-  if (candidatePlacement) {
-    const exactPlacement = input.projects.find(
-      (project) => getHostProjectId(project, input.serverId) === candidatePlacement,
-    );
-    if (exactPlacement) return exactPlacement;
+  const { candidate, projects, serverId } = input;
+  const candidatePlacement = getHostProjectId(candidate, serverId);
+  if (candidate.projectKey === null) {
+    return candidatePlacement
+      ? (projects.find((project) => getHostProjectId(project, serverId) === candidatePlacement) ??
+          null)
+      : null;
   }
 
-  const exactView = input.projects.find((project) => project.viewKey === input.candidate.viewKey);
-  if (input.candidate.projectKey !== null && exactView?.projectKey === input.candidate.projectKey) {
-    return exactView;
+  let exactView: HostProjectListItem | undefined;
+  for (const project of projects) {
+    if (candidatePlacement && getHostProjectId(project, serverId) === candidatePlacement) {
+      return project;
+    }
+    if (!exactView && project.viewKey === candidate.viewKey) {
+      exactView = project;
+      if (!candidatePlacement) break;
+    }
   }
-
-  return null;
+  return exactView?.projectKey === candidate.projectKey ? exactView : null;
 }
 
 export function resolveEquivalentHostProjectCandidate(input: {
@@ -186,13 +192,14 @@ export function resolveEquivalentHostProjectCandidate(input: {
   serverId: string;
 }): HostProjectListItem | null {
   if (input.candidate.projectKey === null) return null;
-  const equivalents = input.projects.filter(
-    (project) => project.projectKey === input.candidate.projectKey,
-  );
-  if (equivalents.length === 0) return null;
-  return equivalents.sort((left, right) =>
-    compareHostProjectsForServer(left, right, input.serverId),
-  )[0]!;
+  let best: HostProjectListItem | null = null;
+  for (const project of input.projects) {
+    if (project.projectKey !== input.candidate.projectKey) continue;
+    if (!best || compareHostProjectsForServer(project, best, input.serverId) < 0) {
+      best = project;
+    }
+  }
+  return best;
 }
 
 export function resolveHostProjectCandidate(input: {

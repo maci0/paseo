@@ -184,7 +184,7 @@ export function MenuSurface(props: MenuSurfaceProps): ReactElement | null {
   if (presentation === "sheet") {
     return <MenuSheetSurface {...props} />;
   }
-  return <MenuPopoverSurface {...props} />;
+  return open ? <MenuPopoverSurface {...props} /> : null;
 }
 
 function useSubAnchors(): {

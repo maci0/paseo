@@ -71,6 +71,28 @@ function openSheet(context: ReturnType<typeof setup>) {
 }
 
 describe("bottom sheet visibility tracker", () => {
+  it("notifies once on presentation and skips a sheet hidden before it opens", () => {
+    let presentations = 0;
+    const tracker = createBottomSheetVisibilityTracker({
+      onClose: () => {},
+      onPresented: () => {
+        presentations += 1;
+      },
+    });
+    tracker.attachController(new FakeBottomSheet());
+    tracker.syncDesired({ visible: true });
+    expect(presentations).toBe(0);
+    tracker.handleSheetIndexChange(0);
+    tracker.handleSheetIndexChange(1);
+    expect(presentations).toBe(1);
+    tracker.syncDesired({ visible: false });
+    tracker.handleSheetDismiss();
+    tracker.syncDesired({ visible: true });
+    tracker.syncDesired({ visible: false });
+    tracker.handleSheetIndexChange(0);
+    expect(presentations).toBe(1);
+  });
+
   it("presents once when the sheet becomes visible and dismisses when it goes back to hidden", () => {
     const { sheet, tracker } = setup();
     tracker.attachController(sheet);

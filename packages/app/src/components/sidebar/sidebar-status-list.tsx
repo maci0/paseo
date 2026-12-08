@@ -247,6 +247,10 @@ export function SidebarStatusWorkspaceList({
       <StatusWorkspaceRow
         key={workspace.workspaceKey}
         workspace={workspace}
+        selected={
+          activeWorkspaceSelection?.serverId === workspace.serverId &&
+          activeWorkspaceSelection?.workspaceId === workspace.workspaceId
+        }
         {...buildStatusRowProjectPresentation({
           workspace,
           projectIconByProjectViewKey,
@@ -264,6 +268,7 @@ export function SidebarStatusWorkspaceList({
       />
     ),
     [
+      activeWorkspaceSelection,
       hostBadgeByServerId,
       onToggleWorkspacePin,
       onWorkspacePress,
@@ -468,6 +473,10 @@ function StatusGroupRows({
       <StatusWorkspaceRow
         key={workspace.workspaceKey}
         workspace={workspace}
+        selected={
+          activeWorkspaceSelection?.serverId === workspace.serverId &&
+          activeWorkspaceSelection?.workspaceId === workspace.workspaceId
+        }
         {...buildStatusRowProjectPresentation({
           workspace,
           projectIconByProjectViewKey,
@@ -616,6 +625,7 @@ function StatusGroupIcon({ bucket }: { bucket: StatusBucket }) {
 
 const StatusWorkspaceRow = memo(function StatusWorkspaceRow({
   workspace,
+  selected,
   hostBadge,
   projectName,
   projectIconDataUri,
@@ -630,6 +640,7 @@ const StatusWorkspaceRow = memo(function StatusWorkspaceRow({
   dragHandleProps,
 }: {
   workspace: SidebarWorkspaceEntry;
+  selected: boolean;
   hostBadge: HostBadgeModel | null;
   projectName: string;
   projectIconDataUri: string | null;
@@ -648,11 +659,6 @@ const StatusWorkspaceRow = memo(function StatusWorkspaceRow({
   isDragging?: boolean;
   dragHandleProps?: DraggableListDragHandleProps;
 }) {
-  const activeWorkspaceSelection = useActiveWorkspaceSelection();
-  const selected =
-    activeWorkspaceSelection?.serverId === workspace.serverId &&
-    activeWorkspaceSelection?.workspaceId === workspace.workspaceId;
-
   const handlePress = useCallback(() => {
     if (!workspace.serverId) return;
     navigateToWorkspace({ serverId: workspace.serverId, workspaceId: workspace.workspaceId });
@@ -982,6 +988,7 @@ function StatusWorkspaceRowInnerContent({
         const workspaceRowStyle = getStatusWorkspaceRowStyle({
           selected: rowSelected,
           isHovered,
+          hoverEnabled: !isTouchPlatform && !contextMenuOpen && !isEditingTitle && !isHighlighted,
           inStatusGroup,
           isDragging,
         });
@@ -1183,18 +1190,22 @@ function StatusWorkspaceActionSlot({
 function getStatusWorkspaceRowStyle({
   selected,
   isHovered,
+  hoverEnabled,
   inStatusGroup,
   isDragging,
 }: {
   selected: boolean;
   isHovered: boolean;
+  hoverEnabled: boolean;
   inStatusGroup: boolean;
   isDragging: boolean;
 }) {
   return [
     styles.workspaceRow,
     inStatusGroup && sidebarWorkspaceRowStyles.rowIndented,
-    isHovered && styles.workspaceRowHovered,
+    platformIsWeb && hoverEnabled && !selected && !isDragging
+      ? sidebarWorkspaceRowStyles.rowHoverWeb
+      : !platformIsWeb && isHovered && styles.workspaceRowHovered,
     selected && styles.sidebarRowSelected,
     isDragging && styles.workspaceRowDragging,
   ];

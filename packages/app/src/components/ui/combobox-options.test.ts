@@ -13,6 +13,19 @@ describe("buildVisibleComboboxOptions", () => {
     { id: "/Users/me/project-b", label: "/Users/me/project-b", kind: "directory" as const },
   ];
 
+  it("reuses an unfiltered large list without spreading it into a call", () => {
+    const largeOptions = Array.from({ length: 250_000 }, () => options[0]!);
+    const visible = buildVisibleComboboxOptions({
+      options: largeOptions,
+      searchQuery: "",
+      searchable: true,
+      allowCustomValue: true,
+      customValuePrefix: "",
+    });
+
+    expect(visible).toBe(largeOptions);
+  });
+
   it("keeps a custom row visible while searching with no matches", () => {
     const visible = buildVisibleComboboxOptions({
       options,
@@ -58,6 +71,36 @@ describe("filterAndRankComboboxOptions", () => {
 
   it("returns all options when search is empty", () => {
     expect(filterAndRankComboboxOptions(options, "")).toEqual(options);
+  });
+
+  it("preserves fresh-query results while typing, deleting, and swapping catalogs", () => {
+    const catalog = [
+      { id: "one", label: "Release", description: "release branch notes" },
+      { id: "two", label: "Release", searchText: "branch notes" },
+      { id: "three", label: "Release Notes", searchText: "branch" },
+      { id: "four", label: "ΒΟΣ", searchText: "Greek project" },
+      { id: "five", label: "Other", searchText: "alternate branch" },
+    ];
+    for (const query of [
+      "re",
+      "rel",
+      "release",
+      "release b",
+      "release branch",
+      "release branch n",
+      "release b",
+      "another",
+      "βος",
+      "βοσα",
+      "alternate",
+    ]) {
+      // A new array bypasses the previous-query candidate cache.
+      const expected = filterAndRankComboboxOptions([...catalog], query);
+      expect(filterAndRankComboboxOptions(catalog, query)).toEqual(expected);
+    }
+    expect(
+      filterAndRankComboboxOptions([{ id: "new", label: "alternate" }], "alternate"),
+    ).toHaveLength(1);
   });
 
   it("filters by label substring", () => {
