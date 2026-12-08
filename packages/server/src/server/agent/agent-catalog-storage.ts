@@ -17,6 +17,19 @@ const DAEMON_OWNER = "json_extract(record, '$.owner.kind') = 'daemon'";
 const OWNER_DAEMON = "json_extract(record, '$.owner.daemonId')";
 const OWNER_EXECUTION = "json_extract(record, '$.owner.executionId')";
 
+const UPDATED_AT = "json_extract(record, '$.updatedAt')";
+const ACTIVITY_AT = "json_extract(record, '$.lastActivityAt')";
+const normalizedUtc = (value: string) =>
+  `(CASE WHEN length(${value}) = 20 THEN substr(${value}, 1, 19) || '.000Z' ELSE ${value} END)`;
+const canonicalUtc = (value: string) =>
+  `CASE WHEN substr(${value}, 1, 4) GLOB '[0-9][0-9][0-9][0-9]'
+    AND (length(${value}) = 24 OR (length(${value}) = 20 AND substr(${value}, 20) = 'Z'))
+    THEN coalesce(strftime('%Y-%m-%dT%H:%M:%fZ', ${value}, '+0 seconds') = ${normalizedUtc(value)}, 0)
+    ELSE 0 END`;
+const LEGACY_HISTORY_DATE = `NOT (${canonicalUtc(UPDATED_AT)}
+  AND (${ACTIVITY_AT} IS NULL OR ${ACTIVITY_AT} = '' OR ${canonicalUtc(ACTIVITY_AT)}))`;
+const HISTORY_UPDATED = `max(${normalizedUtc(UPDATED_AT)}, coalesce(${normalizedUtc(ACTIVITY_AT)}, ''))`;
+
 export const agentCatalogSchema: SchemaModule = {
   name: "agent_catalog",
   migrations: [
@@ -103,11 +116,28 @@ export const agentCatalogSchema: SchemaModule = {
         sql.exec(`CREATE INDEX agent_catalog_daemon_execution ON agent_catalog_records
           (${OWNER_DAEMON}, ${OWNER_EXECUTION}, position DESC) WHERE ${DAEMON_OWNER}`),
     },
+    {
+      up: (sql) =>
+        sql.exec(`
+          ALTER TABLE agent_catalog_records ADD COLUMN history_updated TEXT
+            GENERATED ALWAYS AS (${HISTORY_UPDATED}) VIRTUAL;
+          CREATE INDEX agent_catalog_history_updated
+            ON agent_catalog_records (history_updated DESC, position DESC);
+          CREATE INDEX agent_catalog_history_legacy_dates
+            ON agent_catalog_records (position) WHERE ${LEGACY_HISTORY_DATE};
+        `),
+    },
   ],
 };
 
 const UPSERT = `INSERT INTO agent_catalog_records (id, record) VALUES (?, ?)
   ON CONFLICT (id) DO UPDATE SET record = excluded.record`;
+
+interface HistoryCatalogRow {
+  position: number;
+  updated: string;
+  record: string;
+}
 
 export class SqliteAgentCatalog {
   constructor(private readonly database: DaemonDatabase) {}
@@ -182,6 +212,40 @@ export class SqliteAgentCatalog {
         limit,
       ),
     );
+  }
+
+  hasLegacyHistoryDates(): boolean {
+    return this.database.read((sql) =>
+      Boolean(
+        sql.get(
+          `SELECT 1 FROM agent_catalog_records INDEXED BY agent_catalog_history_legacy_dates WHERE ${LEGACY_HISTORY_DATE} LIMIT 1`,
+        ),
+      ),
+    );
+  }
+
+  readHistoryBatch(updated: string, position: number, through: number, limit: number) {
+    return this.database.read((sql) => {
+      // Two seeks use both parts of the index even when many rows share a timestamp.
+      const tied = sql.all<HistoryCatalogRow>(
+        `SELECT position, history_updated AS updated, record FROM agent_catalog_records
+          WHERE history_updated = ? AND position < ?
+          ORDER BY position DESC LIMIT ?`,
+        updated,
+        position,
+        limit,
+      );
+      if (tied.length === limit) return tied;
+      const older = sql.all<HistoryCatalogRow>(
+        `SELECT position, history_updated AS updated, record FROM agent_catalog_records
+          WHERE history_updated < ? AND position <= ?
+          ORDER BY history_updated DESC, position DESC LIMIT ?`,
+        updated,
+        through,
+        limit - tied.length,
+      );
+      return tied.concat(older);
+    });
   }
 
   readActive(visit: (value: unknown) => void): void {

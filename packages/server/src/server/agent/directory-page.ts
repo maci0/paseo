@@ -8,7 +8,11 @@ import type {
 import type { DecodedCursor } from "../pagination/cursor.js";
 import type { SortablePager, SortSpec } from "../pagination/sortable-pager.js";
 import { matchesAgentUpdatesFilter } from "../session/agent-updates/agent-updates-service.js";
-import { candidateSnapshot, type AgentDirectoryCandidate } from "./directory.js";
+import {
+  candidateSnapshot,
+  candidateUpdatedAtMs,
+  type AgentDirectoryCandidate,
+} from "./directory.js";
 
 type AgentFilter = Extract<SessionInboundMessage, { type: "fetch_agents_request" }>["filter"];
 type Entry = Extract<
@@ -128,7 +132,7 @@ export async function collectAgentDirectoryBatches<K extends string>({
   cursor,
   ...options
 }: Omit<CollectOptions, "candidates" | "acceptsCandidate" | "onMatch"> & {
-  batches: AsyncIterable<AgentDirectoryCandidate[]>;
+  batches: AsyncIterable<AgentDirectoryCandidate[]> & { oldestUpdatedAt?: () => number };
   pager: SortablePager<AgentDirectoryCandidate, K>;
   sort: readonly SortSpec<K>[];
   cursor?: DecodedCursor<K>;
@@ -152,9 +156,16 @@ export async function collectAgentDirectoryBatches<K extends string>({
         return ordered && ranked.length - previousSize === size;
       },
     });
-    if (ranked.length === previousSize) continue;
-    ranked = pager.take(ranked, sort, size);
-    placements = new Map(ranked.map((candidate) => [candidate, placements.get(candidate)!]));
+    if (ranked.length !== previousSize) {
+      ranked = pager.take(ranked, sort, size);
+      placements = new Map(ranked.map((candidate) => [candidate, placements.get(candidate)!]));
+    }
+    if (
+      ranked.length === size &&
+      batches.oldestUpdatedAt &&
+      batches.oldestUpdatedAt() < candidateUpdatedAtMs(ranked[size - 1]!)
+    )
+      break;
   }
   return ranked.map((candidate) => ({
     agent: candidateSnapshot(candidate),

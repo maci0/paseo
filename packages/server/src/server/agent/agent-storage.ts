@@ -305,12 +305,50 @@ export class AgentStorage {
     );
   }
 
-  async archivedListingBatches(): Promise<AsyncIterable<StoredAgentRecord[]> | null> {
+  async archivedListingBatches(byUpdatedAt?: {
+    through?: number;
+  }): Promise<(AsyncIterable<StoredAgentRecord[]> & { oldestUpdatedAt?: () => number }) | null> {
     await this.initialize();
     const catalog = this.catalogReady ? this.catalog : undefined;
     if (!catalog) return null;
     const batchSize = 2048;
     const through = catalog.lastPosition();
+    let chronological = false;
+    let before = "9999-12-31T23:59:59.999Z";
+    if (byUpdatedAt && !catalog.hasLegacyHistoryDates()) {
+      if (byUpdatedAt.through === undefined) chronological = true;
+      else {
+        const date = new Date(byUpdatedAt.through);
+        if (
+          Number.isFinite(date.getTime()) &&
+          date.getUTCFullYear() >= 0 &&
+          date.getUTCFullYear() < 10_000
+        ) {
+          before = date.toISOString();
+          chronological = true;
+        }
+      }
+    }
+    if (chronological) {
+      let oldest = Infinity;
+      const batches = (async function* () {
+        let position = through + 1;
+        let limit = 256;
+        for (;;) {
+          const rows = catalog.readHistoryBatch(before, position, through, limit);
+          const last = rows.at(-1);
+          if (!last) return;
+          oldest = Date.parse(last.updated);
+          yield rows.map((row) => parseStoredAgentRecord(JSON.parse(row.record)));
+          if (rows.length < limit) return;
+          limit = batchSize;
+          before = last.updated;
+          position = last.position;
+          await setImmediate();
+        }
+      })();
+      return Object.assign(batches, { oldestUpdatedAt: () => oldest });
+    }
     return (async function* () {
       let after = 0;
       for (;;) {

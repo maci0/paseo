@@ -4,6 +4,7 @@ import type { AgentMessageBehavior, AgentMessageDelivery } from "./agent/agent-m
 import {
   AgentDirectory,
   candidateStatusPriority,
+  candidateUpdatedAtMs,
   type AgentDirectoryCandidate,
   type BackgroundVisibility,
 } from "./agent/directory.js";
@@ -6509,7 +6510,18 @@ export class Session {
   ): Promise<FetchAgentsResponseEntry[]> {
     const { search, pager, sort, cursor, limit } = options;
     if (directoryFilter.includeUnavailablePersisted && directoryFilter.includeArchived) {
-      const batches = await this.agentDirectory.archivedCandidateBatches(directoryFilter);
+      const updatedAt = cursor?.values.updated_at;
+      const chronological =
+        sort.length === 1 &&
+        sort[0]?.key === "updated_at" &&
+        sort[0].direction === "desc" &&
+        (!cursor || typeof updatedAt === "number");
+      const batches = await this.agentDirectory.archivedCandidateBatches(
+        directoryFilter,
+        chronological
+          ? { through: typeof updatedAt === "number" ? updatedAt : undefined }
+          : undefined,
+      );
       if (batches) return collectAgentDirectoryBatches({ ...options, batches });
     }
     let agents = await this.agentDirectory.listCandidates(directoryFilter);
@@ -6547,9 +6559,7 @@ export class Session {
         case "created_at":
           return Date.parse(row.createdAt);
         case "updated_at":
-          return "stored" in candidate
-            ? resolveStoredAgentUpdatedAtMs(candidate.stored)
-            : Date.parse(candidate.updatedAt);
+          return candidateUpdatedAtMs(candidate);
         case "title":
           return row.title?.toLocaleLowerCase() ?? "";
       }

@@ -1,5 +1,6 @@
 import { getAgentStatusPriority } from "@getpaseo/protocol/agent-state-bucket";
 import { getParentAgentIdFromLabels } from "@getpaseo/protocol/agent-labels";
+import { resolveStoredAgentUpdatedAtMs } from "../persistence-hooks.js";
 import type { AgentSnapshotPayload } from "../messages.js";
 import type { WorkspaceRegistry } from "../workspace-registry.js";
 import type { AgentManager, ManagedAgent } from "./agent-manager.js";
@@ -49,6 +50,12 @@ class StoredCandidate {
 
 export function candidateSnapshot(candidate: AgentDirectoryCandidate): AgentSnapshotPayload {
   return "stored" in candidate ? candidate.snapshot() : candidate;
+}
+
+export function candidateUpdatedAtMs(candidate: AgentDirectoryCandidate): number {
+  return "stored" in candidate
+    ? resolveStoredAgentUpdatedAtMs(candidate.stored)
+    : Date.parse(candidate.updatedAt);
 }
 
 export function candidateStatusPriority(candidate: AgentDirectoryCandidate): number {
@@ -199,9 +206,14 @@ export class AgentDirectory {
 
   async archivedCandidateBatches(
     filter: AgentDirectoryFilter,
-  ): Promise<AsyncIterable<AgentDirectoryCandidate[]> | null> {
-    const records = await this.deps.storage.archivedListingBatches?.();
-    return records ? this.selectCandidateBatches(records, filter, null) : null;
+    byUpdatedAt?: { through?: number },
+  ): Promise<
+    (AsyncIterable<AgentDirectoryCandidate[]> & { oldestUpdatedAt?: () => number }) | null
+  > {
+    const records = await this.deps.storage.archivedListingBatches?.(byUpdatedAt);
+    if (!records) return null;
+    const candidates = this.selectCandidateBatches(records, filter, null);
+    return Object.assign(candidates, { oldestUpdatedAt: records.oldestUpdatedAt });
   }
 
   private async *selectCandidateBatches(

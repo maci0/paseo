@@ -216,3 +216,33 @@ test("search projects only the selected stored tail when filtering on stored fie
   expect(results.map((entry) => entry.agent.id)).toEqual(["899", "897", "895"]);
   expect(projected).toEqual(["899", "897", "895"]);
 });
+
+test("chronological batches resolve timestamp ties before stopping", async () => {
+  const pager = new SortablePager<AgentDirectoryCandidate, "updated_at">({
+    validKeys: ["updated_at"],
+    defaultSort: [{ key: "updated_at", direction: "desc" }],
+    label: "test",
+    getId: (row) => ("stored" in row ? row.stored : row).id,
+    getSortValue: (row) => Date.parse(("stored" in row ? row.stored : row).updatedAt),
+  });
+  const recent = "2026-01-02T00:00:00Z";
+  const older = "2026-01-01T00:00:00Z";
+  let oldest = Date.parse(recent);
+  async function* batches() {
+    yield ["x", "y", "z"].map((id) => Object.assign(agent(id, "visible"), { updatedAt: recent }));
+    oldest = Date.parse(older);
+    yield [
+      { ...agent("a", "visible"), updatedAt: recent },
+      { ...agent("old", "visible"), updatedAt: older },
+    ];
+    throw new Error("A completely older batch should never be read");
+  }
+  const result = await collectAgentDirectoryBatches({
+    batches: Object.assign(batches(), { oldestUpdatedAt: () => oldest }),
+    getPlacement: () => placement,
+    pager,
+    sort: pager.normalizeSort(undefined),
+    limit: 2,
+  });
+  expect(result.map((entry) => entry.agent.id)).toEqual(["a", "x", "y"]);
+});

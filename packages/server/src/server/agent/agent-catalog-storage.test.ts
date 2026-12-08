@@ -483,6 +483,24 @@ test("archived listings leave subsequent scoped reads on the catalog", async () 
     const ids: string[] = [];
     for await (const batch of batches!) ids.push(...batch.map(({ id }) => id));
     expect(ids).toEqual(["active", "archived"]);
+
+    catalog.upsert({ ...active, id: "newest", lastActivityAt: "2026-01-02T00:00:00.001Z" });
+    const chronological = await storage.archivedListingBatches({});
+    expect(chronological?.oldestUpdatedAt).toBeTypeOf("function");
+    const rows = await chronological![Symbol.asyncIterator]().next();
+    expect(rows.value?.[0]?.id).toBe("newest");
+    expect(chronological?.oldestUpdatedAt?.()).toBe(Date.parse(stamp));
+
+    const cursor = await storage.archivedListingBatches({ through: Date.parse(stamp) });
+    const cursorRows = await cursor![Symbol.asyncIterator]().next();
+    expect(cursorRows.value?.map((row: { id: string }) => row.id)).toEqual([
+      "added-after-scan-start",
+      "archived",
+      "active",
+    ]);
+
+    catalog.upsert({ ...active, id: "offset", updatedAt: "2026-01-02T02:00:00+02:00" });
+    expect((await storage.archivedListingBatches({}))?.oldestUpdatedAt).toBeUndefined();
   } finally {
     db.close();
     rmSync(home, { recursive: true, force: true });
