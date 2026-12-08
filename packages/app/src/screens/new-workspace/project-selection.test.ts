@@ -33,7 +33,7 @@ function project(projectKey: string, serverId = "host"): HostProjectListItem {
 function context(
   input: Partial<ProjectSelectionContext> & {
     initialProject: HostProjectListItem | null;
-    projects: HostProjectListItem[];
+    projects: readonly HostProjectListItem[];
   },
 ): ProjectSelectionContext {
   const contextKey = input.contextKey ?? "host:";

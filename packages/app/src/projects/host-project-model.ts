@@ -133,18 +133,34 @@ export function canCreateWorkspaceForHostProject(input: {
   return input.allowAllProjects || host.worktreeSupport !== "unsupported";
 }
 
+// Reopening the launcher can reuse the same immutable catalog.
+const lastWorkspaceProjectFilter = new WeakMap<
+  readonly HostProjectListItem[],
+  { serverId: string; allowAllProjects: boolean; projects: readonly HostProjectListItem[] }
+>();
+
 export function filterWorkspaceProjectsForHost(input: {
   projects: readonly HostProjectListItem[];
   serverId: string;
   allowAllProjects: boolean;
-}): HostProjectListItem[] {
-  return input.projects.filter((project) =>
+}): readonly HostProjectListItem[] {
+  const cached = lastWorkspaceProjectFilter.get(input.projects);
+  if (cached?.serverId === input.serverId && cached.allowAllProjects === input.allowAllProjects) {
+    return cached.projects;
+  }
+  const projects = input.projects.filter((project) =>
     canCreateWorkspaceForHostProject({
       project,
       serverId: input.serverId,
       allowAllProjects: input.allowAllProjects,
     }),
   );
+  lastWorkspaceProjectFilter.set(input.projects, {
+    serverId: input.serverId,
+    allowAllProjects: input.allowAllProjects,
+    projects,
+  });
+  return projects;
 }
 
 function compareHostProjectsForServer(

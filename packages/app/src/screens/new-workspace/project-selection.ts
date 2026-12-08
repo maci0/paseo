@@ -29,7 +29,7 @@ export interface ProjectSelectionContext {
   selectedServerId: string;
   initialProject: HostProjectListItem | null;
   initialProjectSource: InitialProjectSelectionSource;
-  projects: HostProjectListItem[];
+  projects: readonly HostProjectListItem[];
   routeProject: HostProjectListItem | null;
   lastActiveProject: HostProjectListItem | null;
   shouldPreserveMissingProject: (project: HostProjectListItem) => boolean;
