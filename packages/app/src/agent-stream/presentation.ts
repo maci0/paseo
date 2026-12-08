@@ -168,7 +168,13 @@ export function createStreamPresentation() {
     if (turns.nestedItemIds.size === 0) return { ...projection, tail, turns };
     // Opening a turn reveals its raw calls; those rows must not become group hosts again.
     const withoutExpandedRows = (groups: StreamPresentation["groupsByHostId"]) => ({
-      size: groups.size - [...turns.nestedItemIds].filter((id) => groups.has(id)).length,
+      get size() {
+        let size = groups.size;
+        for (const id of turns.nestedItemIds) {
+          if (groups.has(id)) size--;
+        }
+        return size;
+      },
       get: (id: string) => (turns.nestedItemIds.has(id) ? undefined : groups.get(id)),
       has: (id: string) => !turns.nestedItemIds.has(id) && groups.has(id),
     });

@@ -3,6 +3,7 @@ import type { StreamItem, ToolCallItem } from "@/types/stream";
 import {
   prepareToolCallHistory,
   projectToolCallDetailLevel,
+  type PreparedToolCallHistory,
 } from "@/tool-calls/detail-level/projection";
 import { findMountedWindowStart, getMountedRecentStreamItems } from "./history-window";
 import { layoutStream } from "./layout";
@@ -13,7 +14,6 @@ import { resolveStreamRenderStrategy } from "./strategy-resolver";
 // does per delta on a long timeline, without React:
 //   npx vitest bench --project unit src/agent-stream/stream-tick.bench.ts
 
-const TIMELINE_ITEMS = 2_000;
 const TICKS = 200;
 
 // Exported so results stay observable: without a sink the optimizer may delete
@@ -83,11 +83,14 @@ function buildHeads(base: StreamItem[], ticks: number): StreamItem[][] {
   return heads;
 }
 
-function runTicks(input: { tail: StreamItem[]; historyStart: number; heads: StreamItem[][] }) {
-  const { tail, historyStart, heads } = input;
+function runTicks(input: {
+  tail: StreamItem[];
+  historyStart: number;
+  heads: StreamItem[][];
+  prepared: PreparedToolCallHistory;
+}) {
+  const { tail, historyStart, heads, prepared } = input;
   const strategy = resolveStreamRenderStrategy({ platform: "web", isMobileBreakpoint: false });
-  const prepared = prepareToolCallHistory("overview", tail);
-  const boundaryId = tail[historyStart]?.id ?? null;
   const activeTurnStartedAt = tail.at(-1)?.timestamp ?? null;
   for (const head of heads) {
     const projected = projectToolCallDetailLevel({
@@ -97,9 +100,6 @@ function runTicks(input: { tail: StreamItem[]; historyStart: number; heads: Stre
       preparedHistory: prepared,
       isTurnActive: true,
     });
-    const boundaryIndex = boundaryId
-      ? projected.tail.findIndex((item) => item.id === boundaryId)
-      : -1;
     const model = buildAgentStreamRenderModel({
       isTurnActive: true,
       activeTurnStartedAt,
@@ -107,7 +107,7 @@ function runTicks(input: { tail: StreamItem[]; historyStart: number; heads: Stre
       head: projected.head,
       platform: "web",
       isMobileBreakpoint: false,
-      historyStart: boundaryIndex >= 0 ? boundaryIndex : historyStart,
+      historyStart,
     });
     const layout = layoutStream({
       strategy,
@@ -120,18 +120,24 @@ function runTicks(input: { tail: StreamItem[]; historyStart: number; heads: Stre
   }
 }
 
-const tail = buildTimeline(TIMELINE_ITEMS);
-const heads = buildHeads(tail, TICKS);
-const defaultWindowStart = findMountedWindowStart({
-  items: tail,
-  minMountedCount: getMountedRecentStreamItems(),
-});
+for (const count of [2_000, 40_000]) {
+  const tail = buildTimeline(count);
+  const heads = buildHeads(tail, TICKS);
+  const prepared = prepareToolCallHistory("overview", tail);
+  if (!prepared) throw new Error("Could not prepare overview history");
+  // The retained rows never change in this workload, so the view computes
+  // its initial boundary once on the projected tail.
+  const defaultWindowStart = findMountedWindowStart({
+    items: prepared.grouped.tail,
+    minMountedCount: getMountedRecentStreamItems(),
+  });
 
-describe(`${TICKS} streamed deltas over a ${TIMELINE_ITEMS}-item timeline`, () => {
-  bench("default mounted window (recent items only)", () => {
-    runTicks({ tail, historyStart: defaultWindowStart, heads });
+  describe(`${TICKS} streamed deltas over a ${count}-item timeline`, () => {
+    bench("default mounted window (recent items only)", () => {
+      runTicks({ tail, historyStart: defaultWindowStart, heads, prepared });
+    });
+    bench("history fully revealed (scrolled to top)", () => {
+      runTicks({ tail, historyStart: 0, heads, prepared });
+    });
   });
-  bench("history fully revealed (scrolled to top)", () => {
-    runTicks({ tail, historyStart: 0, heads });
-  });
-});
+}
