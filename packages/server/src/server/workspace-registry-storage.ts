@@ -4,6 +4,7 @@ import type { DaemonDatabase, SchemaModule } from "./database/index.js";
 export const WORKSPACE_REGISTRY_READER_VERSION = 5;
 
 const ACTIVE_WORKSPACE = "coalesce(json_extract(record, '$.archivedAt'), '') = ''";
+const WORKSPACE_PROJECT = "json_extract(record, '$.projectId')";
 
 export const workspaceRegistrySchema: SchemaModule = {
   name: "workspace_registry",
@@ -28,6 +29,13 @@ export const workspaceRegistrySchema: SchemaModule = {
         sql.exec(
           `CREATE INDEX workspace_registry_active ON workspace_registry_records(position)
           WHERE ${ACTIVE_WORKSPACE}`,
+        ),
+    },
+    {
+      up: (sql) =>
+        sql.exec(
+          `CREATE INDEX workspace_registry_active_project
+          ON workspace_registry_records(${WORKSPACE_PROJECT}, position) WHERE ${ACTIVE_WORKSPACE}`,
         ),
     },
   ],
@@ -71,6 +79,18 @@ export class SqliteWorkspaceRegistryStorage<T> {
         id,
       );
       return row ? JSON.parse(row.record) : undefined;
+    });
+  }
+
+  readActiveProject(projectId: string, read: (id: string, json: string) => void): void {
+    this.database.read((sql) => {
+      for (const row of sql.iterate<{ id: string; record: string }>(
+        `SELECT id, record FROM workspace_registry_records
+        WHERE ${ACTIVE_WORKSPACE} AND ${WORKSPACE_PROJECT} = ? ORDER BY position`,
+        projectId,
+      )) {
+        read(row.id, row.record);
+      }
     });
   }
 
