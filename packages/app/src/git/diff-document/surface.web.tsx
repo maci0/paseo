@@ -129,9 +129,7 @@ export function DiffSurface(props: DiffSurfaceProps) {
   const canvasWindowRef = useRef({ top: 0, height: 0 });
   const [viewport, setViewport] = useState({ width: 0, height: 0 });
   const [fileWindowTop, setFileWindowTop] = useState(0);
-  const [interactionFiles, setInteractionFiles] = useState<
-    ReturnType<typeof buildDiffDocumentModel>["files"]
-  >([]);
+  const requestedFileWindowTopRef = useRef(0);
   const [hasSelection, setHasSelection] = useState(false);
   const [contextHit, setContextHit] = useState<Extract<DiffHit, { kind: "cell" }> | null>(null);
   const [hoveredAffordance, setHoveredAffordance] = useState<{
@@ -183,6 +181,9 @@ export function DiffSurface(props: DiffSurfaceProps) {
   const measurement =
     readyTypographyResource === typographyResource ? typographyResource.measureText : null;
   const reviewActions = props.mode.kind === "working" ? props.mode.reviewActions : undefined;
+  // A wider window skips rebuilds within tall files while keeping per-file controls bounded.
+  const tallFileWindowViewports = props.displayPreferences.wrapLines ? 32 : 20;
+  const windowViewports = props.files.length <= 4 ? tallFileWindowViewports : 2;
   const model = useMemo(() => {
     if (!loadedTypography || !measurement) {
       return emptyDiffDocumentModel({
@@ -206,7 +207,11 @@ export function DiffSurface(props: DiffSurfaceProps) {
         binary: t("workspace.git.diff.binaryFile"),
         tooLarge: t("workspace.git.diff.tooLarge"),
       },
-      materializationWindow: diffMaterializationWindow(fileWindowTop, viewport.height),
+      materializationWindow: diffMaterializationWindow(
+        fileWindowTop,
+        viewport.height,
+        windowViewports,
+      ),
       materializationAnchor: previousModelRef.current
         ? captureScrollAnchor(previousModelRef.current, scrollTopRef.current)
         : null,
@@ -226,9 +231,20 @@ export function DiffSurface(props: DiffSurfaceProps) {
     loadedTypography,
     viewport.width,
     viewport.height,
+    windowViewports,
     workspaceCache,
   ]);
   modelRef.current = model;
+  const interactionFiles = useMemo(
+    () =>
+      resolveVisibleFileSections({
+        files: model.files,
+        scrollTop: fileWindowTop,
+        viewportHeight: viewport.height * (windowViewports - 1),
+        overscan: viewport.height * 2,
+      }).files,
+    [fileWindowTop, model.files, viewport.height, windowViewports],
+  );
 
   const paintStickyHeaderPool = useCallback(
     (currentModel: ReturnType<typeof buildDiffDocumentModel>, scrollTop: number) => {
@@ -464,29 +480,20 @@ export function DiffSurface(props: DiffSurfaceProps) {
       props.files.map((file) => file.path),
     );
   }, [props.files]);
-  const updateInteractionFiles = useCallback(
+  const updateFileWindow = useCallback(
     (scrollTop: number) => {
-      const windowTop = diffInteractionWindowTop(scrollTop, viewport.height);
-      setFileWindowTop((current) => (current === windowTop ? current : windowTop));
-      const next = resolveVisibleFileSections({
-        files: model.files,
-        scrollTop: windowTop,
-        viewportHeight: viewport.height,
-        overscan: viewport.height * 2,
-      }).files;
-      setInteractionFiles((current) =>
-        current.length === next.length && current[0] === next[0] && current.at(-1) === next.at(-1)
-          ? current
-          : next,
-      );
+      const windowTop = diffInteractionWindowTop(scrollTop, viewport.height, windowViewports);
+      if (requestedFileWindowTopRef.current === windowTop) return;
+      requestedFileWindowTopRef.current = windowTop;
+      setFileWindowTop(windowTop);
     },
-    [model.files, viewport.height],
+    [viewport.height, windowViewports],
   );
   useLayoutEffect(() => {
     schedulePaint();
     paintStickyHeaderPool(model, scrollTopRef.current);
-    updateInteractionFiles(scrollTopRef.current);
-  }, [model, paintStickyHeaderPool, schedulePaint, updateInteractionFiles]);
+    updateFileWindow(scrollTopRef.current);
+  }, [model, paintStickyHeaderPool, schedulePaint, updateFileWindow]);
   useEffect(
     () => () => {
       if (frameRef.current !== null) cancelAnimationFrame(frameRef.current);
@@ -522,7 +529,7 @@ export function DiffSurface(props: DiffSurfaceProps) {
         activeHeaderPathRef.current = null;
         schedulePaint();
       }
-      updateInteractionFiles(scrollTop);
+      updateFileWindow(scrollTop);
       if (hasHoveredAffordanceRef.current) {
         hasHoveredAffordanceRef.current = false;
         setHoveredAffordance(null);
@@ -548,7 +555,7 @@ export function DiffSurface(props: DiffSurfaceProps) {
       const nextTop = Math.round(requestedTop * ratio) / ratio;
       if (nextTop !== currentWindow.top) schedulePaint(false);
     },
-    [paintStickyHeaderPool, schedulePaint, updateInteractionFiles, viewport.height],
+    [paintStickyHeaderPool, schedulePaint, updateFileWindow, viewport.height],
   );
   useEffect(() => {
     const scroll = scrollRef.current;
@@ -950,7 +957,7 @@ export function DiffSurface(props: DiffSurfaceProps) {
                 onScroll={handleHorizontalScroll}
               />
             ))}
-          {props.mode.kind === "working" && reviewActions
+          {reviewActions && (reviewActions.editor || reviewActions.commentsByTarget.size > 0)
             ? model.rows.map((row) => {
                 if (row.kind !== "line" || row.reviewHeight === 0) return null;
                 const columnWidth = model.viewportWidth / row.cells.length;

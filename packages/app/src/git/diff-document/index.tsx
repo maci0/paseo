@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import { withUnistyles } from "react-native-unistyles";
 import { RenderProfile } from "@/utils/render-profiler";
 import { createDiffPalette, retainDiffPalette } from "./palette";
@@ -13,6 +13,7 @@ type ThemedDiffDocumentProps = DiffDocumentProps & {
 };
 
 const EMPTY_PATHS: string[] = [];
+const EMPTY_PATH_SET: ReadonlySet<string> = new Set();
 
 function ThemedDiffDocument(props: ThemedDiffDocumentProps) {
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
@@ -21,7 +22,7 @@ function ThemedDiffDocument(props: ThemedDiffDocumentProps) {
   const palette = paletteRef.current;
   const collapseState = props.mode.kind === "working" ? props.collapseState : null;
   const paths = collapseState?.paths ?? EMPTY_PATHS;
-  const collapsedFilePaths = useMemo(() => new Set(paths), [paths]);
+  const collapsedFilePaths = collapseState?.pathSet ?? EMPTY_PATH_SET;
   const toggleFile = useCallback(
     (path: string) => {
       if (!collapseState) return;

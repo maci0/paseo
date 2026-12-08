@@ -67,8 +67,7 @@ const HOST_DIV_STYLE: CSSProperties = {
 
 interface TerminalTouchFocus {
   pointerId: number;
-  x: number;
-  y: number;
+  stopTracking: () => void;
 }
 
 function buildXtermThemeKey(theme: ITheme): string {
@@ -350,73 +349,44 @@ export default function TerminalEmulator({
     const VERTICAL_CANCEL_PX = 12;
     const HORIZONTAL_DOMINANCE_RATIO = 1.2;
 
-    let tracking = false;
     let activePointerId: number | null = null;
     let startX = 0;
     let startY = 0;
-    let fired = false;
 
     const reset = () => {
-      tracking = false;
       activePointerId = null;
-      startX = 0;
-      startY = 0;
-      fired = false;
-    };
-
-    const shouldTreatAsVertical = (dx: number, dy: number) => {
-      const absDx = Math.abs(dx);
-      const absDy = Math.abs(dy);
-      if (absDy < VERTICAL_CANCEL_PX) {
-        return false;
-      }
-      return absDy > absDx;
-    };
-
-    const shouldTreatAsHorizontal = (dx: number, dy: number) => {
-      const absDx = Math.abs(dx);
-      const absDy = Math.abs(dy);
-      if (absDx < SWIPE_MIN_PX) {
-        return false;
-      }
-      if (absDy === 0) {
-        return true;
-      }
-      return absDx / absDy >= HORIZONTAL_DOMINANCE_RATIO;
+      root.removeEventListener("pointermove", onPointerMove);
     };
 
     const onPointerDown = (event: PointerEvent) => {
       if (!event.isPrimary) {
         return;
       }
-      tracking = true;
-      fired = false;
       activePointerId = event.pointerId;
       startX = event.clientX;
       startY = event.clientY;
+      root.addEventListener("pointermove", onPointerMove, { passive: false });
     };
 
     const onPointerMove = (event: PointerEvent) => {
-      if (!tracking || fired) {
-        return;
-      }
-      if (activePointerId !== null && event.pointerId !== activePointerId) {
+      if (event.pointerId !== activePointerId) {
         return;
       }
 
       const dx = event.clientX - startX;
-      const dy = event.clientY - startY;
+      const absDx = Math.abs(dx);
+      const absDy = Math.abs(event.clientY - startY);
 
-      if (shouldTreatAsVertical(dx, dy)) {
+      if (absDy >= VERTICAL_CANCEL_PX && absDy > absDx) {
         reset();
         return;
       }
 
-      if (!shouldTreatAsHorizontal(dx, dy)) {
+      if (absDx < SWIPE_MIN_PX || absDx / absDy < HORIZONTAL_DOMINANCE_RATIO) {
         return;
       }
 
-      fired = true;
+      reset();
 
       if (dx > 0) {
         onSwipeRight?.();
@@ -429,30 +399,19 @@ export default function TerminalEmulator({
       }
     };
 
-    const onPointerUp = (event: PointerEvent) => {
-      if (activePointerId !== null && event.pointerId !== activePointerId) {
-        return;
-      }
-      reset();
-    };
-
-    const onPointerCancel = (event: PointerEvent) => {
-      if (activePointerId !== null && event.pointerId !== activePointerId) {
-        return;
-      }
-      reset();
+    const onPointerEnd = (event: PointerEvent) => {
+      if (event.pointerId === activePointerId) reset();
     };
 
     root.addEventListener("pointerdown", onPointerDown, { passive: true });
-    root.addEventListener("pointermove", onPointerMove, { passive: false });
-    root.addEventListener("pointerup", onPointerUp, { passive: true });
-    root.addEventListener("pointercancel", onPointerCancel, { passive: true });
+    root.addEventListener("pointerup", onPointerEnd, { passive: true });
+    root.addEventListener("pointercancel", onPointerEnd, { passive: true });
 
     return () => {
       root.removeEventListener("pointerdown", onPointerDown);
-      root.removeEventListener("pointermove", onPointerMove);
-      root.removeEventListener("pointerup", onPointerUp);
-      root.removeEventListener("pointercancel", onPointerCancel);
+      reset();
+      root.removeEventListener("pointerup", onPointerEnd);
+      root.removeEventListener("pointercancel", onPointerEnd);
     };
   }, [onSwipeLeft, onSwipeRight, swipeGesturesEnabled]);
 
@@ -570,45 +529,58 @@ export default function TerminalEmulator({
   }, []);
 
   const touchFocusRef = useRef<TerminalTouchFocus | null>(null);
+  const clearTouchFocus = useCallback(() => {
+    const touch = touchFocusRef.current;
+    touchFocusRef.current = null;
+    touch?.stopTracking();
+    return touch;
+  }, []);
+  useEffect(
+    () => () => {
+      clearTouchFocus();
+    },
+    [clearTouchFocus, streamKey],
+  );
 
   const handleRootPointerDown = useCallback(
-    (event: ReactPointerEvent) => {
+    (event: ReactPointerEvent<HTMLDivElement>) => {
       onFocus?.();
-      touchFocusRef.current = null;
+      clearTouchFocus();
       if (event.pointerType !== "touch") {
         runtimeRef.current?.focus();
         return;
       }
       // Focusing before a touch becomes a tap opens the keyboard during a scroll.
       if (event.isPrimary) {
+        const { currentTarget: root, pointerId, clientX: x, clientY: y } = event;
+        const onMove = (move: PointerEvent) => {
+          if (move.pointerId !== pointerId || Math.hypot(move.clientX - x, move.clientY - y) <= 8) {
+            return;
+          }
+          clearTouchFocus();
+          runtimeRef.current?.suppressAutomaticKeyboard();
+        };
+        root.addEventListener("pointermove", onMove, { passive: true });
         touchFocusRef.current = {
-          pointerId: event.pointerId,
-          x: event.clientX,
-          y: event.clientY,
+          pointerId,
+          stopTracking: () => root.removeEventListener("pointermove", onMove),
         };
       }
     },
-    [onFocus],
+    [clearTouchFocus, onFocus],
   );
 
-  const handleRootPointerMove = useCallback((event: ReactPointerEvent) => {
-    const touch = touchFocusRef.current;
-    if (touch?.pointerId !== event.pointerId) return;
-    if (Math.hypot(event.clientX - touch.x, event.clientY - touch.y) > 8) {
-      touchFocusRef.current = null;
-      runtimeRef.current?.suppressAutomaticKeyboard();
-    }
-  }, []);
-
-  const handleRootPointerUp = useCallback((event: ReactPointerEvent) => {
-    const touch = touchFocusRef.current;
-    touchFocusRef.current = null;
-    if (touch?.pointerId === event.pointerId) runtimeRef.current?.focus();
-  }, []);
+  const handleRootPointerUp = useCallback(
+    (event: ReactPointerEvent) => {
+      const touch = clearTouchFocus();
+      if (touch?.pointerId === event.pointerId) runtimeRef.current?.focus();
+    },
+    [clearTouchFocus],
+  );
 
   const handleRootPointerCancel = useCallback(() => {
-    touchFocusRef.current = null;
-  }, []);
+    clearTouchFocus();
+  }, [clearTouchFocus]);
 
   const handleRootContextMenu = useCallback(
     (event: ReactMouseEvent) => {
@@ -641,7 +613,6 @@ export default function TerminalEmulator({
       data-terminal-scrollbar-root="true"
       style={rootDivStyle}
       onPointerDown={handleRootPointerDown}
-      onPointerMove={handleRootPointerMove}
       onPointerUp={handleRootPointerUp}
       onPointerCancel={handleRootPointerCancel}
       onContextMenu={handleRootContextMenu}
