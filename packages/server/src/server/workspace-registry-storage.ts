@@ -156,6 +156,7 @@ export class SqliteWorkspaceRegistryStorage<T> {
   }
 
   readProjectActivity(projectId: string): Promise<WorkspaceActivityRecord[] | null> {
+    let lastCreatedAt: string | undefined;
     return this.readActiveBatches<
       { id: string; workspaceId: unknown; createdAt: unknown; backgroundType: string | null },
       WorkspaceActivityRecord
@@ -171,10 +172,11 @@ export class SqliteWorkspaceRegistryStorage<T> {
           !isWorkspaceBackgroundType(row.backgroundType)
         )
           return null;
+        if (row.createdAt !== lastCreatedAt) lastCreatedAt = row.createdAt;
         return {
           workspaceId: row.id,
           projectId,
-          createdAt: row.createdAt,
+          createdAt: lastCreatedAt,
           background: row.backgroundType === "true",
         };
       },
