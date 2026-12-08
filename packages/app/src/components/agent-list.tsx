@@ -469,6 +469,8 @@ export function AgentList({
         renderItem={renderItem}
         showsVerticalScrollIndicator={false}
         keyboardShouldPersistTaps="handled"
+        // A small web overscan keeps the recent History rows responsive on large pages.
+        windowSize={isWeb ? 3 : undefined}
         ListFooterComponent={listFooterComponent}
         refreshControl={refreshControl}
       />
