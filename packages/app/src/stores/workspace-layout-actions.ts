@@ -2407,6 +2407,15 @@ function findMissingParentEndpoints(
     missing.add(parentId);
   }
   for (const pane of collectAllPanesIncludingHidden(root)) {
+    if (missing.size === 1) {
+      for (const tabId of missing) {
+        if (hasPaneTab(pane.tabIds, tabId)) {
+          missing.delete(tabId);
+          return missing;
+        }
+      }
+      continue;
+    }
     for (const tab of (pane as SplitPaneInternal).tabs) {
       if (missing.delete(tab.tabId) && missing.size === 0) return missing;
     }
