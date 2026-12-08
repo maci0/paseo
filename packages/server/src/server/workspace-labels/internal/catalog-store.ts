@@ -7,6 +7,7 @@ import type { PersistedWorkspaceRecord } from "../../workspace-registry.js";
 
 interface WorkspaceLabelCompoundRegistry {
   blockAllMutationsUntilRestart(): void;
+  countLabelAssignments(key: string): Promise<number>;
   commitWorkspaceLabelMutation<TResult>(input: {
     stage: (records: ReadonlyMap<string, PersistedWorkspaceRecord>) => {
       updates: readonly PersistedWorkspaceRecord[];
@@ -84,6 +85,12 @@ export class WorkspaceLabelCatalogStore {
   async list(): Promise<WorkspaceLabelDefinition[]> {
     await this.initialize();
     return this.labels.map((label) => ({ ...label }));
+  }
+
+  async countAssignments(key: string): Promise<number> {
+    await this.initialize();
+    if (this.blocked) throw new WorkspaceLabelStorageUncertainError();
+    return this.workspaces.countLabelAssignments(key);
   }
 
   async commit<TResult>(

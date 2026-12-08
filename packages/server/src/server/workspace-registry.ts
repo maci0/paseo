@@ -1,4 +1,5 @@
 import type { JsonValue } from "@getpaseo/protocol/agent-types";
+import { workspaceLabelKey } from "@getpaseo/protocol/workspace-labels";
 import { promises as fs } from "node:fs";
 import { resolve as resolvePath } from "node:path";
 
@@ -244,6 +245,7 @@ class FileBackedRegistry<TRecord extends RegistryRecord> {
   private loaded = false;
   private loadPromise: Promise<void> | null = null;
   private readonly cache = new Map<string, TRecord>();
+  protected onRecordChange?: (previous: TRecord | undefined, next: TRecord | null) => void;
   private mutationQueue: Promise<void> = Promise.resolve();
   private mutationsBlockedUntilRestart = false;
   private readonly storage: SqliteWorkspaceRegistryStorage<TRecord> | undefined;
@@ -373,11 +375,13 @@ class FileBackedRegistry<TRecord extends RegistryRecord> {
   }
 
   private applyRecord(id: string, next: TRecord | null): boolean {
-    const reactivated = Boolean(this.cache.get(id)?.archivedAt && next && !next.archivedAt);
+    const previous = this.cache.get(id);
+    const reactivated = Boolean(previous?.archivedAt && next && !next.archivedAt);
     if (next) this.cache.set(id, next);
     else this.cache.delete(id);
     if (next && !next.archivedAt) this.activeIds.add(id);
     else this.activeIds.delete(id);
+    this.onRecordChange?.(previous, next);
     return reactivated;
   }
 
@@ -475,6 +479,12 @@ class FileBackedRegistry<TRecord extends RegistryRecord> {
       input.afterCommit();
       return result;
     });
+  }
+
+  protected readCommittedRecords<TResult>(
+    read: (records: ReadonlyMap<string, TRecord>) => TResult,
+  ): Promise<TResult> {
+    return this.withMutation(async () => read(this.cache));
   }
 
   private async withMutation<TResult>(mutate: () => Promise<TResult>): Promise<TResult> {
@@ -650,6 +660,17 @@ export class FileBackedWorkspaceRegistry
   extends FileBackedRegistry<PersistedWorkspaceRecord>
   implements WorkspaceRegistry
 {
+  private labelCounts: Map<string, number> | undefined;
+
+  protected override onRecordChange = (
+    previous: PersistedWorkspaceRecord | undefined,
+    next: PersistedWorkspaceRecord | null,
+  ) => {
+    if (!this.labelCounts) return;
+    this.adjustLabelCounts(this.labelCounts, previous?.labels, -1);
+    this.adjustLabelCounts(this.labelCounts, next?.labels, 1);
+  };
+
   private readonly mutationListeners = new Set<
     (mutation: WorkspaceMutation) => void | Promise<void>
   >();
@@ -683,6 +704,30 @@ export class FileBackedWorkspaceRegistry
         : undefined,
       writeRecords: options?.writeRecords,
     });
+  }
+
+  countLabelAssignments(key: string): Promise<number> {
+    return this.readCommittedRecords((records) => {
+      if (!this.labelCounts) {
+        const counts = new Map<string, number>();
+        for (const record of records.values()) this.adjustLabelCounts(counts, record.labels, 1);
+        this.labelCounts = counts;
+      }
+      return this.labelCounts.get(key) ?? 0;
+    });
+  }
+
+  private adjustLabelCounts(
+    counts: Map<string, number>,
+    labels: readonly string[] | undefined,
+    delta: -1 | 1,
+  ): void {
+    if (!labels?.length) return;
+    for (const key of new Set(labels.map(workspaceLabelKey))) {
+      const count = (counts.get(key) ?? 0) + delta;
+      if (count === 0) counts.delete(key);
+      else counts.set(key, count);
+    }
   }
 
   listAtPath(cwd: string): Promise<PersistedWorkspaceRecord[]> {
