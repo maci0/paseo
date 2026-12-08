@@ -1,5 +1,5 @@
 import { writeFile } from "node:fs/promises";
-import type { CDPSession, Page } from "@playwright/test";
+import type { CDPSession, Page, TestInfo } from "@playwright/test";
 import { test, expect } from "../support/fixtures";
 import { openAgentRoute } from "../support/helpers/mock-agent";
 import { connectSeedClient } from "../support/helpers/seed-client";
@@ -34,6 +34,43 @@ async function measure(cdp: CDPSession, action: () => Promise<void>) {
     styleMs: ms("RecalcStyleDuration"),
     automationWallMs,
   };
+}
+
+async function observeActions(cdp: CDPSession, testInfo: TestInfo) {
+  const collectCpuProfile = process.env.PASEO_SIDEBAR_INTERACTION_CPU_PROFILE === "1";
+  const profiledAction = process.env.PASEO_SIDEBAR_INTERACTION_PROFILE_ACTION;
+  if (collectCpuProfile || profiledAction) await cdp.send("Profiler.enable");
+  if (collectCpuProfile && !profiledAction) {
+    await cdp.send("Profiler.start");
+  }
+  const byAction: Record<string, Awaited<ReturnType<typeof measure>>[]> = {};
+  async function saveCpuProfile(name: string) {
+    const { profile } = await cdp.send("Profiler.stop");
+    const path = testInfo.outputPath(name);
+    await writeFile(path, JSON.stringify(profile));
+    await testInfo.attach(name, { path, contentType: "application/json" });
+  }
+
+  async function sample(action: string, operation: () => Promise<void>) {
+    const results = (byAction[action] ??= []);
+    const capture = action === profiledAction;
+    if (capture) await cdp.send("Profiler.start");
+    results.push(await measure(cdp, operation));
+    if (capture) await saveCpuProfile(`${action}-${results.length}.cpuprofile`);
+  }
+
+  function finish() {
+    if (profiledAction) {
+      expect(
+        byAction[profiledAction]?.length ?? 0,
+        `No samples for ${profiledAction}`,
+      ).toBeGreaterThan(0);
+    } else if (collectCpuProfile) {
+      return saveCpuProfile("sidebar-interaction.cpuprofile");
+    }
+  }
+
+  return { byAction, sample, finish };
 }
 
 async function point(page: Page, testId: string) {
@@ -327,15 +364,7 @@ test("profile populated sidebar interactions", async ({ page }, testInfo) => {
     );
     const cdp = await page.context().newCDPSession(page);
     await cdp.send("Performance.enable");
-    const collectCpuProfile = process.env.PASEO_SIDEBAR_INTERACTION_CPU_PROFILE === "1";
-    if (collectCpuProfile) {
-      await cdp.send("Profiler.enable");
-      await cdp.send("Profiler.start");
-    }
-    const byAction: Record<string, Awaited<ReturnType<typeof measure>>[]> = {};
-    async function sample(action: string, operation: () => Promise<void>) {
-      (byAction[action] ??= []).push(await measure(cdp, operation));
-    }
+    const { byAction, sample, finish } = await observeActions(cdp, testInfo);
 
     for (let index = 0; index < samples; index++) {
       const target = targets[index % targets.length]!;
@@ -405,15 +434,7 @@ test("profile populated sidebar interactions", async ({ page }, testInfo) => {
     await sampleProjectWorkspace(page, sample);
     await sampleNewChat(page, sample);
 
-    if (collectCpuProfile) {
-      const { profile } = await cdp.send("Profiler.stop");
-      const path = testInfo.outputPath("sidebar-interaction.cpuprofile");
-      await writeFile(path, JSON.stringify(profile));
-      await testInfo.attach("sidebar-interaction.cpuprofile", {
-        path,
-        contentType: "application/json",
-      });
-    }
+    await finish();
 
     if (cachedLayouts > 0) {
       const retained = await page.evaluate((prefix) => {
