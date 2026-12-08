@@ -401,7 +401,7 @@ async function sampleExplorerResize(
   return widths;
 }
 
-async function sampleCachedLayoutRestore(page: Page, tabTestId: string) {
+async function sampleCachedLayoutRestore(page: Page, tabTestId: string, testInfo: TestInfo) {
   await page.addInitScript((testId) => {
     const navigation = performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming;
     if (navigation.type !== "reload") return;
@@ -431,6 +431,7 @@ async function sampleCachedLayoutRestore(page: Page, tabTestId: string) {
         () => performance.getEntriesByName("paseo-restored-chat-selection")[0]!.startTime,
       ),
     );
+    await writeFile(testInfo.outputPath("cached-layout-reloads.json"), JSON.stringify(timings));
   }
   return timings;
 }
@@ -509,7 +510,7 @@ test("profile populated sidebar interactions", async ({ page }, testInfo) => {
         },
         { count: cachedLayouts, prefix: cachedLayoutPrefix },
       );
-      cachedLayoutRestoreMs = await sampleCachedLayoutRestore(page, initialTabId);
+      cachedLayoutRestoreMs = await sampleCachedLayoutRestore(page, initialTabId, testInfo);
     }
     const restoredChatTabs = await page
       .getByTestId("workspace-tabs-scroll")
