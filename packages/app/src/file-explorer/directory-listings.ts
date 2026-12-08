@@ -1,4 +1,5 @@
 import type { AgentFileExplorerState, ExplorerDirectory } from "@/stores/session-store";
+import type { WorkspaceExplorerCache } from "./workspace-cache";
 
 export const DIRECTORY_LISTING_INVALIDATED = Symbol("directory-listing-invalidated");
 export type DirectoryListingResult =
@@ -28,13 +29,13 @@ function createExplorerState(): AgentFileExplorerState {
 }
 
 export function updateExplorerWorkspaceEntry(
-  workspaces: Map<string, AgentFileExplorerState>,
+  workspaces: WorkspaceExplorerCache,
   key: string,
   update: (state: AgentFileExplorerState) => AgentFileExplorerState,
-): Map<string, AgentFileExplorerState> {
+): WorkspaceExplorerCache {
   const current = workspaces.get(key);
   const next = update(current ?? createExplorerState());
-  return next === current ? workspaces : new Map(workspaces).set(key, next);
+  return next === current ? workspaces : workspaces.with(key, next);
 }
 
 export async function reloadExplorerDirectoryBatch({
