@@ -144,6 +144,26 @@ describe("directory listings across Refresh", () => {
     }
   });
 
+  it("retains unchanged listing snapshots after a refresh and detects metadata edits", async () => {
+    const root = directory(".", ["index.ts"]);
+    const docs = directory("docs", ["README.md"]);
+    const directories = new Map([
+      [".", root],
+      ["docs", docs],
+    ]);
+    const model = explorer(directories);
+
+    await model.load(".", Promise.resolve(structuredClone(root)));
+    expect(model.state().directories).toBe(directories);
+    await model.reload(["docs"], async () => structuredClone(docs));
+    expect(model.state().directories).toBe(directories);
+
+    const changed = structuredClone(docs);
+    changed.entries[0]!.modifiedAt = "2026-02-01T00:00:00.000Z";
+    await model.reload(["docs"], async () => changed);
+    expect(model.state().directories.get("docs")).toBe(changed);
+  });
+
   it("keeps a newer individual listing when the folder batch finishes", async () => {
     const model = explorer();
     const old = deferred<ExplorerDirectory>();
