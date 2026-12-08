@@ -1,3 +1,4 @@
+import { PanelPathCatalog } from "./path-catalog";
 import { subscribeMobilePanelSelection } from "@/mobile-panels/selection";
 import { beforeEach, describe, expect, it } from "vitest";
 import { usePanelStore } from ".";
@@ -64,6 +65,21 @@ it("preserves the JSON envelope when cached panel paths are reused or replaced",
   }
 });
 
+it("round-trips changed path buckets without mutating earlier snapshots", () => {
+  const restored = PanelPathCatalog.fromRecord({ workspace: ["src"], other: ["docs"] });
+  const changed = restored.set("workspace", ["lib"]).set("__proto__", ["special"]);
+  expect(changed.get("other")).toBe(restored.get("other"));
+  expect(restored.get("workspace")).toEqual(["src"]);
+  expect(
+    PanelPathCatalog.fromRecord(JSON.parse(JSON.stringify(changed.toRecord()))).get("__proto__"),
+  ).toEqual(["special"]);
+  expect(changed.toRecord()).toEqual({
+    workspace: ["lib"],
+    other: ["docs"],
+    ["__proto__"]: ["special"],
+  });
+});
+
 it("skips repeated workspace paths while saving real changes", () => {
   const panels = usePanelStore.getState();
   const workspace = "repeat-path-fixture";
@@ -76,7 +92,7 @@ it("skips repeated workspace paths while saving real changes", () => {
   panels.setCollapsedFilePathsForWorkspace(workspace, ["file"]);
   expect(usePanelStore.getState()).toBe(saved);
   panels.setExpandedPathsForWorkspace(workspace, ["."]);
-  expect(usePanelStore.getState().expandedPathsByWorkspace[workspace]).toEqual(["."]);
+  expect(usePanelStore.getState().expandedPathsByWorkspace.get(workspace)).toEqual(["."]);
 });
 
 describe("panel-store migration", () => {
