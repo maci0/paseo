@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from "react";
+import { memo, useCallback, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -18,7 +18,7 @@ import {
 } from "@/components/ui/floating-action-button";
 import { ChangedFilesTree } from "@/git/changed-files-tree";
 import type { WorkingDiffMode } from "@/git/diff-document";
-import type { ParsedDiffFile } from "@/git/use-diff-query";
+import type { DiffFileHeader } from "@/git/diff-snapshot";
 import { ICON_SIZE, SPACING, type Theme } from "@/styles/theme";
 
 // The sheet header indents its leading glyph by the sheet's own content inset,
@@ -42,13 +42,13 @@ const foregroundMutedIconColorMapping = (theme: Theme) => ({
 export const JUMP_TO_FILE_CLEARANCE = FLOATING_ACTION_BUTTON_CLEARANCE;
 
 export interface JumpToFileProps {
-  files: ParsedDiffFile[];
+  files: DiffFileHeader[];
   mode: WorkingDiffMode;
   onSelectFile: (path: string) => void;
 }
 
 /** Compact overview of a loaded diff: a floating action that opens the changed-files tree. */
-export function JumpToFile({ files, mode, onSelectFile }: JumpToFileProps) {
+export const JumpToFile = memo(function JumpToFile({ files, mode, onSelectFile }: JumpToFileProps) {
   const { t } = useTranslation();
   const { bottom } = useSafeAreaInsets();
   const [isOpen, setIsOpen] = useState(false);
@@ -106,7 +106,7 @@ export function JumpToFile({ files, mode, onSelectFile }: JumpToFileProps) {
       </AdaptiveModalSheet>
     </>
   );
-}
+});
 
 const styles = StyleSheet.create((theme) => ({
   // Rows own their rails, so the sheet's horizontal inset is zeroed here.

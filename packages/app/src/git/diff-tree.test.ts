@@ -1,9 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
+  areAllDiffFilesCollapsed,
   buildDiffTree,
-  collectDirPaths,
+  indexDiffFolderPaths,
+  computeDirStats,
   compressSingleChildChains,
   flattenDiffTree,
+  indexVisibleDiffRows,
   type DiffTreeRow,
 } from "./diff-tree";
 import type { ParsedDiffFile } from "@/git/use-diff-query";
@@ -151,9 +154,57 @@ describe("flattenDiffTree", () => {
   });
 });
 
-describe("collectDirPaths", () => {
-  it("returns every logical directory path in the compressed tree", () => {
-    const root = compressed(["packages/app/a.ts", "packages/server/b.ts"]);
-    expect(collectDirPaths(root).sort()).toEqual(["packages", "packages/app", "packages/server"]);
-  });
+it("finds compressed folder subtrees without including similarly named siblings", () => {
+  const root = compressed([
+    "packages/app/a.ts",
+    "packages/app/first/deep/b.ts",
+    "packages/application/c.ts",
+    "packages/server/d.ts",
+  ]);
+  const folderPaths = indexDiffFolderPaths(root);
+  expect(folderPaths("packages/app")).toEqual(["packages/app", "packages/app/first/deep"]);
+  expect(folderPaths("packages/application")).toEqual(["packages/application"]);
+  expect(folderPaths("packages/app/first")).toEqual([]);
+  expect(folderPaths("packages")).toEqual([
+    "packages",
+    "packages/app",
+    "packages/app/first/deep",
+    "packages/application",
+    "packages/server",
+  ]);
+});
+
+it("requires the current file paths to be collapsed even with stale entries", () => {
+  const files = [createFile("a"), createFile("b")];
+  expect(areAllDiffFilesCollapsed(files, new Set(["a", "old"]))).toBe(false);
+  expect(areAllDiffFilesCollapsed(files, new Set(["a", "b", "old"]))).toBe(true);
+  expect(areAllDiffFilesCollapsed([], new Set(["old"]))).toBe(false);
+});
+
+it("reuses full directory stats across collapse states", () => {
+  const root = compressed([createFile("src/a", 5), createFile("src/b", 2, 1)]);
+  const stats = computeDirStats(root);
+  expect(flattenDiffTree(root, new Set(["src"]), stats)).toMatchObject([
+    { kind: "folder", dirPath: "src", additions: 7, deletions: 1 },
+  ]);
+  expect(flattenDiffTree(root, new Set(), stats)).toHaveLength(3);
+});
+
+it("ranks the same rows as the flat list through nested collapse and expansion", () => {
+  const root = compressed([
+    "a.ts",
+    "z.ts",
+    "src/a.ts",
+    "src/sub/b.ts",
+    "src/sub/c.ts",
+    "lib/deep/a.ts",
+  ]);
+  const stats = computeDirStats(root);
+  for (const paths of [[], ["src"], ["src/sub"], ["src", "src/sub"], ["lib/deep", "stale"]]) {
+    const collapsed = new Set(paths);
+    const rows = indexVisibleDiffRows(root, collapsed, stats);
+    expect(Array.from({ length: rows.length }, (_, index) => rows.at(index))).toEqual(
+      flattenDiffTree(root, collapsed, stats),
+    );
+  }
 });

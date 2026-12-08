@@ -54,21 +54,24 @@ export interface DiffTreeFileRow {
 
 export type DiffTreeRow = DiffTreeFolderRow | DiffTreeFileRow;
 
+function compareTreeChildren(a: DiffTreeNode, b: DiffTreeNode): number {
+  if (a.kind !== b.kind) return a.kind === "dir" ? -1 : 1;
+  // Keep the order independent of the device locale.
+  if (a.name === b.name) return 0;
+  return a.name < b.name ? -1 : 1;
+}
+
 function sortTree(node: DiffTreeDirNode): void {
-  node.children.sort((a, b) => {
-    if (a.kind !== b.kind) {
-      // directories before files within a level
-      return a.kind === "dir" ? -1 : 1;
+  const { children } = node;
+  for (let index = 1; index < children.length; index++) {
+    if (compareTreeChildren(children[index - 1]!, children[index]!) > 0) {
+      children.sort(compareTreeChildren);
+      break;
     }
-    // Plain ASCII, not localeCompare: the order must not shift with the
-    // device locale, and every surface derives from this comparison.
-    if (a.name === b.name) return 0;
-    return a.name < b.name ? -1 : 1;
-  });
-  for (const child of node.children) {
-    if (child.kind === "dir") {
-      sortTree(child);
-    }
+  }
+  for (const child of children) {
+    if (child.kind === "file") break;
+    sortTree(child);
   }
 }
 
@@ -82,9 +85,9 @@ export function buildDiffTree(files: DiffFileHeader[]): DiffTreeDirNode {
     if (existing) {
       return existing;
     }
-    const parts = dirPath.split("/");
-    const name = parts[parts.length - 1];
-    const parentPath = parts.slice(0, -1).join("/");
+    const separator = dirPath.lastIndexOf("/");
+    const name = dirPath.slice(separator + 1);
+    const parentPath = separator < 0 ? "" : dirPath.slice(0, separator);
     const parent = ensureDir(parentPath);
     const node: DiffTreeDirNode = { kind: "dir", dirPath, name, children: [] };
     parent.children.push(node);
@@ -92,11 +95,14 @@ export function buildDiffTree(files: DiffFileHeader[]): DiffTreeDirNode {
     return node;
   }
 
-  for (const [fileIndex, file] of files.entries()) {
-    const parts = file.path.split("/");
-    const name = parts[parts.length - 1];
-    const dirPath = parts.slice(0, -1).join("/");
-    ensureDir(dirPath).children.push({ kind: "file", file, fileIndex, name });
+  let directory = root;
+  for (let fileIndex = 0; fileIndex < files.length; fileIndex++) {
+    const file = files[fileIndex]!;
+    const separator = file.path.lastIndexOf("/");
+    const name = file.path.slice(separator + 1);
+    const dirPath = separator < 0 ? "" : file.path.slice(0, separator);
+    if (dirPath !== directory.dirPath) directory = ensureDir(dirPath);
+    directory.children.push({ kind: "file", file, fileIndex, name });
   }
 
   sortTree(root);
@@ -110,14 +116,30 @@ export function buildDiffTree(files: DiffFileHeader[]): DiffTreeDirNode {
 function compressNode(node: DiffTreeDirNode): DiffTreeDirNode {
   let name = node.name;
   let dirPath = node.dirPath;
-  let children = node.children.map((child) => (child.kind === "dir" ? compressNode(child) : child));
+  let children = node.children;
   while (children.length === 1 && children[0].kind === "dir") {
     const only = children[0];
     name = name ? `${name}/${only.name}` : only.name;
     dirPath = only.dirPath;
     children = only.children;
   }
-  return { kind: "dir", dirPath, name, children };
+  const compressed = compressChildren(children);
+  return children === node.children && compressed === children
+    ? node
+    : { kind: "dir", dirPath, name, children: compressed };
+}
+
+function compressChildren(children: DiffTreeNode[]): DiffTreeNode[] {
+  let result: DiffTreeNode[] | undefined;
+  for (let index = 0; index < children.length; index++) {
+    const child = children[index]!;
+    if (child.kind === "file") continue;
+    const compressed = compressNode(child);
+    if (compressed === child) continue;
+    result ??= children.slice();
+    result[index] = compressed;
+  }
+  return result ?? children;
 }
 
 /**
@@ -125,10 +147,8 @@ function compressNode(node: DiffTreeDirNode): DiffTreeDirNode {
  * (it isn't rendered); only its subtrees are compressed.
  */
 export function compressSingleChildChains(root: DiffTreeDirNode): DiffTreeDirNode {
-  return {
-    ...root,
-    children: root.children.map((child) => (child.kind === "dir" ? compressNode(child) : child)),
-  };
+  const children = compressChildren(root.children);
+  return children === root.children ? root : { ...root, children };
 }
 
 interface DirStats {
@@ -140,7 +160,7 @@ const EMPTY_DIR_STATS: DirStats = { additions: 0, deletions: 0 };
 
 // Single post-order pass computing every directory node's aggregate stats from
 // its already-summed children — O(n), vs. re-walking each subtree per folder row.
-function computeDirStats(root: DiffTreeDirNode): Map<DiffTreeDirNode, DirStats> {
+export function computeDirStats(root: DiffTreeDirNode): Map<DiffTreeDirNode, DirStats> {
   const statsByNode = new Map<DiffTreeDirNode, DirStats>();
   function visit(node: DiffTreeDirNode): DirStats {
     const stats: DirStats = { additions: 0, deletions: 0 };
@@ -169,8 +189,8 @@ function computeDirStats(root: DiffTreeDirNode): Map<DiffTreeDirNode, DirStats> 
 export function flattenDiffTree(
   root: DiffTreeDirNode,
   collapsed: ReadonlySet<string>,
+  statsByNode: ReadonlyMap<DiffTreeDirNode, DirStats> = computeDirStats(root),
 ): DiffTreeRow[] {
-  const statsByNode = computeDirStats(root);
   const rows: DiffTreeRow[] = [];
 
   function walk(node: DiffTreeDirNode, depth: number): void {
@@ -198,17 +218,92 @@ export function flattenDiffTree(
   return rows;
 }
 
-/** Every directory path in the (compressed) tree — used for "collapse all folders". */
-export function collectDirPaths(root: DiffTreeDirNode): string[] {
-  const paths: string[] = [];
-  function walk(node: DiffTreeDirNode): void {
-    for (const child of node.children) {
-      if (child.kind === "dir") {
-        paths.push(child.dirPath);
-        walk(child);
-      }
+export interface DiffTreeRows {
+  length: number;
+  at(index: number): DiffTreeRow;
+}
+
+/** Rank visible rows using one span per directory and one span per run of files. */
+export function indexVisibleDiffRows(
+  root: DiffTreeDirNode,
+  collapsed: ReadonlySet<string>,
+  statsByNode: ReadonlyMap<DiffTreeDirNode, DirStats>,
+): DiffTreeRows {
+  const spans: Array<
+    | { start: number; depth: number; row: DiffTreeFolderRow }
+    | { start: number; depth: number; children: DiffTreeNode[]; firstFile: number }
+  > = [];
+  let length = 0;
+  function visit(node: DiffTreeDirNode, depth: number): void {
+    let index = 0;
+    for (; index < node.children.length; index++) {
+      const child = node.children[index]!;
+      if (child.kind === "file") break;
+      const stats = statsByNode.get(child) ?? EMPTY_DIR_STATS;
+      spans.push({
+        start: length++,
+        depth,
+        row: {
+          kind: "folder",
+          dirPath: child.dirPath,
+          displayName: child.name,
+          depth,
+          ...stats,
+        },
+      });
+      if (!collapsed.has(child.dirPath)) visit(child, depth + 1);
+    }
+    if (index < node.children.length) {
+      spans.push({ start: length, depth, children: node.children, firstFile: index });
+      length += node.children.length - index;
     }
   }
-  walk(root);
-  return paths;
+  visit(root, 0);
+  return {
+    length,
+    at(index) {
+      let low = 0;
+      let high = spans.length;
+      while (low < high) {
+        const middle = (low + high) >>> 1;
+        if (spans[middle]!.start <= index) low = middle + 1;
+        else high = middle;
+      }
+      const span = spans[low - 1]!;
+      if ("row" in span) return span.row;
+      // buildDiffTree orders directories before files at every level.
+      const file = span.children[span.firstFile + index - span.start] as DiffTreeFileNode;
+      return { kind: "file", file: file.file, fileIndex: file.fileIndex, depth: span.depth };
+    },
+  };
+}
+
+/** Each compressed folder's descendants occupy a contiguous span in pre-order. */
+export function indexDiffFolderPaths(root: DiffTreeDirNode) {
+  const paths: string[] = [];
+  const ranges = new Map<string, { start: number; end: number }>();
+
+  function indexChildren(node: DiffTreeDirNode): void {
+    for (const child of node.children) {
+      if (child.kind !== "dir") continue;
+      const start = paths.length;
+      paths.push(child.dirPath);
+      indexChildren(child);
+      ranges.set(child.dirPath, { start, end: paths.length });
+    }
+  }
+  indexChildren(root);
+
+  return (folderPath: string): string[] => {
+    const range = ranges.get(folderPath);
+    return range ? paths.slice(range.start, range.end) : [];
+  };
+}
+
+/** Stale collapse paths can outlive a diff refresh, so check current file paths. */
+export function areAllDiffFilesCollapsed(
+  files: readonly Pick<DiffFileHeader, "path">[],
+  collapsed: ReadonlySet<string>,
+): boolean {
+  return collapsed.size > 0 && files.length > 0 && files.every((file) => collapsed.has(file.path));
 }
