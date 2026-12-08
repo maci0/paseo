@@ -54,6 +54,28 @@ export class SqliteWorkspaceRegistryStorage<T> {
     });
   }
 
+  readRecord(id: string): unknown {
+    return this.database.read((sql) => {
+      const row = sql.get<{ record: string }>(
+        "SELECT record FROM workspace_registry_records WHERE id = ?",
+        id,
+      );
+      return row ? JSON.parse(row.record) : undefined;
+    });
+  }
+
+  recordsAtPath(cwd: string): unknown[] {
+    return this.database.read((sql) =>
+      Array.from(
+        sql.iterate<{ record: string }>(
+          "SELECT record FROM workspace_registry_records WHERE cwd = ? ORDER BY position",
+          cwd,
+        ),
+        (row: { record: string }) => JSON.parse(row.record),
+      ),
+    );
+  }
+
   idsAtPath(cwd: string): string[] {
     return this.database.read((sql) =>
       Array.from(

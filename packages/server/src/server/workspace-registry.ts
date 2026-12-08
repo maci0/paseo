@@ -301,6 +301,10 @@ class FileBackedRegistry<TRecord extends RegistryRecord> {
   }
 
   async get(id: string): Promise<TRecord | null> {
+    if (!this.loaded && !this.loadPromise && this.storage?.exists()) {
+      const record = this.storage.readRecord(id);
+      return record === undefined ? null : this.schema.parse(record);
+    }
     await this.load();
     return this.cache.get(id) ?? null;
   }
@@ -309,8 +313,11 @@ class FileBackedRegistry<TRecord extends RegistryRecord> {
     cwd: string,
     getPath: (record: TRecord) => string,
   ): Promise<TRecord[]> {
-    await this.load();
     const target = resolvePath(cwd);
+    if (!this.loaded && !this.loadPromise && this.storage?.exists()) {
+      return this.storage.recordsAtPath(target).map((record) => this.schema.parse(record));
+    }
+    await this.load();
     if (!this.storage)
       return Array.from(this.cache.values()).filter((record) => getPath(record) === target);
     const records: TRecord[] = [];
