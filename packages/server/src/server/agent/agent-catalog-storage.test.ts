@@ -420,6 +420,7 @@ test("active reads with many empty workspaces rank candidates in requested works
       provider: "codex",
       createdAt: stamp,
       updatedAt: stamp,
+      lastUserMessageAt: stamp,
     });
     const catalog = new SqliteAgentCatalog(db);
     catalog.importSnapshot([
@@ -445,11 +446,31 @@ test("active reads with many empty workspaces rank candidates in requested works
       "third",
     ]);
     expect(iterateRequest).not.toHaveBeenCalled();
+    expect((await storage.lastUserMessageAtByWorkspace(singleMatch)).get("a")).toBe(stamp);
+    expect(iterateRequest).not.toHaveBeenCalled();
+    expect(
+      await storage.lastUserMessageAtByWorkspace(singleMatch, {
+        excludeAgentIds: ["first", "third"],
+      }),
+    ).toEqual(new Map());
+    expect(Array.from((await storage.lastUserMessageAtByWorkspace(requested)).keys())).toEqual([
+      "b",
+      "a",
+    ]);
     expect(
       (await storage.listByWorkspaces(requested, { includeArchived: true })).map(
         (record) => record.id,
       ),
     ).toEqual(["second", "archived", "first", "third"]);
+    for (let index = 0; index < 65; index++) {
+      catalog.upsert({ ...base, id: `dense-${index}`, workspaceId: `dense-${index}` });
+    }
+    const denseRequest = new Set([...requested, "other"]);
+    expect(Array.from((await storage.lastUserMessageAtByWorkspace(denseRequest)).keys())).toEqual([
+      "b",
+      "a",
+      "other",
+    ]);
   } finally {
     db.close();
     rmSync(home, { recursive: true, force: true });
