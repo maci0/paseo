@@ -448,3 +448,37 @@ test("cold daemon execution lookup reads only its indexed owner and follows writ
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+test("archived listings leave subsequent scoped reads on the catalog", async () => {
+  const home = mkdtempSync(join(tmpdir(), "agent-catalog-archive-"));
+  const logger = createTestLogger();
+  const db = openDaemonDatabase({
+    path: join(home, "paseo.db"),
+    logger,
+    modules: [timelineSchema, agentCatalogSchema],
+  });
+  try {
+    const catalog = new SqliteAgentCatalog(db);
+    const stamp = "2026-01-01T00:00:00Z";
+    const active = parseStoredAgentRecord({
+      id: "active",
+      cwd: home,
+      workspaceId: "one",
+      provider: "codex",
+      createdAt: stamp,
+      updatedAt: stamp,
+    });
+    catalog.importSnapshot([active, { ...active, id: "archived", archivedAt: stamp }]);
+    const storage = new AgentStorage(home, logger, catalog);
+    expect((await storage.listActive({ includeArchived: true })).map(({ id }) => id)).toEqual([
+      "active",
+      "archived",
+    ]);
+    const readWorkspace = vi.spyOn(catalog, "readWorkspace");
+    expect((await storage.listByWorkspaces(["one"])).map(({ id }) => id)).toEqual(["active"]);
+    expect(readWorkspace).toHaveBeenCalledOnce();
+  } finally {
+    db.close();
+    rmSync(home, { recursive: true, force: true });
+  }
+});

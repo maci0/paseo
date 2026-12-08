@@ -289,10 +289,12 @@ export class AgentStorage {
   async listActive(options?: { includeArchived?: boolean }): Promise<StoredAgentRecord[]> {
     await this.initialize();
     const catalog = this.unloadedCatalog;
-    if (catalog && !options?.includeArchived) {
+    if (catalog) {
       const records: StoredAgentRecord[] = [];
       const collect = (value: unknown) => records.push(parseStoredAgentRecord(value));
-      catalog.readActive(collect);
+      // An archived listing must not hydrate the daemon's mutable catalog indexes.
+      if (options?.includeArchived) catalog.read(collect);
+      else catalog.readActive(collect);
       return records;
     }
     await this.load();
