@@ -7,6 +7,7 @@ import { gotoWorkspace } from "../support/helpers/launcher";
 import { seedWorkspace } from "../support/helpers/seed-client";
 
 type MeasurementWindow = Window & { explorerPaint?: Promise<number> };
+test.use({ video: "off" });
 
 async function measurePaint(
   page: Page,
