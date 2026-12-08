@@ -1,4 +1,5 @@
-import type { DiffFileHeader } from "@/git/diff-snapshot";
+import { areAllDiffFilesCollapsed } from "@/git/diff-tree";
+import { sumDiffHeaders, type DiffFileHeader } from "@/git/diff-snapshot";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { floatingActionsClearance } from "@/components/ui/floating-action-button";
 import { useState, useCallback, useMemo, type ReactElement, type ReactNode } from "react";
@@ -30,7 +31,6 @@ import MoreHorizontal from "lucide-react-native/icons/ellipsis";
 import Pilcrow from "lucide-react-native/icons/pilcrow";
 import RotateCw from "lucide-react-native/icons/rotate-cw";
 import WrapText from "lucide-react-native/icons/text-wrap";
-import { type ParsedDiffFile } from "@/git/use-diff-query";
 import type { ChangesState } from "@/panels/changes/state";
 import { defaultChangesState } from "@/panels/changes/state";
 import { ReviewCommentSheet, ReviewFeedbackAction } from "@/review";
@@ -105,22 +105,6 @@ export function resolveDiffLayout(
   canUseSplitLayout: boolean,
 ): "unified" | "split" {
   return canUseSplitLayout ? layout : "unified";
-}
-
-function computeSelectedDiffStat(
-  files: ParsedDiffFile[],
-  isLoading: boolean,
-): { additions: number; deletions: number } | null {
-  if (isLoading) {
-    return null;
-  }
-  return files.reduce(
-    (total, file) => ({
-      additions: total.additions + file.additions,
-      deletions: total.deletions + file.deletions,
-    }),
-    { additions: 0, deletions: 0 },
-  );
 }
 
 function useDiscardChangesAction({
@@ -1511,6 +1495,7 @@ export function ChangesSurface({
   const desktopTreeVisible = instanceState.treeVisible;
   const effectiveLayout = resolveDiffLayout(preferences.layout, canUseSplitLayout);
   const collapsedFilePaths = instanceState.collapsedFilePaths;
+  const collapsedFilePathSet = useMemo(() => new Set(collapsedFilePaths), [collapsedFilePaths]);
   const updateCollapsedFilePaths = useCallback(
     (paths: string[]) => updateState({ ...instanceState, collapsedFilePaths: paths }),
     [instanceState, updateState],
@@ -1520,8 +1505,12 @@ export function ChangesSurface({
     [instanceState, updateState],
   );
   const collapseState = useMemo(
-    () => ({ paths: collapsedFilePaths, onChange: updateCollapsedFilePaths }),
-    [collapsedFilePaths, updateCollapsedFilePaths],
+    () => ({
+      paths: collapsedFilePaths,
+      pathSet: collapsedFilePathSet,
+      onChange: updateCollapsedFilePaths,
+    }),
+    [collapsedFilePaths, collapsedFilePathSet, updateCollapsedFilePaths],
   );
 
   const handleToggleWrapLines = useCallback(() => {
@@ -1704,12 +1693,9 @@ export function ChangesSurface({
     },
     [onSelectDiffFile, presentation],
   );
-  const workingMode = useMemo(
+  const treeMode = useMemo(
     () => ({
       kind: "working" as const,
-      reviewActions,
-      focusPath: documentFocusRequest?.path,
-      focusRequestId: documentFocusRequest?.revision,
       workspaceFileDragScope: workspaceId ? { serverId, workspaceId } : undefined,
       onOpenFile,
       onOpenToSide,
@@ -1723,9 +1709,6 @@ export function ChangesSurface({
       onRevert: onRevertPath,
     }),
     [
-      reviewActions,
-      documentFocusRequest?.path,
-      documentFocusRequest?.revision,
       serverId,
       workspaceId,
       onOpenFile,
@@ -1738,6 +1721,16 @@ export function ChangesSurface({
     ],
   );
 
+  const workingMode = useMemo(
+    () => ({
+      ...treeMode,
+      reviewActions,
+      focusPath: documentFocusRequest?.path,
+      focusRequestId: documentFocusRequest?.revision,
+    }),
+    [treeMode, reviewActions, documentFocusRequest?.path, documentFocusRequest?.revision],
+  );
+
   const { bottom: bottomInset } = useSafeAreaInsets();
   const hasChanges = files.length > 0;
   const jumpToFileInset = jumpToFileClearance({
@@ -1748,14 +1741,16 @@ export function ChangesSurface({
   });
   const showJumpToFile = jumpToFileInset > 0;
   const selectedDiffStat = useMemo(
-    () => computeSelectedDiffStat(files, isDiffLoading),
-    [files, isDiffLoading],
+    () => (isDiffLoading ? null : sumDiffHeaders(treeFiles)),
+    [treeFiles, isDiffLoading],
   );
-  const allFilesCollapsed =
-    hasChanges && files.every((file) => collapsedFilePaths.includes(file.path));
+  const allFilesCollapsed = useMemo(
+    () => !isDiffLoading && areAllDiffFilesCollapsed(treeFiles, collapsedFilePathSet),
+    [collapsedFilePathSet, isDiffLoading, treeFiles],
+  );
   const handleCollapseAllFiles = useCallback(
-    () => updateCollapsedFilePaths(files.map((file) => file.path)),
-    [files, updateCollapsedFilePaths],
+    () => updateCollapsedFilePaths(treeFiles.map((file) => file.path)),
+    [treeFiles, updateCollapsedFilePaths],
   );
   const handleExpandAllFiles = useCallback(
     () => updateCollapsedFilePaths([]),
@@ -1832,7 +1827,7 @@ export function ChangesSurface({
       desktopTreeVisible={desktopTreeVisible}
       isMobile={isMobile}
       files={treeFiles}
-      mode={workingMode}
+      mode={treeMode}
       onSelectFile={handleSelectTreeFile}
       treeWidth={instanceState.treeWidth}
       onTreeWidthChange={handleChangesTreeWidth}
@@ -1963,7 +1958,7 @@ export function ChangesSurface({
       <View style={styles.diffContainer}>
         {bodyContent}
         {showJumpToFile ? (
-          <JumpToFile files={files} mode={workingMode} onSelectFile={handleSelectTreeFile} />
+          <JumpToFile files={treeFiles} mode={treeMode} onSelectFile={handleSelectTreeFile} />
         ) : null}
       </View>
 

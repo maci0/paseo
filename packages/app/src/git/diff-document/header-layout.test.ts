@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { diffInteractionWindowTop, resolveVisibleFileSections } from "./header-layout";
+import {
+  diffInteractionWindowTop,
+  diffMaterializationWindow,
+  resolveVisibleFileSections,
+} from "./header-layout";
 import type { DiffFileSection } from "./types";
 
 describe("diff header viewport", () => {
@@ -52,6 +56,19 @@ describe("diff interaction window", () => {
     expect(diffInteractionWindowTop(999, 500)).toBe(0);
     expect(diffInteractionWindowTop(1_000, 500)).toBe(1_000);
   });
+
+  it.each([20, 32])(
+    "materializes the viewport through the end of a %s-viewport interaction window",
+    (windowViewports) => {
+      const viewportHeight = 500;
+      const bucketHeight = windowViewports * viewportHeight;
+      const scrollTop = bucketHeight * 2 - 1;
+      const windowTop = diffInteractionWindowTop(scrollTop, viewportHeight, windowViewports);
+      const range = diffMaterializationWindow(windowTop, viewportHeight, windowViewports);
+      expect(windowTop).toBe(bucketHeight);
+      expect(range.top + range.height).toBeGreaterThanOrEqual(scrollTop + viewportHeight);
+    },
+  );
 });
 
 function collapsedFile(fileIndex: number, top = fileIndex * 30): DiffFileSection {
