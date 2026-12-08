@@ -1,13 +1,13 @@
 import type { z } from "zod";
 import { PanelPathCatalog } from "./path-catalog";
 import { create } from "zustand";
-import { persist, type PersistStorage } from "zustand/middleware";
+import { persist } from "zustand/middleware";
 import { shallow } from "zustand/shallow";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import {
   clampTreeRailWidth,
   clampSidebarWidth,
-  createPanelPersistenceSchemas,
+  createBucketedPanelPersistenceSchemas,
   createPanelSerializer,
   DEFAULT_TREE_RAIL_WIDTH,
   dropOverlayAgentList,
@@ -151,39 +151,16 @@ const panelBackingStorage =
   browser && typeof indexedDB !== "undefined"
     ? createPersistOverflowStorage(() => window.localStorage, indexedDB)
     : AsyncStorage;
-const { readSchema, writeSchema } = createPanelPersistenceSchemas();
+const { readSchema, writeSchema } = createBucketedPanelPersistenceSchemas();
 const validatedPanelStorage = createValidatedPersistStorage(panelBackingStorage, readSchema, {
   skipUnchanged: true,
   writeSchema,
   serialize: createPanelSerializer(),
 });
 type DiskPanelState = z.infer<typeof PanelPersistedStateSchema>;
-type ProjectedPanelState = ReturnType<typeof projectPanelState>;
-const materializedProjections = new WeakMap<ProjectedPanelState, DiskPanelState>();
-
-function materializePanelState(state: DiskPanelState | ProjectedPanelState): DiskPanelState {
-  if (!(state.expandedPathsByWorkspace instanceof PanelPathCatalog)) return state as DiskPanelState;
-  const projected = state as ProjectedPanelState;
-  let flat = materializedProjections.get(projected);
-  if (!flat) {
-    flat = {
-      ...projected,
-      expandedPathsByWorkspace: projected.expandedPathsByWorkspace.toRecord(),
-      diffCollapsedFoldersByWorkspace: projected.diffCollapsedFoldersByWorkspace.toRecord(),
-      collapsedFilePathsByWorkspace: projected.collapsedFilePathsByWorkspace.toRecord(),
-    };
-    materializedProjections.set(projected, flat);
-  }
-  return flat;
-}
-
-const projectedStorage: PersistStorage<DiskPanelState | ProjectedPanelState> = {
-  getItem: validatedPanelStorage.getItem,
-  removeItem: validatedPanelStorage.removeItem,
-  setItem: (key, value) =>
-    validatedPanelStorage.setItem(key, { ...value, state: materializePanelState(value.state) }),
-};
-const panelStorage = browser ? deferWebPersistWrites(projectedStorage, window) : projectedStorage;
+const panelStorage = browser
+  ? deferWebPersistWrites(validatedPanelStorage, window)
+  : validatedPanelStorage;
 
 export const usePanelStore = create<PanelState>()(
   persist(

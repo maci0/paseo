@@ -1,16 +1,16 @@
 import { z } from "zod";
 import type { PersistStorage, StateStorage, StorageValue } from "zustand/middleware";
 
-export function createValidatedPersistStorage<State>(
+export function createValidatedPersistStorage<State, WriteState = State>(
   backingStorage: StateStorage,
   stateSchema: z.ZodType<State>,
   // Opt in only when callers preserve state references until values change.
   options: {
     skipUnchanged?: boolean;
-    writeSchema?: z.ZodType<State>;
-    serialize?: (value: StorageValue<State>) => string;
+    writeSchema?: z.ZodType<WriteState>;
+    serialize?: (value: StorageValue<State | WriteState>) => string;
   } = {},
-): PersistStorage<State> {
+): PersistStorage<State | WriteState> {
   const envelopeSchema = z.strictObject({
     state: stateSchema,
     version: z.number().int().nonnegative().optional(),
@@ -20,7 +20,7 @@ export function createValidatedPersistStorage<State>(
     ? envelopeSchema.extend({ state: options.writeSchema })
     : envelopeSchema;
 
-  const accepted = new Map<string, StorageValue<State>>();
+  const accepted = new Map<string, StorageValue<State | WriteState>>();
   const reading = new Set<string>();
 
   async function read(name: string): Promise<StorageValue<State> | null> {

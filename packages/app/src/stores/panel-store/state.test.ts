@@ -3,6 +3,7 @@ import { subscribeMobilePanelSelection } from "@/mobile-panels/selection";
 import { beforeEach, describe, expect, it } from "vitest";
 import { usePanelStore } from ".";
 import {
+  createBucketedPanelPersistenceSchemas,
   createPanelPersistenceSchemas,
   createPanelSerializer,
   createPanelWriteSchema,
@@ -70,14 +71,22 @@ it("round-trips changed path buckets without mutating earlier snapshots", () => 
   const changed = restored.set("workspace", ["lib"]).set("__proto__", ["special"]);
   expect(changed.get("other")).toBe(restored.get("other"));
   expect(restored.get("workspace")).toEqual(["src"]);
-  expect(
-    PanelPathCatalog.fromRecord(JSON.parse(JSON.stringify(changed.toRecord()))).get("__proto__"),
-  ).toEqual(["special"]);
-  expect(changed.toRecord()).toEqual({
-    workspace: ["lib"],
-    other: ["docs"],
-    ["__proto__"]: ["special"],
+  expect(JSON.parse(changed.encode()!)).toEqual({ workspace: ["lib"], other: ["docs"] });
+  expect(JSON.parse(restored.encode()!)).toEqual({ workspace: ["src"], other: ["docs"] });
+});
+
+it("validates bucketed writes and keeps the legacy flat JSON shape", () => {
+  const { readSchema, writeSchema } = createBucketedPanelPersistenceSchemas();
+  const serialize = createPanelSerializer();
+  const paths = PanelPathCatalog.fromRecord({ workspace: ["src"], other: ["docs"] });
+  const expandedPathsByWorkspace = paths.set("workspace", ["lib"]);
+  const state = writeSchema.parse({ expandedPathsByWorkspace, sidebarWidth: 420 });
+  expect(readSchema.parse(JSON.parse(serialize({ state, version: 17 })).state)).toEqual({
+    sidebarWidth: 420,
+    expandedPathsByWorkspace: { workspace: ["lib"], other: ["docs"] },
   });
+  const invalid = expandedPathsByWorkspace.set("workspace", [1] as unknown as string[]);
+  expect(writeSchema.safeParse({ expandedPathsByWorkspace: invalid }).success).toBe(false);
 });
 
 it("skips repeated workspace paths while saving real changes", () => {

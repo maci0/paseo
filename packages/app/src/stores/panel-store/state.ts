@@ -1,5 +1,6 @@
 import type { StorageValue } from "zustand/middleware";
 import { z } from "zod";
+import { PanelPathCatalog } from "./path-catalog";
 import { cacheWriteValidation } from "../../storage/cache-write-validation";
 
 export type MobilePanelView = "agent" | "agent-list" | "file-explorer";
@@ -171,11 +172,35 @@ export function createPanelPersistenceSchemas() {
   return { readSchema, writeSchema: createPanelWriteSchema(accepted) };
 }
 
+export function createBucketedPanelPersistenceSchemas() {
+  const { readSchema, writeSchema } = createPanelPersistenceSchemas();
+  const catalog = z.custom<PanelPathCatalog>(
+    (paths) => paths instanceof PanelPathCatalog && paths.encode() !== null,
+  );
+  const paths = z.union([catalog, writeSchema.shape.expandedPathsByWorkspace]);
+  return {
+    readSchema,
+    writeSchema: writeSchema.extend({
+      expandedPathsByWorkspace: paths,
+      diffCollapsedFoldersByWorkspace: paths,
+      collapsedFilePathsByWorkspace: paths,
+    }),
+  };
+}
+
+type WritablePanelState = z.infer<
+  ReturnType<typeof createBucketedPanelPersistenceSchemas>["writeSchema"]
+>;
+
 export function createPanelSerializer() {
   const encoded = new WeakMap<Record<string, string[]>, string>();
 
-  function encodePaths(key: string, paths: Record<string, string[]> | undefined) {
+  function encodePaths(
+    key: string,
+    paths: Record<string, string[]> | PanelPathCatalog | undefined,
+  ) {
     if (paths === undefined) return "";
+    if (paths instanceof PanelPathCatalog) return `,"${key}":${paths.encode()}`;
     let json = encoded.get(paths);
     if (json === undefined) {
       json = JSON.stringify(paths);
@@ -184,7 +209,7 @@ export function createPanelSerializer() {
     return `,"${key}":${json}`;
   }
 
-  return ({ state, version }: StorageValue<z.infer<typeof PanelPersistedStateSchema>>) => {
+  return ({ state, version }: StorageValue<WritablePanelState>) => {
     const {
       expandedPathsByWorkspace,
       diffCollapsedFoldersByWorkspace,
