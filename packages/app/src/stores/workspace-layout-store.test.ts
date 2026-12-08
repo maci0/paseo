@@ -97,6 +97,22 @@ it("validates an updated workspace while reusing previously validated layouts", 
   ).toBe(false);
 });
 
+it("reuses validated layouts while checking changes to workspace metadata", () => {
+  const schema = createWorkspaceLayoutWriteSchema();
+  const layoutByWorkspace = { main: createDefaultLayout() };
+  const first = schema.parse({ layoutByWorkspace });
+  const metadata = { explorerSidebarWidthByWorkspace: { main: 220 } };
+  const resized = schema.parse({ layoutByWorkspace, ...metadata });
+  expect(resized.layoutByWorkspace).toBe(first.layoutByWorkspace);
+  expect(resized.explorerSidebarWidthByWorkspace).toEqual(metadata.explorerSidebarWidthByWorkspace);
+  expect(
+    schema.safeParse({
+      layoutByWorkspace,
+      explorerSidebarWidthByWorkspace: { main: "wide" },
+    }).success,
+  ).toBe(false);
+});
+
 it("serializes cached layouts in the original storage envelope", () => {
   const serialize = createWorkspaceLayoutSerializer();
   const layout = createDefaultLayout();
