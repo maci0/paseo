@@ -1,8 +1,10 @@
 import { z } from "zod";
 
 // Use only for immutable objects projected from live state.
-export function cacheWriteValidation<T>(schema: z.ZodType<T>) {
-  const validated = new WeakMap<object, T>();
+export function cacheWriteValidation<T>(
+  schema: z.ZodType<T>,
+  validated = new WeakMap<object, T>(),
+) {
   return z.unknown().transform((value, context) => {
     if (typeof value === "object" && value !== null) {
       const existing = validated.get(value);

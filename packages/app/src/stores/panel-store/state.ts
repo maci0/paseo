@@ -147,14 +147,28 @@ export const PanelPersistedStateSchema = z.strictObject({
   fileTreeVisible: z.boolean().optional(),
 });
 
-export function createPanelWriteSchema() {
+export function createPanelWriteSchema(accepted?: WeakMap<object, Record<string, string[]>>) {
   const paths = cacheWriteValidation(z.array(z.string()));
-  const pathsByWorkspace = cacheWriteValidation(z.record(z.string(), paths)).optional();
+  const pathsByWorkspace = cacheWriteValidation(z.record(z.string(), paths), accepted).optional();
   return PanelPersistedStateSchema.extend({
     expandedPathsByWorkspace: pathsByWorkspace,
     diffCollapsedFoldersByWorkspace: pathsByWorkspace,
     collapsedFilePathsByWorkspace: pathsByWorkspace,
   });
+}
+
+export function createPanelPersistenceSchemas() {
+  const accepted = new WeakMap<object, Record<string, string[]>>();
+  const readSchema = PanelPersistedStateSchema.transform((state) => {
+    if (state.expandedPathsByWorkspace)
+      accepted.set(state.expandedPathsByWorkspace, state.expandedPathsByWorkspace);
+    if (state.diffCollapsedFoldersByWorkspace)
+      accepted.set(state.diffCollapsedFoldersByWorkspace, state.diffCollapsedFoldersByWorkspace);
+    if (state.collapsedFilePathsByWorkspace)
+      accepted.set(state.collapsedFilePathsByWorkspace, state.collapsedFilePathsByWorkspace);
+    return state;
+  });
+  return { readSchema, writeSchema: createPanelWriteSchema(accepted) };
 }
 
 export function createPanelSerializer() {
