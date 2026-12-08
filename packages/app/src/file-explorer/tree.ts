@@ -127,9 +127,33 @@ function directoryHasEntry(
 
 const folderPositions = new WeakMap<DirectoryRows, ReadonlyMap<string, number>>();
 
-function expandedChildPositions(rows: DirectoryRows, expandedPaths: ReadonlySet<string>): number[] {
-  if (expandedPaths.size === 0 || (expandedPaths.size === 1 && expandedPaths.has("."))) return [];
+function expandedChildPositions(
+  rows: DirectoryRows,
+  expandedPaths: ReadonlySet<string>,
+  nameOrdered: boolean,
+): number[] {
+  if (
+    rows.entries.length === 0 ||
+    expandedPaths.size === 0 ||
+    (expandedPaths.size === 1 && expandedPaths.has("."))
+  )
+    return [];
   let positions = folderPositions.get(rows);
+  if (!positions && nameOrdered && expandedPaths.size <= 16) {
+    const found: number[] = [];
+    let complete = true;
+    for (const path of expandedPaths) {
+      if (path === ".") continue;
+      const index = findNameOrderedEntry(rows.entries, path, 0, rows.entries.length, "directory");
+      if (index >= 0) found.push(index);
+      else {
+        // A legacy listing can give the entry a path whose basename differs from its sort key.
+        complete = false;
+        break;
+      }
+    }
+    if (complete) return found.sort((left, right) => left - right);
+  }
   if (!positions) {
     const folders = new Map<string, number>();
     for (const [index, entry] of rows.entries.entries()) {
@@ -196,15 +220,16 @@ export function indexExplorerTree({
       return range.rows.at(range.start + index - range.offset);
     },
     indexOfPath(path) {
-      if (sortOption === "name") {
-        const hits = rangesByDirectory.get(parentExplorerPath(path));
-        const entries = hits?.[0]?.rows.entries;
-        if (entries && hits) {
-          const index = findNameOrderedEntry(entries, path, 0, entries.length);
-          if (index >= 0) {
-            const range = rowRangeAt(hits, index, "start");
-            return range.offset + index - range.start;
-          }
+      const hits = rangesByDirectory.get(parentExplorerPath(path));
+      const entries = hits?.[0]?.rows.entries;
+      if (entries && hits) {
+        const index =
+          sortOption === "name"
+            ? findNameOrderedEntry(entries, path, 0, entries.length)
+            : entries.findIndex((entry) => entry.path === path);
+        if (index >= 0) {
+          const range = rowRangeAt(hits, index, "start");
+          return range.offset + index - range.start;
         }
       }
       for (const range of ranges) {
@@ -225,7 +250,7 @@ export function indexExplorerTree({
       rows,
       directoryRanges,
       depth,
-      expanded: expandedChildPositions(rows, expandedPaths),
+      expanded: expandedChildPositions(rows, expandedPaths, sortOption === "name"),
       cursor: 0,
       start: 0,
     };
@@ -355,12 +380,14 @@ function rowsForDirectory(
     directory.sort?.by === sortOption &&
     (sortOption !== "name" || directory.sort.locale === EXPLORER_NAME_SORT_LOCALE);
   const sortableEntries =
-    !matchesServerOrder && visibleEntries === directory.entries && sortOption !== "modified"
+    !matchesServerOrder &&
+    visibleEntries === directory.entries &&
+    (sortOption !== "modified" || directory.sort !== undefined)
       ? visibleEntries.slice()
       : visibleEntries;
   const entries = matchesServerOrder
     ? visibleEntries
-    : sortExplorerEntries(sortableEntries, sortOption);
+    : sortExplorerEntries(sortableEntries, sortOption, directory.sort !== undefined);
   const visibleRows = new Map<number, ExplorerTreeRow>();
   const rows: DirectoryRows = {
     entries,
@@ -380,7 +407,27 @@ function rowsForDirectory(
   return rows;
 }
 
-function sortExplorerEntries(entries: ExplorerEntry[], sortOption: SortOption): ExplorerEntry[] {
+function sortExplorerEntries(
+  entries: ExplorerEntry[],
+  sortOption: SortOption,
+  serverOrdered: boolean,
+): ExplorerEntry[] {
+  if (sortOption === "modified" && serverOrdered) {
+    // Sort metadata comes from the daemon that serializes timestamps with toISOString().
+    return entries.sort((left, right) => {
+      if (left.kind !== right.kind) return left.kind === "directory" ? -1 : 1;
+      if (
+        left.modifiedAt.length !== 24 ||
+        right.modifiedAt.length !== 24 ||
+        !left.modifiedAt.endsWith("Z") ||
+        !right.modifiedAt.endsWith("Z")
+      ) {
+        return Date.parse(right.modifiedAt) - Date.parse(left.modifiedAt);
+      }
+      if (left.modifiedAt === right.modifiedAt) return 0;
+      return left.modifiedAt < right.modifiedAt ? 1 : -1;
+    });
+  }
   if (sortOption === "modified") {
     const dated = entries.map((entry) => ({ entry, modifiedAt: Date.parse(entry.modifiedAt) }));
     dated.sort((left, right) => {

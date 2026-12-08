@@ -95,6 +95,28 @@ describe("file explorer tree", () => {
     ).toEqual(["src", "z", "y", "a"]);
   });
 
+  it("switches a name-sorted daemon listing to modified order without mutating it", () => {
+    const older = { ...makeDirectoryEntry("a", "a"), kind: "file" as const };
+    const newer = { ...older, name: "b", path: "b", modifiedAt: "2026-06-01T12:00:00.000Z" };
+    const tie = { ...newer, name: "c", path: "c", modifiedAt: "2026-06-01T10:00:00-0200" };
+    const folder = makeDirectoryEntry("src", "src");
+    const entries = [folder, older, newer, tie];
+    const rows = indexExplorerTree({
+      directories: new Map([[".", { path: ".", entries, sort: { by: "name" } }]]),
+      expandedPaths: new Set(),
+      sortOption: "modified",
+      showHiddenFiles: true,
+    });
+
+    expect(Array.from({ length: rows.length }, (_, index) => rows.at(index).entry.path)).toEqual([
+      "src",
+      "b",
+      "c",
+      "a",
+    ]);
+    expect(entries.map(({ path }) => path)).toEqual(["src", "a", "b", "c"]);
+  });
+
   it("reuses unchanged rows when expanding a directory and updates them for new listings", () => {
     const directory = makeDirectoryEntry("src", "src");
     const listing = { path: ".", entries: [directory] };
@@ -140,6 +162,28 @@ describe("file explorer tree", () => {
     expect(rows.indexOfPath("missing")).toBe(-1);
   });
 
+  it.each(["size", "modified"] as const)(
+    "reveals an entry after an unrelated expanded directory in %s order",
+    (sortOption) => {
+      const rows = indexExplorerTree({
+        directories: new Map([
+          [
+            ".",
+            { path: ".", entries: [makeDirectoryEntry("a", "a"), makeDirectoryEntry("b", "b")] },
+          ],
+          ["a", { path: "a", entries: [makeDirectoryEntry("first", "a/first")] }],
+          ["b", { path: "b", entries: [makeDirectoryEntry("other", "b/other")] }],
+        ]),
+        expandedPaths: new Set(["a", "b"]),
+        sortOption,
+        showHiddenFiles: true,
+      });
+
+      expect(rows.indexOfPath("b/other")).toBe(3);
+      expect(rows.indexOfPath("b/missing")).toBe(-1);
+    },
+  );
+
   it("matches exact paths among equivalent names and handles legacy spelling", () => {
     const names = ["e\u0301", "é", "trailing "];
     const entries = names.map((name) =>
@@ -154,6 +198,24 @@ describe("file explorer tree", () => {
     expect(rows.indexOfPath("é")).toBe(1);
     expect(rows.indexOfPath("e\u0301")).toBe(0);
     expect(rows.at(rows.indexOfPath("trailing")).entry.name).toBe("trailing ");
+  });
+
+  it("expands a directory when the path differs from its name sort key", () => {
+    const rows = indexExplorerTree({
+      directories: new Map([
+        [".", { path: ".", entries: [makeDirectoryEntry("trailing ", "trailing")] }],
+        [
+          "trailing",
+          { path: "trailing", entries: [makeDirectoryEntry("child", "trailing/child")] },
+        ],
+      ]),
+      expandedPaths: new Set([".", "trailing"]),
+      sortOption: "name",
+      showHiddenFiles: true,
+    });
+
+    expect(rows.length).toBe(2);
+    expect(rows.at(1).entry.path).toBe("trailing/child");
   });
 
   it("flattens a deeply expanded tree without consuming the call stack", () => {
