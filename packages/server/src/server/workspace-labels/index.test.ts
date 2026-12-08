@@ -792,6 +792,7 @@ describe("workspace labels", () => {
       label: { name: "Urgent", color: "red" },
       assigned: true,
     });
+    expect(await workspaceLabels.countAffectedWorkspaces("urgent")).toBe(1);
     const workspacePublications: unknown[] = [];
     const catalogPublications: unknown[] = [];
     lostAckRegistry.subscribeToMutations((mutation) => workspacePublications.push(mutation));
@@ -804,6 +805,8 @@ describe("workspace labels", () => {
       "lost workspace acknowledgement",
     );
     expect((await lostAckRegistry.get("wks_lost_ack"))?.labels).toEqual(["Urgent"]);
+    expect(await workspaceLabels.countAffectedWorkspaces("urgent")).toBe(1);
+    expect(await workspaceLabels.countAffectedWorkspaces("priority")).toBe(0);
     expect(workspacePublications).toEqual([]);
     expect(catalogPublications).toEqual([]);
 
