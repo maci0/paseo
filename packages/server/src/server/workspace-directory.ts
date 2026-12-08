@@ -27,6 +27,7 @@ import {
   type PersistedProjectRecord,
   type PersistedWorkspaceRecord,
   type WorkspaceRegistry,
+  listActiveWorkspacesForProject,
   resolveProjectDisplayName,
   resolveWorkspaceDisplayName,
   resolveWorkspaceName,
@@ -132,7 +133,12 @@ export interface WorkspaceDirectoryDeps {
   };
   workspaceRegistry: Pick<
     WorkspaceRegistry,
-    "listActive" | "listActiveForProject" | "get" | "getMany" | "isPublicationDeferred"
+    | "listActive"
+    | "listActiveForProject"
+    | "hasVisibleWorkspaceForProject"
+    | "get"
+    | "getMany"
+    | "isPublicationDeferred"
   >;
   getArchivingAt(workspaceId: string): string | null;
   listAgentPayloads(workspaceIds?: Iterable<string>): Promise<AgentSnapshotPayload[]>;
@@ -912,17 +918,34 @@ export class WorkspaceDirectory {
     return newest;
   }
 
-  // Project parents that have no active workspaces. The wire field is the
-  // sidebar projection bucket for projects whose workspace list is currently
-  // empty; it is not a separate domain record.
-  async listEmptyProjects(options?: {
-    includeBackground?: boolean;
-  }): Promise<WorkspaceProjectDescriptor[]> {
-    const [persistedWorkspaces, persistedProjects] = await Promise.all([
-      this.deps.workspaceRegistry.listActive(),
-      this.deps.projectRegistry.list(),
-    ]);
-    return this.emptyProjectsFromRecords(persistedWorkspaces, persistedProjects, options);
+  async getEmptyProject(projectId: string): Promise<WorkspaceProjectDescriptor | null> {
+    const { projectRegistry, workspaceRegistry } = this.deps;
+    const project = projectRegistry.get
+      ? await projectRegistry.get(projectId)
+      : (await projectRegistry.list()).find((record) => record.projectId === projectId);
+    if (!project || project.archivedAt) return null;
+
+    const hasVisibleWorkspace = workspaceRegistry.hasVisibleWorkspaceForProject
+      ? await workspaceRegistry.hasVisibleWorkspaceForProject(projectId)
+      : (await listActiveWorkspacesForProject(workspaceRegistry, projectId)).some(
+          (record) =>
+            !record.archivedAt &&
+            !record.background &&
+            !workspaceRegistry.isPublicationDeferred?.(record.workspaceId),
+        );
+    return hasVisibleWorkspace ? null : this.describeProject(project);
+  }
+
+  private describeProject(project: PersistedProjectRecord): WorkspaceProjectDescriptor {
+    return {
+      projectId: project.projectId,
+      projectKey: project.projectKey ?? undefined,
+      projectDisplayName: resolveProjectDisplayName(project),
+      projectCustomName: project.customName ?? null,
+      projectCustomIconRevision: project.customIconRevision ?? null,
+      projectRootPath: project.rootPath,
+      projectKind: project.kind,
+    };
   }
 
   private emptyProjectsFromRecords(
@@ -945,15 +968,7 @@ export class WorkspaceDirectory {
       .filter(
         (project) => !project.archivedAt && !projectIdsWithActiveWorkspaces.has(project.projectId),
       )
-      .map((project) => ({
-        projectId: project.projectId,
-        projectKey: project.projectKey ?? undefined,
-        projectDisplayName: resolveProjectDisplayName(project),
-        projectCustomName: project.customName ?? null,
-        projectCustomIconRevision: project.customIconRevision ?? null,
-        projectRootPath: project.rootPath,
-        projectKind: project.kind,
-      }));
+      .map((project) => this.describeProject(project));
   }
 
   async listObservationTargets(): Promise<
