@@ -307,13 +307,36 @@ async function seedProfileWorkspace(
   }
 }
 
-async function sampleCachedLayoutRestore(page: Page, initialChat: ReturnType<Page["getByTestId"]>) {
+async function sampleCachedLayoutRestore(page: Page, tabTestId: string) {
+  await page.addInitScript((testId) => {
+    const navigation = performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming;
+    if (navigation.type !== "reload") return;
+    const selector = `[data-testid="${CSS.escape(testId)}"][aria-selected="true"]`;
+    const observer = new MutationObserver(() => {
+      if (!document.querySelector(selector)) return;
+      performance.mark("paseo-restored-chat-selection");
+      observer.disconnect();
+    });
+    observer.observe(document, {
+      subtree: true,
+      childList: true,
+      attributes: true,
+      attributeFilter: ["aria-selected", "data-testid"],
+    });
+  }, tabTestId);
   const timings: number[] = [];
   for (let attempt = 0; attempt < 3; attempt++) {
-    const restoreStart = performance.now();
     await page.reload({ waitUntil: "commit" });
-    await expect(initialChat).toHaveAttribute("aria-selected", "true", { timeout: 90_000 });
-    timings.push(performance.now() - restoreStart);
+    await page.waitForFunction(
+      () => performance.getEntriesByName("paseo-restored-chat-selection").length,
+      undefined,
+      { timeout: 90_000 },
+    );
+    timings.push(
+      await page.evaluate(
+        () => performance.getEntriesByName("paseo-restored-chat-selection")[0]!.startTime,
+      ),
+    );
   }
   return timings;
 }
@@ -355,7 +378,8 @@ test("profile populated sidebar interactions", async ({ page }, testInfo) => {
     }
     await page.setViewportSize({ width: 1440, height: 1000 });
     await openAgentRoute(page, { workspaceId: workspace.workspaceId, agentId: agents[0]!.id });
-    const initialChat = page.getByTestId(`workspace-tab-agent_${agents[0]!.id}`).first();
+    const initialTabId = `workspace-tab-agent_${agents[0]!.id}`;
+    const initialChat = page.getByTestId(initialTabId).first();
     await expect(initialChat).toHaveAttribute("aria-selected", "true", { timeout: 90_000 });
     const cachedLayoutPrefix = `${localCachedLayouts ? getServerId() : "srv_unconnected"}:wks_cached_`;
     let cachedLayoutRestoreMs: number[] = [];
@@ -391,7 +415,7 @@ test("profile populated sidebar interactions", async ({ page }, testInfo) => {
         },
         { count: cachedLayouts, prefix: cachedLayoutPrefix },
       );
-      cachedLayoutRestoreMs = await sampleCachedLayoutRestore(page, initialChat);
+      cachedLayoutRestoreMs = await sampleCachedLayoutRestore(page, initialTabId);
     }
     const restoredChatTabs = await page
       .getByTestId("workspace-tabs-scroll")
