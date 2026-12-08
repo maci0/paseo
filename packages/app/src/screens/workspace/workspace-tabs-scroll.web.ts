@@ -16,24 +16,30 @@ export function useWorkspaceTabsScroll(
     if (!enabled || activeTabKey === null) {
       return;
     }
-    const strip = resolveWorkspaceTabsScrollElement(scrollRef.current);
-    if (!(strip instanceof HTMLElement)) {
-      return;
-    }
-    const tab = strip.querySelector('[aria-selected="true"]');
-    if (!tab) {
-      return;
-    }
+    // Give the selected tab and its content a chance to paint before measuring the strip.
+    let frame = requestAnimationFrame(() => {
+      frame = requestAnimationFrame(() => {
+        const strip = resolveWorkspaceTabsScrollElement(scrollRef.current);
+        if (!(strip instanceof HTMLElement)) {
+          return;
+        }
+        const tab = strip.querySelector('[aria-selected="true"]');
+        if (!tab) {
+          return;
+        }
 
-    // Only move the strip, even when it sits inside another scroll container.
-    const left = strip.getBoundingClientRect().left + strip.clientLeft;
-    const right = left + strip.clientWidth;
-    const tabBounds = tab.getBoundingClientRect();
-    if (tabBounds.left < left) {
-      strip.scrollLeft += tabBounds.left - left;
-    } else if (tabBounds.right > right) {
-      strip.scrollLeft += tabBounds.right - right;
-    }
+        // Only move the strip, even when it sits inside another scroll container.
+        const left = strip.getBoundingClientRect().left + strip.clientLeft;
+        const right = left + strip.clientWidth;
+        const tabBounds = tab.getBoundingClientRect();
+        if (tabBounds.left < left) {
+          strip.scrollLeft += tabBounds.left - left;
+        } else if (tabBounds.right > right) {
+          strip.scrollLeft += tabBounds.right - right;
+        }
+      });
+    });
+    return () => cancelAnimationFrame(frame);
   }, [enabled, activeTabKey]);
 
   useEffect(() => {
