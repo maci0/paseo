@@ -82,6 +82,7 @@ class WorkspaceStatus {
   readonly scriptReads: string[] = [];
   readonly descriptorReads: string[] = [];
   readonly nameReads: string[] = [];
+  readonly promptReads: Array<string[] | undefined> = [];
   private readonly directory: WorkspaceDirectory;
 
   constructor(preview = false) {
@@ -95,7 +96,8 @@ class WorkspaceStatus {
         get: async (id) => this.workspaces.find((w) => w.workspaceId === id) ?? null,
       },
       listAgentPayloads: async () => this.agents,
-      workspaceLastUserMessageTimes: async () => {
+      workspaceLastUserMessageTimes: async (workspaceIds) => {
+        this.promptReads.push(workspaceIds === undefined ? undefined : [...workspaceIds]);
         const times = new Map<string, string>();
         for (const agent of this.agents) {
           if (!agent.workspaceId || !agent.lastUserMessageAt) continue;
@@ -329,7 +331,11 @@ test.each(["agent", "terminal", "provider subagent"] as const)(
     scenario.hasWorktreeWorkspace();
     const updatedAt = "2026-03-01T12:01:00.000Z";
     if (source === "agent") {
-      scenario.hasRootAgent({ id: "running-agent", status: "running" });
+      scenario.hasRootAgent({
+        id: "running-agent",
+        status: "running",
+        lastUserMessageAt: updatedAt,
+      });
     } else if (source === "terminal") {
       scenario.hasWorkingTerminal(Date.parse(updatedAt));
     } else {
@@ -340,15 +346,18 @@ test.each(["agent", "terminal", "provider subagent"] as const)(
     expect(first.entries).toHaveLength(1);
     expect(first.entries[0].status).toBe("running");
     expect(first.entries[0].name).toBe("main");
+    expect(first.entries[0].lastUserMessageAt).toBe(source === "agent" ? updatedAt : null);
     expect(scenario.nameReads).toEqual([]);
     if (source !== "agent") expect(first.entries[0].statusEnteredAt).toBe(updatedAt);
     expect(first.entries[0].workspaceDirectory).toBeTruthy();
     expect(scenario.descriptorReads).toEqual([first.entries[0].id]);
     expect(scenario.scriptReads).toEqual(scenario.descriptorReads);
+    expect(scenario.promptReads).toEqual([[first.entries[0].id]]);
 
     const second = await scenario.workspacePage(first.pageInfo.nextCursor!, "status_priority");
     expect(second.entries[0].status).toBe("done");
     expect(scenario.descriptorReads).toEqual([first.entries[0].id, second.entries[0].id]);
+    expect(scenario.promptReads).toEqual([[first.entries[0].id], [second.entries[0].id]]);
   },
 );
 

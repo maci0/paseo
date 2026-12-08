@@ -314,8 +314,10 @@ export class WorkspaceDirectory {
       return new Map();
     }
 
-    const activity = await this.readWorkspaceActivity(requestedIds);
-    const { lastUserMessageTimes } = activity;
+    const [activity, lastUserMessageTimes] = await Promise.all([
+      this.readWorkspaceActivity(requestedIds),
+      this.deps.workspaceLastUserMessageTimes(requestedIds),
+    ]);
     const activeProjects = activeProjectsById(persistedProjects);
     const descriptorsByWorkspaceId = new Map<string, WorkspaceDescriptorPayload>();
     // Bound pending descriptor and script reads independently of registry size.
@@ -358,14 +360,12 @@ export class WorkspaceDirectory {
           this.deps.listProviderSubagentActivity(agents.map((agent) => agent.id)),
         )
       : this.deps.listProviderSubagentActivity();
-    const [agents, lastUserMessageTimes, providerSubagentActivity, terminalContributions] =
-      await Promise.all([
-        agentPayloads,
-        this.deps.workspaceLastUserMessageTimes(requestedIds),
-        providerActivity,
-        this.deps.listTerminalActivityContributions(requestedIds),
-      ]);
-    return { agents, lastUserMessageTimes, providerSubagentActivity, terminalContributions };
+    const [agents, providerSubagentActivity, terminalContributions] = await Promise.all([
+      agentPayloads,
+      providerActivity,
+      this.deps.listTerminalActivityContributions(requestedIds),
+    ]);
+    return { agents, providerSubagentActivity, terminalContributions };
   }
 
   private workspaceStatusUpdater(
@@ -465,7 +465,6 @@ export class WorkspaceDirectory {
         archivingAt: this.deps.getArchivingAt(id),
         statusEnteredAt: null,
         createdAt: record.createdAt,
-        lastUserMessageAt: activity.lastUserMessageTimes.get(id) ?? null,
         record,
         projectRecord: projects.get(record.projectId) ?? null,
       };
@@ -890,18 +889,27 @@ export class WorkspaceDirectory {
       const descriptors = page as WorkspaceDescriptorPayload[];
       return deferScripts ? this.hydratePageScripts(descriptors, records) : descriptors;
     }
-    return Promise.all(
-      page.map(async (candidate) => {
-        if (!("record" in candidate)) return candidate;
-        const { record, projectRecord, name, ...fields } = candidate;
-        const descriptor = await this.deps.buildWorkspaceDescriptor({
-          workspace: record,
-          projectRecord,
-          includeGitData: true,
-        });
-        return { ...descriptor, ...fields, name: name ?? descriptor.name };
-      }),
-    );
+    if (page.length === 0) return [];
+    // Prompt timestamps are returned to the client but do not affect filtering or sort order.
+    const [lastUserMessageTimes, descriptors] = await Promise.all([
+      this.deps.workspaceLastUserMessageTimes(page.map(({ id }) => id)),
+      Promise.all(
+        page.map(async (candidate) => {
+          if (!("record" in candidate)) return candidate;
+          const { record, projectRecord, name, ...fields } = candidate;
+          const descriptor = await this.deps.buildWorkspaceDescriptor({
+            workspace: record,
+            projectRecord,
+            includeGitData: true,
+          });
+          return { ...descriptor, ...fields, name: name ?? descriptor.name };
+        }),
+      ),
+    ]);
+    for (const descriptor of descriptors) {
+      descriptor.lastUserMessageAt = lastUserMessageTimes.get(descriptor.id) ?? null;
+    }
+    return descriptors;
   }
 
   private readPageRecords(projectId: string | undefined) {
