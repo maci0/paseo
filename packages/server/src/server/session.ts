@@ -6597,7 +6597,9 @@ export class Session {
     includeScripts = true,
   ): Promise<WorkspaceDescriptorPayload> {
     const resolvedProjectRecord =
-      projectRecord ?? (await this.projectRegistry.get(workspace.projectId));
+      projectRecord === undefined
+        ? await this.projectRegistry.get(workspace.projectId)
+        : projectRecord;
 
     let diffStat: { additions: number; deletions: number } | null = null;
     const snapshot = this.workspaceRuntimeStore.get(workspace.cwd);

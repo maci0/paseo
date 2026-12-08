@@ -171,6 +171,16 @@ test("migrates a legacy workspace snapshot and persists only changed SQLite rows
       });
       expect(await registry.listAtPath("/workspace")).toEqual([]);
       expect((await registry.listAtPath("/moved/."))[0]?.workspaceId).toBe("second");
+      const requested = [
+        "other",
+        ...Array.from({ length: 512 }, (_, i) => `missing-${i}`),
+        "active",
+        "other",
+      ];
+      expect((await registry.getMany(requested)).map(({ workspaceId }) => workspaceId)).toEqual([
+        "other",
+        "active",
+      ]);
       expect(
         (await registry.listActiveForProject("project")).map(({ workspaceId }) => workspaceId),
       ).toEqual(["active"]);
@@ -199,6 +209,10 @@ test("migrates a legacy workspace snapshot and persists only changed SQLite rows
       expect((await registry.listAtPath("/moved"))[0]?.workspaceId).toBe("second");
       expect(scan).toHaveBeenCalledTimes(2);
       expect(scan).toHaveBeenLastCalledWith(expect.any(Function));
+      expect((await registry.getMany(requested)).map(({ workspaceId }) => workspaceId)).toEqual([
+        "other",
+        "active",
+      ]);
       await registry.update("active", (record) => ({ ...record, projectId: "other-project" }));
       expect(await registry.listActiveForProject("project")).toEqual([]);
       expect(
