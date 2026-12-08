@@ -4,6 +4,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type CSSProperties,
   type ReactElement,
   type ReactNode,
   type RefObject,
@@ -292,6 +293,10 @@ function EntryNameInputRow({
   );
 }
 
+function nativeNameHoverHandlers(onHoverIn: () => void, onHoverOut: () => void) {
+  return isWeb ? undefined : { onHoverIn, onHoverOut };
+}
+
 function TreeRowItem({
   serverId,
   workspaceId,
@@ -349,7 +354,8 @@ function TreeRowItem({
     ({ hovered, pressed }: PressableStateCallbackType & { hovered?: boolean }) => [
       workspaceTreeRowStyles.row,
       { paddingLeft: treeRowPaddingLeft(depth) },
-      (Boolean(hovered) || pressed || isSelected) && workspaceTreeRowStyles.active,
+      isWeb && styles.webRowHover,
+      ((!isWeb && Boolean(hovered)) || pressed || isSelected) && workspaceTreeRowStyles.active,
     ],
     [depth, isSelected],
   );
@@ -417,8 +423,7 @@ function TreeRowItem({
         onLongPress={handleSelect}
         onContextMenu={handleSelect}
         style={pressableStyle}
-        onHoverIn={showNameHover}
-        onHoverOut={hideNameHover}
+        {...nativeNameHoverHandlers(showNameHover, hideNameHover)}
         accessibilityState={accessibilityState}
         aria-selected={isSelected}
         testID={testID}
@@ -432,7 +437,7 @@ function TreeRowItem({
             style={[
               isMatch ? styles.matchName : styles.entryName,
               workspaceTreeRowStyles.name,
-              isHovered && workspaceTreeRowStyles.nameHovered,
+              isWeb ? styles.webNameHover : isHovered && workspaceTreeRowStyles.nameHovered,
             ]}
             numberOfLines={1}
             testID={testID ? `${testID}-name` : undefined}
@@ -1834,6 +1839,17 @@ const styles = StyleSheet.create((theme) => ({
     alignItems: "center",
     justifyContent: "space-between",
     backgroundColor: theme.colors.surfaceSidebar,
+  },
+  webRowHover: {
+    _web: {
+      _hover: {
+        backgroundColor: theme.colors.surfaceSidebarHover,
+        "--explorer-name-opacity": "1",
+      } as CSSProperties & { "--explorer-name-opacity": string },
+    },
+  },
+  webNameHover: {
+    _web: { opacity: "var(--explorer-name-opacity, 0.76)" },
   },
   sortTrigger: {
     flexDirection: "row",
