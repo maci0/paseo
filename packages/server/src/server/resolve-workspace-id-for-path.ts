@@ -39,32 +39,30 @@ export function resolveWorkspaceIdForPath(
   cwd: string,
   workspaces: Iterable<PersistedWorkspaceRecord>,
 ): string | null {
-  const workspaceRecords = Array.from(workspaces);
   const resolvedCwd = resolve(cwd);
-  const exactMatches = workspaceRecords.filter(
-    (workspace) => resolve(workspace.cwd) === resolvedCwd,
-  );
-  const exactMatch = exactMatches.find((workspace) => !workspace.archivedAt) ?? exactMatches[0];
-  if (exactMatch) {
-    return exactMatch.workspaceId;
-  }
-
   const userHome = resolve(homedir());
+  let archivedExactId: string | null = null;
   let bestMatchLength = 0;
-  let bestMatch: PersistedWorkspaceRecord | null = null;
-  for (const workspace of workspaceRecords) {
-    if (workspace.archivedAt) continue;
+  let bestMatchId: string | null = null;
+  for (const workspace of workspaces) {
     const workspaceCwd = resolve(workspace.cwd);
-    if (workspaceCwd === userHome) continue;
-    const prefix = workspaceCwd.endsWith(sep) ? workspaceCwd : `${workspaceCwd}${sep}`;
-    if (!resolvedCwd.startsWith(prefix)) {
+    if (workspaceCwd === resolvedCwd) {
+      if (!workspace.archivedAt) return workspace.workspaceId;
+      archivedExactId ??= workspace.workspaceId;
       continue;
     }
-    if (workspaceCwd.length > bestMatchLength) {
-      bestMatchLength = workspaceCwd.length;
-      bestMatch = workspace;
+    if (
+      archivedExactId !== null ||
+      workspace.archivedAt ||
+      workspaceCwd.length <= bestMatchLength ||
+      workspaceCwd === userHome ||
+      !resolvedCwd.startsWith(workspaceCwd) ||
+      (!workspaceCwd.endsWith(sep) && resolvedCwd[workspaceCwd.length] !== sep)
+    ) {
+      continue;
     }
+    bestMatchLength = workspaceCwd.length;
+    bestMatchId = workspace.workspaceId;
   }
-
-  return bestMatch?.workspaceId ?? null;
+  return archivedExactId ?? bestMatchId;
 }
