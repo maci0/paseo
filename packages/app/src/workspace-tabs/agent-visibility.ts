@@ -9,14 +9,13 @@ export interface WorkspaceAgentVisibility {
   activeAgentIds: Set<string>;
   autoOpenAgentIds: Set<string>;
   foreignAgentIds: Set<string>;
-  foreignAgentRevision?: object;
 }
 
 export function deriveWorkspaceAgentVisibility(input: {
   sessionAgents: Map<string, Agent> | undefined;
   agentDetails?: Map<string, Agent> | undefined;
   workspaceId: string | null | undefined;
-  lookupForeignAgents?: boolean;
+  foreignAgentCandidates?: ReadonlySet<string>;
 }): WorkspaceAgentVisibility {
   const { sessionAgents, agentDetails } = input;
   const workspaceId = normalizeWorkspaceOpaqueId(input.workspaceId);
@@ -35,7 +34,7 @@ export function deriveWorkspaceAgentVisibility(input: {
   for (const agent of sessionAgents?.values() ?? []) {
     const ownerId = normalizeWorkspaceOpaqueId(agent.workspaceId);
     if (ownerId !== workspaceId) {
-      if (ownerId && !input.lookupForeignAgents) {
+      if (ownerId && !input.foreignAgentCandidates) {
         foreignAgentIds.add(agent.id);
       }
       continue;
@@ -53,9 +52,24 @@ export function deriveWorkspaceAgentVisibility(input: {
       autoOpenAgentIds.add(agent.id);
     }
   }
-  if (input.lookupForeignAgents) {
-    return { activeAgentIds, autoOpenAgentIds, foreignAgentIds, foreignAgentRevision: {} };
+  if (input.foreignAgentCandidates) {
+    for (const agentId of input.foreignAgentCandidates) {
+      const agent = sessionAgents?.get(agentId) ?? agentDetails?.get(agentId);
+      const ownerId = normalizeWorkspaceOpaqueId(agent?.workspaceId);
+      if (ownerId && ownerId !== workspaceId) foreignAgentIds.add(agentId);
+    }
+    return { activeAgentIds, autoOpenAgentIds, foreignAgentIds };
   }
+  addForeignAgentDetails(foreignAgentIds, sessionAgents, agentDetails, workspaceId);
+  return { activeAgentIds, autoOpenAgentIds, foreignAgentIds };
+}
+
+function addForeignAgentDetails(
+  foreignAgentIds: Set<string>,
+  sessionAgents: ReadonlyMap<string, Agent> | undefined,
+  agentDetails: ReadonlyMap<string, Agent> | undefined,
+  workspaceId: string,
+): void {
   for (const agent of agentDetails?.values() ?? []) {
     if (sessionAgents?.has(agent.id)) {
       continue;
@@ -65,7 +79,6 @@ export function deriveWorkspaceAgentVisibility(input: {
       foreignAgentIds.add(agent.id);
     }
   }
-  return { activeAgentIds, autoOpenAgentIds, foreignAgentIds };
 }
 
 export function hasForeignWorkspaceOwner(
@@ -142,7 +155,7 @@ interface AgentMapsSnapshot {
 export function createWorkspaceAgentVisibilitySelector(input: {
   serverId: string;
   workspaceId: string | null | undefined;
-  lookupForeignAgents?: boolean;
+  foreignAgentCandidates?: ReadonlySet<string>;
 }): (state: AgentMapsSnapshot) => WorkspaceAgentVisibility {
   let previousAgents: object | undefined;
   let previousAgentDetails: object | undefined;
@@ -162,7 +175,7 @@ export function createWorkspaceAgentVisibilitySelector(input: {
       sessionAgents: agents,
       agentDetails,
       workspaceId: input.workspaceId,
-      lookupForeignAgents: input.lookupForeignAgents,
+      foreignAgentCandidates: input.foreignAgentCandidates,
     });
     previousAgents = agentKey;
     previousAgentDetails = detailKey;
@@ -216,8 +229,7 @@ export function workspaceAgentVisibilityEqual(
 ): boolean {
   return (
     a === b ||
-    (a.foreignAgentRevision === b.foreignAgentRevision &&
-      setsEqual(a.activeAgentIds, b.activeAgentIds) &&
+    (setsEqual(a.activeAgentIds, b.activeAgentIds) &&
       setsEqual(a.autoOpenAgentIds, b.autoOpenAgentIds) &&
       setsEqual(a.foreignAgentIds, b.foreignAgentIds))
   );
