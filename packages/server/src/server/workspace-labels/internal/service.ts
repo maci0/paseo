@@ -231,16 +231,9 @@ export class WorkspaceLabelService {
   }
 
   async countAffectedWorkspaces(nameInput: string): Promise<number> {
-    return this.exclusive(() => {
-      const key = workspaceLabelKey(requireName(nameInput));
-      return this.catalog.commit((catalog, workspaces) => {
-        let count = 0;
-        for (const workspace of workspaces.values()) {
-          if (workspaceHasLabel(workspace, key)) count++;
-        }
-        return { labels: [...catalog], workspaceUpdates: [], result: count };
-      });
-    });
+    return this.exclusive(() =>
+      this.catalog.countAssignments(workspaceLabelKey(requireName(nameInput))),
+    );
   }
 
   private async exclusive<T>(operation: () => Promise<T>): Promise<T> {
@@ -267,10 +260,6 @@ function updateAssignmentLabels(
   const assignedIndex = current.findIndex((label) => workspaceLabelKey(label) === key);
   if (assigned) return assignedIndex === -1 ? [...current, displayName] : current;
   return assignedIndex === -1 ? current : current.filter((_, index) => index !== assignedIndex);
-}
-
-function workspaceHasLabel(workspace: PersistedWorkspaceRecord, key: string): boolean {
-  return workspace.labels?.some((label) => workspaceLabelKey(label) === key) ?? false;
 }
 
 function rewriteAssignments(
