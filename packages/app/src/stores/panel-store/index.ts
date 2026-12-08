@@ -5,6 +5,7 @@ import AsyncStorage from "@react-native-async-storage/async-storage";
 import {
   clampTreeRailWidth,
   clampSidebarWidth,
+  createPanelWriteSchema,
   DEFAULT_TREE_RAIL_WIDTH,
   dropOverlayAgentList,
   DEFAULT_SIDEBAR_WIDTH,
@@ -149,6 +150,7 @@ const validatedPanelStorage = createValidatedPersistStorage(
   PanelPersistedStateSchema,
   {
     skipUnchanged: true,
+    writeSchema: createPanelWriteSchema(),
   },
 );
 const panelStorage =

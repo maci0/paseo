@@ -2,6 +2,7 @@ import { subscribeMobilePanelSelection } from "@/mobile-panels/selection";
 import { beforeEach, describe, expect, it } from "vitest";
 import { usePanelStore } from ".";
 import {
+  createPanelWriteSchema,
   DEFAULT_TREE_RAIL_WIDTH,
   migratePanelState,
   selectIsAgentListOpen,
@@ -20,6 +21,22 @@ function makePanelState(overrides: Partial<PanelCoreState> = {}): PanelCoreState
     ...overrides,
   };
 }
+
+it("reuses validated panel paths and checks replacement arrays", () => {
+  const schema = createPanelWriteSchema();
+  const paths = ["src"];
+  const catalog = { workspace: paths };
+  const original = schema.parse({ expandedPathsByWorkspace: catalog });
+  const resized = schema.parse({ expandedPathsByWorkspace: catalog, sidebarWidth: 400 });
+  expect(resized.expandedPathsByWorkspace).toBe(original.expandedPathsByWorkspace);
+  const changed = schema.parse({ expandedPathsByWorkspace: { ...catalog, other: ["docs"] } });
+  expect(changed.expandedPathsByWorkspace?.workspace).toBe(
+    original.expandedPathsByWorkspace?.workspace,
+  );
+  expect(
+    schema.safeParse({ expandedPathsByWorkspace: { ...catalog, workspace: [1] } }).success,
+  ).toBe(false);
+});
 
 describe("panel-store migration", () => {
   it("defaults hidden-file visibility to showing hidden files", () => {
