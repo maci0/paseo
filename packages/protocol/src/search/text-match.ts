@@ -347,6 +347,7 @@ function bestTokenScore(
   let best: MatchScore | null = null;
   for (const field of fields) {
     const score = scoreMatch(token, field, matchOptions);
+    if (score?.tier === TIER_EXACT) return score;
     if (score && (!best || compareMatchScores(score, best) < 0)) best = score;
   }
   return best;
