@@ -6718,7 +6718,9 @@ export class Session {
     includeScripts = true,
   ): Promise<WorkspaceDescriptorPayload> {
     const resolvedProjectRecord =
-      projectRecord ?? (await this.projectRegistry.get(workspace.projectId));
+      projectRecord === undefined
+        ? await this.projectRegistry.get(workspace.projectId)
+        : projectRecord;
     const snapshot = this.workspaceRuntimeStore.get(workspace.cwd);
     const project = resolvedProjectRecord
       ? await this.buildProjectPlacementForWorkspace(workspace, resolvedProjectRecord)

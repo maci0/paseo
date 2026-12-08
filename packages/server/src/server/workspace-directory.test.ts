@@ -1370,17 +1370,21 @@ test("scoped descriptor builds allocate independently of archived history", asyn
       logger,
       workspaceRegistry: registry,
       projectRegistry: {
-        list: async () => [
-          {
-            projectId: "p",
+        list: async () => {
+          throw new Error("Targeted workspace reads should not enumerate projects");
+        },
+        get: async (id) => {
+          expect(id).toBe("p");
+          return {
+            projectId: id,
             rootPath: home,
             kind: "non_git",
             displayName: "project",
             createdAt: NOW,
             updatedAt: NOW,
             archivedAt: null,
-          },
-        ],
+          };
+        },
       },
       listAgentPayloads: (workspaceIds) =>
         agents.list({ workspaceIds, includeBackground: true, includeAncestors: true }),
