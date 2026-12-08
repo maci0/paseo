@@ -467,6 +467,7 @@ export class SqliteAgentCatalog {
   latestPromptTimes(
     workspaceIds: Iterable<string> | undefined,
     excluded: ReadonlySet<string>,
+    workspaceOrder?: "storage",
   ): Map<string, string> {
     return this.database.read((sql) => {
       const requested =
@@ -476,7 +477,7 @@ export class SqliteAgentCatalog {
           ? this.scanPromptWorkspaces(sql, requested, excluded)
           : undefined;
       if (known) {
-        if (!requested || known.size <= 1) return known;
+        if (!requested || known.size <= 1 || workspaceOrder === "storage") return known;
         const ordered = new Map<string, string>();
         for (const id of requested) {
           const at = known.get(id);
