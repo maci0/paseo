@@ -19,13 +19,14 @@ function parseJson(raw: string): unknown {
   }
 }
 
-function* decodeCatalog(field: string, parts: ReadonlyMap<string, string>) {
+function catalogFragments(field: string, parts: ReadonlyMap<string, string>) {
+  const fragments = new Map<number, string>();
   for (const [key, part] of parts) {
     if (!key.startsWith(field + ":")) continue;
     const group = key.slice(field.length + 1);
-    if (!/^\d+$/.test(group)) continue;
-    yield part;
+    if (/^\d+$/.test(group)) fragments.set(Number(group), part);
   }
+  return fragments;
 }
 
 async function decodeParts(parts: ReadonlyMap<string, string>): Promise<unknown> {
@@ -41,7 +42,10 @@ async function decodeParts(parts: ReadonlyMap<string, string>): Promise<unknown>
   }
   for (const field of catalogFields) {
     if (!parts.has(field)) continue;
-    const catalog = await PanelPathCatalog.fromFragments(decodeCatalog(field, parts));
+    const fragments = catalogFragments(field, parts);
+    const catalog = parts.has(field + ":hashed")
+      ? PanelPathCatalog.fromEncodedGroups(fragments)
+      : await PanelPathCatalog.fromFragments(fragments.values());
     if (!catalog) return undefined;
     metadata.state[field] = catalog;
   }
@@ -80,6 +84,7 @@ export function createBrowserPanelBackingStorage(getLocal: () => Storage, indexe
         if (catalog === undefined) continue;
         parts.set(field, `${hasFields ? "," : ""}"${field}":{`);
         hasFields = true;
+        if (catalog instanceof PanelPathCatalog) parts.set(field + ":hashed", "");
         const fragments =
           catalog instanceof PanelPathCatalog
             ? catalog.fragments()!
