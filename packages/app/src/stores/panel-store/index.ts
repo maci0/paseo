@@ -6,6 +6,7 @@ import {
   clampTreeRailWidth,
   clampSidebarWidth,
   createPanelWriteSchema,
+  createPanelSerializer,
   DEFAULT_TREE_RAIL_WIDTH,
   dropOverlayAgentList,
   DEFAULT_SIDEBAR_WIDTH,
@@ -151,6 +152,7 @@ const validatedPanelStorage = createValidatedPersistStorage(
   {
     skipUnchanged: true,
     writeSchema: createPanelWriteSchema(),
+    serialize: createPanelSerializer(),
   },
 );
 const panelStorage =
