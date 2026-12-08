@@ -157,6 +157,26 @@ test("measures file Explorer interaction paint with a large listing", async ({ p
       "000-refreshed.txt",
       true,
     );
+    await folder.click();
+    await expect(tree.getByText("child.txt", { exact: true })).toBeVisible();
+    await expect
+      .poll(() =>
+        page.evaluate(() => {
+          const raw = localStorage.getItem("panel-state");
+          if (!raw) return false;
+          const envelope = JSON.parse(raw) as {
+            state?: { expandedPathsByWorkspace?: Record<string, string[]> };
+          };
+          for (const paths of Object.values(envelope.state?.expandedPathsByWorkspace ?? {})) {
+            if (paths.includes("bench-folder")) return true;
+          }
+          return false;
+        }),
+      )
+      .toBe(true);
+    await page.reload();
+    await openFileExplorer(page);
+    await expect(tree.getByText("child.txt", { exact: true })).toBeVisible();
     console.log(
       JSON.stringify({ count, hoverMs, expandMs, collapseMs, sortMs, hideMs, showMs, refreshMs }),
     );
