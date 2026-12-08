@@ -95,6 +95,28 @@ describe("file explorer tree", () => {
     ).toEqual(["src", "z", "y", "a"]);
   });
 
+  it("switches a name-sorted daemon listing to modified order without mutating it", () => {
+    const older = { ...makeDirectoryEntry("a", "a"), kind: "file" as const };
+    const newer = { ...older, name: "b", path: "b", modifiedAt: "2026-06-01T12:00:00.000Z" };
+    const tie = { ...newer, name: "c", path: "c", modifiedAt: "2026-06-01T10:00:00-0200" };
+    const folder = makeDirectoryEntry("src", "src");
+    const entries = [folder, older, newer, tie];
+    const rows = indexExplorerTree({
+      directories: new Map([[".", { path: ".", entries, sort: { by: "name" } }]]),
+      expandedPaths: new Set(),
+      sortOption: "modified",
+      showHiddenFiles: true,
+    });
+
+    expect(Array.from({ length: rows.length }, (_, index) => rows.at(index).entry.path)).toEqual([
+      "src",
+      "b",
+      "c",
+      "a",
+    ]);
+    expect(entries.map(({ path }) => path)).toEqual(["src", "a", "b", "c"]);
+  });
+
   it("reuses unchanged rows when expanding a directory and updates them for new listings", () => {
     const directory = makeDirectoryEntry("src", "src");
     const listing = { path: ".", entries: [directory] };

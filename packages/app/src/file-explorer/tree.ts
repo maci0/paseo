@@ -379,12 +379,14 @@ function rowsForDirectory(
     directory.sort?.by === sortOption &&
     (sortOption !== "name" || directory.sort.locale === EXPLORER_NAME_SORT_LOCALE);
   const sortableEntries =
-    !matchesServerOrder && visibleEntries === directory.entries && sortOption !== "modified"
+    !matchesServerOrder &&
+    visibleEntries === directory.entries &&
+    (sortOption !== "modified" || directory.sort !== undefined)
       ? visibleEntries.slice()
       : visibleEntries;
   const entries = matchesServerOrder
     ? visibleEntries
-    : sortExplorerEntries(sortableEntries, sortOption);
+    : sortExplorerEntries(sortableEntries, sortOption, directory.sort !== undefined);
   const visibleRows = new Map<number, ExplorerTreeRow>();
   const rows: DirectoryRows = {
     entries,
@@ -404,7 +406,27 @@ function rowsForDirectory(
   return rows;
 }
 
-function sortExplorerEntries(entries: ExplorerEntry[], sortOption: SortOption): ExplorerEntry[] {
+function sortExplorerEntries(
+  entries: ExplorerEntry[],
+  sortOption: SortOption,
+  serverOrdered: boolean,
+): ExplorerEntry[] {
+  if (sortOption === "modified" && serverOrdered) {
+    // Sort metadata comes from the daemon that serializes timestamps with toISOString().
+    return entries.sort((left, right) => {
+      if (left.kind !== right.kind) return left.kind === "directory" ? -1 : 1;
+      if (
+        left.modifiedAt.length !== 24 ||
+        right.modifiedAt.length !== 24 ||
+        !left.modifiedAt.endsWith("Z") ||
+        !right.modifiedAt.endsWith("Z")
+      ) {
+        return Date.parse(right.modifiedAt) - Date.parse(left.modifiedAt);
+      }
+      if (left.modifiedAt === right.modifiedAt) return 0;
+      return left.modifiedAt < right.modifiedAt ? 1 : -1;
+    });
+  }
   if (sortOption === "modified") {
     const dated = entries.map((entry) => ({ entry, modifiedAt: Date.parse(entry.modifiedAt) }));
     dated.sort((left, right) => {
