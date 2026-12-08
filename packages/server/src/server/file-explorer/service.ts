@@ -13,6 +13,7 @@ export type ExplorerEncoding = "utf-8" | "base64" | "none";
 export interface ListDirectoryParams {
   root: string;
   relativePath?: string;
+  probeOnly?: boolean;
   includeEntry?: (entry: FileExplorerEntry) => boolean;
 }
 
@@ -161,6 +162,7 @@ interface EntryPayloadParams {
 export async function listDirectoryEntries({
   root,
   relativePath = ".",
+  probeOnly,
   includeEntry,
 }: ListDirectoryParams): Promise<FileExplorerDirectory> {
   const directoryPath = await resolveScopedPath({ root, relativePath });
@@ -168,6 +170,12 @@ export async function listDirectoryEntries({
 
   if (!stats.isDirectory()) {
     throw new Error("Requested path is not a directory");
+  }
+
+  const listedPath = normalizeRelativePath({ root, targetPath: directoryPath.requestedPath });
+  if (probeOnly) {
+    await (await fs.opendir(directoryPath.resolvedPath)).close();
+    return { path: listedPath, entries: [] };
   }
 
   const entries: FileExplorerEntry[] = [];
@@ -208,7 +216,7 @@ export async function listDirectoryEntries({
   if (batch.length > 0) await appendBatch();
 
   return {
-    path: normalizeRelativePath({ root, targetPath: directoryPath.requestedPath }),
+    path: listedPath,
     entries: await sortDirectoryEntries(entries),
   };
 }
