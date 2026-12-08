@@ -53,16 +53,20 @@ terminalPerfDescribe("Terminal wire performance", () => {
 
       const elapsedMs = Date.now() - startMs;
 
-      // The sentinel proves seq finished; this proves its output reached the
-      // screen. Both must hold before an elapsed budget verdict means throughput.
+      // The buffer has bounded scrollback. Verify the ordered suffix reaching
+      // the renderer after the shell completed the full workload.
       const finalText = await getTerminalBufferText(page);
-      const completedLines = finalText
+      const suffixLines = 1_024;
+      const completedSuffix = finalText
         .split("\n")
-        .filter((line) => /^\d+$/.test(line.trim())).length;
-      expect(
-        completedLines,
-        `${LINE_COUNT} seq lines should be visible next to the sentinel`,
-      ).toBeGreaterThanOrEqual(LINE_COUNT);
+        .map((line) => line.trim())
+        .filter((line) => /^\d+$/.test(line))
+        .slice(-suffixLines);
+      expect(completedSuffix).toEqual(
+        Array.from({ length: suffixLines }, (_, index) =>
+          String(LINE_COUNT - suffixLines + 1 + index),
+        ),
+      );
 
       // seq 1 N outputs each number on its own line
       const estimatedBytes = Array.from(

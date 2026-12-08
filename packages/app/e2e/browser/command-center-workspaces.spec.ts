@@ -294,7 +294,8 @@ test.describe("Compact sidebar inspection", () => {
   test("canceling Search retains the compact sidebar", async ({ page }) => {
     await gotoAppShell(page);
     await openSidebar(page);
-    await openCommandCenter(page);
+    const panel = await openCommandCenter(page);
+    await expect(panel.getByTestId("command-center-input")).toBeFocused();
     await page.keyboard.press("Escape");
     await expect(page.getByTestId("command-center-panel")).not.toBeVisible();
     await expectSidebarPreserved(page);
