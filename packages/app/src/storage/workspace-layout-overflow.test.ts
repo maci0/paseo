@@ -1,9 +1,6 @@
 import { IDBFactory } from "fake-indexeddb";
 import { expect, it } from "vitest";
-import {
-  createWorkspaceLayoutOverflowStorage,
-  WORKSPACE_LAYOUT_OVERFLOW_MARKER,
-} from "./workspace-layout-overflow";
+import { createPersistOverflowStorage, WORKSPACE_LAYOUT_OVERFLOW_MARKER } from "./persist-overflow";
 
 const storageKey = "workspace-layout-state";
 
@@ -22,7 +19,7 @@ function quotaLimitedStorage() {
 it("preserves normal saves and reads large snapshots after a fresh adapter opens", async () => {
   const local = quotaLimitedStorage();
   const indexed = new IDBFactory();
-  const storage = createWorkspaceLayoutOverflowStorage(() => local, indexed);
+  const storage = createPersistOverflowStorage(() => local, indexed);
   await storage.setItem(storageKey, "legacy");
   expect(local.getItem(storageKey)).toBe("legacy");
 
@@ -30,7 +27,7 @@ it("preserves normal saves and reads large snapshots after a fresh adapter opens
   await storage.setItem(storageKey, large);
   expect(local.getItem(storageKey)).toBe(WORKSPACE_LAYOUT_OVERFLOW_MARKER);
 
-  const reopened = createWorkspaceLayoutOverflowStorage(() => local, indexed);
+  const reopened = createPersistOverflowStorage(() => local, indexed);
   await expect(reopened.getItem(storageKey)).resolves.toBe(large);
   await reopened.setItem(storageKey, "new");
   await expect(storage.getItem(storageKey)).resolves.toBe("new");
@@ -46,7 +43,7 @@ it("keeps the previous local snapshot if IndexedDB is unavailable", async () => 
   indexed.open = () => {
     throw new DOMException("Blocked", "SecurityError");
   };
-  const storage = createWorkspaceLayoutOverflowStorage(() => local, indexed);
+  const storage = createPersistOverflowStorage(() => local, indexed);
   await storage.setItem(storageKey, "previous");
   await expect(storage.setItem(storageKey, "x".repeat(101))).rejects.toHaveProperty(
     "name",
@@ -57,7 +54,7 @@ it("keeps the previous local snapshot if IndexedDB is unavailable", async () => 
 
 it("keeps the latest write and does not resurrect a snapshot removed during overflow", async () => {
   const local = quotaLimitedStorage();
-  const storage = createWorkspaceLayoutOverflowStorage(() => local, new IDBFactory());
+  const storage = createPersistOverflowStorage(() => local, new IDBFactory());
   const first = storage.setItem(storageKey, "a".repeat(101));
   const latest = "b".repeat(101);
   await Promise.all([first, storage.setItem(storageKey, latest)]);

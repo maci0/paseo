@@ -4,7 +4,7 @@ export const WORKSPACE_LAYOUT_OVERFLOW_DATABASE = "paseo-workspace-layout-overfl
 export const WORKSPACE_LAYOUT_OVERFLOW_STORE = "snapshots";
 export const WORKSPACE_LAYOUT_OVERFLOW_MARKER = "@paseo:workspace-layout:indexeddb";
 
-export function createWorkspaceLayoutOverflowStorage(
+export function createPersistOverflowStorage(
   getLocal: () => Pick<Storage, "getItem" | "setItem" | "removeItem">,
   indexed: IDBFactory,
 ): StateStorage {
