@@ -50,6 +50,7 @@ export function aggregateSidebarStateBuckets(
 ): SidebarStateBucket {
   let bestRank = STATUS_BUCKET_PRIORITY.length - 1;
   for (const bucket of buckets) {
+    if (bucket === "needs_input") return bucket;
     const rank = STATUS_BUCKET_PRIORITY.indexOf(bucket);
     if (rank !== -1 && rank < bestRank) {
       bestRank = rank;
