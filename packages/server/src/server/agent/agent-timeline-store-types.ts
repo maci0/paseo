@@ -30,6 +30,12 @@ export interface AgentTimelineCursor {
   retirementCount?: number;
 }
 
+export interface TimelinePromptWindow {
+  direction: "before" | "after";
+  cursorSeq?: number;
+  limit: number;
+}
+
 export type AgentTimelineFetchDirection = "tail" | "before" | "after";
 
 export interface AgentTimelineFetchOptions {

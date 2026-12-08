@@ -10,6 +10,10 @@ interface Source {
   handshakePending: boolean;
   cancellation: AbortController;
   subscriptions: Map<string, SubscriptionOwner>;
+  subscriptionsByFamily: SubscriptionIndex;
+  demandByFamily: Map<string, number>;
+  legacySlots?: SubscriptionIndex;
+  legacyResponseIds?: SubscriptionIndex;
   operations: Set<RetainedOwner>;
 }
 interface DeliveryOwner {
@@ -25,6 +29,7 @@ interface ProjectionOwner {
   source: object;
 }
 interface RetainedOwner extends DeliveryOwner {
+  family?: string;
   cancellation: AbortController;
   stop(): void | Promise<void>;
   forget(): void;
@@ -33,8 +38,26 @@ interface RetainedOwner extends DeliveryOwner {
 interface SubscriptionOwner extends RetainedOwner {
   id: string;
   family: string;
-  legacySlot: string;
-  responseId: string;
+}
+
+type SubscriptionIndex = Map<string, Set<SubscriptionOwner>>;
+
+function indexSubscription(index: SubscriptionIndex, key: string, owner: SubscriptionOwner): void {
+  const owners = index.get(key);
+  if (owners) owners.add(owner);
+  else index.set(key, new Set([owner]));
+}
+
+function forgetSubscription(index: SubscriptionIndex, key: string, owner: SubscriptionOwner): void {
+  const owners = index.get(key);
+  owners?.delete(owner);
+  if (owners?.size === 0) index.delete(key);
+}
+
+function changeDemand(demand: Map<string, number>, family: string, delta: number): void {
+  const count = (demand.get(family) ?? 0) + delta;
+  if (count === 0) demand.delete(family);
+  else demand.set(family, count);
 }
 
 export interface OwnedOperation {
@@ -68,6 +91,8 @@ const projectionSource = new AsyncLocalStorage<ProjectionOwner>();
 /** Source provenance and lifetimes. Domain producers own snapshots, filters and buffering. */
 export class SessionDelivery {
   private readonly sources = new Map<object, Source>();
+  private readonly demandByFamily = new Map<string, number>();
+  private activeLegacySources = 0;
   private readonly proofs = new WeakMap<object, DeliveryOwner>();
   private readonly defaultSource = {};
   private readonly scope = {};
@@ -107,8 +132,13 @@ export class SessionDelivery {
       handshakePending: true,
       cancellation: new AbortController(),
       subscriptions: new Map(),
+      subscriptionsByFamily: new Map(),
+      demandByFamily: new Map(),
+      legacySlots: modern ? undefined : new Map(),
+      legacyResponseIds: modern ? undefined : new Map(),
       operations: new Set(),
     });
+    if (!modern) this.activeLegacySources++;
   }
 
   get currentSource(): object | undefined {
@@ -134,21 +164,19 @@ export class SessionDelivery {
   }
 
   hasLegacySources(): boolean {
-    return [...this.sources.values()].some((source) => source.active && !source.modern);
+    return this.activeLegacySources !== 0;
   }
 
   hasDemand(family: string): boolean {
-    return [...this.sources.values()].some(
-      (source) =>
-        source.active &&
-        [...source.subscriptions.values()].some((owner) => owner.active && owner.family === family),
-    );
+    return this.demandByFamily.has(family);
   }
 
   subscriptionIds(source: object, family: string): string[] {
-    return [...(this.sources.get(source)?.subscriptions.values() ?? [])]
-      .filter((owner) => owner.active && owner.family === family)
-      .map((owner) => owner.id);
+    const ids: string[] = [];
+    for (const owner of this.sources.get(source)?.subscriptionsByFamily.get(family) ?? []) {
+      if (owner.active) ids.push(owner.id);
+    }
+    return ids;
   }
 
   get registrationCount(): number {
@@ -166,9 +194,9 @@ export class SessionDelivery {
   async releaseFamily(family: string): Promise<void> {
     await Promise.all(
       [...this.sources.values()].flatMap((source) =>
-        [...source.subscriptions.values()]
-          .filter((owner) => owner.family === family)
-          .map((owner) => this.releaseOwner(owner)),
+        [...(source.subscriptionsByFamily.get(family) ?? [])].map((owner) =>
+          this.releaseOwner(owner),
+        ),
       ),
     );
   }
@@ -180,7 +208,14 @@ export class SessionDelivery {
   async detach(socket: object): Promise<void> {
     const source = this.sources.get(socket);
     if (!source) return;
-    source.active = false;
+    if (source.active) {
+      source.active = false;
+      if (!source.modern) this.activeLegacySources--;
+      for (const [family, count] of source.demandByFamily) {
+        changeDemand(this.demandByFamily, family, -count);
+      }
+      source.demandByFamily.clear();
+    }
     source.cancellation.abort();
     await Promise.all(
       [...source.subscriptions.values(), ...source.operations].map((owner) =>
@@ -292,28 +327,37 @@ export class SessionDelivery {
     if (source.modern && requestedId !== undefined)
       throw new Error("Subscription IDs are assigned by the host");
     // COMPAT(ownedSubscriptions): added in v0.8.0, remove after 2027-03-09 once client floor >= v0.8.0.
-    if (!source.modern) {
-      for (const prior of source.subscriptions.values()) {
-        // Keep failed teardown registered so disconnect/close can report it.
-        if (prior.legacySlot === legacySlot) void this.releaseOwner(prior).catch(() => {});
-      }
+    const legacySlots = source.legacySlots;
+    const priorOwners = legacySlots?.get(legacySlot);
+    for (const prior of priorOwners ?? []) {
+      // Keep failed teardown registered so disconnect/close can report it.
+      void this.releaseOwner(prior).catch(() => {});
     }
     const id = randomUUID();
     const responseId = source.modern ? id : requestedId?.trim() || id;
+    const responseAliases = responseId === id ? undefined : source.legacyResponseIds;
     const owner: SubscriptionOwner = {
       id,
-      responseId,
       source,
       family,
-      legacySlot,
       active: true,
       cancellation: new AbortController(),
       stop: () => stop(id),
       forget: () => {
         source.subscriptions.delete(id);
+        forgetSubscription(source.subscriptionsByFamily, family, owner);
+        if (legacySlots) forgetSubscription(legacySlots, legacySlot, owner);
+        if (responseAliases) forgetSubscription(responseAliases, responseId, owner);
       },
     };
     source.subscriptions.set(id, owner);
+    indexSubscription(source.subscriptionsByFamily, family, owner);
+    if (source.active) {
+      changeDemand(source.demandByFamily, family, 1);
+      changeDemand(this.demandByFamily, family, 1);
+    }
+    if (legacySlots) indexSubscription(legacySlots, legacySlot, owner);
+    if (responseAliases) indexSubscription(responseAliases, responseId, owner);
     const tagForSource = (message: SessionOutboundMessage): SessionOutboundMessage =>
       source.modern || message.type === "fs.file.update" || message.type === "checkout_diff_update"
         ? withSubscriptionId(message, responseId)
@@ -379,10 +423,7 @@ export class SessionDelivery {
   async release(id: string): Promise<void> {
     const source = this.currentRequest?.source;
     const owner =
-      source?.subscriptions.get(id) ??
-      (source && !source.modern
-        ? [...source.subscriptions.values()].find((candidate) => candidate.responseId === id)
-        : undefined);
+      source?.subscriptions.get(id) ?? source?.legacyResponseIds?.get(id)?.values().next().value;
     if (owner) await this.releaseOwner(owner);
   }
 
@@ -391,9 +432,7 @@ export class SessionDelivery {
     if (!source) return;
     if (source.modern)
       throw new Error("Release subscriptions using the server-assigned subscription ID");
-    const owner = [...source.subscriptions.values()].find(
-      (candidate) => candidate.legacySlot === slot,
-    );
+    const owner = source.legacySlots?.get(slot)?.values().next().value;
     if (owner) await this.releaseOwner(owner);
   }
 
@@ -443,6 +482,10 @@ export class SessionDelivery {
   private releaseOwner(owner: RetainedOwner): Promise<void> {
     if (owner.release) return owner.release;
     owner.active = false;
+    if (owner.source.active && owner.family !== undefined) {
+      changeDemand(owner.source.demandByFamily, owner.family, -1);
+      changeDemand(this.demandByFamily, owner.family, -1);
+    }
     let resolve!: () => void;
     let reject!: (error: unknown) => void;
     owner.release = new Promise<void>((accept, fail) => {

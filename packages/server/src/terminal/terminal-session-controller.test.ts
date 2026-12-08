@@ -674,7 +674,9 @@ describe("terminal-session-controller workspace-scoped subscriptions", () => {
     };
 
     const outboundMessages: SessionOutboundMessage[] = [];
+    const listTerminalWorkspaceRoots = vi.fn(async () => [cwd]);
     const controller = createController({
+      listTerminalWorkspaceRoots,
       terminalManager,
       emit: (message) => outboundMessages.push(message),
       emitBinary: vi.fn(),
@@ -695,6 +697,15 @@ describe("terminal-session-controller workspace-scoped subscriptions", () => {
     await flushMicrotasks();
     outboundMessages.length = 0;
 
+    vi.mocked(terminalManager.getTerminals).mockClear();
+    // The workspace ID still routes a change when its last terminal has exited.
+    changedListener?.({ cwd, workspaceId: "ws-a", terminals: [] });
+    await flushMicrotasks();
+    expect(terminalManager.getTerminals).toHaveBeenCalledExactlyOnceWith(cwd, {
+      workspaceId: "ws-a",
+    });
+    outboundMessages.length = 0;
+
     // Tearing down workspace B must not drop workspace A's live subscription.
     controller.dispatch({ type: "unsubscribe_terminals_request", cwd, workspaceId: "ws-b" });
     await expect(controller.hasDirectorySubscription({ cwd, workspaceId: "ws-a" })).resolves.toBe(
@@ -706,6 +717,7 @@ describe("terminal-session-controller workspace-scoped subscriptions", () => {
 
     changedListener?.({ cwd, terminals: [{ id: "a", name: "A", cwd, workspaceId: "ws-a" }] });
     await flushMicrotasks();
+    expect(listTerminalWorkspaceRoots).not.toHaveBeenCalled();
 
     expect(outboundMessages).toEqual([
       {

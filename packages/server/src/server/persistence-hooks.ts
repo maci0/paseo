@@ -115,13 +115,15 @@ export function isStoredAgentProviderAvailable(
  * field alone hands consumers a time older than one they have already seen, and
  * `acceptAgentDirectoryUpdate` drops every state update that goes backwards.
  */
-export function resolveStoredAgentUpdatedAt(record: StoredAgentRecord): string {
-  const activity = record.lastActivityAt;
-  if (!activity || activity === record.updatedAt) return record.updatedAt;
-  const activityMs = Date.parse(activity);
-  if (Number.isNaN(activityMs)) return record.updatedAt;
+export function resolveStoredAgentUpdatedAtMs(
+  record: Pick<StoredAgentRecord, "updatedAt" | "lastActivityAt">,
+): number {
   const updatedMs = Date.parse(record.updatedAt);
-  return Number.isNaN(updatedMs) || activityMs > updatedMs ? activity : record.updatedAt;
+  const activity = record.lastActivityAt;
+  if (!activity || activity === record.updatedAt) return updatedMs;
+  const activityMs = Date.parse(activity);
+  if (Number.isNaN(activityMs)) return updatedMs;
+  return Number.isNaN(updatedMs) || activityMs > updatedMs ? activityMs : updatedMs;
 }
 
 export function extractTimestamps(record: StoredAgentRecord): {
@@ -137,7 +139,7 @@ export function extractTimestamps(record: StoredAgentRecord): {
 } {
   return {
     createdAt: new Date(record.createdAt),
-    updatedAt: new Date(resolveStoredAgentUpdatedAt(record)),
+    updatedAt: new Date(resolveStoredAgentUpdatedAtMs(record)),
     lastUserMessageAt: record.lastUserMessageAt ? new Date(record.lastUserMessageAt) : null,
     labels: record.labels,
     metadata: record.metadata,

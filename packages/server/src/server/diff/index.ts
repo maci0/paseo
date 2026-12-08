@@ -20,6 +20,7 @@ import type {
 import type { WorkspaceGitService } from "../workspace-git-service.js";
 import {
   listComparison,
+  listCommitPathComparison,
   isMovingRevision,
   validateCompare,
   worktreeRoot,
@@ -64,7 +65,7 @@ interface Target {
 }
 export interface CommitFileRead extends Pick<
   CheckoutCommitFileDiffRequest,
-  "cwd" | "sha" | "path"
+  "cwd" | "sha" | "path" | "renameHint"
 > {
   signal?: AbortSignal;
 }
@@ -74,6 +75,10 @@ export interface DiffSubscription {
 }
 export class DiffSubscriptions {
   private targets = new Map<string, Target>();
+  private pendingCommitRevisions = new Map<
+    string,
+    Promise<{ cwd: string; head: string; parent: string | undefined }>
+  >();
   private dependencies: DiffDependencyObserver;
   private computations = 0;
   private highlightCalls = 0;
@@ -94,17 +99,34 @@ export class DiffSubscriptions {
       metadataObservers: this.dependencies.getObservationCount(),
     };
   }
+  private resolveCommitRevision(input: CommitFileRead) {
+    const key = JSON.stringify([input.cwd, input.sha]);
+    const existing = this.pendingCommitRevisions.get(key);
+    if (existing) return existing;
+    const pending = (async () => {
+      const cwd = await worktreeRoot(expandTilde(input.cwd));
+      const result = await runGitCommand(
+        ["rev-list", "--parents", "--max-count=1", "--end-of-options", input.sha],
+        { cwd },
+      );
+      const [head, parent] = result.stdout.trim().split(" ");
+      if (!head) throw new DiffReadError("REF_NOT_FOUND", `Revision not found: ${input.sha}`);
+      return { cwd, head, parent };
+    })().finally(() => this.pendingCommitRevisions.delete(key));
+    this.pendingCommitRevisions.set(key, pending);
+    return pending;
+  }
   async readCommitFile(input: CommitFileRead): Promise<ParsedDiffFile | null> {
     input.signal?.throwIfAborted();
-    const cwd = await worktreeRoot(expandTilde(input.cwd));
-    const result = await runGitCommand(
-      ["rev-list", "--parents", "--max-count=1", "--end-of-options", input.sha],
-      { cwd },
+    const { cwd, head, parent } = await this.resolveCommitRevision(input);
+    input.signal?.throwIfAborted();
+    const comparison = await listCommitPathComparison(
+      cwd,
+      head,
+      parent,
+      input.path,
+      input.renameHint,
     );
-    const [head, parent] = result.stdout.trim().split(" ");
-    if (!head) throw new DiffReadError("REF_NOT_FOUND", `Revision not found: ${input.sha}`);
-    const base: DiffEndpoint = parent ? { kind: "rev", rev: parent } : { kind: "empty" };
-    const comparison = await listComparison({ cwd, base, head: { kind: "rev", rev: head } });
     try {
       input.signal?.throwIfAborted();
       const file = comparison.files.find((candidate) => candidate.entry.path === input.path);

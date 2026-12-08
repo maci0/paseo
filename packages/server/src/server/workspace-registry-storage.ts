@@ -1,0 +1,95 @@
+import type { DaemonDatabase, SchemaModule } from "./database/index.js";
+
+/** The first timeline schema version whose daemon can open a migrated workspace registry. */
+export const WORKSPACE_REGISTRY_READER_VERSION = 5;
+
+export const workspaceRegistrySchema: SchemaModule = {
+  name: "workspace_registry",
+  migrations: [
+    {
+      up: (sql) =>
+        sql.exec(`
+      CREATE TABLE workspace_registry_records (
+        position INTEGER PRIMARY KEY,
+        id TEXT NOT NULL UNIQUE,
+        cwd TEXT NOT NULL,
+        record TEXT NOT NULL
+      );
+      CREATE INDEX workspace_registry_cwd ON workspace_registry_records (cwd, position);
+      CREATE TABLE workspace_registry_state (
+        id INTEGER PRIMARY KEY CHECK (id = 1)
+      );
+    `),
+    },
+  ],
+};
+
+export class SqliteWorkspaceRegistryStorage<T> {
+  constructor(
+    private readonly database: DaemonDatabase,
+    private readonly getPath: (record: T) => string,
+  ) {}
+
+  exists(): boolean {
+    return this.database.read(
+      (sql) => sql.get("SELECT 1 FROM workspace_registry_state WHERE id = 1") !== undefined,
+    );
+  }
+
+  importSnapshot(records: Iterable<readonly [string, T]>): boolean {
+    return this.database.write((sql) => {
+      if (sql.get("SELECT 1 FROM workspace_registry_state WHERE id = 1")) return false;
+      this.writeRecords(records);
+      return true;
+    });
+  }
+
+  readRecords(read: (record: unknown) => void): void {
+    this.database.read((sql) => {
+      for (const row of sql.iterate<{ record: string }>(
+        "SELECT record FROM workspace_registry_records ORDER BY position",
+      )) {
+        read(JSON.parse(row.record));
+      }
+    });
+  }
+
+  idsAtPath(cwd: string): string[] {
+    return this.database.read((sql) =>
+      Array.from(
+        sql.iterate<{ id: string }>(
+          "SELECT id FROM workspace_registry_records WHERE cwd = ? ORDER BY position",
+          cwd,
+        ),
+        (row) => row.id,
+      ),
+    );
+  }
+
+  writeRecords(updates: Iterable<readonly [string, T]>, removed: Iterable<string> = []): void {
+    this.database.write((sql) => {
+      for (const id of removed) {
+        sql.run("DELETE FROM workspace_registry_records WHERE id = ?", id);
+      }
+      for (const [id, record] of updates) {
+        sql.run(
+          "INSERT INTO workspace_registry_records (id, cwd, record) VALUES (?, ?, ?) " +
+            "ON CONFLICT (id) DO UPDATE SET cwd = excluded.cwd, record = excluded.record",
+          id,
+          this.getPath(record),
+          JSON.stringify(record),
+        );
+      }
+      const { changes } = sql.run("INSERT OR IGNORE INTO workspace_registry_state VALUES (1)");
+      if (changes) {
+        // A reader that only knows about the legacy JSON must never reopen it as authoritative.
+        sql.run(
+          "UPDATE schema_versions SET min_reader_version = max(min_reader_version, ?) " +
+            "WHERE module = 'timeline' AND version >= ?",
+          WORKSPACE_REGISTRY_READER_VERSION,
+          WORKSPACE_REGISTRY_READER_VERSION,
+        );
+      }
+    });
+  }
+}

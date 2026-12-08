@@ -242,12 +242,80 @@ describe("AgentStorage", () => {
     await storage.flush();
     const reloaded = new AgentStorage(storagePath, createTestLogger());
     expect((await reloaded.listActive()).map((r) => r.id)).toEqual(["a"]);
+    expect((await reloaded.listByWorkspaces(["two"])).map((r) => r.id)).toEqual(["a"]);
     expect(
       await reloaded.lastUserMessageAtByWorkspace(["two"], { excludeAgentIds: ["a"] }),
     ).toEqual(new Map());
     await reloaded.remove("a");
     expect(await reloaded.listActive()).toEqual([]);
     expect(await reloaded.lastUserMessageAtByWorkspace(["two"])).toEqual(new Map());
+  });
+
+  test("skips archived workspace rows and follows restore, workspace changes, and deletion", async () => {
+    const base = {
+      id: "chat",
+      provider: "codex",
+      cwd: tmpDir,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+      workspaceId: "workspace",
+    };
+    await storage.upsert(base);
+    await storage.upsert({ ...base, archivedAt: base.createdAt });
+    expect(await storage.listByWorkspaces(["workspace"])).toEqual([]);
+    expect(await storage.listByWorkspaces(["workspace"], { includeArchived: true })).toHaveLength(
+      1,
+    );
+
+    await storage.upsert({ ...base, archivedAt: null });
+    expect(await storage.listByWorkspaces(["workspace", "workspace"])).toHaveLength(1);
+    await storage.upsert({ ...base, workspaceId: "other" });
+    expect(await storage.listByWorkspaces(["workspace"])).toEqual([]);
+    expect(await storage.listByWorkspaces(["other"])).toHaveLength(1);
+    await storage.remove(base.id);
+    expect(await storage.listByWorkspaces(["other"])).toEqual([]);
+  });
+
+  test("tracks tied latest prompts through exclusions, moves, and removal", async () => {
+    const older = "2026-01-01T00:00:00.000Z";
+    const latest = "2026-01-02T00:00:00.000Z";
+    const base = {
+      provider: "codex",
+      cwd: tmpDir,
+      createdAt: older,
+      updatedAt: latest,
+      labels: {},
+    };
+    await storage.upsert({ ...base, id: "old", workspaceId: "one", lastUserMessageAt: older });
+    for (const id of ["first", "second"]) {
+      await storage.upsert({ ...base, id, workspaceId: "one", lastUserMessageAt: latest });
+    }
+    expect(
+      await storage.lastUserMessageAtByWorkspace(["one"], { excludeAgentIds: ["first"] }),
+    ).toEqual(new Map([["one", latest]]));
+    expect(
+      await storage.lastUserMessageAtByWorkspace(["one"], { excludeAgentIds: ["first", "second"] }),
+    ).toEqual(new Map([["one", older]]));
+
+    await storage.upsert({ ...base, id: "first", workspaceId: "two", lastUserMessageAt: latest });
+    await storage.remove("second");
+    expect(await storage.lastUserMessageAtByWorkspace()).toEqual(
+      new Map([
+        ["one", older],
+        ["two", latest],
+      ]),
+    );
+    await storage.upsert({ ...base, id: "old", workspaceId: "one", lastUserMessageAt: latest });
+    expect(await storage.lastUserMessageAtByWorkspace()).toEqual(
+      new Map([
+        ["one", latest],
+        ["two", latest],
+      ]),
+    );
+    await storage.upsert({ ...base, id: "old", workspaceId: "one", lastUserMessageAt: older });
+    expect(
+      await storage.lastUserMessageAtByWorkspace(["one"], { excludeAgentIds: ["old"] }),
+    ).toEqual(new Map());
   });
 
   test("single-agent lookups keep allocations bounded with a large stored history", async () => {

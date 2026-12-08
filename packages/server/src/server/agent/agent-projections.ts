@@ -25,7 +25,7 @@ import { featuresFromControls } from "@getpaseo/protocol/option-controls";
 import type { JsonValue } from "../json-utils.js";
 import {
   isStoredAgentProviderAvailable,
-  resolveStoredAgentUpdatedAt,
+  resolveStoredAgentUpdatedAtMs,
   toAgentPersistenceHandle,
 } from "../persistence-hooks.js";
 export type { ManagedAgent };
@@ -289,7 +289,7 @@ export function buildStoredAgentPayload(
   } as const;
 
   const createdAt = new Date(record.createdAt);
-  const updatedAt = new Date(resolveStoredAgentUpdatedAt(record));
+  const updatedAt = new Date(resolveStoredAgentUpdatedAtMs(record));
   const lastUserMessageAt = record.lastUserMessageAt ? new Date(record.lastUserMessageAt) : null;
 
   const runtimeInfo = buildStoredRuntimeInfo(record);

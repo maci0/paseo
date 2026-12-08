@@ -6,6 +6,8 @@ import { afterEach, beforeEach, describe, expect, test } from "vitest";
 
 import { AgentStorage } from "../agent/agent-storage.js";
 import { createTestLogger } from "../../test-utils/test-logger.js";
+import { openDaemonDatabase } from "../database/index.js";
+import { workspaceRegistrySchema } from "../workspace-registry-storage.js";
 import {
   FileBackedWorkspaceRegistry,
   createPersistedWorkspaceRecord,
@@ -73,6 +75,36 @@ describe("backfillWorkspaceIdForLegacyAgents", () => {
     });
   }
 
+  test("uses the SQLite path index for live and archived ancestor matches", async () => {
+    const logger = createTestLogger();
+    const database = openDaemonDatabase({
+      path: path.join(home, "paseo.db"),
+      modules: [workspaceRegistrySchema],
+      logger,
+    });
+    try {
+      const registry = new FileBackedWorkspaceRegistry(path.join(home, "indexed.json"), logger, {
+        database,
+      });
+      const archivedAt = "2026-03-03T00:00:00.000Z";
+      await registry.upsert(workspaceRecord("/tmp/repo", "live"));
+      await registry.upsert(workspaceRecord("/tmp/repo/nested", "archived", { archivedAt }));
+      await seedLegacyAgent("/tmp/repo/nested/deep", "live-agent");
+      await seedLegacyAgent("/tmp/repo/nested/deep", "archived-agent", { archivedAt });
+      expect(
+        await backfillWorkspaceIdForLegacyAgents({
+          agentStorage,
+          workspaceRegistry: registry,
+          logger,
+        }),
+      ).toBe(2);
+      expect((await agentStorage.get("live-agent"))?.workspaceId).toBe("live");
+      expect((await agentStorage.get("archived-agent"))?.workspaceId).toBe("archived");
+    } finally {
+      database.close();
+    }
+  });
+
   test("stamps the oldest exact-cwd workspace onto an unstamped legacy agent", async () => {
     await workspaceRegistry.upsert(
       workspaceRecord("/tmp/repo", "ws-newer", { createdAt: "2026-03-02T00:00:00.000Z" }),
@@ -90,6 +122,14 @@ describe("backfillWorkspaceIdForLegacyAgents", () => {
 
     expect(migrated).toBe(1);
     expect((await agentStorage.get("legacy-agent"))?.workspaceId).toBe("ws-older");
+    expect(await agentStorage.listWithoutWorkspace()).toEqual([]);
+    expect(
+      await backfillWorkspaceIdForLegacyAgents({
+        agentStorage,
+        workspaceRegistry,
+        logger: createTestLogger(),
+      }),
+    ).toBe(0);
   });
 
   test("attributes to the deepest enclosing workspace when there is no exact match", async () => {

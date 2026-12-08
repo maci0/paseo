@@ -97,8 +97,19 @@ export interface AgentUpdatesServiceDeps {
   logger: pino.Logger;
 }
 
+type AgentFilterFields = Pick<
+  AgentSnapshotPayload,
+  "labels" | "internal" | "archivedAt" | "status"
+> &
+  Partial<
+    Pick<
+      AgentSnapshotPayload,
+      "effectiveThinkingOptionId" | "runtimeInfo" | "thinkingOptionId" | "requiresAttention"
+    >
+  >;
+
 function agentThinkingOptionMatchesFilter(
-  agent: AgentSnapshotPayload,
+  agent: AgentFilterFields,
   filter: AgentUpdatesFilter,
 ): boolean {
   if (filter.thinkingOptionId === undefined) {
@@ -117,7 +128,7 @@ function agentThinkingOptionMatchesFilter(
 }
 
 function matchesAgentStructuralFilter(
-  agent: AgentSnapshotPayload,
+  agent: AgentFilterFields,
   project: ProjectPlacementPayload,
   filter: AgentUpdatesFilter,
 ): boolean {
@@ -175,7 +186,7 @@ function matchesAgentDiscoveryFilter(
  * `fetch_agents` filter?
  */
 export function matchesAgentUpdatesFilter(input: {
-  agent: AgentSnapshotPayload;
+  agent: AgentFilterFields;
   project: ProjectPlacementPayload;
   filter?: AgentUpdatesFilter;
 }): boolean {

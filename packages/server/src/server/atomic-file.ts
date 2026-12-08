@@ -19,7 +19,7 @@ const runtime: AtomicFileRuntime = {
 
 export async function writeFileAtomic(
   filePath: string,
-  data: string | NodeJS.ArrayBufferView,
+  data: string | NodeJS.ArrayBufferView | Iterable<string>,
   operations: AtomicFileRuntime = runtime,
 ): Promise<void> {
   await fs.mkdir(path.dirname(filePath), { recursive: true });
@@ -73,4 +73,25 @@ export async function writeJsonFileAtomic(
   operations: AtomicFileRuntime = runtime,
 ): Promise<void> {
   await writeFileAtomic(filePath, JSON.stringify(value, null, 2), operations);
+}
+
+/** Writes a JSON array without constructing a string the size of the registry. */
+export async function writeJsonArrayFileAtomic(
+  filePath: string,
+  records: readonly unknown[],
+): Promise<void> {
+  function* chunks(): Iterable<string> {
+    let buffered = "[";
+    for (let i = 0; i < records.length; i++) {
+      const record = JSON.stringify(records[i], null, 2) ?? "null";
+      buffered += `${i === 0 ? "\n" : ",\n"}  ${record.replaceAll("\n", "\n  ")}`;
+      if (buffered.length >= 64 * 1024) {
+        yield buffered;
+        buffered = "";
+      }
+    }
+    yield buffered + (records.length ? "\n]" : "]");
+  }
+
+  await writeFileAtomic(filePath, chunks());
 }

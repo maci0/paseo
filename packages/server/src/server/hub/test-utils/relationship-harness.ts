@@ -38,7 +38,8 @@ import type {
 } from "../../agent/agent-sdk-types.js";
 import { createTestAgentClients } from "../../test-utils/fake-agent-client.js";
 import { DaemonClient } from "../../test-utils/daemon-client.js";
-import { AgentStorage } from "../../agent/agent-storage.js";
+import type { AgentStorage } from "../../agent/agent-storage.js";
+import { withPersistedAgentStorage } from "../../test-utils/persisted-agent-storage.js";
 import { AgentManager } from "../../agent/agent-manager.js";
 import { DaemonExecutions } from "../daemon-executions.js";
 import {
@@ -912,13 +913,11 @@ export class HubRelationshipHarness {
   }
 
   async durableOwnedAgentIdsOnDisk(): Promise<string[]> {
-    const storage = new AgentStorage(
-      path.join(this.paseoHome, "agents"),
-      pino({ level: "silent" }),
+    return withPersistedAgentStorage(this.paseoHome, async (storage) =>
+      (await storage.listAll())
+        .filter((record) => record.owner?.kind === "daemon")
+        .map((record) => record.id),
     );
-    return (await storage.listAll())
-      .filter((record) => record.owner?.kind === "daemon")
-      .map((record) => record.id);
   }
 
   activeOwnedAgentIds(): string[] {
@@ -1035,11 +1034,8 @@ export class HubRelationshipHarness {
     return existsSync(this.root);
   }
 
-  private workspaceArchivedAt(workspaceId: string): string | null {
-    const records = JSON.parse(
-      readFileSync(path.join(this.paseoHome, "projects", "workspaces.json"), "utf8"),
-    ) as Array<{ workspaceId: string; archivedAt?: string | null }>;
-    return records.find((workspace) => workspace.workspaceId === workspaceId)?.archivedAt ?? null;
+  private async workspaceArchivedAt(workspaceId: string): Promise<string | null> {
+    return (await this.daemon!.workspaceRegistry.get(workspaceId))?.archivedAt ?? null;
   }
 
   async worktreeState(worktreePath: string): Promise<{ exists: boolean; listed: boolean }> {
@@ -1327,34 +1323,28 @@ export class HubRelationshipHarness {
   }
 
   async reconstructAndReplay(executionId = "execution-1") {
-    const storage = new AgentStorage(
-      path.join(this.paseoHome, "agents"),
-      pino({ level: "silent" }),
-    );
-    const manager = new AgentManager({
-      clients: createTestAgentClients(),
-      registry: storage,
-      logger: pino({ level: "silent" }),
+    return withPersistedAgentStorage(this.paseoHome, async (storage) => {
+      const manager = new AgentManager({
+        clients: createTestAgentClients(),
+        registry: storage,
+        logger: pino({ level: "silent" }),
+      });
+      const executions = this.executionsForReconstruction(manager, storage);
+      const replay = await executions.create(this.ownedCreateInput(executionId));
+      const durableAgentCount = (await storage.listAll()).filter(
+        (record) => record.owner?.kind === "daemon",
+      ).length;
+      return { replay, durableAgentCount };
     });
-    const executions = this.executionsForReconstruction(manager, storage);
-    const replay = await executions.create(this.ownedCreateInput(executionId));
-    const durableAgentCount = (await storage.listAll()).filter(
-      (record) => record.owner?.kind === "daemon",
-    ).length;
-    return { replay, durableAgentCount };
   }
 
   async removeOwnedAgent(agentId: string) {
     await this.daemon!.agentStorage.remove(agentId);
-    const storage = new AgentStorage(
-      path.join(this.paseoHome, "agents"),
-      pino({ level: "silent" }),
-    );
-    return {
+    return withPersistedAgentStorage(this.paseoHome, async (storage) => ({
       durableAgentCount: (await storage.listAll()).filter(
         (record) => record.owner?.kind === "daemon",
       ).length,
-    };
+    }));
   }
 
   socketAttempts(): number {

@@ -91,6 +91,19 @@ describe("TerminalOutputCoalescer", () => {
     ]);
   });
 
+  test("waits only for the remainder of the current coalescing window", () => {
+    const { coalescer, flushes, advance, scheduled, runScheduled } = createHarness();
+    coalescer.handle("a");
+    advance(4);
+    coalescer.handle("b");
+    expect(Array.from(scheduled.values())).toEqual([
+      { callback: expect.any(Function), delayMs: 1 },
+    ]);
+    advance(1);
+    runScheduled();
+    expect(flushes.map(({ payload }) => payload)).toEqual(["a", "b"]);
+  });
+
   test("manual flush drains pending output and cancels the scheduled flush", () => {
     const { coalescer, flushes, runScheduled, scheduled } = createHarness();
 
