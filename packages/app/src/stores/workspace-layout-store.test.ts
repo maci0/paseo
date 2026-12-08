@@ -123,6 +123,10 @@ it("serializes cached layouts in the original storage envelope", () => {
   expect(JSON.parse(serialize({ state, version: 2 }))).toEqual(
     JSON.parse(JSON.stringify({ state, version: 2 })),
   );
+  const resized = { ...state, explorerSidebarWidthByWorkspace: { a: 240 } };
+  expect(JSON.parse(serialize({ state: resized, version: 3 }))).toEqual(
+    JSON.parse(JSON.stringify({ state: resized, version: 3 })),
+  );
   expect(JSON.parse(serialize({ state: { layoutByWorkspace: { second: layout } } }))).toEqual(
     JSON.parse(JSON.stringify({ state: { layoutByWorkspace: { second: layout } } })),
   );
