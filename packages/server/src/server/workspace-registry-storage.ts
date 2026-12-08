@@ -1,4 +1,5 @@
 import type { DaemonDatabase, SchemaModule } from "./database/index.js";
+import type { WorkspaceActivityRecord } from "./workspace-registry.js";
 
 /** The first timeline schema version whose daemon can open a migrated workspace registry. */
 export const WORKSPACE_REGISTRY_READER_VERSION = 5;
@@ -121,6 +122,42 @@ export class SqliteWorkspaceRegistryStorage<T> {
       )) {
         read(id);
       }
+    });
+  }
+
+  readProjectActivity(projectId: string): WorkspaceActivityRecord[] | null {
+    return this.database.read((sql) => {
+      const records: WorkspaceActivityRecord[] = [];
+      for (const row of sql.iterate<{
+        id: string;
+        workspaceId: unknown;
+        createdAt: unknown;
+        backgroundType: string | null;
+      }>(
+        `SELECT id, json_extract(record, '$.workspaceId') AS workspaceId,
+          json_extract(record, '$.createdAt') AS createdAt,
+          json_type(record, '$.background') AS backgroundType
+        FROM workspace_registry_records
+        WHERE ${ACTIVE_WORKSPACE} AND ${WORKSPACE_PROJECT} = ? ORDER BY position`,
+        projectId,
+      )) {
+        if (
+          row.workspaceId !== row.id ||
+          typeof row.createdAt !== "string" ||
+          (row.backgroundType !== null &&
+            row.backgroundType !== "true" &&
+            row.backgroundType !== "false")
+        ) {
+          return null;
+        }
+        records.push({
+          workspaceId: row.id,
+          projectId,
+          createdAt: row.createdAt,
+          background: row.backgroundType === "true",
+        });
+      }
+      return records;
     });
   }
 
