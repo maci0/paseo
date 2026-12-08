@@ -9188,6 +9188,7 @@ test("same-cwd terminal activity updates only the workspace that owns the termin
     cwd,
     workspaceId: workspaceB.workspaceId,
   });
+  const terminalReads = vi.spyOn(terminalManager, "listTerminalSessions");
   await terminalManager.setTerminalActivity(terminal.id, "working");
   await waitForWorkspaceUpdate(
     emitted,
@@ -9196,6 +9197,9 @@ test("same-cwd terminal activity updates only the workspace that owns the termin
       message.payload.workspace.id === workspaceB.workspaceId &&
       message.payload.workspace.status === "running",
     "same-cwd terminal activity updates the workspace that owns the terminal",
+  );
+  expect(new Set(terminalReads.mock.calls.map(([id]) => id))).toEqual(
+    new Set([workspaceB.workspaceId]),
   );
 
   // The sibling A does not own the terminal, so its status is never driven to

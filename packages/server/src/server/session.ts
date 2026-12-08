@@ -87,6 +87,7 @@ import {
   type TerminalWorkspaceContributionChangedEvent,
 } from "../terminal/terminal-manager.js";
 import { TerminalSessionController } from "../terminal/terminal-session-controller.js";
+import type { TerminalSession } from "../terminal/terminal.js";
 import type { TerminalActivity } from "@getpaseo/protocol/terminal-activity";
 import {
   type BinaryFrame,
@@ -1525,7 +1526,8 @@ export class Session {
         this.agentDirectory.workspaceLastUserMessageTimes(workspaceIds),
       listProviderSubagentActivity: (parentIds) =>
         this.agentManager.listProviderSubagentActivity(parentIds),
-      listTerminalActivityContributions: () => this.listTerminalActivityContributions(),
+      listTerminalActivityContributions: (workspaceIds) =>
+        this.listTerminalActivityContributions(workspaceIds),
       isProviderVisibleToClient: (provider) => this.isProviderVisibleToClient(provider),
       resolveWorkspaceName: (workspace, nameOptions) =>
         this.resolveWorkspaceDescriptorName(workspace, nameOptions),
@@ -6260,21 +6262,25 @@ export class Session {
     }
   }
 
-  private async listTerminalActivityContributions(): Promise<
-    Array<{ cwd: string; workspaceId?: string; activity: TerminalActivity | null }>
-  > {
-    if (!this.terminalManager) return [];
-    return (await listAllTerminalSessions(this.terminalManager)).map((session) => {
-      const contribution: { cwd: string; workspaceId?: string; activity: TerminalActivity | null } =
-        {
-          cwd: session.cwd,
-          activity: session.getActivity(),
-        };
-      if (session.workspaceId) {
-        contribution.workspaceId = session.workspaceId;
+  private async listTerminalActivityContributions(workspaceIds?: ReadonlySet<string>) {
+    const manager = this.terminalManager;
+    if (!manager) return [];
+    const contributions: Array<{ cwd: string; workspaceId: string; activity: TerminalActivity }> =
+      [];
+    const append = (session: TerminalSession) => {
+      const workspaceId = session.workspaceId;
+      if (!workspaceId || (workspaceIds && !workspaceIds.has(workspaceId))) return;
+      const activity = session.getActivity();
+      if (activity) contributions.push({ cwd: session.cwd, workspaceId, activity });
+    };
+    if (workspaceIds && manager.listTerminalSessions) {
+      for (const id of workspaceIds) {
+        for (const session of manager.listTerminalSessions(id)) append(session);
       }
-      return contribution;
-    });
+    } else {
+      for (const session of await listAllTerminalSessions(manager)) append(session);
+    }
+    return contributions;
   }
 
   /**
