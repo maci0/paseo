@@ -1,4 +1,4 @@
-import { writeFile } from "node:fs/promises";
+import { appendFile, writeFile } from "node:fs/promises";
 import type { CDPSession, Page, TestInfo } from "@playwright/test";
 import { test, expect } from "../support/fixtures";
 import { openAgentRoute } from "../support/helpers/mock-agent";
@@ -41,6 +41,10 @@ async function measure(cdp: CDPSession, action: () => Promise<void>) {
     layoutMs: ms("LayoutDuration"),
     styleMs: ms("RecalcStyleDuration"),
     automationWallMs,
+    jsHeapBeforeBytes: before.JSHeapUsedSize,
+    jsHeapAfterBytes: after.JSHeapUsedSize,
+    domNodesAfter: after.Nodes,
+    documentsAfter: after.Documents,
   };
 }
 
@@ -61,9 +65,16 @@ async function observeActions(cdp: CDPSession, testInfo: TestInfo) {
 
   async function sample(action: string, operation: () => Promise<void>) {
     const results = (byAction[action] ??= []);
+    const progress = testInfo.outputPath("interaction-progress.jsonl");
+    await appendFile(progress, JSON.stringify({ action, sample: results.length + 1 }) + "\n");
     const capture = action === profiledAction;
     if (capture) await cdp.send("Profiler.start");
-    results.push(await measure(cdp, operation));
+    const measurement = await measure(cdp, operation);
+    results.push(measurement);
+    await appendFile(
+      progress,
+      JSON.stringify({ action, sample: results.length, measurement }) + "\n",
+    );
     if (capture) await saveCpuProfile(`${action}-${results.length}.cpuprofile`);
   }
 
@@ -194,8 +205,10 @@ async function sampleSettingsNavigation(
       await page.mouse.click(target.x, target.y);
       await expect(content).toBeVisible();
     });
-    await page.goBack({ waitUntil: "commit" });
-    await expect(content).toHaveCount(0);
+    await sample("settings-back", async () => {
+      await page.goBack({ waitUntil: "commit" });
+      await expect(content).toHaveCount(0);
+    });
   }
 }
 
