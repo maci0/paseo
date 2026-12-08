@@ -1,13 +1,12 @@
-import type { z } from "zod";
 import { PanelPathCatalog } from "./path-catalog";
 import { create } from "zustand";
-import { persist, type PersistStorage } from "zustand/middleware";
+import { persist } from "zustand/middleware";
 import { shallow } from "zustand/shallow";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import {
   clampTreeRailWidth,
   clampSidebarWidth,
-  createPanelPersistenceSchemas,
+  createBucketedPanelPersistenceSchemas,
   createPanelSerializer,
   DEFAULT_TREE_RAIL_WIDTH,
   dropOverlayAgentList,
@@ -18,7 +17,8 @@ import {
   MIN_SIDEBAR_WIDTH,
   migratePanelState,
   reconcileOverlayTarget,
-  PanelPersistedStateSchema,
+  PANEL_STATE_VERSION,
+  type WritablePanelState,
   selectIsAgentListOpen,
   selectIsCompactFileExplorerOpen,
   setMobilePanelTarget,
@@ -30,7 +30,7 @@ import {
 } from "./state";
 import { isWeb } from "@/constants/platform";
 import { createValidatedPersistStorage } from "@/storage/validated-persist-storage";
-import { createPersistOverflowStorage } from "@/storage/persist-overflow";
+import { createBrowserPanelBackingStorage } from "./browser-persistence";
 import { deferWebPersistWrites } from "@/storage/deferred-web-persist-storage";
 export type {
   DesktopSidebarState,
@@ -150,43 +150,42 @@ const projectPanelState = (() => {
 })();
 
 const browser = isWeb && typeof window !== "undefined";
-const panelBackingStorage =
+const browserBackingStorage =
   browser && typeof indexedDB !== "undefined"
-    ? createPersistOverflowStorage(() => window.localStorage, indexedDB)
-    : AsyncStorage;
-const { readSchema, writeSchema } = createPanelPersistenceSchemas();
-const validatedPanelStorage = createValidatedPersistStorage(panelBackingStorage, readSchema, {
-  skipUnchanged: true,
-  writeSchema,
-  serialize: createPanelSerializer(),
-});
-type DiskPanelState = z.infer<typeof PanelPersistedStateSchema>;
-type ProjectedPanelState = ReturnType<typeof projectPanelState>;
-const materializedProjections = new WeakMap<ProjectedPanelState, DiskPanelState>();
+    ? createBrowserPanelBackingStorage(() => window.localStorage, indexedDB)
+    : undefined;
+const { readSchema, writeSchema } = createBucketedPanelPersistenceSchemas();
+const validatedPanelStorage = createValidatedPersistStorage(
+  browserBackingStorage ?? AsyncStorage,
+  readSchema,
+  {
+    skipUnchanged: true,
+    writeSchema,
+    serialize: createPanelSerializer(),
+    write: browserBackingStorage?.write,
+    read: browserBackingStorage?.read,
+  },
+);
+const panelStorage = browser
+  ? deferWebPersistWrites(validatedPanelStorage, window)
+  : validatedPanelStorage;
 
-function materializePanelState(state: DiskPanelState | ProjectedPanelState): DiskPanelState {
-  if (!(state.expandedPathsByWorkspace instanceof PanelPathCatalog)) return state as DiskPanelState;
-  const projected = state as ProjectedPanelState;
-  let flat = materializedProjections.get(projected);
-  if (!flat) {
-    flat = {
-      ...projected,
-      expandedPathsByWorkspace: projected.expandedPathsByWorkspace.toRecord(),
-      diffCollapsedFoldersByWorkspace: projected.diffCollapsedFoldersByWorkspace.toRecord(),
-      collapsedFilePathsByWorkspace: projected.collapsedFilePathsByWorkspace.toRecord(),
-    };
-    materializedProjections.set(projected, flat);
-  }
-  return flat;
+function panelCatalogFromStorage(
+  catalog: Record<string, string[]> | PanelPathCatalog | undefined,
+  current: PanelPathCatalog,
+): PanelPathCatalog {
+  if (catalog instanceof PanelPathCatalog) return catalog;
+  return catalog ? PanelPathCatalog.fromRecord(catalog) : current;
 }
 
-const projectedStorage: PersistStorage<DiskPanelState | ProjectedPanelState> = {
-  getItem: validatedPanelStorage.getItem,
-  removeItem: validatedPanelStorage.removeItem,
-  setItem: (key, value) =>
-    validatedPanelStorage.setItem(key, { ...value, state: materializePanelState(value.state) }),
-};
-const panelStorage = browser ? deferWebPersistWrites(projectedStorage, window) : projectedStorage;
+function afterPathGroupLoad(catalog: PanelPathCatalog, key: string, update: () => void): boolean {
+  const loading = catalog.load(key);
+  if (!loading) return false;
+  void loading
+    .then(update)
+    .catch((error: unknown) => console.warn("Failed to read saved panel paths", error));
+  return true;
+}
 
 export const usePanelStore = create<PanelState>()(
   persist(
@@ -295,6 +294,12 @@ export const usePanelStore = create<PanelState>()(
 
       setExpandedPathsForWorkspace: (workspaceKey, paths) => {
         const catalog = get().expandedPathsByWorkspace;
+        if (
+          afterPathGroupLoad(catalog, workspaceKey, () =>
+            get().setExpandedPathsForWorkspace(workspaceKey, paths),
+          )
+        )
+          return;
         const nextPaths =
           typeof paths === "function" ? paths(catalog.get(workspaceKey) ?? ["."]) : paths;
         const expandedPathsByWorkspace = catalog.set(workspaceKey, nextPaths);
@@ -302,11 +307,23 @@ export const usePanelStore = create<PanelState>()(
       },
       setDiffCollapsedFoldersForWorkspace: (workspaceKey, dirPaths) => {
         const catalog = get().diffCollapsedFoldersByWorkspace;
+        if (
+          afterPathGroupLoad(catalog, workspaceKey, () =>
+            get().setDiffCollapsedFoldersForWorkspace(workspaceKey, dirPaths),
+          )
+        )
+          return;
         const diffCollapsedFoldersByWorkspace = catalog.set(workspaceKey, dirPaths);
         if (diffCollapsedFoldersByWorkspace !== catalog) set({ diffCollapsedFoldersByWorkspace });
       },
       setCollapsedFilePathsForWorkspace: (workspaceKey, paths) => {
         const catalog = get().collapsedFilePathsByWorkspace;
+        if (
+          afterPathGroupLoad(catalog, workspaceKey, () =>
+            get().setCollapsedFilePathsForWorkspace(workspaceKey, paths),
+          )
+        )
+          return;
         const collapsedFilePathsByWorkspace = catalog.set(workspaceKey, paths);
         if (collapsedFilePathsByWorkspace !== catalog) set({ collapsedFilePathsByWorkspace });
       },
@@ -319,13 +336,13 @@ export const usePanelStore = create<PanelState>()(
     }),
     {
       name: "panel-state",
-      version: 17,
+      version: PANEL_STATE_VERSION,
       storage: panelStorage,
       migrate: (persistedState, version) => migratePanelState(persistedState, version),
       partialize: projectPanelState,
       merge: (persisted, current) => {
         if (!persisted) return current;
-        const disk = persisted as DiskPanelState;
+        const disk = persisted as WritablePanelState;
         return {
           ...current,
           ...disk,
@@ -333,15 +350,18 @@ export const usePanelStore = create<PanelState>()(
             agentListOpen: disk.desktop?.agentListOpen ?? current.desktop.agentListOpen,
             focusModeEnabled: disk.desktop?.focusModeEnabled ?? current.desktop.focusModeEnabled,
           },
-          expandedPathsByWorkspace: disk.expandedPathsByWorkspace
-            ? PanelPathCatalog.fromRecord(disk.expandedPathsByWorkspace)
-            : current.expandedPathsByWorkspace,
-          diffCollapsedFoldersByWorkspace: disk.diffCollapsedFoldersByWorkspace
-            ? PanelPathCatalog.fromRecord(disk.diffCollapsedFoldersByWorkspace)
-            : current.diffCollapsedFoldersByWorkspace,
-          collapsedFilePathsByWorkspace: disk.collapsedFilePathsByWorkspace
-            ? PanelPathCatalog.fromRecord(disk.collapsedFilePathsByWorkspace)
-            : current.collapsedFilePathsByWorkspace,
+          expandedPathsByWorkspace: panelCatalogFromStorage(
+            disk.expandedPathsByWorkspace,
+            current.expandedPathsByWorkspace,
+          ),
+          diffCollapsedFoldersByWorkspace: panelCatalogFromStorage(
+            disk.diffCollapsedFoldersByWorkspace,
+            current.diffCollapsedFoldersByWorkspace,
+          ),
+          collapsedFilePathsByWorkspace: panelCatalogFromStorage(
+            disk.collapsedFilePathsByWorkspace,
+            current.collapsedFilePathsByWorkspace,
+          ),
         };
       },
     },
