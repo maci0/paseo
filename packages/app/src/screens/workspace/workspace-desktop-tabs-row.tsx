@@ -196,6 +196,9 @@ function AgentTabTooltipBody({
   );
 }
 
+const webTabLabelCallbacks = new WeakMap<Element, (width: number) => void>();
+let webTabLabelObserver: ResizeObserver | undefined;
+
 function TabLabelMeasurement({
   tabKey,
   label,
@@ -203,18 +206,40 @@ function TabLabelMeasurement({
 }: {
   tabKey: string;
   label: string;
-  onMeasure: (tabKey: string, label: string, event: LayoutChangeEvent) => void;
+  onMeasure: (tabKey: string, label: string, width: number) => void;
 }) {
+  const ref = useRef<React.ComponentRef<typeof Text>>(null);
+  const useWebObserver = isWeb && typeof ResizeObserver !== "undefined";
+  useLayoutEffect(() => {
+    const element = ref.current as unknown as HTMLElement | null;
+    if (!useWebObserver || !element) return;
+    // Read the delivered widths together without React Native Web's timer per label.
+    const observer = (webTabLabelObserver ??= new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        const width = entry.borderBoxSize?.[0]?.inlineSize ?? entry.contentRect.width;
+        webTabLabelCallbacks.get(entry.target)?.(Math.round(width));
+      }
+    }));
+    webTabLabelCallbacks.set(element, (width) => onMeasure(tabKey, label, width));
+    observer.observe(element, { box: "border-box" });
+    return () => {
+      observer.unobserve(element);
+      webTabLabelCallbacks.delete(element);
+    };
+  }, [label, onMeasure, tabKey, useWebObserver]);
+
   const handleLayout = useCallback(
-    (event: LayoutChangeEvent) => onMeasure(tabKey, label, event),
+    (event: LayoutChangeEvent) =>
+      onMeasure(tabKey, label, Math.ceil(event.nativeEvent.layout.width)),
     [label, onMeasure, tabKey],
   );
 
   return (
     <Text
+      ref={useWebObserver ? ref : undefined}
       style={[styles.tabLabel, styles.tabLabelMeasurement]}
       numberOfLines={1}
-      onLayout={handleLayout}
+      onLayout={useWebObserver ? undefined : handleLayout}
     >
       {label}
     </Text>
@@ -1155,6 +1180,7 @@ function ResolvedWorkspaceDesktopTabsRow({
   const tabScrollBoundary = useHorizontalScrollBoundary();
   const measurementCache = useContext(TabMeasurementCache);
   const [labelMeasurements, setLabelMeasurements] = useState(() => new Map(measurementCache ?? []));
+  const pendingLabelMeasurements = useRef<Map<string, WorkspaceTabLabelMeasurement> | null>(null);
   useLayoutEffect(() => {
     if (!measurementCache) return;
     measurementCache.clear();
@@ -1277,24 +1303,33 @@ function ResolvedWorkspaceDesktopTabsRow({
   }, [publishMeasuredTrack]);
   usePostRestoreRevealHold(tabs.length > 0 && trackSnapshot?.signature !== tabLabelSignature);
 
-  const handleTabLabelLayout = useCallback(
-    (key: string, label: string, event: LayoutChangeEvent) => {
-      const width = Math.ceil(event.nativeEvent.layout.width);
-      if (width <= 0) {
-        return;
-      }
+  const handleTabLabelLayout = useCallback((key: string, label: string, width: number) => {
+    if (width <= 0) {
+      return;
+    }
+    if (pendingLabelMeasurements.current) {
+      pendingLabelMeasurements.current.set(key, { label, width });
+      return;
+    }
+    const batch = new Map([[key, { label, width }]]);
+    pendingLabelMeasurements.current = batch;
+    // ResizeObserver delivers many tab labels together. Copy the previous snapshot once.
+    queueMicrotask(() => {
+      pendingLabelMeasurements.current = null;
       setLabelMeasurements((current) => {
-        const measurement = current.get(key);
-        if (measurement?.label === label && measurement.width === width) {
-          return current;
+        let next: Map<string, WorkspaceTabLabelMeasurement> | undefined;
+        for (const [tabKey, measurement] of batch) {
+          const previous = current.get(tabKey);
+          if (previous?.label === measurement.label && previous.width === measurement.width) {
+            continue;
+          }
+          next ??= new Map(current);
+          next.set(tabKey, measurement);
         }
-        const next = new Map(current);
-        next.set(key, { label, width });
-        return next;
+        return next ?? current;
       });
-    },
-    [],
-  );
+    });
+  }, []);
 
   const displayedTabs = useMemo(() => {
     if (!trackSnapshot) {
