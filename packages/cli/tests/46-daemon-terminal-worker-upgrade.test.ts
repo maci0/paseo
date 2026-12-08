@@ -32,8 +32,9 @@ import {
   writeFileSync,
 } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { createServer } from "node:net";
 
 if (process.platform === "win32") {
@@ -44,6 +45,10 @@ if (process.platform === "win32") {
 console.log("=== Terminal worker survives an upgrade ===\n");
 
 const repoRoot = join(import.meta.dirname, "..", "..", "..");
+const terminalRequire = createRequire(
+  join(repoRoot, "packages/server/dist/server/terminal/terminal.js"),
+);
+const nodePtyDir = dirname(terminalRequire.resolve("node-pty/package.json"));
 const root = await mkdtemp(join(tmpdir(), "paseo-worker-upgrade-"));
 const paseoHome = join(root, "home");
 const cliHome = join(root, "os-home");
@@ -109,7 +114,7 @@ function createInstallation(name: string, version: string): Installation {
   mkdirSync(cliDir, { recursive: true });
   cpSync(join(repoRoot, "packages/cli/package.json"), join(cliDir, "package.json"));
   cpSync(join(repoRoot, "packages/cli/dist"), join(cliDir, "dist"), { recursive: true });
-  cpSync(join(repoRoot, "packages/server/node_modules/node-pty"), join(modules, "node-pty"), {
+  cpSync(nodePtyDir, join(modules, "node-pty"), {
     recursive: true,
   });
 
