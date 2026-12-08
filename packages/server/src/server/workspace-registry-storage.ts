@@ -3,6 +3,8 @@ import type { DaemonDatabase, SchemaModule } from "./database/index.js";
 /** The first timeline schema version whose daemon can open a migrated workspace registry. */
 export const WORKSPACE_REGISTRY_READER_VERSION = 5;
 
+const ACTIVE_WORKSPACE = "coalesce(json_extract(record, '$.archivedAt'), '') = ''";
+
 export const workspaceRegistrySchema: SchemaModule = {
   name: "workspace_registry",
   migrations: [
@@ -20,6 +22,13 @@ export const workspaceRegistrySchema: SchemaModule = {
         id INTEGER PRIMARY KEY CHECK (id = 1)
       );
     `),
+    },
+    {
+      up: (sql) =>
+        sql.exec(
+          `CREATE INDEX workspace_registry_active ON workspace_registry_records(position)
+          WHERE ${ACTIVE_WORKSPACE}`,
+        ),
     },
   ],
 };
@@ -44,10 +53,11 @@ export class SqliteWorkspaceRegistryStorage<T> {
     });
   }
 
-  readRecords(read: (record: unknown) => void): void {
+  readRecords(read: (record: unknown) => void, activeOnly = false): void {
+    const predicate = activeOnly ? ` WHERE ${ACTIVE_WORKSPACE}` : "";
     this.database.read((sql) => {
       for (const row of sql.iterate<{ record: string }>(
-        "SELECT record FROM workspace_registry_records ORDER BY position",
+        `SELECT record FROM workspace_registry_records${predicate} ORDER BY position`,
       )) {
         read(JSON.parse(row.record));
       }
