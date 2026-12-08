@@ -175,7 +175,7 @@ export function createPanelPersistenceSchemas() {
 export function createBucketedPanelPersistenceSchemas() {
   const { readSchema, writeSchema } = createPanelPersistenceSchemas();
   const catalog = z.custom<PanelPathCatalog>(
-    (paths) => paths instanceof PanelPathCatalog && paths.encode() !== null,
+    (paths) => paths instanceof PanelPathCatalog && paths.fragments() !== null,
   );
   const paths = z.union([catalog, writeSchema.shape.expandedPathsByWorkspace]);
   return {
@@ -188,7 +188,7 @@ export function createBucketedPanelPersistenceSchemas() {
   };
 }
 
-type WritablePanelState = z.infer<
+export type WritablePanelState = z.infer<
   ReturnType<typeof createBucketedPanelPersistenceSchemas>["writeSchema"]
 >;
 

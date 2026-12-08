@@ -31,7 +31,7 @@ import {
 } from "./state";
 import { isWeb } from "@/constants/platform";
 import { createValidatedPersistStorage } from "@/storage/validated-persist-storage";
-import { createPersistOverflowStorage } from "@/storage/persist-overflow";
+import { createBrowserPanelBackingStorage } from "./browser-persistence";
 import { deferWebPersistWrites } from "@/storage/deferred-web-persist-storage";
 export type {
   DesktopSidebarState,
@@ -147,16 +147,21 @@ const projectPanelState = (() => {
 })();
 
 const browser = isWeb && typeof window !== "undefined";
-const panelBackingStorage =
+const browserBackingStorage =
   browser && typeof indexedDB !== "undefined"
-    ? createPersistOverflowStorage(() => window.localStorage, indexedDB)
-    : AsyncStorage;
+    ? createBrowserPanelBackingStorage(() => window.localStorage, indexedDB)
+    : undefined;
 const { readSchema, writeSchema } = createBucketedPanelPersistenceSchemas();
-const validatedPanelStorage = createValidatedPersistStorage(panelBackingStorage, readSchema, {
-  skipUnchanged: true,
-  writeSchema,
-  serialize: createPanelSerializer(),
-});
+const validatedPanelStorage = createValidatedPersistStorage(
+  browserBackingStorage ?? AsyncStorage,
+  readSchema,
+  {
+    skipUnchanged: true,
+    writeSchema,
+    serialize: createPanelSerializer(),
+    write: browserBackingStorage?.write,
+  },
+);
 type DiskPanelState = z.infer<typeof PanelPersistedStateSchema>;
 const panelStorage = browser
   ? deferWebPersistWrites(validatedPanelStorage, window)
