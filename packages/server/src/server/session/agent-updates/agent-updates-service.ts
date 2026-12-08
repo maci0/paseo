@@ -128,11 +128,8 @@ function matchesAgentStructuralFilter(
   project: ProjectPlacementPayload,
   filter: AgentUpdatesFilter,
 ): boolean {
-  if (filter.statuses && filter.statuses.length > 0) {
-    const statuses = new Set(filter.statuses);
-    if (!statuses.has(agent.status)) {
-      return false;
-    }
+  if (filter.statuses?.length && !filter.statuses.includes(agent.status)) {
+    return false;
   }
 
   if (typeof filter.requiresAttention === "boolean") {
@@ -142,13 +139,15 @@ function matchesAgentStructuralFilter(
     }
   }
 
-  if (filter.projectKeys && filter.projectKeys.length > 0) {
-    const projectKeys = new Set(filter.projectKeys.filter((item) => item.trim().length > 0));
-    if (projectKeys.size > 0 && !projectKeys.has(project.projectKey)) {
-      return false;
-    }
+  const { projectKeys } = filter;
+  if (!projectKeys?.length) return true;
+  let hasProjectConstraint = false;
+  for (const key of projectKeys) {
+    if (!key.trim()) continue;
+    if (key === project.projectKey) return true;
+    hasProjectConstraint = true;
   }
-  return true;
+  return !hasProjectConstraint;
 }
 
 /**
@@ -164,11 +163,9 @@ export function matchesAgentUpdatesFilter(input: {
   const { agent, project, filter } = input;
 
   if (filter?.labels) {
-    const matchesLabels = Object.entries(filter.labels).every(
-      ([key, value]) => agent.labels[key] === value,
-    );
-    if (!matchesLabels) {
-      return false;
+    for (const key in filter.labels) {
+      if (Object.hasOwn(filter.labels, key) && agent.labels[key] !== filter.labels[key])
+        return false;
     }
   }
 
