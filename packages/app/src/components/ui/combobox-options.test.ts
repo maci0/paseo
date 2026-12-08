@@ -5,6 +5,7 @@ import {
   filterAndRankComboboxOptions,
   getComboboxFallbackIndex,
   orderVisibleComboboxOptions,
+  shouldShowCustomComboboxOption,
 } from "./combobox-options";
 
 describe("buildVisibleComboboxOptions", () => {
@@ -43,6 +44,28 @@ describe("buildVisibleComboboxOptions", () => {
       description: undefined,
       kind: "directory",
     });
+  });
+
+  it("rejects a duplicate ID after narrowing a multiword search", () => {
+    const catalog = [
+      { id: "other", label: "Release branch notes" },
+      { id: "Release Branch", label: "New workspace" },
+    ];
+    const input = {
+      options: catalog,
+      searchQuery: " release branch ",
+      searchable: true,
+      allowCustomValue: true,
+      customValuePrefix: "",
+    };
+
+    filterAndRankComboboxOptions(catalog, "release br");
+    const visible = buildVisibleComboboxOptions(input);
+
+    expect(visible).toHaveLength(2);
+    expect(visible).toContain(catalog[1]);
+    expect(shouldShowCustomComboboxOption(input)).toBe(false);
+    expect(shouldShowCustomComboboxOption({ ...input, searchQuery: "remote value" })).toBe(true);
   });
 
   it("does not duplicate a row when search exactly matches an existing option", () => {
