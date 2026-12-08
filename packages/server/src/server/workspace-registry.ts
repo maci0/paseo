@@ -323,10 +323,16 @@ class FileBackedRegistry<TRecord extends RegistryRecord> {
     }
     if (!this.coldStorage()) await this.load();
     const records: TRecord[] = [];
-    this.storage.readActiveProject(projectId, (id, json) => {
-      const record = this.loaded ? this.cache.get(id) : this.schema.parse(JSON.parse(json));
+    const collect = (record: TRecord | undefined) => {
       if (record && record.projectId === projectId && !record.archivedAt) records.push(record);
-    });
+    };
+    if (this.loaded) {
+      this.storage.readActiveProjectIds(projectId, (id) => collect(this.cache.get(id)));
+    } else {
+      this.storage.readActiveProject(projectId, (json) =>
+        collect(this.schema.parse(JSON.parse(json))),
+      );
+    }
     return records;
   }
 
