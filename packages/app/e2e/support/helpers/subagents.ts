@@ -3,12 +3,24 @@ import { startIsolatedHostDaemon } from "./isolated-host-daemon";
 import { seedWorkspace } from "./seed-client";
 import { getE2EDaemonPort } from "./daemon-port";
 import { PARENT_AGENT_ID_LABEL } from "@getpaseo/protocol/agent-labels";
+import { BUILTIN_PROVIDER_IDS } from "@getpaseo/protocol/provider-manifest";
 import { expect, type Locator, type Page } from "@playwright/test";
 import { daemonWsRoutePattern } from "./daemon-port";
 import { parseWsJsonFrame } from "./ws-frames";
 import type { SeededWorkspace } from "./seed-client";
 
 type WebSocketMessage = string | Buffer;
+
+export const mockSubagentDaemonConfig = {
+  version: 1,
+  agents: {
+    providers: Object.fromEntries(
+      [...BUILTIN_PROVIDER_IDS, "antigravity", "fx", "goose", "hermes", "hoplite", "muse"].map(
+        (id) => [id, { enabled: false }],
+      ),
+    ),
+  },
+};
 
 export interface ManagedSubagentArchiveGate {
   release(): void;
@@ -340,7 +352,9 @@ export async function delegateFleetThroughMcp() {
   const { z } = await import("zod");
   type DaemonClient = import("@getpaseo/client/internal/daemon-client").DaemonClient;
   const workspace = await seedWorkspace({ repoPrefix: "fleet-mcp-" });
-  const destination = await startIsolatedHostDaemon(`fleet_${crypto.randomUUID()}`);
+  const destination = await startIsolatedHostDaemon(`fleet_${crypto.randomUUID()}`, {
+    config: mockSubagentDaemonConfig,
+  });
   const a = await connectDaemonClient<DaemonClient>({ clientIdPrefix: "fleet-seed-A" });
   const b = await connectDaemonClient<DaemonClient>({
     clientIdPrefix: "fleet-observe-B",

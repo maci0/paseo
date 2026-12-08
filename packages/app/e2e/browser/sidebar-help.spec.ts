@@ -1,5 +1,6 @@
 import { expect, test, type Page } from "../support/fixtures";
 import { gotoAppShell, openSettings } from "../support/helpers/app";
+import { expectExternalPage } from "../support/helpers/external-page";
 import { openSettingsSection } from "../support/helpers/settings";
 import {
   allChangesToggle,
@@ -37,18 +38,6 @@ async function closeSheet(page: Page, testID: string): Promise<void> {
   await expect(sheet).not.toBeVisible();
 }
 
-async function expectExternalPage(
-  page: Page,
-  actionTestID: string,
-  expectedUrl: RegExp,
-): Promise<void> {
-  const popupPromise = page.waitForEvent("popup");
-  await page.getByTestId(actionTestID).click();
-  const popup = await popupPromise;
-  expect(popup.url()).toMatch(expectedUrl);
-  await popup.close();
-}
-
 test("opens troubleshooting and support destinations", async ({ page }) => {
   await gotoAppShell(page);
   await expect(page.getByTestId("sidebar-help")).toBeVisible();
@@ -72,10 +61,10 @@ test("opens troubleshooting and support destinations", async ({ page }) => {
 
   await test.step("opens support pages", async () => {
     await openHelpMenu(page);
-    await expectExternalPage(page, "sidebar-help-discord", DISCORD_DESTINATION);
+    await expectExternalPage(page.getByTestId("sidebar-help-discord"), DISCORD_DESTINATION);
 
     await openHelpMenu(page);
-    await expectExternalPage(page, "sidebar-help-github", GITHUB_ISSUE_DESTINATION);
+    await expectExternalPage(page.getByTestId("sidebar-help-github"), GITHUB_ISSUE_DESTINATION);
   });
 });
 
@@ -142,7 +131,7 @@ test("renders the changelog in the app and links the website", async ({ page }) 
     await expect(allChangesToggle(older)).toHaveCount(0);
   });
 
-  await expectExternalPage(page, "changelog-open-website", CHANGELOG_DESTINATION);
+  await expectExternalPage(page.getByTestId("changelog-open-website"), CHANGELOG_DESTINATION);
   await closeSheet(page, "changelog-sheet");
 });
 

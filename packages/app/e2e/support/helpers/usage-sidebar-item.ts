@@ -331,7 +331,7 @@ export async function recordUsageCardPositionsAfterRelease(
 }
 
 /** Each pinned value as it reads: a percent or amount and its short label, "31% 5h". */
-export async function expectPinnedUsage(page: Page, values: string[]): Promise<void> {
+export async function expectPinnedUsage(page: Page, values: (string | RegExp)[]): Promise<void> {
   const pinned = usageItem(page).getByTestId("sidebar-usage-pinned-value");
   await expect(pinned).toHaveText(values);
 }

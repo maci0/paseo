@@ -142,7 +142,11 @@ export async function expectLoginUsageFreshness(page: Page, text: string, compac
     await expect(card.getByTestId("usage-freshness")).toHaveText(text);
     return;
   }
-  await card.getByRole("button", { name: "Refresh Claude", exact: true }).hover();
+  const refresh = card.getByRole("button", { name: "Refresh Claude", exact: true });
+  await expect(refresh).toBeEnabled();
+  await page.mouse.move(0, 0);
+  await refresh.hover();
+  await page.clock.runFor(350);
   await expect(page.getByTestId("usage-freshness-tooltip")).toHaveText(text);
   await page.mouse.move(0, 0);
 }

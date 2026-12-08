@@ -355,6 +355,22 @@ export async function installTerminalKeystrokeStressProbe(page: Page): Promise<v
     const INPUT_OPCODE = 0x02;
     const OUTPUT_OPCODE = 0x01;
     const decoder = new TextDecoder();
+    const encoder = new TextEncoder();
+
+    function terminalInputText(data: string): string | null {
+      try {
+        const payload = JSON.parse(data);
+        const input = payload.message;
+        return payload.type === "session" &&
+          input?.type === "terminal_input" &&
+          input.message?.type === "input" &&
+          typeof input.message.data === "string"
+          ? input.message.data
+          : null;
+      } catch {
+        return null;
+      }
+    }
 
     function bytesFrom(data: unknown): Uint8Array | null {
       if (data instanceof Uint8Array) return data;
@@ -724,6 +740,15 @@ export async function installTerminalKeystrokeStressProbe(page: Page): Promise<v
             text: frameText(bytes),
             bytes: bytes.byteLength - 2,
           });
+        } else if (typeof data === "string") {
+          const text = terminalInputText(data);
+          if (text !== null) {
+            probe.inputFrames.push({
+              at: performance.now(),
+              text,
+              bytes: encoder.encode(text).length,
+            });
+          }
         }
         super.send(data);
       }

@@ -941,9 +941,11 @@ test.describe("New workspace flow", () => {
         projectDisplayName: openedProject.projectDisplayName,
       });
       await selectWorkspaceIsolation(page, "existing");
-      await expect(page.getByTestId("new-workspace-worktree-picker-trigger")).toContainText(
-        "e2e/manual",
-      );
+      const worktreePicker = page.getByTestId("new-workspace-worktree-picker-trigger");
+      await expect(worktreePicker).toContainText("e2e/manual");
+      await worktreePicker.click();
+      await page.getByTestId("new-workspace-worktree-picker-option-e2e/manual").click();
+      await expect(worktreePicker).toContainText("e2e/manual");
       await submitNewWorkspacePrompt(page);
 
       const createdWorkspace = await assertNewWorkspaceSidebarAndHeader(page, {

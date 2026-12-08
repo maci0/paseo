@@ -1,5 +1,6 @@
 import { expect, type Page } from "@playwright/test";
 import { buildCreateAgentPreferences, buildSeededHost, TEST_HOST_LABEL } from "./daemon-registry";
+import { expectExternalPage } from "./external-page";
 import { getServerId } from "./server-id";
 import { expectAppRoute } from "./route-assertions";
 import {
@@ -692,18 +693,10 @@ export async function expectInstallOpensGuide(page: Page, guideUrl: string): Pro
   await expect(installation.getByText("Not installed", { exact: true })).toBeVisible({
     timeout: 30_000,
   });
-  await page.context().route(guideUrl, (route) =>
-    route.fulfill({
-      status: 200,
-      contentType: "text/html",
-      body: "<title>Install guide</title>",
-    }),
+  await expectExternalPage(
+    installation.getByRole("button", { name: "Install", exact: true }),
+    guideUrl,
   );
-  const guide = page.waitForEvent("popup");
-  await installation.getByRole("button", { name: "Install", exact: true }).click();
-  const opened = await guide;
-  expect(opened.url()).toBe(guideUrl);
-  await opened.close();
 }
 
 export async function leaveProviderDetail(page: Page): Promise<void> {
