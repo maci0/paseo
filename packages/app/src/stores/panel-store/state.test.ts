@@ -2,6 +2,7 @@ import { subscribeMobilePanelSelection } from "@/mobile-panels/selection";
 import { beforeEach, describe, expect, it } from "vitest";
 import { usePanelStore } from ".";
 import {
+  createPanelPersistenceSchemas,
   createPanelSerializer,
   createPanelWriteSchema,
   DEFAULT_TREE_RAIL_WIDTH,
@@ -37,6 +38,16 @@ it("reuses validated panel paths and checks replacement arrays", () => {
   expect(
     schema.safeParse({ expandedPathsByWorkspace: { ...catalog, workspace: [1] } }).success,
   ).toBe(false);
+});
+
+it("reuses validated path catalogs after reading storage", () => {
+  const { readSchema, writeSchema } = createPanelPersistenceSchemas();
+  const read = readSchema.parse({ expandedPathsByWorkspace: { workspace: ["src"] } });
+  const updated = writeSchema.parse({ ...read, sidebarWidth: 420 });
+  expect(updated.expandedPathsByWorkspace).toBe(read.expandedPathsByWorkspace);
+  expect(readSchema.safeParse({ expandedPathsByWorkspace: { workspace: [1] } }).success).toBe(
+    false,
+  );
 });
 
 it("preserves the JSON envelope when cached panel paths are reused or replaced", () => {
