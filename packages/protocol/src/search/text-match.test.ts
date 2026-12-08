@@ -153,6 +153,14 @@ describe("scoreMatch typo tolerance", () => {
     });
   });
 
+  it("prefers the first fuzzy word even when a later word needs fewer edits", () => {
+    expect(scoreMatch("abcdefghxx", "azcdefghxy abcdefghxz", typoTolerant)).toEqual({
+      tier: 6,
+      offset: 0,
+      spread: 2,
+    });
+  });
+
   it("ranks every exact tier ahead of a fuzzy hit", () => {
     const fuzzy = scoreMatch("bilingg", "billing", typoTolerant);
     const worstExact = scoreMatch("iln", "billing");
@@ -234,6 +242,16 @@ describe("scoreTextFields", () => {
 
   it("lets tokens match across different fields", () => {
     expect(scoreTextFields("stripe main", ["add stripe billing", "main"])).not.toBeNull();
+  });
+
+  it("keeps scoring other tokens after an exact field match", () => {
+    const fields = ["stripe tools", "STRIPE", "billing", "stripe"];
+    expect(scoreTextFields("stripe billing", fields)).toEqual({
+      tier: 0,
+      offset: 0,
+      spread: 13,
+    });
+    expect(scoreTextFields("stripe missing", fields)).toBeNull();
   });
 
   it("carries typo tolerance down to each token", () => {
