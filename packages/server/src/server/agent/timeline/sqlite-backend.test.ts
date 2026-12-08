@@ -2,9 +2,15 @@ import { describe, expect, it } from "vitest";
 import type { AgentTimelineItem } from "../agent-sdk-types.js";
 import type { AgentTimelineFetchOptions } from "../agent-timeline-store-types.js";
 import type { ProviderSubagentDescriptor } from "../provider-subagents/store.js";
-import type { DaemonDatabase, ReadSql, WriteSql } from "../../database/index.js";
+import {
+  openDaemonDatabase,
+  type DaemonDatabase,
+  type ReadSql,
+  type WriteSql,
+} from "../../database/index.js";
 import { MemoryTimelineBackend } from "./internal/memory-backend.js";
-import { SqliteTimelineBackend } from "./internal/sqlite-backend.js";
+import { SqliteTimelineBackend, timelineSchema } from "./internal/sqlite-backend.js";
+import { createTestLogger } from "../../../test-utils/test-logger.js";
 import { nextTestDatabasePath } from "../../test-utils/test-database-path.js";
 import { DeferredTimelineBackend, openTestTimelineDatabase } from "./testing.js";
 import {
@@ -203,9 +209,18 @@ function expectSameHistory(
   expect(sqlite.readRows(target)).toEqual(memory.readRows(target));
   expect(sqlite.retiredRows(target)).toEqual(memory.retiredRows(target));
   expect(sqlite.promptRows(target)).toEqual(memory.promptRows(target));
+  for (const direction of ["before", "after"] as const) {
+    const window = { direction, cursorSeq: 5, limit: 3 };
+    expect(sqlite.promptRows(target, window)).toEqual(memory.promptRows(target, window));
+  }
   expect(sqlite.lastItem(target)).toEqual(memory.lastItem(target));
   expect(sqlite.lastAssistantMessage(target)).toEqual(memory.lastAssistantMessage(target));
   const maxSeq = memory.head(target)!.seq;
+  for (const afterSeq of [0, Math.floor(maxSeq / 2), maxSeq]) {
+    expect(sqlite.searchRows(target, afterSeq, maxSeq)).toEqual(
+      memory.searchRows(target, afterSeq, maxSeq),
+    );
+  }
   for (const direction of ["tail", "before", "after"] as const) {
     for (const wholeTurns of [false, true]) {
       for (const limit of [0, 1, 3, 10]) {
@@ -390,6 +405,27 @@ describe("SQLite timeline write failures", () => {
   });
 });
 
+it("rejects late output only for turns that lost every active row", () => {
+  const database = openTestTimelineDatabase();
+  try {
+    const backend = new SqliteTimelineBackend(database);
+    backend.create(scope, {
+      entries: [
+        entry({ type: "user_message", text: "one" }, { turnId: "partial" }),
+        entry({ type: "assistant_message", text: "reply" }, { turnId: "partial" }),
+        entry({ type: "user_message", text: "two" }, { turnId: "removed" }),
+        entry({ type: "assistant_message", text: "reply" }, { turnId: "removed" }),
+      ],
+    });
+    backend.retire(scope, { retireFromSeq: 2, selectChildren: () => [] });
+    const reply = { type: "assistant_message", text: "late" } as const;
+    expect(backend.isRetired(scope, entry(reply, { turnId: "partial" }))).toBe(false);
+    expect(backend.isRetired(scope, entry(reply, { turnId: "removed" }))).toBe(true);
+  } finally {
+    database.close();
+  }
+});
+
 describe("SQLite timeline reads", () => {
   function longHistory(): { database: CountingDatabase; backend: SqliteTimelineBackend } {
     const database = new CountingDatabase(openTestTimelineDatabase());
@@ -411,6 +447,29 @@ describe("SQLite timeline reads", () => {
     return { database, backend };
   }
 
+  it("reads only retired tool metadata when rewinding a large history", () => {
+    const { database, backend } = longHistory();
+    try {
+      database.rowsRead = 0;
+      const result = backend.retire(scope, {
+        retireFromSeq: 201,
+        selectChildren(calls) {
+          expect(calls).toHaveLength(450);
+          expect(calls[0]?.callId).toBe("t50-call");
+          return [];
+        },
+      });
+      expect(result.head.size).toBe(150);
+      expect(database.rowsRead).toBeLessThan(460);
+      expect(backend.retiredRows(scope).at(-1)?.item).toMatchObject({
+        type: "assistant_message",
+        text: "ab",
+      });
+    } finally {
+      database.close();
+    }
+  });
+
   it("reads a bounded slice of a long history for a page", () => {
     const { database, backend } = longHistory();
     expect(backend.head(scope)).toMatchObject({ seq: 2000, size: 1500 });
@@ -430,6 +489,18 @@ describe("SQLite timeline reads", () => {
     database.rowsRead = 0;
     expect(backend.promptRows(scope)).toHaveLength(500);
     expect(database.rowsRead).toBeLessThanOrEqual(501);
+    for (const [direction, first] of [
+      ["before", 230],
+      ["after", 250],
+    ] as const) {
+      database.rowsRead = 0;
+      const prompts = backend.promptRows(scope, { direction, cursorSeq: 1000, limit: 20 });
+      expect(prompts.map((row) => row.seq)).toEqual(
+        Array.from({ length: 20 }, (_, i) => (first + i) * 4 + 1),
+      );
+      expect(database.rowsRead).toBeLessThanOrEqual(21);
+    }
+
     for (const read of [
       () => backend.head(scope),
       () => backend.lastItem(scope),
@@ -460,6 +531,27 @@ describe("SQLite timeline reads", () => {
     expect(storedRowSize()).toBeLessThan(300);
     expect(backend.lastAssistantMessage(scope)).toHaveLength(100_000);
     database.close();
+  });
+
+  it("coalesces source coverage within append batches and across their boundaries", () => {
+    const database = openTestTimelineDatabase();
+    const backend = new SqliteTimelineBackend(database);
+    const target = { agentId: "batched-coverage" };
+    backend.create(target, { epoch: "e" });
+    const chunk = (text: string) => entry({ type: "assistant_message", messageId: "reply", text });
+    backend.append(target, [
+      entry({ type: "user_message", text: "prompt" }),
+      chunk("a"),
+      chunk("b"),
+    ]);
+    backend.append(target, [chunk("c"), entry({ type: "user_message", text: "next" })]);
+    expect(backend.searchRows(target, 2, 5)).toEqual({
+      rows: [
+        { seqEnd: 4, item: { type: "assistant_message", text: "abc" } },
+        { seqEnd: 5, item: { type: "user_message", text: "next" } },
+      ],
+      endSeq: 5,
+    });
   });
 
   it("reads back streamed text exactly, including a NUL and a pair split across chunks", () => {
@@ -501,4 +593,31 @@ describe("SQLite timeline reads", () => {
     await timeline.close();
     database.close();
   });
+});
+
+it("indexes existing prompts and finds the first active match after reopening", () => {
+  const path = nextTestDatabasePath();
+  const oldSchema = { ...timelineSchema, migrations: timelineSchema.migrations.slice(0, 2) };
+  const original = openDaemonDatabase({ path, modules: [oldSchema], logger: createTestLogger() });
+  try {
+    const backend = new SqliteTimelineBackend(original);
+    backend.create(scope, {});
+    backend.append(scope, [
+      entry({ type: "user_message", text: "first", messageId: "shared" }, { turnId: "t1" }),
+      entry({ type: "user_message", text: "second", messageId: "shared" }, { turnId: "t2" }),
+      entry({ type: "user_message", text: "retired", messageId: "retired" }, { turnId: "t3" }),
+    ]);
+    backend.retire(scope, { retireFromSeq: 3, selectChildren: () => [] });
+  } finally {
+    original.close();
+  }
+
+  const database = openTestTimelineDatabase(path);
+  try {
+    const backend = new SqliteTimelineBackend(database);
+    expect(backend.findPromptSeq(scope, "shared")).toBe(1);
+    expect(backend.findPromptSeq(scope, "retired")).toBeUndefined();
+  } finally {
+    database.close();
+  }
 });

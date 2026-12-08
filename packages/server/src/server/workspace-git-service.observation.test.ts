@@ -1,3 +1,4 @@
+import { GitObservationPaths } from "./git-observation-paths.js";
 import { createWorkspaceRuntimeStore } from "./workspace-runtime-store/index.js";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -1056,6 +1057,26 @@ describe("WorkspaceGitService checkout observation", () => {
     service.dispose();
   });
 
+  test("updates shared Git directory ownership when worktrees move or detach", async () => {
+    const first = await GitObservationPaths.create(path.join(GIT_DIR, "worktrees", "first"));
+    const second = await GitObservationPaths.create(path.join(GIT_DIR, "worktrees", "second"));
+    const index = GitObservationPaths.createOwnerIndex();
+    const firstIndex = path.join(GIT_DIR, "worktrees", "first", "index");
+    const secondIndex = path.join(GIT_DIR, "worktrees", "second", "index");
+    index.add("a", first);
+    index.add("b", first);
+    expect(index.find(firstIndex)).toEqual(new Set(["a", "b"]));
+
+    index.remove("a", first);
+    index.add("a", second);
+    expect(index.find(firstIndex)).toEqual(new Set(["b"]));
+    expect(index.find(secondIndex)).toEqual(new Set(["a"]));
+
+    index.remove("b", first);
+    expect(index.find(firstIndex)).toEqual(new Set());
+    expect(index.find(secondIndex)).toEqual(new Set(["a"]));
+  });
+
   test("routes private worktree metadata to its owner and shared base refs to dependents", async () => {
     const watcher = createWatcherHarness();
     const getCheckoutSnapshotFacts = vi.fn(async (cwd: string) => createLinkedCheckoutFacts(cwd));
@@ -1064,12 +1085,11 @@ describe("WorkspaceGitService checkout observation", () => {
     );
     const service = createService(watcher, { getCheckoutSnapshotFacts, getCheckoutStatus });
     const first = service.registerWorkspace({ cwd: WORKTREE_A }, vi.fn());
-    const second = service.registerWorkspace({ cwd: WORKTREE_B }, vi.fn());
 
     await vi.waitFor(() => {
       expect(service.getMetrics()).toMatchObject({
         repositoryTargetCount: 1,
-        repositoryWorkspaceLinkCount: 2,
+        repositoryWorkspaceLinkCount: 1,
         workspaceObservationSetupInFlightCount: 0,
         workspaceRefreshInFlightCount: 0,
       });
@@ -1102,6 +1122,27 @@ describe("WorkspaceGitService checkout observation", () => {
     await vi.advanceTimersByTimeAsync(1_000);
     await vi.waitFor(() => {
       expect(getCalledCwds(getCheckoutStatus)).toEqual([WORKTREE_A]);
+    });
+    getCheckoutStatus.mockClear();
+
+    const second = service.registerWorkspace({ cwd: WORKTREE_B }, vi.fn());
+    await vi.waitFor(() => {
+      expect(service.getMetrics()).toMatchObject({
+        repositoryWorkspaceLinkCount: 2,
+        workspaceObservationSetupInFlightCount: 0,
+        workspaceRefreshInFlightCount: 0,
+      });
+    });
+    getCheckoutStatus.mockClear();
+    repoWatcher?.callback(null, [
+      {
+        path: path.join(createLinkedCheckoutFacts(WORKTREE_B).absoluteGitDir, "index"),
+        type: "update",
+      },
+    ]);
+    await vi.advanceTimersByTimeAsync(1_000);
+    await vi.waitFor(() => {
+      expect(getCalledCwds(getCheckoutStatus)).toEqual([WORKTREE_B]);
     });
     getCheckoutStatus.mockClear();
 
@@ -2351,6 +2392,30 @@ describe("WorkspaceGitService checkout observation", () => {
     expect(lsFilesAtEnd).toBeLessThanOrEqual(lsFilesAfterBurst + 1);
 
     subscription.unsubscribe();
+    service.dispose();
+  });
+
+  test("retires overlapping deleted subtrees without dropping sibling directories", () => {
+    const service = createService(createWatcherHarness());
+    const target = {
+      watchPath: "C:/repo",
+      knownDirectories: new Set(["C:/repo/A", "C:/repo/a/child", "C:/repo/B", "C:/repo/AB"]),
+      pendingKnownDirectories: new Set(["C:/repo/a/child", "C:/repo/B", "C:/repo/AB"]),
+    };
+    (
+      service as unknown as {
+        removeDeletedKnownDirectories: (
+          t: typeof target,
+          events: Array<{ type: "delete"; path: string }>,
+        ) => void;
+      }
+    ).removeDeletedKnownDirectories(target, [
+      { type: "delete", path: "C:/repo/A" },
+      { type: "delete", path: "C:/repo/a/child" },
+      { type: "delete", path: "C:/repo/B" },
+    ]);
+    expect(target.knownDirectories).toEqual(new Set(["C:/repo/AB"]));
+    expect(target.pendingKnownDirectories).toEqual(new Set(["C:/repo/AB"]));
     service.dispose();
   });
 

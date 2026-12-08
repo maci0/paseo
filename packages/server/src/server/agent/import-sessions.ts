@@ -65,7 +65,7 @@ export class ImportSessionsRequestError extends Error {
 export interface ListImportableProviderSessionsInput {
   request: FetchRecentProviderSessionsRequestMessage;
   agentManager: Pick<AgentManager, "listAgents" | "listImportableSessions">;
-  agentStorage: Pick<AgentStorage, "listAll">;
+  agentStorage: Pick<AgentStorage, "visitActivePersistence" | "get">;
   providerSnapshotManager: Pick<ProviderSnapshotManager, "getProviderLabel">;
 }
 
@@ -354,15 +354,11 @@ function parseRecentProviderSessionsSince(since: string | undefined): number | n
 
 async function collectImportedProviderSessions(
   agentManager: Pick<AgentManager, "listAgents">,
-  agentStorage: Pick<AgentStorage, "listAll">,
+  agentStorage: Pick<AgentStorage, "visitActivePersistence" | "get">,
   providerFilter: Set<string> | undefined,
 ): Promise<{ handles: Set<string>; count: number }> {
   const handles = new Set<string>();
   const sessions = new Set<string>();
-  // Explicit provider-history import deduplicates against archived as well as active sessions.
-  const records = await agentStorage.listAll();
-  const storedRecordsById = new Map(records.map((record) => [record.id, record]));
-
   const collect = (
     provider: AgentProvider | StoredAgentRecord["provider"] | string,
     persistence: AgentPersistenceHandle | null | undefined,
@@ -372,21 +368,18 @@ async function collectImportedProviderSessions(
     collectProviderSessionHandleKeys(handles, provider, persistence);
   };
 
-  for (const agent of agentManager.listAgents()) {
-    if (storedRecordsById.get(agent.id)?.archivedAt) {
-      continue;
-    }
-    collect(agent.provider, agent.persistence);
-  }
-
-  for (const record of records) {
-    if (record.archivedAt) {
-      continue;
-    }
+  // Archived sessions can be imported again. Keep only the handles from active rows.
+  await agentStorage.visitActivePersistence((record) => {
     collect(record.provider, record.persistence);
     for (const previous of record.previousSessions ?? []) {
       collect(previous.provider, previous);
     }
+  }, providerFilter);
+
+  for (const agent of agentManager.listAgents()) {
+    if (!agent.persistence || (providerFilter && !providerFilter.has(agent.provider))) continue;
+    if ((await agentStorage.get(agent.id))?.archivedAt) continue;
+    collect(agent.provider, agent.persistence);
   }
 
   return { handles, count: sessions.size };

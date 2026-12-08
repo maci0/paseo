@@ -48,6 +48,17 @@ describe("terminal worker frames", () => {
     header.writeUInt32BE(0xffffffff, 0);
     expect(() => new FrameDecoder().push(header)).toThrow(TerminalWorkerFrameError);
   });
+
+  it("finishes a fragmented payload before reading the next frame in the same chunk", () => {
+    const payload = Buffer.alloc(200_000, 0x61);
+    const frame = encodeFrame(payload);
+    const decoder = new FrameDecoder();
+    for (let offset = 0; offset < 196_608; offset += 16_384) {
+      expect(decoder.push(frame.subarray(offset, offset + 16_384))).toEqual([]);
+    }
+    const tail = Buffer.concat([frame.subarray(196_608), encodeFrame("next")]);
+    expect(decoder.push(tail)).toEqual([payload, "next"]);
+  });
 });
 
 describe("terminal worker authentication", () => {

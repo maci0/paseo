@@ -4,14 +4,20 @@ import type {
   AgentTimelineFetchOptions,
   AgentTimelineFetchResult,
   AgentTimelineRow,
+  TimelinePromptWindow,
 } from "../../agent-timeline-store-types.js";
-import { TimelineProjection, type ProjectedTimelineRow } from "../../timeline-projection.js";
+import {
+  TimelineProjection,
+  type ProjectedTimelineRow,
+  type TimelineSearchPage,
+} from "../../timeline-projection.js";
 import type { ProviderSubagentDescriptor } from "../../provider-subagents/store.js";
 import type {
   AgentTimelineBackend,
   TimelineBackendAppendResult,
   TimelineBackendCommitProviderSwitchResult,
   RetiredChildSelector,
+  RetiredToolCall,
   TimelineBackendRetireResult,
   TimelineChild,
   TimelineEntry,
@@ -93,7 +99,15 @@ export class MemoryTimelineBackend implements AgentTimelineBackend {
     }
   }
 
-  children(agentId: string): TimelineChild[] {
+  children(agentId: string, ids?: ReadonlySet<string>): TimelineChild[] {
+    if (ids) {
+      const children: TimelineChild[] = [];
+      for (const subagentId of ids) {
+        const child = this.child({ agentId, subagentId });
+        if (child) children.push(child);
+      }
+      return children;
+    }
     const prefix = childKeyPrefix(agentId);
     const children: TimelineChild[] = [];
     for (const [key, state] of this.states) {
@@ -145,11 +159,29 @@ export class MemoryTimelineBackend implements AgentTimelineBackend {
     return this.requireState(scope).projection.isRetired(entry);
   }
 
-  promptRows(scope: TimelineScope): ProjectedTimelineRow[] {
+  promptRows(scope: TimelineScope, window?: TimelinePromptWindow): ProjectedTimelineRow[] {
+    return this.requireState(scope).projection.getPromptRows(window).map(cloneRow);
+  }
+
+  findPromptSeq(scope: TimelineScope, messageId: string): number | undefined {
     return this.requireState(scope)
-      .projection.getRows()
-      .filter((row) => row.item.type === "user_message")
-      .map(cloneRow);
+      .projection.getPromptRows()
+      .find(({ item }) => item.type === "user_message" && item.messageId === messageId)?.seqStart;
+  }
+
+  findRetainedPromptSeq(
+    scope: TimelineScope,
+    retainedId: string,
+    segmentStartSeq: number,
+  ): number | undefined {
+    return this.requireState(scope)
+      .projection.getPromptRows()
+      .find(
+        ({ item, providerMessageId, seqStart }) =>
+          seqStart > segmentStartSeq &&
+          item.type === "user_message" &&
+          (providerMessageId ?? item.messageId) === retainedId,
+      )?.seqStart;
   }
 
   setRewind(scope: TimelineScope, rewind: TimelineRewindIntent | null): TimelineHead {
@@ -193,19 +225,26 @@ export class MemoryTimelineBackend implements AgentTimelineBackend {
     const state = this.requireState(scope);
     const retirement = { seq: state.nextSeq, retireFromSeq: input.retireFromSeq };
     const retiredRows = state.projection.retire(retirement);
-    const retiredChildIds = [...input.selectChildren(retiredRows, this.children(scope.agentId))];
+    const retiredToolCalls: RetiredToolCall[] = [];
+    for (const row of retiredRows) {
+      if (row.item.type === "tool_call") {
+        retiredToolCalls.push({ callId: row.item.callId, provider: row.provider });
+      }
+    }
+    const retiredChildIds = [
+      ...input.selectChildren(retiredToolCalls, this.children(scope.agentId)),
+    ];
     for (const subagentId of retiredChildIds) {
       const child = this.states.get(scopeKey({ agentId: scope.agentId, subagentId }));
       if (child) child.childRetired = true;
     }
-    state.retired.push(...retiredRows);
+    for (const row of retiredRows) state.retired.push(row);
     state.nextSeq = retirement.seq + 1;
     if (state.minSeq === 0) state.minSeq = retirement.seq;
     state.retirementCount += 1;
     state.rewind = null;
     return {
       retirement,
-      retiredRows: retiredRows.map(cloneRow),
       retiredChildIds,
       head: this.describe(state),
     };
@@ -262,6 +301,10 @@ export class MemoryTimelineBackend implements AgentTimelineBackend {
       options,
       selectPage: (page) => state.projection.selectPage(page),
     });
+  }
+
+  searchRows(scope: TimelineScope, afterSeq: number, throughSeq: number): TimelineSearchPage {
+    return this.requireState(scope).projection.searchRows(afterSeq, throughSeq);
   }
 
   readRows(scope: TimelineScope): ProjectedTimelineRow[] {

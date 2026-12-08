@@ -32,7 +32,7 @@ export class TerminalOutputCoalescer {
   constructor(options: TerminalOutputCoalescerOptions) {
     this.timers = options.timers;
     this.flushDelayMs = options.flushDelayMs ?? DEFAULT_FLUSH_DELAY_MS;
-    this.now = options.now ?? Date.now;
+    this.now = options.now ?? (() => performance.now());
     this.onFlush = options.onFlush;
   }
 
@@ -48,7 +48,7 @@ export class TerminalOutputCoalescer {
 
     // Leading edge: if nothing is pending and no flush happened within the last
     // flushDelayMs, flush immediately so interactive echo isn't delayed a full
-    // window. Otherwise accumulate and let the trailing timer drain the burst.
+    // window. Otherwise flush at the end of the current window.
     if (!this.flushTimer) {
       const elapsed =
         this.lastFlushAt === null ? Number.POSITIVE_INFINITY : this.now() - this.lastFlushAt;
@@ -56,10 +56,13 @@ export class TerminalOutputCoalescer {
         this.flush();
         return;
       }
-      this.flushTimer = this.timers.setTimeout(() => {
-        this.flushTimer = null;
-        this.flush();
-      }, this.flushDelayMs);
+      this.flushTimer = this.timers.setTimeout(
+        () => {
+          this.flushTimer = null;
+          this.flush();
+        },
+        Math.ceil(this.flushDelayMs - elapsed),
+      );
     }
   }
 

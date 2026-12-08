@@ -206,3 +206,185 @@ test("owned send completion retains source proofs and reports physical failures 
   );
   await delivery.close();
 });
+
+test("legacy slot replacement keeps the new owner after the previous teardown completes", async () => {
+  const delivery = new SessionDelivery(() => {});
+  const source = {};
+  delivery.attach(source, false);
+  let finishFirst!: () => void;
+  const firstStop = new Promise<void>((resolve) => {
+    finishFirst = resolve;
+  });
+  let stopped = 0;
+  await delivery.request(source, { type: "ping" }, async () => {
+    const first = delivery.begin("terminal", undefined, () => firstStop, "workspace");
+    const other = delivery.begin(
+      "terminal",
+      undefined,
+      () => {
+        stopped++;
+      },
+      "other",
+    );
+    const next = delivery.begin(
+      "terminal",
+      undefined,
+      () => {
+        stopped++;
+      },
+      "workspace",
+    );
+    expect(first.signal.aborted).toBe(true);
+    expect(other.signal.aborted).toBe(false);
+    finishFirst();
+    await first.release();
+    await delivery.releaseLegacySlot("workspace");
+    expect(next.signal.aborted).toBe(true);
+    expect(other.signal.aborted).toBe(false);
+    expect(stopped).toBe(1);
+  });
+  await delivery.close();
+  expect(stopped).toBe(2);
+});
+
+test("legacy replacement retains a failed teardown for close to report", async () => {
+  const delivery = new SessionDelivery(() => {});
+  const source = {};
+  delivery.attach(source, false);
+  const failure = new Error("Legacy teardown failed");
+  await delivery.request(source, { type: "ping" }, async () => {
+    delivery.begin(
+      "terminal",
+      undefined,
+      () => {
+        throw failure;
+      },
+      "workspace",
+    );
+    const next = delivery.begin("terminal", undefined, () => {}, "workspace");
+    await expect(delivery.releaseLegacySlot("workspace")).rejects.toBe(failure);
+    expect(next.signal.aborted).toBe(false);
+  });
+  await expect(delivery.close()).rejects.toBe(failure);
+});
+
+test("legacy response aliases release owners in registration order and stay source-local", async () => {
+  const delivery = new SessionDelivery(() => {});
+  const source = {};
+  const otherSource = {};
+  const stopped: string[] = [];
+  const begin = (socket: object, slot: string) =>
+    delivery.request(socket, { type: "ping" }, async () => {
+      delivery.begin(
+        "terminal",
+        "alias",
+        () => {
+          stopped.push(slot);
+        },
+        slot,
+      );
+    });
+  await begin(source, "first");
+  await begin(source, "second");
+  await begin(otherSource, "other");
+  await delivery.request(source, { type: "ping" }, async () => {
+    await delivery.release("alias");
+    expect(stopped).toEqual(["first"]);
+    await delivery.release("alias");
+    await delivery.release("alias");
+    expect(stopped).toEqual(["first", "second"]);
+  });
+  await delivery.close();
+  expect(stopped).toEqual(["first", "second", "other"]);
+});
+
+test("demand tracks active owners across sources through release and detach", async () => {
+  const delivery = new SessionDelivery(() => {});
+  const source = {};
+  const otherSource = {};
+  let released = 0;
+  const demandOnAbort: Array<[string, boolean]> = [];
+  const begin = async (socket: object, family: string) => {
+    delivery.attach(socket, true);
+    return delivery.request(socket, { type: "ping", requestId: family }, async () => {
+      const owner = delivery.begin(family, undefined, () => {
+        released++;
+      });
+      owner.signal.addEventListener("abort", () => {
+        demandOnAbort.push([family, delivery.hasDemand(family)]);
+      });
+    });
+  };
+
+  await begin(source, "events");
+  await begin(source, "terminal");
+  await begin(otherSource, "events");
+  expect(delivery.hasDemand("events")).toBe(true);
+  expect(delivery.hasDemand("terminal")).toBe(true);
+  expect(delivery.hasDemand("agents")).toBe(false);
+
+  await Promise.all([delivery.detach(source), delivery.detach(source)]);
+  expect(delivery.hasDemand("events")).toBe(true);
+  expect(delivery.hasDemand("terminal")).toBe(false);
+  await delivery.releaseFamily("events");
+  expect(delivery.hasDemand("events")).toBe(false);
+  await delivery.close();
+  expect(released).toBe(3);
+  expect(demandOnAbort).toEqual([
+    ["events", true],
+    ["terminal", false],
+    ["events", false],
+  ]);
+});
+
+test("family lookups isolate sources and hide owners while cleanup is pending", async () => {
+  const delivery = new SessionDelivery(() => {});
+  const firstSource = {};
+  const secondSource = {};
+  const finished: string[] = [];
+  let finish!: () => void;
+  const pending = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+
+  await delivery.request(firstSource, { type: "ping" }, async () => {
+    const first = delivery.begin(
+      "agents",
+      undefined,
+      async () => {
+        await pending;
+        finished.push("first");
+      },
+      "first",
+    );
+    delivery.begin("terminal", undefined, () => {
+      finished.push("terminal");
+    });
+    const next = delivery.begin(
+      "agents",
+      undefined,
+      () => {
+        finished.push("next");
+      },
+      "next",
+    );
+    expect(delivery.subscriptionIds(firstSource, "agents")).toEqual([first.id, next.id]);
+  });
+  await delivery.request(secondSource, { type: "ping" }, async () => {
+    delivery.begin("agents", undefined, () => {
+      finished.push("second");
+    });
+  });
+  expect(delivery.hasLegacySources()).toBe(true);
+  const releasing = delivery.releaseFamily("agents");
+  expect(delivery.subscriptionIds(firstSource, "agents")).toEqual([]);
+  expect(delivery.subscriptionIds(secondSource, "agents")).toEqual([]);
+  expect(finished).toEqual(["next", "second"]);
+  finish();
+  await releasing;
+  await Promise.all([delivery.detach(firstSource), delivery.detach(firstSource)]);
+  expect(delivery.hasLegacySources()).toBe(true);
+  await delivery.close();
+  expect(delivery.hasLegacySources()).toBe(false);
+  expect(finished).toEqual(["next", "second", "first", "terminal"]);
+});

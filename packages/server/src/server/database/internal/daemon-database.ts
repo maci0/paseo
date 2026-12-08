@@ -121,12 +121,14 @@ export function openDaemonDatabase(input: {
         "PRAGMA synchronous = NORMAL",
         "PRAGMA checkpoint_fullfsync = ON",
         "PRAGMA foreign_keys = ON",
-        "PRAGMA temp_store = MEMORY",
+        // Index migrations can sort the entire catalog. Let those sorts spill to disk.
+        "PRAGMA temp_store = FILE",
         `PRAGMA journal_size_limit = ${JOURNAL_SIZE_LIMIT_BYTES}`,
       ].join(";"),
     );
     const database = new SqliteDaemonDatabase(connection, input.logger);
     migrate({ database, file: input.path, modules: input.modules });
+    connection.exec("PRAGMA temp_store = MEMORY");
     if (isFile) ensurePrivateDatabaseFiles(input.path);
     if (isFile) {
       if (journalMode === "wal") {

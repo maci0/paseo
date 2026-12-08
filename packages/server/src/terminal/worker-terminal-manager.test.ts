@@ -1069,6 +1069,7 @@ it("lists subdirectory terminals when querying the workspace root", async () => 
   const rootTerminals = await manager.getTerminals(rootCwd);
 
   expect(rootTerminals.map((terminal) => terminal.id)).toEqual([created.id]);
+  expect(manager.listTerminalSessions()).toEqual([created]);
 });
 
 it("lists terminals locally without waiting on the worker", async () => {
@@ -1160,6 +1161,18 @@ it("includes only stamped terminals in workspace-scoped local reads", async () =
   expect(unscoped.map((terminal) => terminal.id)).toEqual([
     "terminal-legacy",
     "terminal-owned",
+    "terminal-sibling",
+  ]);
+  expect(manager.listTerminalSessions("ws-owned").map((terminal) => terminal.id)).toEqual([
+    "terminal-owned",
+  ]);
+  worker.emitWorkerMessage({
+    type: "terminalExit",
+    terminalId: "terminal-owned",
+    info: { exitCode: 0, signal: null, lastOutputLines: [] },
+  });
+  expect(manager.listTerminalSessions("ws-owned")).toEqual([]);
+  expect(manager.listTerminalSessions("ws-sibling").map((terminal) => terminal.id)).toEqual([
     "terminal-sibling",
   ]);
 });

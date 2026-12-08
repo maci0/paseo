@@ -710,8 +710,28 @@ describe("commit file diffs", () => {
         ],
       },
     });
+    expect(
+      await ctx.client.getCommitFileDiff(workspace, sha, filePath, undefined, { renameHint: true }),
+    ).toEqual(result);
     expect(await ctx.client.getCommitFileDiff(workspace, sha, "apps/web/untouched.txt")).toEqual({
       file: null,
+    });
+
+    const renamedPath = "apps/web/renamed.txt";
+    git(["mv", filePath, renamedPath]);
+    git(["-c", "commit.gpgsign=false", "commit", "-m", "rename"]);
+    expect(
+      await ctx.client.getCommitFileDiff(
+        workspace,
+        git(["rev-parse", "HEAD"]).trim(),
+        renamedPath,
+        undefined,
+        {
+          renameHint: true,
+        },
+      ),
+    ).toMatchObject({
+      file: { path: renamedPath, isNew: false, isDeleted: false, additions: 0, deletions: 0 },
     });
   });
 });

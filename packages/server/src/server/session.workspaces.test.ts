@@ -173,7 +173,10 @@ interface SessionTestAccess {
   handleArchiveAgentRequest(agentId: string, requestId: string): Promise<unknown>;
   handleMessage(message: unknown, source?: object): Promise<unknown>;
   handleCreatePaseoWorktreeRequest(params: unknown): Promise<unknown>;
-  agentDirectory: { listCandidates(...args: unknown[]): Promise<unknown[]> };
+  agentDirectory: {
+    listCandidates(...args: unknown[]): Promise<unknown[]>;
+    archivedCandidateBatches(...args: unknown[]): Promise<AsyncIterable<unknown[]> | null>;
+  };
   listAgentPayloads(...args: unknown[]): Promise<unknown[]>;
   listFetchWorkspacesEntries(params: unknown): Promise<ListFetchResult>;
   listFetchAgentsEntries(params: unknown): Promise<ListFetchResult>;
@@ -2842,15 +2845,17 @@ test("active-scoped fetch_agents includes only unarchived agents in active works
     updatedAt: "2026-03-01T12:00:00.000Z",
   });
 
-  session.projectRegistry.list = async () => [activeProject, archivedProject];
-  session.projectRegistry.get = async (projectId: string) =>
-    [activeProject, archivedProject].find((project) => project.projectId === projectId) ?? null;
+  session.projectRegistry.list = vi.fn(async () => [activeProject, archivedProject]);
+  session.projectRegistry.get = vi.fn(
+    async (projectId: string) =>
+      [activeProject, archivedProject].find((project) => project.projectId === projectId) ?? null,
+  );
   session.workspaceRegistry.listAll = session.workspaceRegistry.listActive = async () => [
     activeWorkspace,
     archivedWorkspace,
     workspaceInArchivedProject,
   ];
-  session.agentDirectory.listCandidates = async () => [
+  const listCandidates = vi.fn(async (_filter: { workspaceIds: Iterable<string> }) => [
     makeAgent({
       id: "agent-active",
       cwd: "/tmp/active",
@@ -2889,7 +2894,9 @@ test("active-scoped fetch_agents includes only unarchived agents in active works
       }),
       archivedAt,
     },
-  ];
+  ]);
+  session.agentDirectory.listCandidates = (filter) =>
+    listCandidates(filter as { workspaceIds: Iterable<string> });
 
   const result = await session.listFetchAgentsEntries({
     type: "fetch_agents_request",
@@ -2898,6 +2905,13 @@ test("active-scoped fetch_agents includes only unarchived agents in active works
     filter: { includeArchived: true },
   });
 
+  expect(session.projectRegistry.list).not.toHaveBeenCalled();
+  expect(session.projectRegistry.get).toHaveBeenCalledTimes(2);
+  expect(listCandidates).toHaveBeenCalledWith(
+    expect.objectContaining({ workspaceIds: expect.anything(), includeArchived: false }),
+  );
+  const [filter] = listCandidates.mock.calls[0]!;
+  expect([...filter.workspaceIds]).toEqual(["ws-active"]);
   expect(agentIdsFromEntries(result.entries)).toEqual(["agent-active", "agent-subdir"]);
   expect(result.pageInfo.hasMore).toBe(false);
 });
@@ -2989,6 +3003,54 @@ test("active-scoped fetch_agents pages within active scope instead of global his
   expect(firstPage.pageInfo.hasMore).toBe(true);
   expect(agentIdsFromEntries(secondPage.entries)).toEqual(["active-two"]);
   expect(secondPage.pageInfo.hasMore).toBe(false);
+});
+
+test("conversation paging continues past a ranked prefix with no valid placements", async () => {
+  const session = createSessionForWorkspaceTests();
+  const project = createPersistedProjectRecord({
+    projectId: "project-prefix",
+    rootPath: "/tmp/prefix",
+    kind: "non_git",
+    displayName: "prefix",
+    createdAt: "2026-03-01T12:00:00.000Z",
+    updatedAt: "2026-03-01T12:00:00.000Z",
+  });
+  const workspace = createPersistedWorkspaceRecord({
+    workspaceId: "prefix-workspace",
+    projectId: project.projectId,
+    cwd: project.rootPath,
+    kind: "directory",
+    displayName: "prefix",
+    createdAt: project.createdAt,
+    updatedAt: project.updatedAt,
+  });
+  session.projectRegistry.get = async () => project;
+  session.workspaceRegistry.get = async (id) => (id === workspace.workspaceId ? workspace : null);
+  function candidate(id: string, workspaceId: string, updatedAt: string) {
+    return makeAgent({ id, workspaceId, updatedAt, status: "idle", cwd: workspace.cwd });
+  }
+  session.agentDirectory.listCandidates = async () => [
+    ...Array.from({ length: 55 }, (_, id) =>
+      candidate(`missing-${id}`, "missing-workspace", "2026-03-03T12:00:00.000Z"),
+    ),
+    candidate("first", workspace.workspaceId, "2026-03-02T12:00:00.000Z"),
+    candidate("second", workspace.workspaceId, "2026-03-01T12:00:00.000Z"),
+  ];
+
+  const first = await session.listFetchAgentsEntries({
+    type: "fetch_agents_request",
+    requestId: "prefix-1",
+    page: { limit: 1 },
+  });
+  expect(agentIdsFromEntries(first.entries)).toEqual(["first"]);
+  expect(first.pageInfo.hasMore).toBe(true);
+  const second = await session.listFetchAgentsEntries({
+    type: "fetch_agents_request",
+    requestId: "prefix-2",
+    page: { limit: 1, cursor: first.pageInfo.nextCursor },
+  });
+  expect(agentIdsFromEntries(second.entries)).toEqual(["second"]);
+  expect(second.pageInfo.hasMore).toBe(false);
 });
 
 test("legacy unscoped fetch_agents keeps global workspace behavior", async () => {
@@ -3105,6 +3167,11 @@ test("fetch_agent_history_request pages archived historical rows separately", as
     },
   ];
 
+  session.agentDirectory.archivedCandidateBatches = async () =>
+    (async function* () {
+      yield await session.agentDirectory.listCandidates();
+    })();
+
   await session.handleMessage({
     type: "fetch_agent_history_request",
     requestId: "req-history",
@@ -3132,7 +3199,7 @@ test("fetch_agent_history_request pages archived historical rows separately", as
   expect(session.agentUpdates.hasSubscription()).toBe(false);
 });
 
-test("fetch_agent_history_request filters across history and paginates chronologically", async () => {
+test.each([false, true])("History search pagination (batched=%s)", async (batched) => {
   const emitted: SessionOutboundMessage[] = [];
   const session = createSessionForWorkspaceTests();
   const historyCwd = path.resolve("/tmp/history-search");
@@ -3162,6 +3229,9 @@ test("fetch_agent_history_request filters across history and paginates chronolog
     workspace,
   ];
   session.workspaceRegistry.get = async () => workspace;
+  const projectUnrelatedAgent = vi.fn(() => {
+    throw new Error("Unrelated history row should never be projected");
+  });
   session.agentDirectory.listCandidates = async () => [
     // Search keeps chronological order, skipping unrelated rows between pages.
     {
@@ -3175,14 +3245,16 @@ test("fetch_agent_history_request filters across history and paginates chronolog
       title: "Unbilled usage report",
     },
     {
-      ...makeAgent({
-        id: "unrelated",
-        cwd: historyCwd,
-        workspaceId: "ws-search",
-        status: "idle",
-        updatedAt: "2026-03-02T12:00:00.000Z",
-      }),
-      title: "Terminal resize fix",
+      stored: {
+        ...makeStoredAgent({
+          id: "unrelated",
+          cwd: historyCwd,
+          workspaceId: "ws-search",
+          updatedAt: "2026-03-02T12:00:00.000Z",
+        }),
+        title: "Terminal resize fix",
+      },
+      snapshot: projectUnrelatedAgent,
     },
     {
       ...makeAgent({
@@ -3195,6 +3267,14 @@ test("fetch_agent_history_request filters across history and paginates chronolog
       title: "Add Stripe billing",
     },
   ];
+
+  session.agentDirectory.archivedCandidateBatches = async () =>
+    batched
+      ? (async function* () {
+          const rows = await session.agentDirectory.listCandidates();
+          for (const row of rows.toReversed()) yield [row];
+        })()
+      : null;
 
   await session.handleMessage({
     type: "fetch_agent_history_request",
@@ -3218,6 +3298,7 @@ test("fetch_agent_history_request filters across history and paginates chronolog
   const second = filterByType(emitted, "fetch_agent_history_response")[1];
   expect(second.payload.entries.map((entry) => entry.agent.id)).toEqual(["strong"]);
   expect(second.payload.pageInfo.hasMore).toBe(false);
+  expect(projectUnrelatedAgent).not.toHaveBeenCalled();
 });
 
 test("fetch_agent_history_request rejects a malformed search cursor", async () => {
@@ -3324,13 +3405,15 @@ test("fetch_agent_history_request skips rows whose workspace project record is m
     [stableWorkspace, orphanWorkspace].find((workspace) => workspace.workspaceId === workspaceId) ??
     null;
   session.agentDirectory.listCandidates = async () => [
-    makeAgent({
-      id: "history-orphan",
-      cwd: orphanCwd,
-      workspaceId: orphanWorkspace.workspaceId,
-      status: "idle",
-      updatedAt: "2026-03-01T12:01:00.000Z",
-    }),
+    ...Array.from({ length: 50 }, (_, index) =>
+      makeAgent({
+        id: `history-orphan-${index}`,
+        cwd: orphanCwd,
+        workspaceId: orphanWorkspace.workspaceId,
+        status: "idle",
+        updatedAt: "2026-03-01T12:01:00.000Z",
+      }),
+    ),
     makeAgent({
       id: "history-stable",
       cwd: stableCwd,
@@ -3340,10 +3423,12 @@ test("fetch_agent_history_request skips rows whose workspace project record is m
     }),
   ];
 
+  session.agentDirectory.archivedCandidateBatches = async () => null;
+
   await session.handleMessage({
     type: "fetch_agent_history_request",
     requestId: "req-history-orphan",
-    page: { limit: 25 },
+    page: { limit: 1 },
   });
 
   expect(emitted).toEqual([
@@ -3468,8 +3553,8 @@ test("fetch_recent_provider_sessions_request lists importable provider sessions 
       providerErrors: [],
     };
   };
-  session.agentStorage.listAll = async () => [
-    {
+  session.agentStorage.visitActivePersistence = async (visit) => {
+    visit({
       id: "stored-agent",
       provider: "codex",
       cwd: "/tmp/recent",
@@ -3483,8 +3568,9 @@ test("fetch_recent_provider_sessions_request lists importable provider sessions 
         sessionId: "stored-session",
         nativeHandle: "stored-handle",
       },
-    },
-  ];
+    });
+  };
+  session.agentStorage.get = async () => null;
 
   await session.handleMessage({
     type: "fetch_recent_provider_sessions_request",
@@ -3535,7 +3621,7 @@ test("fetch_recent_provider_sessions_request forwards providerFilter to agent ma
 
   session.emit = (message) => emitted.push(message as { type: string; payload: unknown });
   session.agentManager.listAgents = () => [];
-  session.agentStorage.listAll = async () => [];
+  session.agentStorage.visitActivePersistence = async () => {};
   session.agentManager.listImportableSessions = async (options?: unknown) => {
     capturedOptions = options as { providerFilter?: Set<string>; limit?: number };
     return {
@@ -3580,7 +3666,8 @@ test("fetch_recent_provider_sessions_request reports filteredAlreadyImportedCoun
       },
     },
   ];
-  session.agentStorage.listAll = async () => [];
+  session.agentStorage.visitActivePersistence = async () => {};
+  session.agentStorage.get = async () => null;
   session.agentManager.listImportableSessions = async () => ({
     sessions: [
       {
@@ -6605,7 +6692,7 @@ test("listWorkspaceDescriptorsSnapshot keeps git workspaces on the baseline desc
     ).values(),
   );
 
-  expect(describeWorkspaceRecord).toHaveBeenCalledWith(workspace, project);
+  expect(describeWorkspaceRecord).toHaveBeenCalledWith(workspace, project, undefined);
   expect(describeWorkspaceRecordWithGitData).not.toHaveBeenCalled();
   expect(descriptors).toEqual([
     { ...baselineDescriptor, createdAt: workspace.createdAt, lastUserMessageAt: null },
@@ -7600,6 +7687,7 @@ test("subscribed fetch_workspaces includes git enrichment in the initial snapsho
   expect(describeWorkspaceRecordWithGitDataSubscribed).toHaveBeenCalledWith(
     gitWorkspace,
     gitProject,
+    undefined,
   );
 });
 

@@ -1,3 +1,4 @@
+import type { SearchPageFilter } from "../../chat-search/page-filter.js";
 import type {
   AgentMetric,
   AgentPersistenceHandle,
@@ -11,8 +12,13 @@ import type {
   AgentTimelineFetchOptions,
   AgentTimelineFetchResult,
   AgentTimelineRow,
+  TimelinePromptWindow,
 } from "../../agent-timeline-store-types.js";
-import type { ProjectedTimelineRow, TimelineRetirement } from "../../timeline-projection.js";
+import type {
+  ProjectedTimelineRow,
+  TimelineRetirement,
+  TimelineSearchPage,
+} from "../../timeline-projection.js";
 import type { ProviderSubagentDescriptor } from "../../provider-subagents/store.js";
 
 /** Root history uses `agentId` alone; provider-child history adds the child's id. */
@@ -113,9 +119,14 @@ export interface TimelineChild {
   retired: boolean;
 }
 
-/** Picks the children a retirement takes with it, from the rows it retires. */
+export interface RetiredToolCall {
+  callId: string;
+  provider?: AgentProvider;
+}
+
+/** Picks the children spawned by the tools whose calls a retirement removed. */
 export type RetiredChildSelector = (
-  retiredRows: readonly ProjectedTimelineRow[],
+  retiredToolCalls: readonly RetiredToolCall[],
   children: readonly TimelineChild[],
 ) => readonly string[];
 
@@ -126,8 +137,6 @@ export interface TimelineBackendAppendResult {
 
 export interface TimelineBackendRetireResult {
   retirement: TimelineRetirement;
-  /** The rows that left the active conversation. They stay stored. */
-  retiredRows: ProjectedTimelineRow[];
   /** The children the retirement marked retired. */
   retiredChildIds: string[];
   head: TimelineHead;
@@ -159,7 +168,18 @@ export interface AgentTimelineBackend {
   /** Whether a new entry would land on retired history (see `TimelineProjection.isRetired`). */
   isRetired(scope: TimelineScope, entry: TimelineEntry): MaybePromise<boolean>;
   /** Active user prompt rows in display order, read without the rest of the history. */
-  promptRows(scope: TimelineScope): MaybePromise<ProjectedTimelineRow[]>;
+  promptRows(
+    scope: TimelineScope,
+    window?: TimelinePromptWindow,
+  ): MaybePromise<ProjectedTimelineRow[]>;
+  /** Sequence of the earliest active prompt with this message ID. */
+  findPromptSeq(scope: TimelineScope, messageId: string): MaybePromise<number | undefined>;
+  /** Earliest active prompt after the segment boundary matching the provider's rewind anchor. */
+  findRetainedPromptSeq(
+    scope: TimelineScope,
+    retainedId: string,
+    segmentStartSeq: number,
+  ): MaybePromise<number | undefined>;
   setRewind(scope: TimelineScope, rewind: TimelineRewindIntent | null): MaybePromise<TimelineHead>;
   setProviderSwitch(
     scope: TimelineScope,
@@ -186,7 +206,7 @@ export interface AgentTimelineBackend {
     input: { retireFromSeq: number; selectChildren: RetiredChildSelector },
   ): MaybePromise<TimelineBackendRetireResult>;
   /** The agent's children, retired ones included, in no particular order. */
-  children(agentId: string): MaybePromise<TimelineChild[]>;
+  children(agentId: string, ids?: ReadonlySet<string>): MaybePromise<TimelineChild[]>;
   /** The child of a child scope; null when the scope does not exist. */
   child(scope: TimelineScope): MaybePromise<TimelineChild | null>;
   /** Stores a child's descriptor, creating its scope when absent. */
@@ -211,6 +231,12 @@ export interface AgentTimelineBackend {
     scope: TimelineScope,
     options: AgentTimelineFetchOptions,
   ): MaybePromise<AgentTimelineFetchResult>;
+  searchRows(
+    scope: TimelineScope,
+    afterSeq: number,
+    throughSeq: number,
+    filter?: SearchPageFilter,
+  ): MaybePromise<TimelineSearchPage>;
   readRows(scope: TimelineScope): MaybePromise<ProjectedTimelineRow[]>;
   lastItem(scope: TimelineScope): MaybePromise<AgentTimelineItem | null>;
   /** The trailing run of assistant messages joined, skipping later non-assistant rows. */

@@ -41,6 +41,10 @@ interface HighlightDiffWithFileContentOptions {
   signal?: AbortSignal;
   oldFileContent?: string | null;
   newFileContent?: string | null;
+  loadSource?: (checkSizes: boolean) => Promise<{
+    oldFileContent: string | null;
+    newFileContent: string | null | undefined;
+  }>;
 }
 
 interface ParseAndHighlightDiffOptions {
@@ -264,38 +268,15 @@ function hasOversizedDiffLine(file: ParsedDiffFile): boolean {
   return false;
 }
 
+type TokenLookup = (line: number) => HighlightToken[] | undefined;
+
 function buildTokenLookup(
   lineMap: Map<number, string>,
   highlighted: HighlightToken[][],
-): Map<number, HighlightToken[]> {
-  const lookup = new Map<number, HighlightToken[]>();
-
-  if (lineMap.size === 0) return lookup;
-
-  const lineNumbers = Array.from(lineMap.keys()).sort((a, b) => a - b);
-  const minLine = lineNumbers[0];
-
-  for (let i = 0; i < highlighted.length; i++) {
-    const lineNum = minLine + i;
-    if (lineMap.has(lineNum)) {
-      lookup.set(lineNum, highlighted[i]);
-    }
-  }
-
-  return lookup;
-}
-
-async function buildFullFileTokenLookup(
-  fileContent: string,
-  path: string,
-  signal?: AbortSignal,
-): Promise<Map<number, HighlightToken[]> | null> {
-  const highlighted = await highlightCodeWithBudget(fileContent, path, {
-    yieldToEventLoop: setImmediate,
-    signal,
-  });
-  if (!highlighted) return null;
-  return new Map(highlighted.map((tokens, index) => [index + 1, tokens]));
+): TokenLookup {
+  let firstLine = Infinity;
+  for (const line of lineMap.keys()) firstLine = Math.min(firstLine, line);
+  return (line) => (lineMap.has(line) ? highlighted[line - firstLine] : undefined);
 }
 
 async function readHighlightSource(path: string): Promise<string | null> {
@@ -353,8 +334,8 @@ async function buildBudgetedReconstructedTokens(file: ParsedDiffFile, signal?: A
 }
 
 function buildReconstructedTokenLookups(file: ParsedDiffFile): {
-  newTokensByLine: Map<number, HighlightToken[]>;
-  oldTokensByLine: Map<number, HighlightToken[]>;
+  newTokensByLine: TokenLookup;
+  oldTokensByLine: TokenLookup;
 } {
   const newFileLines = reconstructNewFile(file.hunks);
   const oldFileLines = reconstructOldFile(file.hunks);
@@ -397,14 +378,17 @@ export async function highlightDiffWithFileContent(
 ): Promise<ParsedDiffFile> {
   if (!isDiffHighlightEligible(file, options)) return file;
 
+  const source = options.loadSource
+    ? await options.loadSource(likelyLargeHighlightSource(file))
+    : options;
   const newContent =
-    typeof options.newFileContent === "string"
-      ? options.newFileContent
-      : await readHighlightSource(resolve(cwd, file.path));
+    source.newFileContent === undefined || (!options.loadSource && source.newFileContent === null)
+      ? await readHighlightSource(resolve(cwd, file.path))
+      : source.newFileContent;
   if (options.signal?.aborted) return file;
 
   const oldTokens = await highlightAvailableSource(
-    options.oldFileContent,
+    source.oldFileContent,
     file.path,
     options.signal,
   );
@@ -421,6 +405,20 @@ export async function highlightDiffWithFileContent(
   );
 }
 
+function likelyLargeHighlightSource(file: ParsedDiffFile): boolean {
+  // Late hunks with wide lines suggest a large source, but only Git's size
+  // check decides whether we can read it.
+  return file.hunks.some((hunk) => {
+    const lines = Math.max(hunk.oldStart + hunk.oldCount, hunk.newStart + hunk.newCount);
+    if (lines < 1024) return false;
+    const bytes = hunk.lines.reduce(
+      (total, line) => total + (line.type === "header" ? 0 : Buffer.byteLength(line.content) + 1),
+      0,
+    );
+    return (lines * bytes) / Math.max(1, hunk.lines.length - 1) > HIGHLIGHT_MAX_SOURCE_BYTES;
+  });
+}
+
 function isDiffHighlightEligible(
   file: ParsedDiffFile,
   options: HighlightDiffWithFileContentOptions,
@@ -432,17 +430,21 @@ async function highlightAvailableSource(
   content: string | null | undefined,
   path: string,
   signal?: AbortSignal,
-): Promise<Map<number, HighlightToken[]> | null> {
+): Promise<TokenLookup | null> {
   // Preserve the existing hunk-context fallback for oversized individual lines.
   if (typeof content !== "string" || exceedsSourceBudget(content) || hasOversizedLine(content))
     return null;
-  return buildFullFileTokenLookup(content, path, signal);
+  const highlighted = await highlightCodeWithBudget(content, path, {
+    yieldToEventLoop: setImmediate,
+    signal,
+  });
+  return highlighted ? (line) => highlighted[line - 1] : null;
 }
 
 function applyTokensToHunks(
   file: ParsedDiffFile,
-  newTokensByLine: Map<number, HighlightToken[]>,
-  oldTokensByLine: Map<number, HighlightToken[]>,
+  newTokensByLine: TokenLookup,
+  oldTokensByLine: TokenLookup,
 ): ParsedDiffFile {
   const highlightedHunks = file.hunks.map((hunk) => {
     let oldLineNum = hunk.oldStart;
@@ -456,14 +458,14 @@ function applyTokensToHunks(
       let tokens: HighlightToken[] | undefined;
 
       if (line.type === "add") {
-        tokens = newTokensByLine.get(newLineNum);
+        tokens = newTokensByLine(newLineNum);
         newLineNum++;
       } else if (line.type === "remove") {
-        tokens = oldTokensByLine.get(oldLineNum);
+        tokens = oldTokensByLine(oldLineNum);
         oldLineNum++;
       } else if (line.type === "context") {
         // Context lines exist in both - use new file version
-        tokens = newTokensByLine.get(newLineNum);
+        tokens = newTokensByLine(newLineNum);
         oldLineNum++;
         newLineNum++;
       }

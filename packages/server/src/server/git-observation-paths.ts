@@ -60,6 +60,66 @@ export class GitObservationPaths {
     return new GitObservationPaths(root, identity ?? lexicalRoot, [...aliases], windows);
   }
 
+  static createOwnerIndex() {
+    const indexes = new Map<
+      boolean,
+      {
+        paths: GitObservationPaths;
+        owners: Map<string, string | Set<string>>;
+      }
+    >();
+    const keyFor = (alias: string) => (alias.endsWith("/") ? alias.slice(0, -1) : alias);
+
+    function remove(owner: string, paths: GitObservationPaths): void {
+      const index = indexes.get(paths.windows);
+      if (!index) return;
+      for (const alias of paths.aliases) {
+        const key = keyFor(alias);
+        const owners = index.owners.get(key);
+        if (owners instanceof Set) {
+          owners.delete(owner);
+          if (owners.size === 1) index.owners.set(key, owners.values().next().value!);
+        } else if (owners === owner) {
+          index.owners.delete(key);
+        }
+      }
+    }
+
+    function add(owner: string, paths: GitObservationPaths): void {
+      let index = indexes.get(paths.windows);
+      if (!index) {
+        index = { paths, owners: new Map() };
+        indexes.set(paths.windows, index);
+      }
+      for (const alias of paths.aliases) {
+        const key = keyFor(alias);
+        const owners = index.owners.get(key);
+        if (owners instanceof Set) owners.add(owner);
+        else if (owners !== owner)
+          index.owners.set(key, owners === undefined ? owner : new Set([owners, owner]));
+      }
+    }
+
+    function find(candidate: string): Set<string> {
+      const matches = new Set<string>();
+      for (const { paths, owners } of indexes.values()) {
+        const normalized = paths.normalizeEventPath(candidate);
+        let current = keyFor(paths.windows ? normalized.toLowerCase() : normalized);
+        for (;;) {
+          const found = owners.get(current);
+          if (typeof found === "string") matches.add(found);
+          else if (found) for (const owner of found) matches.add(owner);
+          const slash = current.lastIndexOf("/");
+          if (slash < 0) break;
+          current = current.slice(0, slash);
+        }
+      }
+      return matches;
+    }
+
+    return { add, remove, find };
+  }
+
   relative(candidate: string): string | null {
     const normalized = this.normalizeEventPath(candidate);
     const comparable = this.windows ? normalized.toLowerCase() : normalized;

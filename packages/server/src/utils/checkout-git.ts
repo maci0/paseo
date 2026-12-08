@@ -51,6 +51,7 @@ import {
 import type { CheckoutReadSession } from "./checkout-read-session.js";
 import { areEquivalentPaths, normalizePathForComparison } from "./path.js";
 import { parseGitRevParsePath, resolveGitRevParsePath } from "./git-rev-parse-path.js";
+import { createGitOutputFields } from "./git-output-fields.js";
 import { runGitCommand, type RunGitCommand } from "./run-git-command.js";
 import { readGitFileContents, readGitFileContentAtRef } from "./git-file-contents.js";
 import {
@@ -559,77 +560,90 @@ async function listCheckoutFileChanges(
   ignoreWhitespace = false,
 ): Promise<CheckoutFileChange[]> {
   const changes: CheckoutFileChange[] = [];
-
-  const { stdout: nameStatusOut } = await runGitCommand(
+  const tracked = createTrackedCheckoutFields(changes);
+  const options = {
+    cwd,
+    envOverlay: { ...READ_ONLY_GIT_ENV, ...refs.indexEnv },
+    maxOutputBytes: Infinity,
+  };
+  const trackedResult = await runGitCommand(
     buildGitDiffArgs({
       ignoreWhitespace,
       extra: ["-z", "--name-status", ...getCheckoutDiffRefArgs(refs)],
     }),
-    { cwd, envOverlay: { ...READ_ONLY_GIT_ENV, ...refs.indexEnv } },
+    { ...options, onStdout: tracked.write },
   );
-  const nameStatusFields = nameStatusOut.split("\0");
-  for (let index = 0; index < nameStatusFields.length; ) {
-    const rawStatus = nameStatusFields[index++];
-    if (!rawStatus) continue;
-
-    if (rawStatus.startsWith("R") || rawStatus.startsWith("C")) {
-      const oldPath = nameStatusFields[index++];
-      const newPath = nameStatusFields[index++];
-      if (newPath) {
-        changes.push({
-          path: newPath,
-          ...(oldPath ? { oldPath } : {}),
-          status: rawStatus,
-          isNew: false,
-          isDeleted: false,
-        });
-      }
-      continue;
-    }
-
-    const path = nameStatusFields[index++];
-    if (!path) continue;
-    const code = rawStatus[0];
-    changes.push({
-      path,
-      status: rawStatus,
-      isNew: code === "A",
-      isDeleted: code === "D",
-    });
-  }
-
+  if (trackedResult.truncated) throw new Error("Tracked change listing was truncated");
+  tracked.finish(trackedResult.stdout);
   if (refs.includeUntracked) {
-    const { stdout: untrackedOut } = await runGitCommand(
-      ["ls-files", "-z", "--others", "--exclude-standard"],
-      {
-        cwd,
-        envOverlay: { ...READ_ONLY_GIT_ENV, ...refs.indexEnv },
-      },
-    );
-    for (const file of untrackedOut.split("\0").filter(Boolean)) {
+    const untracked = createUntrackedCheckoutFields(changes);
+    const result = await runGitCommand(["ls-files", "-z", "--others", "--exclude-standard"], {
+      ...options,
+      onStdout: untracked.write,
+    });
+    if (result.truncated) throw new Error("Untracked change listing was truncated");
+    untracked.finish(result.stdout);
+  }
+  return sortAndDeduplicateCheckoutChanges(changes);
+}
+
+export function createTrackedCheckoutFields(changes: CheckoutFileChange[]) {
+  let status = "";
+  let oldPath: string | undefined;
+  return createGitOutputFields("\0", (field) => {
+    if (!status) {
+      status = field;
+      return;
+    }
+    const code = status[0];
+    if ((code === "R" || code === "C") && oldPath === undefined) {
+      oldPath = field;
+      return;
+    }
+    if (field) {
       changes.push({
-        path: file,
-        status: "U",
-        isNew: true,
-        isDeleted: false,
-        isUntracked: true,
+        path: field,
+        ...(oldPath ? { oldPath } : {}),
+        status,
+        isNew: code === "A",
+        isDeleted: code === "D",
       });
     }
-  }
+    status = "";
+    oldPath = undefined;
+  });
+}
 
-  // Deduplicate by path (prefer tracked status over untracked marker if both appear).
-  const byPath = new Map<string, CheckoutFileChange>();
+export function createUntrackedCheckoutFields(changes: CheckoutFileChange[]) {
+  return createGitOutputFields("\0", (path) => {
+    if (path) changes.push({ path, status: "U", isNew: true, isDeleted: false, isUntracked: true });
+  });
+}
+
+export function parseCheckoutFileChanges(nameStatus: string): CheckoutFileChange[] {
+  const changes: CheckoutFileChange[] = [];
+  createTrackedCheckoutFields(changes).finish(nameStatus);
+  return changes;
+}
+
+export function addUntrackedCheckoutFiles(changes: CheckoutFileChange[], output: string): void {
+  createUntrackedCheckoutFields(changes).finish(output);
+}
+
+export function sortAndDeduplicateCheckoutChanges(
+  changes: CheckoutFileChange[],
+): CheckoutFileChange[] {
+  changes.sort((a, b) => {
+    if (a.path === b.path) return 0;
+    return a.path < b.path ? -1 : 1;
+  });
+  // Git's tracked changes were appended first, and the stable sort keeps them first on ties.
+  let unique = 0;
   for (const change of changes) {
-    const existing = byPath.get(change.path);
-    if (!existing) {
-      byPath.set(change.path, change);
-      continue;
-    }
-    if (existing.isUntracked && !change.isUntracked) {
-      byPath.set(change.path, change);
-    }
+    if (unique === 0 || changes[unique - 1]!.path !== change.path) changes[unique++] = change;
   }
-  return Array.from(byPath.values());
+  changes.length = unique;
+  return changes;
 }
 
 async function tryResolveMergeBase(cwd: string, baseRef: string): Promise<string | null> {
@@ -2461,61 +2475,50 @@ function appendStructuredFile(
 }
 const UNTRACKED_BINARY_SNIFF_BYTES = 16 * 1024;
 
-async function isLikelyBinaryFile(absolutePath: string): Promise<boolean> {
+async function readUntrackedPrefix(absolutePath: string): Promise<Buffer> {
   const handle = await openFile(absolutePath, "r");
   try {
     const buffer = Buffer.allocUnsafe(UNTRACKED_BINARY_SNIFF_BYTES);
     const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
-    if (bytesRead === 0) {
-      return false;
-    }
-
-    let suspicious = 0;
-    for (let i = 0; i < bytesRead; i += 1) {
-      const byte = buffer[i];
-      if (byte === 0) {
-        return true;
-      }
-      // Treat control bytes as suspicious while allowing common whitespace.
-      if (byte < 7 || (byte > 14 && byte < 32) || byte === 127) {
-        suspicious += 1;
-      }
-    }
-
-    return suspicious / bytesRead > 0.3;
+    return buffer.subarray(0, bytesRead);
   } finally {
     await handle.close();
   }
 }
 
+function isLikelyBinaryPrefix(prefix: Buffer): boolean {
+  let suspicious = 0;
+  for (const byte of prefix) {
+    if (byte === 0) return true;
+    // Treat control bytes as suspicious while allowing common whitespace.
+    if (byte < 7 || (byte > 14 && byte < 32) || byte === 127) suspicious++;
+  }
+  return suspicious > prefix.length * 0.3;
+}
+
 export async function inspectUntrackedFile(
   cwd: string,
   relativePath: string,
-): Promise<{ stat: FileStat; truncated: boolean }> {
+  knownFileSize?: number,
+): Promise<{ stat: FileStat; truncated: boolean; content?: Buffer }> {
   const absolutePath = resolve(cwd, relativePath);
-  const metadata = await statFile(absolutePath);
-
-  if (!metadata.isFile()) {
-    return { stat: null, truncated: false };
+  let size = knownFileSize;
+  if (size === undefined) {
+    const metadata = await statFile(absolutePath);
+    if (!metadata.isFile()) return { stat: null, truncated: false };
+    size = metadata.size;
   }
-
-  if (await isLikelyBinaryFile(absolutePath)) {
-    return {
-      stat: { additions: 0, deletions: 0, isBinary: true },
-      truncated: false,
-    };
-  }
-
-  if (metadata.size > PER_FILE_DIFF_MAX_BYTES) {
-    return {
-      stat: { additions: 0, deletions: 0, isBinary: false },
-      truncated: true,
-    };
-  }
-
+  const prefix = await readUntrackedPrefix(absolutePath);
+  const isBinary = isLikelyBinaryPrefix(prefix);
+  const truncated = !isBinary && size > PER_FILE_DIFF_MAX_BYTES;
   return {
-    stat: { additions: 0, deletions: 0, isBinary: false },
-    truncated: false,
+    stat: { additions: 0, deletions: 0, isBinary },
+    truncated,
+    // A short prefix matching the stat size reached EOF and can serve as the full text.
+    ...(knownFileSize !== undefined &&
+      !isBinary &&
+      prefix.length === size &&
+      size < UNTRACKED_BINARY_SNIFF_BYTES && { content: prefix }),
   };
 }
 
@@ -3126,7 +3129,7 @@ async function countUntrackedAdditions(
           try {
             const metadata = await statFile(absolutePath);
             if (metadata.size > PER_FILE_DIFF_MAX_BYTES) return 0;
-            if (await isLikelyBinaryFile(absolutePath)) return 0;
+            if (isLikelyBinaryPrefix(await readUntrackedPrefix(absolutePath))) return 0;
             const content = await readFile(absolutePath, "utf-8");
             if (content.length === 0) return 0;
             const normalized = content.replace(/\r\n/g, "\n");
@@ -3838,27 +3841,36 @@ export async function prepareAllChangesIndex(cwd: string, baseRef: string) {
   });
   const paths = untracked.stdout.split("\0").filter(Boolean);
   if (paths.length === 0) return null;
-  let entries = "";
-  for (let start = 0; start < paths.length; start += TRACKED_DIFF_BATCH_SIZE) {
-    const result = await runGitCommand(
-      [
-        "ls-tree",
-        "-r",
-        "-z",
-        baseRef,
-        "--",
-        ...paths.slice(start, start + TRACKED_DIFF_BATCH_SIZE).map((path) => `:(literal)${path}`),
-      ],
-      { cwd, envOverlay: READ_ONLY_GIT_ENV },
-    );
-    entries += result.stdout;
+  const entries: string[] = [];
+  let batch: string[] = [];
+  let argumentBytes = 0;
+  const readBatch = async () => {
+    const result = await runGitCommand(["ls-tree", "-r", "-z", baseRef, "--", ...batch], {
+      cwd,
+      envOverlay: READ_ONLY_GIT_ENV,
+    });
+    if (result.truncated) throw new Error("Git tree lookup exceeded the output budget");
+    entries.push(result.stdout);
+    batch = [];
+    argumentBytes = 0;
+  };
+  // Leave room for the executable, fixed arguments and Windows command-line quoting.
+  const maxArgumentBytes = 24 * 1024;
+  for (const path of paths) {
+    const pathspec = `:(literal)${path}`;
+    const bytes = 2 * Buffer.byteLength(pathspec) + 3;
+    if (batch.length && argumentBytes + bytes > maxArgumentBytes) await readBatch();
+    batch.push(pathspec);
+    argumentBytes += bytes;
   }
-  if (!entries) return null;
+  if (batch.length) await readBatch();
+  const indexEntries = entries.join("");
+  if (!indexEntries) return null;
   const snapshot = await snapshotComparisonIndex(cwd);
   try {
     await runGitCommand(["update-index", "-z", "--index-info"], {
       cwd,
-      input: entries,
+      input: indexEntries,
       envOverlay: { ...READ_ONLY_GIT_ENV, GIT_INDEX_FILE: snapshot.indexFile },
     });
     return snapshot;
@@ -3952,11 +3964,6 @@ async function readCheckoutDiff(
     effectiveRefsForDiff = { ...refsForDiff, baseRef: EMPTY_TREE_OBJECT_ID };
     changes = await listCheckoutFileChanges(cwd, effectiveRefsForDiff, ignoreWhitespace);
   }
-  changes.sort((a, b) => {
-    if (a.path === b.path) return 0;
-    return a.path < b.path ? -1 : 1;
-  });
-
   const structured = createStructuredDiffAccumulator();
   let diffText = "";
   let diffBytes = 0;

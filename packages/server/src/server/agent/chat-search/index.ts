@@ -1,19 +1,37 @@
 import MarkdownIt from "markdown-it";
 import { setImmediate } from "node:timers/promises";
+import { normalizeSearchText, stripSearchCarriageReturns } from "./search-text.js";
 import type { AgentTimelineRow } from "../agent-timeline-store-types.js";
-import { projectTimelineRows } from "../timeline-projection.js";
+import { projectTimelineRows, type TimelineSearchPage } from "../timeline-projection.js";
 
 const markdown = new MarkdownIt({ html: false });
 const PAGE_SIZE = 200;
-interface SearchLocation {
+export interface SearchLocation {
   seq: number;
   role: "user" | "assistant";
   count: number;
 }
-interface SearchInput {
-  rows: readonly AgentTimelineRow[];
-  query: string;
-  cursor?: number;
+type SearchInput = { query: string; cursor?: number; pageSize?: number } & (
+  | { rows: readonly AgentTimelineRow[] }
+  | { batches: AsyncIterable<TimelineSearchPage["rows"]> }
+);
+
+/** A merged reply is searchable once its last source sequence is in the page's coverage. */
+export async function* readSearchBatches(
+  read: (afterSeq: number, throughSeq: number) => Promise<TimelineSearchPage>,
+  maxSeq: number,
+  cursor = 0,
+  signal?: AbortSignal,
+) {
+  while (cursor < maxSeq) {
+    signal?.throwIfAborted();
+    const page = await read(cursor, maxSeq);
+    signal?.throwIfAborted();
+    if (page.endSeq <= cursor) throw new Error("History search did not advance");
+    yield page.rows;
+    cursor = page.endSeq;
+    await setImmediate();
+  }
 }
 
 // Discovery is deliberately approximate. Only the client can verify displayed text, so
@@ -58,26 +76,12 @@ function searchPattern(query: string): RegExp {
 // resolves and check each term, not the joined phrase, since terms may sit on
 // opposite sides of formatting. A term split by inline markup (`he**l**lo`)
 // misses this check; that is the accepted cost of skipping the parse.
-const SEARCH_ENTITY_DECODINGS: readonly (readonly [RegExp, string])[] = [
-  [/&amp;/g, "&"],
-  [/&lt;/g, "<"],
-  [/&gt;/g, ">"],
-  [/&quot;/g, '"'],
-  [/&#39;/g, "'"],
-  [/&apos;/g, "'"],
-  [/&nbsp;/g, " "],
-];
-
 function mayContainQuery(raw: string, terms: readonly string[]): boolean {
-  if (!raw.includes("&")) {
-    return terms.every((term) => raw.toLowerCase().includes(term));
+  const folded = normalizeSearchText(raw);
+  for (const term of terms) {
+    if (!folded.includes(term)) return false;
   }
-  let haystack = raw;
-  for (const [pattern, replacement] of SEARCH_ENTITY_DECODINGS) {
-    if (pattern.test(haystack)) haystack = haystack.replace(pattern, replacement);
-  }
-  const folded = haystack.toLowerCase();
-  return terms.every((term) => folded.includes(term));
+  return true;
 }
 
 function countMatches(text: string, pattern: RegExp): number {
@@ -86,7 +90,8 @@ function countMatches(text: string, pattern: RegExp): number {
   return count;
 }
 
-export async function searchTimeline({ rows, query, cursor = 0 }: SearchInput) {
+export async function searchTimeline(input: SearchInput) {
+  const { query, cursor = 0, pageSize = PAGE_SIZE } = input;
   const locations: SearchLocation[] = [];
   if (!query.trim()) return { locations, nextCursor: null };
   const pattern = searchPattern(query);
@@ -95,27 +100,41 @@ export async function searchTimeline({ rows, query, cursor = 0 }: SearchInput) {
     .split(/\s+/)
     .map((term) => term.toLowerCase());
   let lastYield = performance.now();
-  for (const entry of projectTimelineRows({ rows, mode: "projected" })) {
-    if (entry.seqEnd <= cursor) continue;
-    const item = entry.item;
-    if (item.type !== "user_message" && item.type !== "assistant_message") continue;
-    const raw = item.text.replace(/\r/g, "");
-    if (!mayContainQuery(raw, terms)) continue;
-    const blocks = item.type === "assistant_message" ? searchableBlocks(raw) : [raw];
-    const count = blocks.reduce((sum, block) => sum + countMatches(block, pattern), 0);
-    if (count) {
-      if (locations.length === PAGE_SIZE) {
-        return { locations, nextCursor: locations[PAGE_SIZE - 1]!.seq };
+  let inspected = 0;
+  const batches =
+    "batches" in input
+      ? input.batches
+      : [projectTimelineRows({ rows: input.rows, mode: "projected" })];
+  for await (const batch of batches) {
+    for (const entry of batch) {
+      const item = entry.item;
+      const text =
+        entry.seqEnd > cursor && (item.type === "user_message" || item.type === "assistant_message")
+          ? item.text
+          : undefined;
+      const raw = text === undefined ? undefined : stripSearchCarriageReturns(text);
+      const candidate = raw !== undefined && mayContainQuery(raw, terms);
+      // Check the clock before parsing Markdown and periodically while scanning misses.
+      if ((candidate || (++inspected & 31) === 0) && performance.now() - lastYield >= 8) {
+        await setImmediate();
+        lastYield = performance.now();
+      }
+      if (!candidate) continue;
+      // Single-line letters, digits, and spaces cannot introduce markup, and
+      // stripping an indented code block's leading spaces cannot change a trimmed query.
+      const count =
+        item.type === "assistant_message" && /[^a-zA-Z0-9 ]/.test(raw)
+          ? searchableBlocks(raw).reduce((sum, block) => sum + countMatches(block, pattern), 0)
+          : countMatches(raw, pattern);
+      if (!count) continue;
+      if (locations.length === pageSize) {
+        return { locations, nextCursor: locations[pageSize - 1]!.seq };
       }
       locations.push({
         seq: entry.seqEnd,
         role: item.type === "user_message" ? "user" : "assistant",
         count,
       });
-    }
-    if (performance.now() - lastYield >= 8) {
-      await setImmediate();
-      lastYield = performance.now();
     }
   }
   return { locations, nextCursor: null };
