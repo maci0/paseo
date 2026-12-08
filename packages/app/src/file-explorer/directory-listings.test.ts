@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { AgentFileExplorerState, ExplorerDirectory } from "@/stores/session-store";
 import {
   refreshExplorerDirectories,
@@ -10,6 +10,7 @@ import {
   DIRECTORY_LISTING_INVALIDATED,
   invalidateExplorerDirectoryListings,
   loadExplorerDirectory,
+  reloadExplorerDirectoryBatch,
 } from "./directory-listings";
 
 function directory(path: string, names: string[]): ExplorerDirectory {
@@ -35,10 +36,10 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 
-function explorer() {
+function explorer(directories = new Map([[".", directory(".", ["docs"])]])) {
   let state: AgentFileExplorerState = {
     listingGeneration: 0,
-    directories: new Map([[".", directory(".", ["docs"])]]),
+    directories,
     isLoading: false,
     lastError: null,
     pendingRequest: null,
@@ -63,10 +64,93 @@ function explorer() {
       }),
     refresh: (retained: readonly string[]) =>
       invalidateExplorerDirectoryListings(updateState, retained),
+    reload: (
+      paths: readonly string[],
+      listDirectory: (path: string) => Promise<ExplorerDirectory>,
+    ) =>
+      reloadExplorerDirectoryBatch({
+        paths,
+        listDirectory,
+        updateState,
+        getState: () => state,
+        fallbackError: "Directory listing failed",
+      }),
   };
 }
 
 describe("directory listings across Refresh", () => {
+  it("publishes ready folders while a slow request is still pending", async () => {
+    vi.useFakeTimers();
+    try {
+      const model = explorer();
+      const slow = deferred<ExplorerDirectory>();
+      const batch = model.reload(["slow", "docs"], (path) =>
+        path === "slow" ? slow.promise : Promise.resolve(directory(path, ["guide.md"])),
+      );
+
+      await vi.advanceTimersByTimeAsync(16);
+      expect(model.state().directories.get("docs")?.entries[0]?.name).toBe("guide.md");
+      expect(model.state().directories.has("slow")).toBe(false);
+
+      slow.resolve(directory("slow", ["done.md"]));
+      await batch;
+      expect(model.state().directories.get("slow")?.entries[0]?.name).toBe("done.md");
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps a newer individual listing when the folder batch finishes", async () => {
+    const model = explorer();
+    const old = deferred<ExplorerDirectory>();
+    const batch = model.reload(["docs", "src"], (path) =>
+      path === "docs" ? old.promise : Promise.resolve(directory("src", ["index.ts"])),
+    );
+    const current = directory("docs", ["NEW.md"]);
+    await model.load("docs", Promise.resolve(current));
+    old.resolve(directory("docs", ["OLD.md"]));
+    await batch;
+
+    expect(model.state().directories.get("docs")).toBe(current);
+    expect(model.state().directories.get("src")?.entries[0]?.name).toBe("index.ts");
+  });
+
+  it("stops issuing queued requests after another refresh invalidates a batch", async () => {
+    const model = explorer();
+    const pending = deferred<ExplorerDirectory>();
+    const listing = vi.fn(() => pending.promise);
+    const paths = Array.from({ length: 100 }, (_, index) => `folder-${index}`);
+    const batch = model.reload(paths, listing);
+
+    expect(listing).toHaveBeenCalledTimes(8);
+    model.refresh(["."]);
+    pending.resolve(directory("old", ["OLD.md"]));
+    await batch;
+
+    expect(listing).toHaveBeenCalledTimes(8);
+    expect(model.state().directories.has("old")).toBe(false);
+  });
+
+  it("looks up retained folders without visiting the collapsed listing cache", () => {
+    const root = directory(".", ["docs", "assets"]);
+    const docs = directory("docs", ["guide.md"]);
+    const cache = new Map([
+      [".", root],
+      ["docs", docs],
+      ["assets", directory("assets", ["logo.png"])],
+    ]);
+    const enumerate = vi.spyOn(cache, Symbol.iterator);
+    const model = explorer(cache);
+
+    model.refresh([".", "docs"]);
+
+    expect(enumerate).not.toHaveBeenCalled();
+    expect(model.state().directories.size).toBe(2);
+    expect(model.state().directories.get(".")).toBe(root);
+    expect(model.state().directories.get("docs")).toBe(docs);
+  });
+
   it("ignores an earlier reply for a collapsed folder while the fresh root is loading", async () => {
     const model = explorer();
     const old = deferred<ExplorerDirectory>();
@@ -164,6 +248,7 @@ it.each([false, true])(
       expandedPaths: saved,
       showHiddenFiles: hidden,
       invalidateDirectoryListings: model.refresh,
+      reloadDirectoryBatch: (paths) => model.reload(paths, async () => fresh),
       requestDirectoryListing: (path) =>
         model.load(path, Promise.resolve(path === "." ? root : fresh)),
     });

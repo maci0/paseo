@@ -5,6 +5,8 @@ import { filterVisibleExplorerEntries, isHiddenExplorerPath } from "./visibility
 import { parentExplorerPath } from "@/utils/explorer-paths";
 
 export const MAX_AUTO_EXPANDED_DIRECTORY_DEPTH = 5;
+export const EXPLORER_NAME_SORT_LOCALE = new Intl.Collator().resolvedOptions().locale;
+const MAX_CACHED_DIRECTORY_ROWS = 2048;
 
 export interface ExplorerTreeRow {
   entry: ExplorerEntry;
@@ -13,10 +15,15 @@ export interface ExplorerTreeRow {
 
 const directoryRows = new WeakMap<
   ExplorerEntry[],
-  { depth: number; sortOption: SortOption; showHiddenFiles: boolean; rows: ExplorerTreeRow[] }
+  { depth: number; sortOption: SortOption; showHiddenFiles: boolean; rows: DirectoryRows }
 >();
 
-interface FlattenExplorerTreeInput {
+interface DirectoryRows {
+  entries: ExplorerEntry[];
+  at(index: number): ExplorerTreeRow;
+}
+
+interface IndexExplorerTreeInput {
   directories: ReadonlyMap<string, ExplorerDirectory>;
   expandedPaths: ReadonlySet<string>;
   sortOption: SortOption;
@@ -51,44 +58,178 @@ interface SetExpandedDirectoryPathInput {
   expanded: boolean;
 }
 
-export function flattenExplorerTree({
+export interface IndexedExplorerRows {
+  length: number;
+  at(index: number): ExplorerTreeRow;
+  indexOfPath(path: string): number;
+}
+
+interface RowRange {
+  rows: DirectoryRows;
+  start: number;
+  end: number;
+  offset: number;
+}
+
+function rowRangeAt(ranges: readonly RowRange[], index: number, key: "start" | "offset"): RowRange {
+  let low = 0;
+  let high = ranges.length;
+  while (low + 1 < high) {
+    const middle = (low + high) >>> 1;
+    if (ranges[middle]![key] <= index) low = middle;
+    else high = middle;
+  }
+  return ranges[low]!;
+}
+
+function findNameOrderedEntry(
+  entries: readonly ExplorerEntry[],
+  path: string,
+  start: number,
+  end: number,
+  kind?: ExplorerEntry["kind"],
+): number {
+  const name = path.slice(path.lastIndexOf("/") + 1);
+  for (const expectedKind of kind ? [kind] : (["directory", "file"] as const)) {
+    let low = start;
+    let high = end;
+    while (low < high) {
+      const middle = low + Math.floor((high - low) / 2);
+      const entry = entries[middle]!;
+      let order = entry.kind === "directory" ? -1 : 1;
+      if (entry.kind === expectedKind) order = entry.name.localeCompare(name);
+      if (order < 0) low = middle + 1;
+      else high = middle;
+    }
+    for (let index = low; index < end; index++) {
+      const entry = entries[index]!;
+      if (entry.kind !== expectedKind || entry.name.localeCompare(name) !== 0) break;
+      if (entry.path === path) return index;
+    }
+  }
+  return -1;
+}
+
+function directoryHasEntry(
+  directory: ExplorerDirectory,
+  path: string,
+  kind?: ExplorerEntry["kind"],
+): boolean {
+  const { entries, sort } = directory;
+  if (
+    sort?.by === "name" &&
+    sort.locale === EXPLORER_NAME_SORT_LOCALE &&
+    findNameOrderedEntry(entries, path, 0, entries.length, kind) >= 0
+  )
+    return true;
+  return entries.some((entry) => entry.path === path && (!kind || entry.kind === kind));
+}
+
+const folderPositions = new WeakMap<DirectoryRows, ReadonlyMap<string, number>>();
+
+function expandedChildPositions(rows: DirectoryRows, expandedPaths: ReadonlySet<string>): number[] {
+  if (expandedPaths.size === 0 || (expandedPaths.size === 1 && expandedPaths.has("."))) return [];
+  let positions = folderPositions.get(rows);
+  if (!positions) {
+    const folders = new Map<string, number>();
+    for (const [index, entry] of rows.entries.entries()) {
+      if (entry.kind !== "directory") break;
+      folders.set(entry.path, index);
+    }
+    folderPositions.set(rows, folders);
+    positions = folders;
+  }
+  const expanded: number[] = [];
+  if (positions.size <= expandedPaths.size) {
+    for (const [path, position] of positions) {
+      if (expandedPaths.has(path)) expanded.push(position);
+    }
+  } else {
+    for (const path of expandedPaths) {
+      const position = positions.get(path);
+      if (position !== undefined) expanded.push(position);
+    }
+    expanded.sort((left, right) => left - right);
+  }
+  return expanded;
+}
+
+export function indexExplorerTree({
   directories,
   expandedPaths,
   sortOption,
   showHiddenFiles,
-}: FlattenExplorerTreeInput): ExplorerTreeRow[] {
+}: IndexExplorerTreeInput): IndexedExplorerRows {
+  const ranges: RowRange[] = [];
+  const rangesByDirectory = new Map<string, RowRange[]>();
+  let length = 0;
   const root = directories.get(".");
-  if (!root) {
-    return [];
-  }
-
-  const rows: ExplorerTreeRow[] = [];
-  const pending = [{ rows: rowsForDirectory(root, 0, sortOption, showHiddenFiles), index: 0 }];
-
+  const pending = root ? [frame(root, 0)] : [];
   while (pending.length > 0) {
-    const current = pending[pending.length - 1]!;
-    if (current.index === current.rows.length) {
+    const current = pending.at(-1)!;
+    const position = current.expanded[current.cursor++];
+    const end = position === undefined ? current.rows.entries.length : position + 1;
+    if (current.start < end) {
+      const range = {
+        rows: current.rows,
+        start: current.start,
+        end,
+        offset: length,
+      };
+      ranges.push(range);
+      current.directoryRanges.push(range);
+      length += end - current.start;
+    }
+    current.start = end;
+    if (position === undefined) {
       pending.pop();
       continue;
     }
-    const row = current.rows[current.index++]!;
-    rows.push(row);
-
-    const entry = row.entry;
-    if (entry.kind !== "directory" || !expandedPaths.has(entry.path)) {
-      continue;
-    }
-    const childDirectory = directories.get(entry.path);
-    if (!childDirectory) {
-      continue;
-    }
-    pending.push({
-      rows: rowsForDirectory(childDirectory, row.depth + 1, sortOption, showHiddenFiles),
-      index: 0,
-    });
+    const child = directories.get(current.rows.entries[position]!.path);
+    if (child) pending.push(frame(child, current.depth + 1));
   }
 
-  return rows;
+  return {
+    length,
+    at(index) {
+      const range = rowRangeAt(ranges, index, "offset");
+      return range.rows.at(range.start + index - range.offset);
+    },
+    indexOfPath(path) {
+      if (sortOption === "name") {
+        const hits = rangesByDirectory.get(parentExplorerPath(path));
+        const entries = hits?.[0]?.rows.entries;
+        if (entries && hits) {
+          const index = findNameOrderedEntry(entries, path, 0, entries.length);
+          if (index >= 0) {
+            const range = rowRangeAt(hits, index, "start");
+            return range.offset + index - range.start;
+          }
+        }
+      }
+      for (const range of ranges) {
+        for (let index = range.start; index < range.end; index++) {
+          if (range.rows.entries[index]!.path === path) return range.offset + index - range.start;
+        }
+      }
+      return -1;
+    },
+  };
+
+  function frame(directory: ExplorerDirectory, depth: number) {
+    const rows = rowsForDirectory(directory, depth, sortOption, showHiddenFiles);
+    const directoryRanges: RowRange[] = [];
+    if (!rangesByDirectory.has(directory.path))
+      rangesByDirectory.set(directory.path, directoryRanges);
+    return {
+      rows,
+      directoryRanges,
+      depth,
+      expanded: expandedChildPositions(rows, expandedPaths),
+      cursor: 0,
+      start: 0,
+    };
+  }
 }
 
 export async function restoreExpandedDirectories({
@@ -197,7 +338,7 @@ function rowsForDirectory(
   depth: number,
   sortOption: SortOption,
   showHiddenFiles: boolean,
-): ExplorerTreeRow[] {
+): DirectoryRows {
   const cached = directoryRows.get(directory.entries);
   if (
     cached?.depth === depth &&
@@ -206,13 +347,35 @@ function rowsForDirectory(
   ) {
     return cached.rows;
   }
-  const visibleEntries = filterVisibleExplorerEntries(directory.entries, showHiddenFiles);
+  const visibleEntries =
+    directory.hasHiddenEntries === false
+      ? directory.entries
+      : filterVisibleExplorerEntries(directory.entries, showHiddenFiles);
+  const matchesServerOrder =
+    directory.sort?.by === sortOption &&
+    (sortOption !== "name" || directory.sort.locale === EXPLORER_NAME_SORT_LOCALE);
   const sortableEntries =
-    visibleEntries === directory.entries && sortOption !== "modified"
+    !matchesServerOrder && visibleEntries === directory.entries && sortOption !== "modified"
       ? visibleEntries.slice()
       : visibleEntries;
-  const sortedEntries = sortExplorerEntries(sortableEntries, sortOption);
-  const rows = sortedEntries.map((entry) => ({ entry, depth }));
+  const entries = matchesServerOrder
+    ? visibleEntries
+    : sortExplorerEntries(sortableEntries, sortOption);
+  const visibleRows = new Map<number, ExplorerTreeRow>();
+  const rows: DirectoryRows = {
+    entries,
+    at(index) {
+      let row = visibleRows.get(index);
+      if (!row) {
+        row = { entry: entries[index]!, depth };
+        if (visibleRows.size === MAX_CACHED_DIRECTORY_ROWS) {
+          visibleRows.delete(visibleRows.keys().next().value!);
+        }
+        visibleRows.set(index, row);
+      }
+      return row;
+    },
+  };
   directoryRows.set(directory.entries, { depth, sortOption, showHiddenFiles, rows });
   return rows;
 }
@@ -262,12 +425,8 @@ export async function revealExplorerDirectory(input: {
   }
   for (const [index, path] of paths.entries()) {
     const childPath = paths[index + 1];
-    if (
-      childPath &&
-      input
-        .getCachedDirectory?.(path)
-        ?.entries.some((entry) => entry.kind === "directory" && entry.path === childPath)
-    ) {
+    const cached = childPath ? input.getCachedDirectory?.(path) : undefined;
+    if (cached && childPath && directoryHasEntry(cached, childPath, "directory")) {
       continue;
     }
     const directory = await input.requestDirectoryListing(path);
@@ -305,7 +464,7 @@ export async function revealExplorerEntry({
     requestDirectoryListing: async (path) => {
       const directory = await requestDirectoryListing(path);
       if (path === parentPath && directory && directory !== DIRECTORY_LISTING_INVALIDATED) {
-        found = directory.entries.some((entry) => entry.path === entryPath);
+        found = directoryHasEntry(directory, entryPath);
       }
       return directory;
     },
@@ -324,6 +483,7 @@ export async function refreshExplorerDirectories({
   expandedPaths,
   showHiddenFiles,
   requestDirectoryListing,
+  reloadDirectoryBatch,
   invalidateDirectoryListings,
 }: {
   hasWorkspaceScope: boolean;
@@ -333,6 +493,7 @@ export async function refreshExplorerDirectories({
     path: string,
     opts?: { recordHistory?: boolean; setCurrentPath?: boolean },
   ) => Promise<DirectoryListingResult>;
+  reloadDirectoryBatch: (paths: readonly string[]) => Promise<void>;
   invalidateDirectoryListings: (retainedPaths: readonly string[]) => void;
 }): Promise<null> {
   if (!hasWorkspaceScope) {
@@ -345,13 +506,9 @@ export async function refreshExplorerDirectories({
     directoryPaths.unshift(".");
   }
   invalidateDirectoryListings(directoryPaths);
-  await Promise.all(
-    directoryPaths.map((path) =>
-      requestDirectoryListing(path, {
-        recordHistory: false,
-        setCurrentPath: false,
-      }),
-    ),
-  );
+  await Promise.all([
+    requestDirectoryListing(".", { recordHistory: false, setCurrentPath: false }),
+    reloadDirectoryBatch(directoryPaths.filter((path) => path !== ".")),
+  ]);
   return null;
 }

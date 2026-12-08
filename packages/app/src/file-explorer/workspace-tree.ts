@@ -1,11 +1,12 @@
 /** One workspace's file tree state, driven from inside and outside React. */
 import {
   loadExplorerDirectory,
+  reloadExplorerDirectoryBatch,
   type DirectoryListingResult,
 } from "@/file-explorer/directory-listings";
 import { clearFileFilter } from "@/file-explorer/filter";
 import { useExplorerRevealStore } from "@/file-explorer/reveal-request";
-import { revealExplorerEntry } from "@/file-explorer/tree";
+import { EXPLORER_NAME_SORT_LOCALE, revealExplorerEntry } from "@/file-explorer/tree";
 import { i18n } from "@/i18n/i18next";
 import { usePanelStore } from "@/stores/panel-store";
 import { useSessionStore, type AgentFileExplorerState } from "@/stores/session-store";
@@ -82,14 +83,33 @@ export function listWorkspaceExplorerDirectory(
     options,
     updateState: (updater) => updateWorkspaceExplorerState(tree, updater),
     fallbackError: i18n.t("workspace.fileExplorer.errors.failedToListDirectory"),
-    listDirectory: async () => {
-      if (!tree.workspaceRoot) {
-        throw new Error(i18n.t("workspace.fileExplorer.states.unavailable"));
-      }
-      const client = useSessionStore.getState().sessions[tree.serverId]?.client;
-      if (!client) throw new Error(i18n.t("workspace.terminal.hostDisconnected"));
-      return client.listDirectory(tree.workspaceRoot, normalizedPath);
-    },
+    listDirectory: () => fetchWorkspaceDirectory(tree, normalizedPath),
+  });
+}
+
+async function fetchWorkspaceDirectory(tree: WorkspaceFileTree, path: string) {
+  if (!tree.workspaceRoot) {
+    throw new Error(i18n.t("workspace.fileExplorer.states.unavailable"));
+  }
+  const client = useSessionStore.getState().sessions[tree.serverId]?.client;
+  if (!client) throw new Error(i18n.t("workspace.terminal.hostDisconnected"));
+  const by = usePanelStore.getState().explorerSortOption;
+  return client.listDirectory(tree.workspaceRoot, path, undefined, {
+    sort: { by, ...(by === "name" ? { locale: EXPLORER_NAME_SORT_LOCALE } : {}) },
+  });
+}
+
+export function reloadWorkspaceExplorerDirectoryBatch(
+  tree: WorkspaceFileTree,
+  paths: readonly string[],
+): Promise<void> {
+  return reloadExplorerDirectoryBatch({
+    paths,
+    getState: () =>
+      useSessionStore.getState().sessions[tree.serverId]?.fileExplorer.get(tree.stateKey),
+    updateState: (updater) => updateWorkspaceExplorerState(tree, updater),
+    listDirectory: (path) => fetchWorkspaceDirectory(tree, path),
+    fallbackError: i18n.t("workspace.fileExplorer.errors.failedToListDirectory"),
   });
 }
 

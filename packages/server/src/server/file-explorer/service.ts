@@ -5,6 +5,12 @@ import { randomUUID } from "crypto";
 import { setImmediate } from "node:timers/promises";
 import { expandUserPath, resolvePathFromBase } from "../path-utils.js";
 import { runGitCommand } from "../../utils/run-git-command.js";
+import type {
+  FileExplorerDirectoryPageRequest,
+  FileExplorerPageCursor,
+  FileExplorerSort,
+} from "@getpaseo/protocol/messages";
+import { DirectoryPage } from "./directory-page.js";
 
 export type ExplorerEntryKind = "file" | "directory";
 export type ExplorerFileKind = "text" | "image" | "binary";
@@ -14,6 +20,8 @@ export interface ListDirectoryParams {
   root: string;
   relativePath?: string;
   probeOnly?: boolean;
+  sort?: FileExplorerSort;
+  page?: FileExplorerDirectoryPageRequest;
   includeEntry?: (entry: FileExplorerEntry) => boolean;
 }
 
@@ -60,6 +68,9 @@ export interface FileExplorerEntry {
 export interface FileExplorerDirectory {
   path: string;
   entries: FileExplorerEntry[];
+  sort?: FileExplorerSort;
+  hasHiddenEntries?: boolean;
+  page?: { next: FileExplorerPageCursor | null };
 }
 
 export interface FileExplorerFile {
@@ -152,17 +163,12 @@ interface ScopedPath {
   canonicalRoot: string;
 }
 
-interface EntryPayloadParams {
-  root: string;
-  canonicalRoot: string;
-  targetPath: string;
-  name: string;
-}
-
 export async function listDirectoryEntries({
   root,
   relativePath = ".",
   probeOnly,
+  sort,
+  page,
   includeEntry,
 }: ListDirectoryParams): Promise<FileExplorerDirectory> {
   const directoryPath = await resolveScopedPath({ root, relativePath });
@@ -178,19 +184,39 @@ export async function listDirectoryEntries({
     return { path: listedPath, entries: [] };
   }
 
+  const relativeParent = path.relative(expandUserPath(root), directoryPath.requestedPath);
+  const listedPrefix = relativeParent ? relativeParent + "/" : "";
+  const canonicalPrefix = directoryPath.canonicalRoot.endsWith(path.sep)
+    ? directoryPath.canonicalRoot
+    : directoryPath.canonicalRoot + path.sep;
+  const order = sort ? resolveDirectoryOrder(sort) : undefined;
+  const compare = order?.compare ?? compareDirectoryEntries;
+  const pageSelection = page ? new DirectoryPage(page, compare) : undefined;
   const entries: FileExplorerEntry[] = [];
+  let hasHiddenEntries = false;
   const batch: Dirent[] = [];
   const appendBatch = async () => {
     const results = await Promise.all(
       batch.map(async (dirent) => {
         const targetPath = path.join(directoryPath.requestedPath, dirent.name);
         try {
-          return await buildEntryPayload({
-            root,
-            canonicalRoot: directoryPath.canonicalRoot,
-            targetPath,
+          const resolvedPath = await fs.realpath(targetPath);
+          if (!resolvedPath.startsWith(canonicalPrefix)) {
+            assertWithinWorkspace(directoryPath.canonicalRoot, resolvedPath);
+          }
+          const entryStats = await fs.stat(resolvedPath);
+          const kind: ExplorerEntryKind = entryStats.isDirectory() ? "directory" : "file";
+          return {
             name: dirent.name,
-          });
+            // The legacy path normalizer trims the end of the absolute path.
+            path:
+              path.sep === "/" && dirent.name.trimEnd() === dirent.name
+                ? listedPrefix + dirent.name
+                : normalizeRelativePath({ root, targetPath }),
+            kind,
+            size: entryStats.size,
+            modifiedAt: entryStats.mtime.toISOString(),
+          };
         } catch (error) {
           // Directories can contain dangling links (e.g. AGENTS.md -> CLAUDE.md).
           // Skip entries whose targets disappeared instead of failing the whole listing.
@@ -202,7 +228,13 @@ export async function listDirectoryEntries({
       }),
     );
     for (const entry of results) {
-      if (entry !== null && (!includeEntry || includeEntry(entry))) entries.push(entry);
+      if (entry === null || (includeEntry && !includeEntry(entry))) continue;
+      if (pageSelection) {
+        pageSelection.add(entry);
+        continue;
+      }
+      entries.push(entry);
+      hasHiddenEntries ||= entry.name.startsWith(".");
     }
     batch.length = 0;
   };
@@ -215,25 +247,74 @@ export async function listDirectoryEntries({
   }
   if (batch.length > 0) await appendBatch();
 
+  if (pageSelection) {
+    const result = pageSelection.finish();
+    return {
+      path: listedPath,
+      entries: result.entries,
+      page: { next: result.next },
+      ...(order
+        ? {
+            sort: order.sort,
+            hasHiddenEntries: result.entries.some((entry) => entry.name.startsWith(".")),
+          }
+        : {}),
+    };
+  }
   return {
     path: listedPath,
-    entries: await sortDirectoryEntries(entries),
+    entries: await sortDirectoryEntries(entries, compare),
+    ...(order ? { sort: order.sort, hasHiddenEntries } : {}),
   };
 }
 
-function compareDirectoryEntries(left: FileExplorerEntry, right: FileExplorerEntry): number {
+function compareDirectoryEntries(
+  left: FileExplorerPageCursor,
+  right: FileExplorerPageCursor,
+): number {
   // modifiedAt is generated with toISOString(), so compare it without parsing.
-  if (left.modifiedAt !== right.modifiedAt) return left.modifiedAt < right.modifiedAt ? 1 : -1;
+  if (left.modifiedAt !== right.modifiedAt) {
+    if (left.modifiedAt.length !== 24 || right.modifiedAt.length !== 24) {
+      return Date.parse(right.modifiedAt) - Date.parse(left.modifiedAt);
+    }
+    return left.modifiedAt < right.modifiedAt ? 1 : -1;
+  }
   return left.name.localeCompare(right.name);
 }
 
-async function sortDirectoryEntries(entries: FileExplorerEntry[]): Promise<FileExplorerEntry[]> {
-  if (entries.length <= DIRECTORY_SORT_BATCH_SIZE) return entries.sort(compareDirectoryEntries);
+const DEFAULT_DIRECTORY_SORT_LOCALE = new Intl.Collator().resolvedOptions().locale;
+
+function resolveDirectoryOrder(sort: FileExplorerSort): {
+  sort: FileExplorerSort;
+  compare: typeof compareDirectoryEntries;
+} {
+  let collator: Intl.Collator | undefined;
+  if (sort.by === "name") collator = new Intl.Collator(sort.locale);
+  const locale = collator?.resolvedOptions().locale;
+  const compareName =
+    collator && locale !== DEFAULT_DIRECTORY_SORT_LOCALE
+      ? collator.compare
+      : (left: string, right: string) => left.localeCompare(right);
+  return {
+    sort: { by: sort.by, ...(locale ? { locale } : {}) },
+    compare(left, right) {
+      if (left.kind !== right.kind) return left.kind === "directory" ? -1 : 1;
+      if (sort.by === "name")
+        return compareName(left.name, right.name) || compareDirectoryEntries(left, right);
+      if (sort.by === "size") return right.size - left.size || compareDirectoryEntries(left, right);
+      return compareDirectoryEntries(left, right);
+    },
+  };
+}
+
+async function sortDirectoryEntries(
+  entries: FileExplorerEntry[],
+  compare: typeof compareDirectoryEntries,
+): Promise<FileExplorerEntry[]> {
+  if (entries.length <= DIRECTORY_SORT_BATCH_SIZE) return entries.sort(compare);
 
   for (let start = 0; start < entries.length; start += DIRECTORY_SORT_BATCH_SIZE) {
-    const run = entries
-      .slice(start, start + DIRECTORY_SORT_BATCH_SIZE)
-      .sort(compareDirectoryEntries);
+    const run = entries.slice(start, start + DIRECTORY_SORT_BATCH_SIZE).sort(compare);
     for (let index = 0; index < run.length; index++) entries[start + index] = run[index]!;
     await setImmediate();
   }
@@ -248,10 +329,7 @@ async function sortDirectoryEntries(entries: FileExplorerEntry[]): Promise<FileE
       let right = middle;
       for (let index = start; index < end; index++) {
         // Equal entries retain enumeration order, as in the small stable Array.sort path.
-        if (
-          right >= end ||
-          (left < middle && compareDirectoryEntries(source[left]!, source[right]!) <= 0)
-        ) {
+        if (right >= end || (left < middle && compare(source[left]!, source[right]!) <= 0)) {
           target[index] = source[left++]!;
         } else {
           target[index] = source[right++]!;
@@ -911,27 +989,6 @@ function assertWithinWorkspace(root: string, candidate: string): void {
 
 async function openFileForRead(filePath: string): Promise<FileHandle> {
   return fs.open(filePath, READ_FILE_OPEN_FLAGS);
-}
-
-async function buildEntryPayload({
-  root,
-  canonicalRoot,
-  targetPath,
-  name,
-}: EntryPayloadParams): Promise<FileExplorerEntry> {
-  const resolvedPath = await fs.realpath(targetPath);
-  assertWithinWorkspace(canonicalRoot, resolvedPath);
-  // Follow symlinks so a link to a directory (e.g. macOS /tmp -> private/tmp) lists as one,
-  // matching the size and modification time already read from the link target.
-  const stats = await fs.stat(resolvedPath);
-  const kind: ExplorerEntryKind = stats.isDirectory() ? "directory" : "file";
-  return {
-    name,
-    path: normalizeRelativePath({ root, targetPath }),
-    kind,
-    size: stats.size,
-    modifiedAt: stats.mtime.toISOString(),
-  };
 }
 
 function isMissingEntryError(error: unknown): boolean {

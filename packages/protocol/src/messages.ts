@@ -3433,9 +3433,30 @@ const FileExplorerFileSchema = z.object({
   revision: z.string().optional(),
 });
 
+const FileExplorerSortSchema = z.object({
+  by: z.enum(["name", "modified", "size"]),
+  locale: z.string().min(1).max(85).optional(),
+});
+
+export type FileExplorerSort = z.infer<typeof FileExplorerSortSchema>;
+
+const FileExplorerPageCursorSchema = FileExplorerEntrySchema.omit({ path: true });
+const FileExplorerDirectoryPageRequestSchema = z.object({
+  limit: z.number().int().min(1).max(1000),
+  after: FileExplorerPageCursorSchema.optional(),
+});
+
+export type FileExplorerPageCursor = z.infer<typeof FileExplorerPageCursorSchema>;
+export type FileExplorerDirectoryPageRequest = z.infer<
+  typeof FileExplorerDirectoryPageRequestSchema
+>;
+
 const FileExplorerDirectorySchema = z.object({
   path: z.string(),
   entries: z.array(FileExplorerEntrySchema),
+  sort: FileExplorerSortSchema.optional(),
+  hasHiddenEntries: z.boolean().optional(),
+  page: z.object({ next: FileExplorerPageCursorSchema.nullable() }).optional(),
 });
 
 export const FileExplorerRequestSchema = z.object({
@@ -3447,6 +3468,8 @@ export const FileExplorerRequestSchema = z.object({
   acceptBinary: z.boolean().optional(),
   maxBytes: z.number().int().positive().optional(),
   probeOnly: z.boolean().optional(),
+  sort: FileExplorerSortSchema.optional(),
+  page: FileExplorerDirectoryPageRequestSchema.optional(),
 });
 
 export const FileVersionSchema = z.discriminatedUnion("status", [
