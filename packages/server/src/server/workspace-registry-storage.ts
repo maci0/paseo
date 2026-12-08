@@ -5,6 +5,7 @@ import type { WorkspaceActivityRecord } from "./workspace-registry.js";
 export const WORKSPACE_REGISTRY_READER_VERSION = 5;
 
 const ACTIVE_WORKSPACE = "coalesce(json_extract(record, '$.archivedAt'), '') = ''";
+const VISIBLE_WORKSPACE = "coalesce(json_extract(record, '$.background'), 0) = 0";
 const WORKSPACE_PROJECT = "json_extract(record, '$.projectId')";
 
 export const workspaceRegistrySchema: SchemaModule = {
@@ -37,6 +38,14 @@ export const workspaceRegistrySchema: SchemaModule = {
         sql.exec(
           `CREATE INDEX workspace_registry_active_project
           ON workspace_registry_records(${WORKSPACE_PROJECT}, position) WHERE ${ACTIVE_WORKSPACE}`,
+        ),
+    },
+    {
+      up: (sql) =>
+        sql.exec(
+          `CREATE INDEX workspace_registry_visible_project
+          ON workspace_registry_records(${WORKSPACE_PROJECT})
+          WHERE ${ACTIVE_WORKSPACE} AND ${VISIBLE_WORKSPACE}`,
         ),
     },
   ],
@@ -118,7 +127,7 @@ export class SqliteWorkspaceRegistryStorage<T> {
       for (const { id } of sql.iterate<{ id: string }>(
         `SELECT id FROM workspace_registry_records
         WHERE ${ACTIVE_WORKSPACE} AND ${WORKSPACE_PROJECT} = ?
-          AND coalesce(json_extract(record, '$.background'), 0) = 0`,
+          AND ${VISIBLE_WORKSPACE}`,
         projectId,
       )) {
         if (!isDeferred(id)) return true;
