@@ -77,6 +77,7 @@ import { isSheetTabModified, resolveCompactSheetPolicy } from "@/workspace-tabs/
 import { panelResourceKey, type CompactSheetPolicy } from "@/panels/panel-manifest";
 import { createValidatedPersistStorage } from "@/storage/validated-persist-storage";
 import { deferWebPersistWrites } from "@/storage/deferred-web-persist-storage";
+import { createWorkspaceLayoutOverflowStorage } from "@/storage/workspace-layout-overflow";
 import { isWeb } from "@/constants/platform";
 import { panelTargetSupportsHostForWorkspaceKey } from "@/plugins/workspace-panels/locations";
 import {
@@ -1218,15 +1219,17 @@ export function createWorkspaceLayoutStore(
     }
     return readSchema.safeParse(state).data;
   }
-  const validatedStorage = createValidatedPersistStorage(storage, readSchema, {
+  const browser = isWeb && storage === AsyncStorage && typeof window !== "undefined";
+  const backing =
+    browser && typeof indexedDB !== "undefined"
+      ? createWorkspaceLayoutOverflowStorage(() => window.localStorage, indexedDB)
+      : storage;
+  const validatedStorage = createValidatedPersistStorage(backing, readSchema, {
     skipUnchanged: true,
     writeSchema: createWorkspaceLayoutWriteSchema(),
     serialize: createWorkspaceLayoutSerializer(),
   });
-  const persistence =
-    isWeb && storage === AsyncStorage && typeof window !== "undefined"
-      ? deferWebPersistWrites(validatedStorage, window)
-      : validatedStorage;
+  const persistence = browser ? deferWebPersistWrites(validatedStorage, window) : validatedStorage;
   return create<WorkspaceLayoutStore>()(
     persist(
       (set, get) => ({
