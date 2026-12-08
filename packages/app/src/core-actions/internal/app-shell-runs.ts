@@ -3,7 +3,7 @@ import { COMMAND_CENTER_FILES_SUBLIST_ID } from "@/command-center/sublist";
 import { useKeyboardShortcutsStore } from "@/stores/keyboard-shortcuts-store";
 import {
   buildOpenProjectRoute,
-  buildSettingsRoute,
+  buildSettingsEntryRoute,
   parseHostWorkspaceRouteFromPathname,
 } from "@/utils/host-routes";
 import {
@@ -95,7 +95,7 @@ export function createAppShellRuns(shell: AppShell): AppShellRuns {
     "paseo/project.open": () => shell.openProjectPicker(),
     "paseo/settings.toggle": () => {
       if (!shell.pathname().startsWith("/settings")) {
-        shell.router.push(buildSettingsRoute());
+        shell.router.push(buildSettingsEntryRoute(shell.isMobile()));
       } else if (!shell.isMobile()) {
         returnFromSettings(shell);
       } else {

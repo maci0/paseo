@@ -102,6 +102,9 @@ export function HostPickerOption({
   const handlePointerLeave = useCallback(() => setHovered(false), []);
   const isOffline = status === "offline" || status === "error";
   const rowAccessibility = useComboboxOptionRowAccessibilityProps(selected);
+  useEffect(() => {
+    getHostRuntimeStore().refreshActiveLatencies([serverId]);
+  }, [serverId]);
 
   return (
     <View
@@ -323,24 +326,22 @@ export function HostPicker({
   const localServerId = useLocalDaemonServerId();
   const allHostProfiles = useHosts();
   const orderedHosts = useMemo(
-    () => orderHostsLocalFirst(hosts, localServerId),
-    [hosts, localServerId],
+    () => (open ? orderHostsLocalFirst(hosts, localServerId) : hosts),
+    [hosts, localServerId, open],
   );
 
   const appearanceByServerId = useMemo(() => {
     const map = new Map<string, HostAppearance>();
-    for (const profile of allHostProfiles) {
-      map.set(profile.serverId, profile.appearance);
+    if (open) {
+      for (const profile of allHostProfiles) {
+        map.set(profile.serverId, profile.appearance);
+      }
     }
     return map;
-  }, [allHostProfiles]);
-
-  useEffect(() => {
-    if (!open) return;
-    getHostRuntimeStore().refreshActiveLatencies(orderedHosts.map((host) => host.serverId));
-  }, [open, orderedHosts]);
+  }, [allHostProfiles, open]);
 
   const options = useMemo(() => {
+    if (!open) return [];
     const hostOptions = orderedHosts.map((host) => ({ id: host.serverId, label: host.label }));
     if (includeAllHost) {
       hostOptions.unshift({ id: ALL_HOSTS_OPTION_ID, label: t("sidebar.display.hostFilter.all") });
@@ -355,7 +356,7 @@ export function HostPicker({
       });
     }
     return hostOptions;
-  }, [orderedHosts, includeAllHost, includeAddHost, includeEnableBuiltInDaemon, t]);
+  }, [open, orderedHosts, includeAllHost, includeAddHost, includeEnableBuiltInDaemon, t]);
 
   let firstActionOptionId: string | null = null;
   if (includeAddHost) {
@@ -466,6 +467,7 @@ export function HostPicker({
         searchPlaceholder={t("sidebar.host.searchPlaceholder")}
         title={resolvedTitle}
         open={open}
+        virtualizeDesktopOptions
         onOpenChange={onOpenChange}
         anchorRef={anchorRef}
         restoreFocusRef={restoreFocusRef}

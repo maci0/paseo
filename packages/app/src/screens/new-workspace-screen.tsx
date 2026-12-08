@@ -1,3 +1,4 @@
+import { isWeb } from "@/constants/platform";
 import { useAddHost } from "@/hosts/add-host";
 import type { CreateWorkspaceRequestOptions } from "@getpaseo/client/internal/daemon-client";
 import type { AgentSnapshotPayload, CreationSnapshot } from "@getpaseo/protocol/messages";
@@ -1066,11 +1067,17 @@ export function NewWorkspaceScreen({
     routeProjectContextViewKey,
     lastActiveProject,
     allowAllProjects: supportsWorkspaceMultiplicity,
+    pickerOpen: projectPickerOpen,
   });
-  const projectIconTargets = useMemo(
-    () => buildNewWorkspaceProjectIconTargets(projects, selectedServerId),
-    [projects, selectedServerId],
-  );
+  const loadProjectIconsInRows = isWeb && !isCompact;
+  const iconProjects = projectPickerOpen && !loadProjectIconsInRows ? projects : selectedProject;
+  const projectIconTargets = useMemo(() => {
+    if (Array.isArray(iconProjects)) {
+      return buildNewWorkspaceProjectIconTargets(iconProjects, selectedServerId);
+    }
+    const targets = iconProjects ? [iconProjects] : [];
+    return buildNewWorkspaceProjectIconTargets(targets, selectedServerId);
+  }, [iconProjects, selectedServerId]);
 
   const projectIconDataByProjectViewKey = useProjectIcons({
     projects: projectIconTargets,
@@ -1589,6 +1596,7 @@ export function NewWorkspaceScreen({
       options: projectPickerOptions,
       projectByOptionId,
       iconDataByProjectViewKey: projectIconDataByProjectViewKey,
+      loadIconsInRows: loadProjectIconsInRows,
       selectedProject,
       selectedOptionId: selectedProjectOptionId,
       triggerLabel: projectTriggerLabel,

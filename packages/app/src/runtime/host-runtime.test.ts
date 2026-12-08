@@ -1125,11 +1125,13 @@ describe("HostRuntimeController", () => {
     expect(activeClient.latencyMeasurements()).toEqual([]);
   });
 
-  it("measures active latency on demand when an online host has no sample yet", async () => {
+  it("shares an on-demand probe across repeated requests before the first sample", async () => {
     useHostRuntimeClock();
     const initialClient = new FakeDaemonClient();
     initialClient.setConnectionState({ status: "connected" });
-    initialClient.ping = async () => ({ rttMs: 14 });
+    initialClient.ping = async () => {
+      throw new Error("temporary probe failure");
+    };
     const controller = new HostRuntimeController({
       host: makeHost({
         connections: [{ id: "direct:lan:6767", type: "directTcp", endpoint: "lan:6767" }],
@@ -1151,6 +1153,26 @@ describe("HostRuntimeController", () => {
     });
 
     await controller.refreshActiveLatency();
+    expect(initialClient.latencyMeasurements()).toHaveLength(1);
+    initialClient.clearLatencyMeasurements();
+    const probe = createDeferred<{ rttMs: number }>();
+    initialClient.ping = () => probe.promise;
+    const requests = Number(process.env.PASEO_BENCH_LATENCY_REFRESH ?? 10_000);
+    const pending = controller.refreshActiveLatency();
+    const started = process.hrtime.bigint();
+    for (let index = 1; index < requests; index++) {
+      if (controller.refreshActiveLatency() !== pending) {
+        throw new Error("Refresh started a separate task while a probe was already pending");
+      }
+    }
+    if (process.env.PASEO_BENCH_LATENCY_REFRESH) {
+      console.log(
+        JSON.stringify({ requests, elapsedMs: Number(process.hrtime.bigint() - started) / 1e6 }),
+      );
+    }
+    expect(initialClient.latencyMeasurements()).toHaveLength(1);
+    probe.resolve({ rttMs: 14 });
+    await pending;
 
     expect(controller.getSnapshot().probeByConnectionId.get("direct:lan:6767")).toEqual({
       status: "available",

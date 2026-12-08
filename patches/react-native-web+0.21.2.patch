@@ -1,0 +1,36 @@
+diff --git a/node_modules/react-native-web/src/exports/Pressable/index.js b/node_modules/react-native-web/src/exports/Pressable/index.js
+--- a/node_modules/react-native-web/src/exports/Pressable/index.js
++++ b/node_modules/react-native-web/src/exports/Pressable/index.js
+@@ -135,7 +135,7 @@
+   useHover(hostRef, {
+     contain: true,
+     disabled,
+-    onHoverChange: setHovered,
++    onHoverChange: typeof style === 'function' || typeof children === 'function' ? setHovered : undefined,
+     onHoverStart: onHoverIn,
+     onHoverEnd: onHoverOut
+   });
+diff --git a/node_modules/react-native-web/dist/exports/Pressable/index.js b/node_modules/react-native-web/dist/exports/Pressable/index.js
+--- a/node_modules/react-native-web/dist/exports/Pressable/index.js
++++ b/node_modules/react-native-web/dist/exports/Pressable/index.js
+@@ -74,7 +74,7 @@
+   useHover(hostRef, {
+     contain: true,
+     disabled,
+-    onHoverChange: setHovered,
++    onHoverChange: typeof style === 'function' || typeof children === 'function' ? setHovered : undefined,
+     onHoverStart: onHoverIn,
+     onHoverEnd: onHoverOut
+   });
+diff --git a/node_modules/react-native-web/dist/cjs/exports/Pressable/index.js b/node_modules/react-native-web/dist/cjs/exports/Pressable/index.js
+--- a/node_modules/react-native-web/dist/cjs/exports/Pressable/index.js
++++ b/node_modules/react-native-web/dist/cjs/exports/Pressable/index.js
+@@ -79,7 +79,7 @@
+   (0, _useHover.default)(hostRef, {
+     contain: true,
+     disabled,
+-    onHoverChange: setHovered,
++    onHoverChange: typeof style === 'function' || typeof children === 'function' ? setHovered : undefined,
+     onHoverStart: onHoverIn,
+     onHoverEnd: onHoverOut
+   });

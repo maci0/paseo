@@ -1,5 +1,5 @@
 import { i18n } from "@/i18n/i18next";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type {
   SidebarProjectEntry,
   SidebarWorkspaceEntry,
@@ -138,6 +138,15 @@ describe("buildSidebarProjection", () => {
       expect([...renderedProjectViewKeys].filter((viewKey) => !covered.has(viewKey))).toEqual([]);
     });
   }
+
+  it("does not enumerate workspace entries in project mode", () => {
+    const input = projectionInput();
+    vi.spyOn(input.workspaceEntriesByKey, "values").mockImplementation(() => {
+      throw new Error("Project mode already has workspace placements");
+    });
+
+    expect(buildSidebarProjection(input).shortcutModel.shortcutTargets).toHaveLength(2);
+  });
 
   it("uses one pin-aware projection for project rows and shortcut order", () => {
     const projection = buildSidebarProjection(projectionInput());

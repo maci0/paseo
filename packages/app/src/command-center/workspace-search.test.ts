@@ -18,7 +18,7 @@ function workspace(input: {
     id: input.id,
     title: input.title ?? input.id,
     subtitle: input.subtitle ?? "",
-    project: { viewKey: "project", name: "project", iconDataUri: null },
+    project: { viewKey: "project", name: "project", iconTarget: null },
     changeRequestNumber: input.changeRequestNumber ?? null,
     activityAt: input.activityAt ?? null,
     agents: input.agents ?? [],
@@ -39,6 +39,28 @@ function ids(rows: readonly CommandCenterWorkspaceResult[], query: string): stri
 }
 
 describe("workspace ranking", () => {
+  it("reuses selective agent matches when narrowing and rescans on query edits", () => {
+    let unrelatedReads = 0;
+    const unrelated = {
+      ...agent("unrelated", "Documentation"),
+      get title() {
+        unrelatedReads++;
+        return "Documentation";
+      },
+    };
+    const row = workspace({
+      id: "payments",
+      agents: [...Array(300).fill(unrelated), agent("selected", "Release 421")],
+    });
+    const rank = createWorkspaceRanker();
+    expect(rank([row], "pay release 42")[0]?.matchedAgent?.id).toBe("selected");
+    expect(unrelatedReads).toBe(300);
+    expect(rank([row], "pay release 421")[0]?.matchedAgent?.id).toBe("selected");
+    expect(unrelatedReads).toBe(300);
+    expect(rank([row], "pay doc")[0]?.matchedAgent?.id).toBe("unrelated");
+    expect(unrelatedReads).toBe(600);
+  });
+
   const subject = workspace({
     id: "payments",
     title: "Payments refactor",
@@ -72,6 +94,16 @@ describe("workspace ranking", () => {
   it("still matches on title and branch text", () => {
     expect(ids([subject], "checkout")).toEqual(["payments"]);
     expect(ids([subject], "payments")).toEqual(["payments"]);
+  });
+
+  it("does not visit agents when the workspace matches in the closest class", () => {
+    const row = workspace({ id: "payments", title: "Payments refactor" });
+    Object.defineProperty(row, "agents", {
+      get() {
+        throw new Error("The agent catalog cannot improve this match");
+      },
+    });
+    expect(createWorkspaceRanker()([row], "pay ref")).toEqual([row]);
   });
 
   it("leaves a workspace without a change request unaffected", () => {

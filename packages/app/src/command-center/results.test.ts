@@ -115,7 +115,7 @@ function workspace(
     id,
     title,
     subtitle,
-    project: { viewKey: "project", name: "project", iconDataUri: null },
+    project: { viewKey: "project", name: "project", iconTarget: null },
     changeRequestNumber: null,
     activityAt,
     agents: [],

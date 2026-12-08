@@ -9,6 +9,7 @@ import {
   buildProjectSettingsRoute,
   buildProjectsSettingsRoute,
   buildProviderSettingsRoute,
+  buildSettingsEntryRoute,
   buildSettingsHostSectionRoute,
   buildSettingsRoute,
   buildSettingsSectionRoute,
@@ -34,7 +35,7 @@ export function openSettingsFromSidebar(input: {
   } else {
     panels.showMobileAgent();
   }
-  router.push(input.route ?? buildSettingsRoute());
+  router.push(input.route ?? buildSettingsEntryRoute(input.isCompact));
 }
 
 export type SettingsView =

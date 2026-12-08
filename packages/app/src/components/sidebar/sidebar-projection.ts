@@ -55,26 +55,21 @@ export function buildSidebarProjection(input: SidebarProjectionInput): SidebarPr
     keys: input.pinnedKeys,
     pinnedWorkspaceOrder: input.pinnedWorkspaceOrder,
   });
-  const pinnedWorkspaceKeys = new Set(input.pinnedKeys.pinnedWorkspaceKeys);
-  const unpinnedWorkspaces = Array.from(input.workspaceEntriesByKey.values()).filter(
-    (workspace) => !pinnedWorkspaceKeys.has(workspace.workspaceKey),
-  );
   // One switch decides both what the list groups by and what the keyboard shortcuts walk, so the
   // two cannot disagree and a new grouping mode is a compile error here rather than a silent
   // fall-through to the project rows.
-  const workspaceGroups = buildWorkspaceGroups(input, unpinnedWorkspaces);
+  const workspaceGroups = buildWorkspaceGroups(input);
 
   const sections: SidebarShortcutSection[] = [];
   if (!input.pinnedCollapsed) {
     sections.push({ workspaces: pinnedGroups.pinnedChats });
   }
   if (input.groupMode === "project") {
-    sections.push(
-      ...pinnedGroups.unpinnedProjects.map((project) => ({
-        workspaces: project.workspaces,
-        collapsed: input.collapsedProjectKeys.has(project.viewKey),
-      })),
-    );
+    for (const project of pinnedGroups.unpinnedProjects) {
+      if (!input.collapsedProjectKeys.has(project.viewKey)) {
+        sections.push({ workspaces: project.workspaces });
+      }
+    }
   } else {
     sections.push(
       ...workspaceGroups.map((group) => ({
@@ -93,16 +88,21 @@ export function buildSidebarProjection(input: SidebarProjectionInput): SidebarPr
 }
 
 /** Project mode keeps its project headers and groups nothing; status mode groups the rows. */
-function buildWorkspaceGroups(
-  input: SidebarProjectionInput,
-  unpinnedWorkspaces: SidebarWorkspaceEntry[],
-): SidebarWorkspaceGroup[] {
+function buildWorkspaceGroups(input: SidebarProjectionInput): SidebarWorkspaceGroup[] {
   switch (input.groupMode) {
     case "project":
       return [];
-    case "status":
+    case "status": {
+      const pinnedWorkspaceKeys = new Set(input.pinnedKeys.pinnedWorkspaceKeys);
+      const unpinnedWorkspaces: SidebarWorkspaceEntry[] = [];
+      for (const workspace of input.workspaceEntriesByKey.values()) {
+        if (!pinnedWorkspaceKeys.has(workspace.workspaceKey)) {
+          unpinnedWorkspaces.push(workspace);
+        }
+      }
       return statusWorkspaceGroups(
         buildStatusGroups(unpinnedWorkspaces, input.projectNamesByViewKey, input.t),
       );
+    }
   }
 }

@@ -685,6 +685,7 @@ describe("server data push router", () => {
     expect(queryClient.getQueryData(queryKey)).toEqual({
       cwd,
       files: [],
+      treeFiles: [],
       error: null,
       diffTooLarge: true,
       requestId: "diff:1:ready",
@@ -704,6 +705,7 @@ describe("server data push router", () => {
     expect(queryClient.getQueryData(queryKey)).toEqual({
       cwd,
       files: [],
+      treeFiles: [],
       error: null,
       diffTooLarge: true,
       requestId: "diff:2:ready",
@@ -773,6 +775,7 @@ describe("server data push router", () => {
     ).toEqual({
       cwd: rawCwd,
       files: [],
+      treeFiles: [],
       error: null,
       diffTooLarge: false,
       requestId: "diff:2:ready",

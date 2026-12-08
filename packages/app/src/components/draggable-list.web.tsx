@@ -45,6 +45,7 @@ const GRAB_CURSOR = { cursor: "grab" } as object;
 export function DraggableListHandle({
   accessibilityLabel,
   testID,
+  dataSet,
   style,
   children,
 }: DraggableListHandleProps) {
@@ -67,6 +68,7 @@ export function DraggableListHandle({
       accessibilityLabel={accessibilityLabel}
       style={handleStyle}
       testID={testID}
+      dataSet={dataSet}
     >
       {children}
     </View>

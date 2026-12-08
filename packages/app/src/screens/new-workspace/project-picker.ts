@@ -27,6 +27,7 @@ interface NewWorkspaceProjectPickerInput {
   routeProjectContextViewKey: string | null;
   lastActiveProject: HostProjectListItem | null;
   allowAllProjects: boolean;
+  pickerOpen: boolean;
 }
 
 interface NewWorkspaceProjectPickerState {
@@ -43,14 +44,27 @@ function projectOptionId(projectId: string): string {
   return `${PROJECT_OPTION_PREFIX}${projectId}`;
 }
 
-function computeProjectOptionData(projects: readonly HostProjectListItem[]) {
+const EMPTY_PROJECT_OPTIONS = {
+  options: [] as ComboboxOptionType[],
+  projectByOptionId: new Map<string, HostProjectListItem>(),
+};
+const projectOptionData = new WeakMap<
+  readonly HostProjectListItem[],
+  typeof EMPTY_PROJECT_OPTIONS
+>();
+
+function getProjectOptionData(projects: readonly HostProjectListItem[]) {
+  const cached = projectOptionData.get(projects);
+  if (cached) return cached;
   const projectByOptionId = new Map<string, HostProjectListItem>();
   const options = projects.map((project) => {
     const id = projectOptionId(project.viewKey);
     projectByOptionId.set(id, project);
     return { id, label: project.projectName };
   });
-  return { options, projectByOptionId };
+  const data = { options, projectByOptionId };
+  projectOptionData.set(projects, data);
+  return data;
 }
 
 function resolveWorkspaceIdFromProjectWorkspaceKey(input: {
@@ -88,6 +102,7 @@ export function useNewWorkspaceProjectPicker({
   routeProjectContextViewKey,
   lastActiveProject,
   allowAllProjects,
+  pickerOpen,
 }: NewWorkspaceProjectPickerInput): NewWorkspaceProjectPickerState {
   const selectableProjects = useMemo(
     () =>
@@ -159,10 +174,9 @@ export function useNewWorkspaceProjectPicker({
 
   const activeSelection = reconcileProjectSelection(projectSelection, selectionContext);
   const selectedProject = resolveProjectSelection(activeSelection, selectionContext);
-  const { options: projectPickerOptions, projectByOptionId } = useMemo(
-    () => computeProjectOptionData(selectableProjects),
-    [selectableProjects],
-  );
+  const { options: projectPickerOptions, projectByOptionId } = pickerOpen
+    ? getProjectOptionData(selectableProjects)
+    : EMPTY_PROJECT_OPTIONS;
   const handleSelectProjectOption = useCallback(
     (id: string) => {
       const project = projectByOptionId.get(id);

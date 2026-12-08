@@ -557,6 +557,10 @@ export function buildSettingsRoute() {
   return "/settings" as const;
 }
 
+export function buildSettingsEntryRoute(isCompact: boolean) {
+  return isCompact ? buildSettingsRoute() : buildSettingsSectionRoute("general");
+}
+
 export function buildSettingsSectionRoute(section: SettingsSectionSlug) {
   return `/settings/${section}` as const;
 }

@@ -3,7 +3,11 @@ import { useEffect, useLayoutEffect, useState } from "react";
 import { create } from "zustand";
 import { persist, type StateStorage } from "zustand/middleware";
 import type { z } from "zod";
-import { WorkspaceLayoutPersistedStateSchema } from "./workspace-layout-storage";
+import {
+  createWorkspaceLayoutSerializer,
+  createWorkspaceLayoutWriteSchema,
+  WorkspaceLayoutPersistedStateSchema,
+} from "./workspace-layout-storage";
 import type { JsonValue } from "@getpaseo/protocol/agent-types";
 import type { WorkspaceTab, WorkspaceTabTarget } from "@/workspace-tabs/model";
 import {
@@ -72,6 +76,8 @@ import {
 import { isSheetTabModified, resolveCompactSheetPolicy } from "@/workspace-tabs/compact-sheet";
 import { panelResourceKey, type CompactSheetPolicy } from "@/panels/panel-manifest";
 import { createValidatedPersistStorage } from "@/storage/validated-persist-storage";
+import { deferWebPersistWrites } from "@/storage/deferred-web-persist-storage";
+import { isWeb } from "@/constants/platform";
 import { panelTargetSupportsHostForWorkspaceKey } from "@/plugins/workspace-panels/locations";
 import {
   syncPaneTabFocusHistory,
@@ -676,15 +682,17 @@ function getOpenTabPlacement(
       ? requestedPlacement.paneId
       : layout.focusedPaneId;
   const requestedPane = findPaneById(layout.root, requestedPaneId);
-  const fallbackPane = collectAllPanes(layout.root).find(
-    (pane) => pane.hidden !== true && supportsPane(pane),
-  );
   let resolvedPlacement = requestedPlacement;
-  if ((!requestedPane || !supportsPane(requestedPane)) && fallbackPane) {
-    resolvedPlacement = {
-      mode: requestedPlacement.mode === "pane" ? "pane" : "prefer",
-      paneId: fallbackPane.id,
-    };
+  if (!requestedPane || !supportsPane(requestedPane)) {
+    const fallbackPane = collectAllPanes(layout.root).find(
+      (pane) => pane.hidden !== true && supportsPane(pane),
+    );
+    if (fallbackPane) {
+      resolvedPlacement = {
+        mode: requestedPlacement.mode === "pane" ? "pane" : "prefer",
+        paneId: fallbackPane.id,
+      };
+    }
   }
   return {
     layout,
@@ -757,10 +765,10 @@ function withUpdatedWorkspaceLayout(
     renamedTab,
   });
   return {
-    layoutByWorkspace: {
-      ...state.layoutByWorkspace,
-      [workspaceKey]: nextLayout,
-    },
+    layoutByWorkspace:
+      nextLayout === previousLayout
+        ? state.layoutByWorkspace
+        : { ...state.layoutByWorkspace, [workspaceKey]: nextLayout },
     paneTabFocusHistoryByWorkspace:
       nextHistory === previousHistory
         ? state.paneTabFocusHistoryByWorkspace
@@ -769,6 +777,43 @@ function withUpdatedWorkspaceLayout(
             [workspaceKey]: nextHistory,
           },
   };
+}
+
+// Focus can replace the layout map while preserving open tabs. Tokens never retain older maps.
+const layoutMembershipTokens = new WeakMap<WorkspaceLayoutStore["layoutByWorkspace"], symbol>();
+
+const workspaceTabSnapshots = new WeakMap<WorkspaceLayout, { tabs?: WorkspaceTab[] }>();
+
+function workspaceTabSnapshot(layout: WorkspaceLayout): { tabs?: WorkspaceTab[] } {
+  let snapshot = workspaceTabSnapshots.get(layout);
+  if (!snapshot) {
+    snapshot = {};
+    workspaceTabSnapshots.set(layout, snapshot);
+  }
+  return snapshot;
+}
+
+/** A stable tab collection across changes that only move focus. */
+export function selectWorkspaceTabSnapshot(layout: WorkspaceLayout): WorkspaceTab[] {
+  const snapshot = workspaceTabSnapshot(layout);
+  return (snapshot.tabs ??= collectAllTabs(layout.root));
+}
+
+function withFocusedWorkspaceLayout(
+  state: WorkspaceLayoutStore,
+  workspaceKey: string,
+  nextLayout: WorkspaceLayout,
+) {
+  const patch = withUpdatedWorkspaceLayout(state, workspaceKey, nextLayout);
+  const previousLayout = state.layoutByWorkspace[workspaceKey];
+  if (previousLayout && patch.layoutByWorkspace !== state.layoutByWorkspace) {
+    workspaceTabSnapshots.set(nextLayout, workspaceTabSnapshot(previousLayout));
+    const before = state.layoutByWorkspace;
+    const token = layoutMembershipTokens.get(before) ?? Symbol();
+    layoutMembershipTokens.set(before, token);
+    layoutMembershipTokens.set(patch.layoutByWorkspace, token);
+  }
+  return patch;
 }
 
 function reconcileRememberedSidePane(
@@ -1086,6 +1131,15 @@ const PERSISTED_SLICES = [
 // untouched. Reusing the previous projection while every persisted slice is the same
 // reference lets validated storage skip unchanged writes before validation and serialization.
 function createPersistedStateProjection() {
+  const layoutProjections = new WeakMap<WorkspaceLayout, WorkspaceLayout>();
+  const catalogProjections = new WeakMap<
+    WorkspaceLayoutStore["layoutByWorkspace"],
+    Record<string, WorkspaceLayout>
+  >();
+  const pinProjections = new WeakMap<
+    WorkspaceLayoutStore["pinnedAgentIdsByWorkspace"],
+    Record<string, string[]>
+  >();
   let previous: { source: WorkspaceLayoutStore; state: WorkspaceLayoutPersistedState } | null =
     null;
   return (source: WorkspaceLayoutStore): WorkspaceLayoutPersistedState => {
@@ -1093,22 +1147,37 @@ function createPersistedStateProjection() {
     if (last && PERSISTED_SLICES.every((slice) => last.source[slice] === source[slice])) {
       return last.state;
     }
-    const layoutByWorkspace: Record<string, WorkspaceLayout> = {};
-    for (const key in source.layoutByWorkspace) {
-      // Strip ephemeral (commit diff) tabs before persisting so they are
-      // dropped on reload rather than restored pointing at a rebased SHA.
-      layoutByWorkspace[key] = stripEphemeralTabsFromLayout(
-        normalizeLayout(source.layoutByWorkspace[key]),
-      );
-    }
+
+    // The web storage adapter can coalesce snapshots. Only walk a catalog when it is written.
+    const layouts = source.layoutByWorkspace;
+    const pins = source.pinnedAgentIdsByWorkspace;
     const state: WorkspaceLayoutPersistedState = {
-      layoutByWorkspace,
-      pinnedAgentIdsByWorkspace: Object.fromEntries(
-        Object.entries(source.pinnedAgentIdsByWorkspace).map(([key, agentIds]) => [
-          key,
-          Array.from(agentIds),
-        ]),
-      ),
+      get layoutByWorkspace() {
+        const cached = catalogProjections.get(layouts);
+        if (cached) return cached;
+        const layoutByWorkspace: Record<string, WorkspaceLayout> = {};
+        for (const key in layouts) {
+          const layout = layouts[key];
+          let projection = layoutProjections.get(layout);
+          if (!projection) {
+            // Ephemeral tabs must not restore references such as rebased commit SHAs.
+            projection = stripEphemeralTabsFromLayout(normalizeLayout(layout));
+            layoutProjections.set(layout, projection);
+          }
+          layoutByWorkspace[key] = projection;
+        }
+        catalogProjections.set(layouts, layoutByWorkspace);
+        return layoutByWorkspace;
+      },
+      get pinnedAgentIdsByWorkspace() {
+        const cached = pinProjections.get(pins);
+        if (cached) return cached;
+        const next = Object.fromEntries(
+          Object.entries(pins).map(([key, agentIds]) => [key, Array.from(agentIds)]),
+        );
+        pinProjections.set(pins, next);
+        return next;
+      },
       splitSizesByWorkspace: source.splitSizesByWorkspace,
       explorerSidebarWidthByWorkspace: source.explorerSidebarWidthByWorkspace,
       explorerPaneIdByWorkspace: source.explorerSidebarPaneIdByWorkspace,
@@ -1140,6 +1209,19 @@ export function createWorkspaceLayoutStore(
   ids: WorkspaceLayoutIdSource = defaultWorkspaceLayoutIds,
   storage: StateStorage = AsyncStorage,
 ) {
+  const validatedStorage = createValidatedPersistStorage(
+    storage,
+    WorkspaceLayoutPersistedStateSchema,
+    {
+      skipUnchanged: true,
+      writeSchema: createWorkspaceLayoutWriteSchema(),
+      serialize: createWorkspaceLayoutSerializer(),
+    },
+  );
+  const persistence =
+    isWeb && storage === AsyncStorage && typeof window !== "undefined"
+      ? deferWebPersistWrites(validatedStorage, window)
+      : validatedStorage;
   return create<WorkspaceLayoutStore>()(
     persist(
       (set, get) => ({
@@ -1582,7 +1664,8 @@ export function createWorkspaceLayoutStore(
           }
 
           set((state) => {
-            const layout = getWorkspaceLayout(state.layoutByWorkspace, normalizedWorkspaceKey);
+            const layout = state.layoutByWorkspace[normalizedWorkspaceKey];
+            if (!layout) return state;
             const explorerSidebarPaneId = resolveExplorerSidebarPaneId(
               layout,
               state.explorerSidebarPaneIdByWorkspace[normalizedWorkspaceKey],
@@ -1613,7 +1696,7 @@ export function createWorkspaceLayoutStore(
               // Choosing a tab dismisses the sheets that cover it.
               ...dismissSheets(state, normalizedWorkspaceKey),
               ...(nextLayout
-                ? withUpdatedWorkspaceLayout(state, normalizedWorkspaceKey, nextLayout)
+                ? withFocusedWorkspaceLayout(state, normalizedWorkspaceKey, nextLayout)
                 : {}),
             };
           });
@@ -1626,7 +1709,8 @@ export function createWorkspaceLayoutStore(
             return;
           }
           set((state) => {
-            const layout = getWorkspaceLayout(state.layoutByWorkspace, normalizedWorkspaceKey);
+            const layout = state.layoutByWorkspace[normalizedWorkspaceKey];
+            if (!layout) return state;
             const nextLayout = selectTabInPaneInLayout({
               layout,
               paneId: normalizedPaneId,
@@ -1638,7 +1722,7 @@ export function createWorkspaceLayoutStore(
                   focusRequest: { workspaceKey: normalizedWorkspaceKey, tabId: normalizedTabId },
                   // Choosing a tab dismisses the sheets that cover it.
                   ...dismissSheets(state, normalizedWorkspaceKey),
-                  ...withUpdatedWorkspaceLayout(
+                  ...withFocusedWorkspaceLayout(
                     state,
                     normalizedWorkspaceKey,
                     nextLayout ?? layout,
@@ -2082,7 +2166,9 @@ export function createWorkspaceLayoutStore(
           }
 
           set((state) => {
-            const layout = getWorkspaceLayout(state.layoutByWorkspace, normalizedWorkspaceKey);
+            const layout =
+              state.layoutByWorkspace[normalizedWorkspaceKey] ??
+              createWorkspaceLayoutWithExplorerSidebar();
             const explorerSidebarPaneId = resolveExplorerSidebarPaneId(
               layout,
               state.explorerSidebarPaneIdByWorkspace[normalizedWorkspaceKey],
@@ -2103,7 +2189,7 @@ export function createWorkspaceLayoutStore(
                 : null,
               ...withoutFocusRestoration(state, normalizedWorkspaceKey),
               ...(nextLayout
-                ? withUpdatedWorkspaceLayout(state, normalizedWorkspaceKey, nextLayout)
+                ? withFocusedWorkspaceLayout(state, normalizedWorkspaceKey, nextLayout)
                 : {}),
             };
           });
@@ -2393,9 +2479,7 @@ export function createWorkspaceLayoutStore(
       {
         name: "workspace-layout-state",
         version: WORKSPACE_LAYOUT_PERSIST_VERSION,
-        storage: createValidatedPersistStorage(storage, WorkspaceLayoutPersistedStateSchema, {
-          skipUnchanged: true,
-        }),
+        storage: persistence,
         migrate: (persistedState, version) =>
           migrateWorkspaceLayoutPersistedState(persistedState, version, ids),
         partialize: createPersistedStateProjection(),
@@ -2472,21 +2556,20 @@ export function observeOpenWorkspaceAgentIds(
   store = useWorkspaceLayoutStore,
 ): () => void {
   let previous: string[] | undefined;
+  const workspacePrefix = `${serverId}:`;
   const publish = (
     state: Pick<WorkspaceLayoutStore, "layoutByWorkspace" | "sheetsByWorkspace">,
   ) => {
     const ids = new Set<string>();
-    const tabsByWorkspace = [
-      ...Object.entries(state.layoutByWorkspace).map(
-        ([workspaceKey, layout]) => [workspaceKey, collectAllTabs(layout.root)] as const,
-      ),
-      ...Object.entries(state.sheetsByWorkspace).map(
-        ([workspaceKey, sheets]) => [workspaceKey, sheets.map((sheet) => sheet.tab)] as const,
-      ),
-    ];
-    for (const [workspaceKey, tabs] of tabsByWorkspace) {
-      if (!workspaceKey.startsWith(`${serverId}:`)) continue;
-      for (const tab of tabs) {
+    for (const workspaceKey in state.layoutByWorkspace) {
+      if (!workspaceKey.startsWith(workspacePrefix)) continue;
+      for (const tab of collectAllTabs(state.layoutByWorkspace[workspaceKey].root)) {
+        if (tab.target.kind === "agent") ids.add(tab.target.agentId);
+      }
+    }
+    for (const workspaceKey in state.sheetsByWorkspace) {
+      if (!workspaceKey.startsWith(workspacePrefix)) continue;
+      for (const { tab } of state.sheetsByWorkspace[workspaceKey]) {
         if (tab.target.kind === "agent") ids.add(tab.target.agentId);
       }
     }
@@ -2497,12 +2580,12 @@ export function observeOpenWorkspaceAgentIds(
     listener(next);
   };
   const unsubscribe = store.subscribe((state, before) => {
-    if (
-      state.layoutByWorkspace !== before.layoutByWorkspace ||
-      state.sheetsByWorkspace !== before.sheetsByWorkspace
-    ) {
-      publish(state);
-    }
+    const layouts = state.layoutByWorkspace;
+    const token = layoutMembershipTokens.get(layouts);
+    const tabsChanged =
+      layouts !== before.layoutByWorkspace &&
+      (token === undefined || token !== layoutMembershipTokens.get(before.layoutByWorkspace));
+    if (tabsChanged || state.sheetsByWorkspace !== before.sheetsByWorkspace) publish(state);
   });
   publish(store.getState());
   return unsubscribe;

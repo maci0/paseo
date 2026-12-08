@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  hasPaneTab,
   resolveTabDepartureSuccessor,
   syncPaneTabFocusHistory,
 } from "./workspace-tab-focus-policy";
@@ -77,6 +78,20 @@ describe("workspace tab departure focus policy", () => {
         openTabIds: new Set(["a", "b", "file"]),
       }),
     ).toBeNull();
+  });
+
+  it("rechecks membership when a pane gains a previously missing tab", () => {
+    const pane = { id: "main", tabIds: ["a"], focusedTabId: "a" };
+    const previousHistory = { main: ["b"] };
+    expect(
+      syncPaneTabFocusHistory({ previousHistory, previousPanes: [], nextPanes: [pane] }),
+    ).toEqual({ main: ["a"] });
+    expect(hasPaneTab(pane.tabIds, "b")).toBe(false);
+    const expanded = { ...pane, tabIds: ["a", "b"], focusedTabId: "b" };
+    expect(hasPaneTab(expanded.tabIds, "b")).toBe(true);
+    expect(
+      syncPaneTabFocusHistory({ previousHistory, previousPanes: [pane], nextPanes: [expanded] }),
+    ).toEqual({ main: ["b", "a"] });
   });
 
   it("syncPaneTabFocusHistory seeds from prior focused tab, renames tabs, prunes closed tabs, and preserves identity when unchanged", () => {

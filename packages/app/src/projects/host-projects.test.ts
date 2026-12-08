@@ -8,6 +8,7 @@ import {
   hostProjectFromRoute,
   hostProjectFromWorkspace,
   resolveEquivalentHostProjectCandidate,
+  resolveExactHostProjectCandidate,
 } from "./host-project-model";
 import { normalizeWorkspaceDescriptor } from "@/stores/session-store";
 
@@ -37,6 +38,25 @@ function project(): HostProjectListItem {
 }
 
 describe("host project lookups", () => {
+  test("prefers the host placement even after encountering an exact view", () => {
+    const candidate = project();
+    const matchingView = { ...candidate, hosts: [] };
+    const matchingPlacement = { ...candidate, viewKey: "other-view" };
+    const input = { candidate, serverId: "host-a" };
+    expect(
+      resolveExactHostProjectCandidate({
+        ...input,
+        projects: [matchingView, matchingPlacement],
+      }),
+    ).toBe(matchingPlacement);
+    expect(
+      resolveExactHostProjectCandidate({
+        ...input,
+        projects: [{ ...matchingView, projectKey: "other-project" }, matchingView],
+      }),
+    ).toBeNull();
+  });
+
   test("resolves equivalent projects without Array.prototype.toSorted", () => {
     const descriptor = Object.getOwnPropertyDescriptor(Array.prototype, "toSorted");
     Reflect.deleteProperty(Array.prototype, "toSorted");
