@@ -17,23 +17,29 @@ export class PanelPathCatalog {
   private constructor(private readonly groups: Map<number, Buckets>) {}
 
   static fromRecord(record: PathRecord = {}): PanelPathCatalog {
+    return PanelPathCatalog.fromRecords([record]);
+  }
+
+  static fromRecords(records: Iterable<PathRecord>): PanelPathCatalog {
     const groups = new Map<number, Buckets>();
-    for (const key in record) {
-      if (!Object.hasOwn(record, key)) continue;
-      const hash = hashWorkspaceKey(key);
-      const groupId = hash & 255;
-      const bucketId = (hash >>> 8) & 255;
-      let group = groups.get(groupId);
-      if (!group) {
-        group = new Map();
-        groups.set(groupId, group);
+    for (const record of records) {
+      for (const key in record) {
+        if (!Object.hasOwn(record, key)) continue;
+        const hash = hashWorkspaceKey(key);
+        const groupId = hash & 255;
+        const bucketId = (hash >>> 8) & 255;
+        let group = groups.get(groupId);
+        if (!group) {
+          group = new Map();
+          groups.set(groupId, group);
+        }
+        let bucket = group.get(bucketId);
+        if (!bucket) {
+          bucket = Object.create(null) as PathRecord;
+          group.set(bucketId, bucket);
+        }
+        bucket[key] = record[key];
       }
-      let bucket = group.get(bucketId);
-      if (!bucket) {
-        bucket = Object.create(null) as PathRecord;
-        group.set(bucketId, bucket);
-      }
-      bucket[key] = record[key];
     }
     return new PanelPathCatalog(groups);
   }

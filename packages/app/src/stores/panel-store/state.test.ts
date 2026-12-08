@@ -1,3 +1,5 @@
+import { IDBFactory } from "fake-indexeddb";
+import { createBrowserPanelBackingStorage } from "./browser-persistence";
 import { PanelPathCatalog } from "./path-catalog";
 import { subscribeMobilePanelSelection } from "@/mobile-panels/selection";
 import { beforeEach, describe, expect, it } from "vitest";
@@ -73,6 +75,41 @@ it("round-trips changed path buckets without mutating earlier snapshots", () => 
   expect(restored.get("workspace")).toEqual(["src"]);
   expect(JSON.parse(changed.encode()!)).toEqual({ workspace: ["lib"], other: ["docs"] });
   expect(JSON.parse(restored.encode()!)).toEqual({ workspace: ["src"], other: ["docs"] });
+});
+
+it("restores a fragmented browser panel snapshot into path catalogs", async () => {
+  const indexed = new IDBFactory();
+  const values = new Map<string, string>();
+  const local = {
+    getItem: (key: string) => values.get(key) ?? null,
+    setItem: (key: string, value: string) => {
+      values.set(key, value);
+    },
+    removeItem: (key: string) => {
+      values.delete(key);
+    },
+  } as Storage;
+  const first = createBrowserPanelBackingStorage(() => local, indexed);
+  const second = createBrowserPanelBackingStorage(() => local, indexed);
+  const largePath = "a".repeat(1_000_000);
+  const expandedPathsByWorkspace = PanelPathCatalog.fromRecord({
+    first: [largePath],
+    second: [largePath],
+    third: ["docs"],
+  });
+  await first.write("panel", {
+    version: 17,
+    state: { expandedPathsByWorkspace, sidebarWidth: 420 },
+  });
+  expect(first.hasParts("panel")).toBe(true);
+  const { readSchema } = createBucketedPanelPersistenceSchemas();
+  const restored = (await second.read("panel")) as { state: unknown; version: number };
+  expect(restored.version).toBe(17);
+  const state = readSchema.parse(restored.state);
+  expect(state.sidebarWidth).toBe(420);
+  expect(state.expandedPathsByWorkspace).toBeInstanceOf(PanelPathCatalog);
+  expect((state.expandedPathsByWorkspace as PanelPathCatalog).get("third")).toEqual(["docs"]);
+  await first.removeItem("panel");
 });
 
 it("validates bucketed writes and keeps the legacy flat JSON shape", () => {

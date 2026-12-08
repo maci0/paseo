@@ -1,4 +1,3 @@
-import type { z } from "zod";
 import { PanelPathCatalog } from "./path-catalog";
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
@@ -18,7 +17,8 @@ import {
   MIN_SIDEBAR_WIDTH,
   migratePanelState,
   reconcileOverlayTarget,
-  PanelPersistedStateSchema,
+  PANEL_STATE_VERSION,
+  type WritablePanelState,
   selectIsAgentListOpen,
   selectIsCompactFileExplorerOpen,
   setMobilePanelTarget,
@@ -163,12 +163,20 @@ const validatedPanelStorage = createValidatedPersistStorage(
     writeSchema,
     serialize: createPanelSerializer(),
     write: browserBackingStorage?.write,
+    read: browserBackingStorage?.read,
   },
 );
-type DiskPanelState = z.infer<typeof PanelPersistedStateSchema>;
 const panelStorage = browser
   ? deferWebPersistWrites(validatedPanelStorage, window)
   : validatedPanelStorage;
+
+function panelCatalogFromStorage(
+  catalog: Record<string, string[]> | PanelPathCatalog | undefined,
+  current: PanelPathCatalog,
+): PanelPathCatalog {
+  if (catalog instanceof PanelPathCatalog) return catalog;
+  return catalog ? PanelPathCatalog.fromRecord(catalog) : current;
+}
 
 export const usePanelStore = create<PanelState>()(
   persist(
@@ -301,13 +309,13 @@ export const usePanelStore = create<PanelState>()(
     }),
     {
       name: "panel-state",
-      version: 17,
+      version: PANEL_STATE_VERSION,
       storage: panelStorage,
       migrate: (persistedState, version) => migratePanelState(persistedState, version),
       partialize: projectPanelState,
       merge: (persisted, current) => {
         if (!persisted) return current;
-        const disk = persisted as DiskPanelState;
+        const disk = persisted as WritablePanelState;
         return {
           ...current,
           ...disk,
@@ -315,15 +323,18 @@ export const usePanelStore = create<PanelState>()(
             agentListOpen: disk.desktop?.agentListOpen ?? current.desktop.agentListOpen,
             focusModeEnabled: disk.desktop?.focusModeEnabled ?? current.desktop.focusModeEnabled,
           },
-          expandedPathsByWorkspace: disk.expandedPathsByWorkspace
-            ? PanelPathCatalog.fromRecord(disk.expandedPathsByWorkspace)
-            : current.expandedPathsByWorkspace,
-          diffCollapsedFoldersByWorkspace: disk.diffCollapsedFoldersByWorkspace
-            ? PanelPathCatalog.fromRecord(disk.diffCollapsedFoldersByWorkspace)
-            : current.diffCollapsedFoldersByWorkspace,
-          collapsedFilePathsByWorkspace: disk.collapsedFilePathsByWorkspace
-            ? PanelPathCatalog.fromRecord(disk.collapsedFilePathsByWorkspace)
-            : current.collapsedFilePathsByWorkspace,
+          expandedPathsByWorkspace: panelCatalogFromStorage(
+            disk.expandedPathsByWorkspace,
+            current.expandedPathsByWorkspace,
+          ),
+          diffCollapsedFoldersByWorkspace: panelCatalogFromStorage(
+            disk.diffCollapsedFoldersByWorkspace,
+            current.diffCollapsedFoldersByWorkspace,
+          ),
+          collapsedFilePathsByWorkspace: panelCatalogFromStorage(
+            disk.collapsedFilePathsByWorkspace,
+            current.collapsedFilePathsByWorkspace,
+          ),
         };
       },
     },
