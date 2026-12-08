@@ -14012,6 +14012,12 @@ test("a child an earlier runtime reported running is live activity only once the
     expect((await next.getProviderSubagent(parent.id, "provider-child"))?.status).toBe("running");
     expect(await next.listProviderSubagentActivity()).toEqual([]);
     expect(runtimeIsCollectable(next, parent.id)).toBe(true);
+    const unusedScope = {
+      [Symbol.iterator](): never {
+        throw new Error("Read parent scope with no running provider subagents");
+      },
+    };
+    expect(await next.listProviderSubagentActivity(unusedScope)).toEqual([]);
 
     nextClient.sessions[0]!.pushEvent(childReport("running"));
     await next.flush();
