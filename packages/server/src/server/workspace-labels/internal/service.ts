@@ -233,12 +233,13 @@ export class WorkspaceLabelService {
   async countAffectedWorkspaces(nameInput: string): Promise<number> {
     return this.exclusive(() => {
       const key = workspaceLabelKey(requireName(nameInput));
-      return this.catalog.commit((catalog, workspaces) => ({
-        labels: [...catalog],
-        workspaceUpdates: [],
-        result: [...workspaces.values()].filter((workspace) => workspaceHasLabel(workspace, key))
-          .length,
-      }));
+      return this.catalog.commit((catalog, workspaces) => {
+        let count = 0;
+        for (const workspace of workspaces.values()) {
+          if (workspaceHasLabel(workspace, key)) count++;
+        }
+        return { labels: [...catalog], workspaceUpdates: [], result: count };
+      });
     });
   }
 
@@ -269,7 +270,7 @@ function updateAssignmentLabels(
 }
 
 function workspaceHasLabel(workspace: PersistedWorkspaceRecord, key: string): boolean {
-  return (workspace.labels ?? []).some((label) => workspaceLabelKey(label) === key);
+  return workspace.labels?.some((label) => workspaceLabelKey(label) === key) ?? false;
 }
 
 function rewriteAssignments(
@@ -278,21 +279,21 @@ function rewriteAssignments(
   to?: string,
 ): PersistedWorkspaceRecord[] {
   const now = new Date().toISOString();
-  return [...workspaces.values()].flatMap((workspace) => {
-    const labels = workspace.labels ?? [];
-    if (!labels.some((label) => workspaceLabelKey(label) === fromKey)) return [];
+  const updates: PersistedWorkspaceRecord[] = [];
+  for (const workspace of workspaces.values()) {
+    const labels = workspace.labels;
+    if (!labels?.some((label) => workspaceLabelKey(label) === fromKey)) continue;
     const next = labels.flatMap((label) => {
       if (workspaceLabelKey(label) !== fromKey) return [label];
       return to ? [to] : [];
     });
-    return [
-      {
-        ...workspace,
-        labels: next.length > 0 ? next : undefined,
-        updatedAt: now,
-      },
-    ];
-  });
+    updates.push({
+      ...workspace,
+      labels: next.length > 0 ? next : undefined,
+      updatedAt: now,
+    });
+  }
+  return updates;
 }
 
 function requireName(raw: string): string {
