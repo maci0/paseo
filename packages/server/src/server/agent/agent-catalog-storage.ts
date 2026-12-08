@@ -262,7 +262,28 @@ export class SqliteAgentCatalog {
     );
   }
 
-  readTitledBatch(after: number, through: number, limit: number) {
+  readSparseSearchBatch(
+    after: number,
+    through: number,
+    limit: number,
+    placementMatches: readonly number[],
+  ) {
+    if (placementMatches.length > 0) {
+      return this.database.read((sql) =>
+        sql.all<{ position: number; record: string }>(
+          `SELECT position, record FROM agent_catalog_records WHERE position IN (
+            SELECT position FROM agent_catalog_records INDEXED BY agent_catalog_titled
+              WHERE position > ? AND position <= ? AND ${TITLED}
+            UNION SELECT value FROM json_each(?) WHERE value > ?
+          ) ORDER BY position LIMIT ?`,
+          after,
+          through,
+          JSON.stringify(placementMatches),
+          after,
+          limit,
+        ),
+      );
+    }
     return this.database.read((sql) =>
       sql.all<{ position: number; record: string }>(
         `SELECT position, record FROM agent_catalog_records INDEXED BY agent_catalog_titled
@@ -303,6 +324,20 @@ export class SqliteAgentCatalog {
       }
       return null;
     });
+  }
+
+  searchWorkspacePositions(workspaceId: string, through: number, limit: number): number[] {
+    return this.database.read((sql) =>
+      sql
+        .all<{ position: number }>(
+          `SELECT position FROM agent_catalog_records INDEXED BY agent_catalog_workspace
+            WHERE ${WORKSPACE} = ? AND position <= ? ORDER BY position LIMIT ?`,
+          workspaceId,
+          through,
+          limit,
+        )
+        .map(({ position }) => position),
+    );
   }
 
   hasLegacyHistoryDates(): boolean {
