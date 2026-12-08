@@ -314,7 +314,7 @@ describe("WorkspaceFilesSession", () => {
     ]);
   });
 
-  test("lists directory entries", async () => {
+  test.each([false, true])("lists directory entries with probeOnly=%s", async (probeOnly) => {
     const cwd = makeDir("workspace-files-list-");
     writeFileSync(join(cwd, "a.txt"), "alpha");
     const { subsystem, emitted } = makeSubsystem();
@@ -324,6 +324,7 @@ describe("WorkspaceFilesSession", () => {
       cwd,
       path: ".",
       mode: "list",
+      probeOnly,
       requestId: "req-list",
     });
 
@@ -333,7 +334,9 @@ describe("WorkspaceFilesSession", () => {
       throw new Error(`expected file_explorer_response, got ${message.type}`);
     }
     expect(message.payload.error).toBeNull();
-    expect(message.payload.directory).not.toBeNull();
+    expect(message.payload.directory?.entries.map((entry) => entry.name)).toEqual(
+      probeOnly ? [] : ["a.txt"],
+    );
   });
 
   test("reads file content inline when the client has no binary channel", async () => {
@@ -779,6 +782,26 @@ describe("WorkspaceFilesSession daemon state", () => {
 
     expect(emitted).toMatchObject([
       { type: "file_download_token_response", payload: { token: null, error: DENIED } },
+    ]);
+  });
+
+  test("filters daemon-state links from a parent workspace listing", async () => {
+    const machine = makeMachine();
+    const { subsystem, emitted } = makeSubsystem({ paseoHome: machine.home });
+
+    await subsystem.handleFileExplorerRequest({
+      type: "file_explorer_request",
+      cwd: machine.root,
+      path: "project",
+      mode: "list",
+      requestId: "req-list-project",
+    });
+
+    expect(emitted).toMatchObject([
+      {
+        type: "file_explorer_response",
+        payload: { error: null, directory: { entries: [{ name: "notes.txt" }] } },
+      },
     ]);
   });
 

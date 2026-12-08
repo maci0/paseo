@@ -23,6 +23,66 @@ function makeDirectoryEntry(name: string, path: string): ExplorerEntry {
 }
 
 describe("file explorer tree", () => {
+  it("sorts visible rows without mutating the directory listing", () => {
+    const entries = ["z", ".hidden", "a"].map((name) => makeDirectoryEntry(name, name));
+    const input = {
+      directories: new Map([[".", { path: ".", entries }]]),
+      expandedPaths: new Set<string>(),
+      sortOption: "name" as const,
+    };
+    expect(
+      flattenExplorerTree({ ...input, showHiddenFiles: false }).map(({ entry }) => entry.name),
+    ).toEqual(["a", "z"]);
+    expect(
+      flattenExplorerTree({ ...input, showHiddenFiles: true }).map(({ entry }) => entry.name),
+    ).toEqual([".hidden", "a", "z"]);
+    expect(entries.map(({ name }) => name)).toEqual(["z", ".hidden", "a"]);
+  });
+
+  it("sorts modified time within each entry kind and preserves ties", () => {
+    const older = { ...makeDirectoryEntry("a", "a"), kind: "file" as const };
+    const newer = { ...older, name: "z", path: "z", modifiedAt: "2026-06-01T10:00:00-02:00" };
+    const tie = { ...newer, name: "y", path: "y", modifiedAt: "2026-06-01T12:00:00Z" };
+    const folder = makeDirectoryEntry("src", "src");
+    const input = {
+      directories: new Map([[".", { path: ".", entries: [older, newer, tie, folder] }]]),
+      expandedPaths: new Set<string>(),
+      showHiddenFiles: true,
+    };
+    expect(
+      flattenExplorerTree({ ...input, sortOption: "name" }).map(({ entry }) => entry.name),
+    ).toEqual(["src", "a", "y", "z"]);
+    expect(
+      flattenExplorerTree({ ...input, sortOption: "modified" }).map(({ entry }) => entry.name),
+    ).toEqual(["src", "z", "y", "a"]);
+  });
+
+  it("reuses unchanged rows when expanding a directory and updates them for new listings", () => {
+    const directory = makeDirectoryEntry("src", "src");
+    const listing = { path: ".", entries: [directory] };
+    const childListing = { path: "src", entries: [makeDirectoryEntry("lib", "src/lib")] };
+    const input = {
+      directories: new Map([
+        [".", listing],
+        ["src", childListing],
+      ]),
+      sortOption: "name" as const,
+      showHiddenFiles: true,
+    };
+    const collapsed = flattenExplorerTree({ ...input, expandedPaths: new Set() });
+    const expanded = flattenExplorerTree({ ...input, expandedPaths: new Set(["src"]) });
+    expect(expanded).toHaveLength(2);
+    expect(expanded[0]).toBe(collapsed[0]);
+
+    const refreshed = { path: ".", entries: [makeDirectoryEntry("test", "test")] };
+    const rows = flattenExplorerTree({
+      ...input,
+      directories: new Map([[".", refreshed]]),
+      expandedPaths: new Set(),
+    });
+    expect(rows[0]?.entry).toBe(refreshed.entries[0]);
+  });
+
   it("flattens a deeply expanded tree without consuming the call stack", () => {
     const depth = 10_000;
     const directories = new Map<string, { path: string; entries: ExplorerEntry[] }>();
@@ -124,6 +184,24 @@ describe("file explorer tree", () => {
     expect(MAX_AUTO_EXPANDED_DIRECTORY_DEPTH).toBe(5);
     expect(requestedPaths).toEqual(paths.slice(0, 5));
     expect(expandedPaths).toEqual([".", ...paths.slice(0, 5)]);
+  });
+
+  it("does not inspect the root listing if only the root is expanded", async () => {
+    const rootDirectory = {
+      path: ".",
+      get entries(): ExplorerEntry[] {
+        throw new Error("Root entries should not be read");
+      },
+    };
+
+    await expect(
+      restoreExpandedDirectories({
+        rootDirectory,
+        persistedExpandedPaths: new Set(["."]),
+        showHiddenFiles: false,
+        requestDirectoryListing: async () => null,
+      }),
+    ).resolves.toEqual(["."]);
   });
 
   it("does not restore persisted descendants beneath a collapsed rendered directory", async () => {
@@ -273,20 +351,23 @@ describe("refreshExplorerDirectories", () => {
 });
 
 describe("revealing a file in the tree", () => {
-  function createTree(listings: Record<string, string[]>) {
+  function createTree(listings: Record<string, string[]>, cached: Record<string, string[]> = {}) {
     const listed: string[] = [];
     const expanded: string[] = [];
     let hiddenFilesShown = false;
+    const directory = (path: string, children: string[]) => ({
+      path,
+      entries: children.map((child) => makeDirectoryEntry(child.split("/").pop()!, child)),
+    });
     const host = {
       requestDirectoryListing: async (path: string) => {
         listed.push(path);
         const children = listings[path];
         if (!children) return null;
-        return {
-          path,
-          entries: children.map((child) => makeDirectoryEntry(child.split("/").pop()!, child)),
-        };
+        return directory(path, children);
       },
+      getCachedDirectory: (path: string) =>
+        cached[path] ? directory(path, cached[path]) : undefined,
       expandPaths: (paths: string[]) => expanded.push(...paths),
       showHiddenFiles: () => {
         hiddenFilesShown = true;
@@ -322,6 +403,18 @@ describe("revealing a file in the tree", () => {
     await expect(tree.reveal(".env")).resolves.toBe(true);
 
     expect(tree.hiddenFilesShown()).toBe(true);
+  });
+
+  it("reuses an ancestor only when its cached listing connects to the next folder", async () => {
+    const tree = createTree(
+      { src: ["src/data"], "src/data": ["src/data/report.csv"] },
+      { ".": ["src"], src: [], "src/data": ["src/data/old.csv"] },
+    );
+
+    await expect(tree.reveal("src/data/report.csv")).resolves.toBe(true);
+    expect(tree.listed).toEqual(["src", "src/data"]);
+    expect(tree.expanded).toEqual([".", "src", "src/data"]);
+    await expect(tree.reveal("src/data/old.csv")).resolves.toBe(false);
   });
 
   it("lists a directory and its ancestors once each, and says whether it is there", async () => {

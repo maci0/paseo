@@ -300,14 +300,12 @@ export class WorkspaceFilesSession {
     try {
       this.assertOutsideDaemonState(cwd, requestedPath);
       if (mode === "list") {
-        const listed = await listDirectoryEntries({
+        const directory = await listDirectoryEntries({
           root: cwd,
           relativePath: requestedPath,
+          probeOnly: request.probeOnly,
+          includeEntry: (entry) => !this.reachesDaemonState(cwd, entry.path),
         });
-        const directory = {
-          ...listed,
-          entries: listed.entries.filter((entry) => !this.reachesDaemonState(cwd, entry.path)),
-        };
 
         this.host.emit(
           {
