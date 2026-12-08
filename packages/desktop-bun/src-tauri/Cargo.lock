@@ -2456,7 +2456,7 @@ dependencies = [
 
 [[package]]
 name = "paseo-bun-desktop"
-version = "0.20.1-bun.25"
+version = "0.20.1-bun.26"
 dependencies = [
  "glib",
  "libc",
