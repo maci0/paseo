@@ -6,6 +6,7 @@ import { connectSeedClient } from "../support/helpers/seed-client";
 import { createTempGitRepo } from "../support/helpers/workspace";
 import { getServerId } from "../support/helpers/server-id";
 import { selectSidebarStatusGrouping } from "../support/helpers/sidebar";
+import { runWorkspaceActionFromCommandCenter } from "../support/helpers/command-center-workspace-actions";
 import { ensureExplorerSidebar } from "../support/helpers/workspace-tabs";
 
 const enabled = process.env.PASEO_SIDEBAR_INTERACTION_PERF_E2E === "1";
@@ -313,6 +314,13 @@ async function sampleExplorerResize(
   workspaceKey: string,
   sample: Awaited<ReturnType<typeof observeActions>>["sample"],
 ) {
+  if (process.env.PASEO_EXPLORER_RESIZE_SPLIT === "1") {
+    await runWorkspaceActionFromCommandCenter(page, "Split pane right");
+    await runWorkspaceActionFromCommandCenter(page, "Split pane down");
+    await expect(
+      page.getByTestId("workspace-split-resize-handle").filter({ visible: true }),
+    ).toHaveCount(2);
+  }
   const explorer = await ensureExplorerSidebar(page);
   const separator = page
     .getByTestId("workspace-explorer-sidebar-resize-handle")
