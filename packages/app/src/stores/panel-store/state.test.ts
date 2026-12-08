@@ -87,7 +87,11 @@ it("rejects invalid paths while importing browser fragments", async () => {
 
 it("opens only the requested encoded panel path group and preserves other groups on edit", () => {
   const original = PanelPathCatalog.fromRecord({ workspace: ["src"], other: ["docs"] });
-  const fragments = original.fragments()!;
+  const fragments = new Map(
+    [...original.fragments()!].flatMap(([id, part]) =>
+      part === undefined ? [] : [[id, part] as const],
+    ),
+  );
   expect(fragments.size).toBe(2);
   const catalog = PanelPathCatalog.fromEncodedGroups(fragments);
   expect(catalog.get("workspace")).toEqual(["src"]);
@@ -135,6 +139,7 @@ it("restores a fragmented browser panel snapshot into path catalogs", async () =
   const state = readSchema.parse(restored.state);
   expect(state.sidebarWidth).toBe(420);
   expect(state.expandedPathsByWorkspace).toBeInstanceOf(PanelPathCatalog);
+  await (state.expandedPathsByWorkspace as PanelPathCatalog).load("third");
   expect((state.expandedPathsByWorkspace as PanelPathCatalog).get("third")).toEqual(["docs"]);
   await first.removeItem("panel");
 });

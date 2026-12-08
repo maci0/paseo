@@ -29,7 +29,20 @@ function catalogFragments(field: string, parts: ReadonlyMap<string, string>) {
   return fragments;
 }
 
-async function decodeParts(parts: ReadonlyMap<string, string>): Promise<unknown> {
+function groupIds(field: string, ids: Iterable<string>) {
+  const groups = [];
+  for (const id of ids) {
+    if (!id.startsWith(field + ":")) continue;
+    const suffix = id.slice(field.length + 1);
+    if (/^\d+$/.test(suffix)) groups.push(Number(suffix));
+  }
+  return groups;
+}
+
+async function decodeParts(
+  parts: ReadonlyMap<string, string>,
+  remote?: { ids: string[]; read: (id: string) => Promise<string> },
+): Promise<unknown> {
   const header = parts.get("header");
   const footer = parts.get("footer");
   if (header === undefined || footer === undefined) return undefined;
@@ -42,6 +55,12 @@ async function decodeParts(parts: ReadonlyMap<string, string>): Promise<unknown>
   }
   for (const field of catalogFields) {
     if (!parts.has(field)) continue;
+    if (remote) {
+      metadata.state[field] = PanelPathCatalog.fromStoredGroups(groupIds(field, remote.ids), (id) =>
+        remote.read(`${field}:${id}`),
+      );
+      continue;
+    }
     const fragments = catalogFragments(field, parts);
     const catalog = parts.has(field + ":hashed")
       ? PanelPathCatalog.fromEncodedGroups(fragments)
@@ -63,8 +82,20 @@ export function createBrowserPanelBackingStorage(getLocal: () => Storage, indexe
         const raw = await fallback.getItem(key);
         return raw === null ? null : parseJson(raw);
       }
-      const parts = await storage.readParts(key);
-      return parts ? decodeParts(parts) : undefined;
+      const snapshot = await storage.readSnapshot(key, (ids) => {
+        const indexedFields = catalogFields.every(
+          (field) => !ids.includes(field) || ids.includes(field + ":hashed"),
+        );
+        return indexedFields ? ids.filter((id) => !/:\d+$/.test(id)) : ids;
+      });
+      if (!snapshot) return undefined;
+      const { ids, parts } = snapshot;
+      if (parts.size === ids.length) return decodeParts(parts);
+      if (parts.get("footer") !== `},"version":${PANEL_STATE_VERSION}}`) {
+        const full = await storage.readParts(key);
+        return full ? decodeParts(full) : undefined;
+      }
+      return decodeParts(parts, { ids, read: (id) => storage.readPart(key, id) });
     },
     write(key: string, value: StorageValue<WritablePanelState>) {
       const {
@@ -73,7 +104,9 @@ export function createBrowserPanelBackingStorage(getLocal: () => Storage, indexe
         collapsedFilePathsByWorkspace,
         ...metadata
       } = value.state;
-      const parts = new Map([["header", '{"state":' + JSON.stringify(metadata).slice(0, -1)]]);
+      const parts = new Map<string, string | undefined>([
+        ["header", '{"state":' + JSON.stringify(metadata).slice(0, -1)],
+      ]);
       let hasFields = Object.values(metadata).some((field) => field !== undefined);
       let length = 0;
       for (const [field, catalog] of [
@@ -94,12 +127,14 @@ export function createBrowserPanelBackingStorage(getLocal: () => Storage, indexe
           if (!first) parts.set(`${field}:separator:${id}`, ",");
           parts.set(`${field}:${id}`, fragment);
           first = false;
-          length += fragment.length;
+          length += fragment?.length ?? 0;
         }
         parts.set(field + ":end", "}");
       }
       parts.set("footer", value.version === undefined ? "}}" : `},"version":${value.version}}`);
-      return length >= PARTS_THRESHOLD || storage.hasParts(key)
+      return length >= PARTS_THRESHOLD ||
+        storage.hasParts(key) ||
+        [...parts.values()].includes(undefined)
         ? storage.writeParts(key, parts)
         : fallback.setItem(key, serialize(value));
     },
