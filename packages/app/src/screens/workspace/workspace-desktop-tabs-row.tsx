@@ -1220,8 +1220,9 @@ function ResolvedWorkspaceDesktopTabsRow({
       return next;
     });
   }, [currentTabLabelKeys]);
+  const hasMeasuredTabsContainer = tabsContainerWidth > 0;
   const publishMeasuredTrack = useCallback(() => {
-    if (tabsContainerWidth <= 0) {
+    if (!hasMeasuredTabsContainer) {
       return;
     }
     const labelWidths = completeWorkspaceTabLabelWidths(tabLabels, labelMeasurements);
@@ -1243,7 +1244,7 @@ function ResolvedWorkspaceDesktopTabsRow({
         labelWidths,
       };
     });
-  }, [labelMeasurements, tabLabelSignature, tabLabels, tabs, tabsContainerWidth]);
+  }, [hasMeasuredTabsContainer, labelMeasurements, tabLabelSignature, tabLabels, tabs]);
 
   useLayoutEffect(() => {
     publishMeasuredTrack();
