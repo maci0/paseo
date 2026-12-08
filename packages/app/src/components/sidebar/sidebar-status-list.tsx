@@ -180,6 +180,7 @@ export function SidebarStatusWorkspaceList({
     items: pinnedWorkspaces,
     selection: activeWorkspaceSelection,
     expanded: pinnedWorkspacesExpanded,
+    collapsed: pinnedCollapsed,
   });
 
   const visibleOrderInputRef = useRef({
@@ -465,6 +466,7 @@ function StatusGroupRows({
     items: group.rows,
     selection: activeWorkspaceSelection,
     expanded: workspacesExpanded,
+    collapsed,
     policy: STATUS_GROUP_VISIBILITY,
   });
 
