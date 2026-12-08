@@ -2,13 +2,14 @@ import os from "node:os";
 import path from "node:path";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync, readFileSync } from "node:fs";
 
-import { beforeEach, afterEach, describe, expect, test } from "vitest";
+import { beforeEach, afterEach, describe, expect, test, vi } from "vitest";
 
 import { createTestLogger } from "../test-utils/test-logger.js";
 import { writeJsonFileAtomic } from "./atomic-file.js";
 import { openDaemonDatabase, DatabaseSchemaTooNewError } from "./database/index.js";
 import { timelineSchema } from "./agent/timeline/index.js";
 import {
+  SqliteWorkspaceRegistryStorage,
   workspaceRegistrySchema,
   WORKSPACE_REGISTRY_READER_VERSION,
 } from "./workspace-registry-storage.js";
@@ -126,6 +127,7 @@ test("migrates a legacy workspace snapshot and persists only changed SQLite rows
     const database = openDaemonDatabase({ path: databasePath, modules, logger });
     try {
       const registry = new FileBackedWorkspaceRegistry(file, logger, { database });
+      expect(await registry.get("first")).toEqual(first);
       expect((await registry.listActive()).map(({ workspaceId }) => workspaceId)).toEqual([
         "first",
         "second",
@@ -143,14 +145,25 @@ test("migrates a legacy workspace snapshot and persists only changed SQLite rows
     }
 
     const reopened = openDaemonDatabase({ path: databasePath, modules, logger });
+    const scan = vi.spyOn(SqliteWorkspaceRegistryStorage.prototype, "readRecords");
     try {
       const registry = new FileBackedWorkspaceRegistry(file, logger, { database: reopened });
+      expect(await registry.get("first")).toBeNull();
+      expect(await registry.get("second")).toMatchObject({
+        title: "Updated",
+        archivedAt: first.updatedAt,
+      });
+      expect(await registry.listAtPath("/workspace")).toEqual([]);
+      expect((await registry.listAtPath("/moved/."))[0]?.workspaceId).toBe("second");
+      expect(scan).not.toHaveBeenCalled();
       expect(await registry.listAll()).toMatchObject([
         { workspaceId: "second", title: "Updated", archivedAt: first.updatedAt, cwd: "/moved" },
       ]);
       expect(await registry.listAtPath("/workspace")).toEqual([]);
       expect((await registry.listAtPath("/moved"))[0]?.workspaceId).toBe("second");
+      expect(scan).toHaveBeenCalledTimes(1);
     } finally {
+      scan.mockRestore();
       reopened.close();
     }
 
