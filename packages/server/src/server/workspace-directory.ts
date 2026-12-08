@@ -880,9 +880,7 @@ export class WorkspaceDirectory {
       Boolean(filter?.projectId?.trim()) ||
       hasQuery ||
       candidateRecords.length < activeRecords.length;
-    const requestedIds = isScoped
-      ? new Set(candidateRecords.map((workspace) => workspace.workspaceId))
-      : undefined;
+    const requestedIds = isScoped ? collectWorkspaceIds(candidateRecords) : undefined;
     if (preview && !hasQuery && sort.length === 1 && sort[0]?.key === "activity_at") {
       // Workspace previews have a null activity key. Rank persisted IDs before allocating previews.
       const page = await this.selectWorkspacePage(
@@ -1066,7 +1064,7 @@ export class WorkspaceDirectory {
     );
     if (!this.matchesProjectedPage(page.pagedEntries, selected)) return undefined;
 
-    const requested = new Set(records.map((row) => row.workspaceId));
+    const requested = collectWorkspaceIds(records);
     const previews = records.length
       ? await this.buildPagePreviews(selected, projects, requested, false, records)
       : [];
@@ -1175,6 +1173,12 @@ export class WorkspaceDirectory {
       },
     };
   }
+}
+
+function collectWorkspaceIds(records: readonly WorkspaceActivityRecord[]): Set<string> {
+  const ids = new Set<string>();
+  for (const record of records) ids.add(record.workspaceId);
+  return ids;
 }
 
 function activeProjectsById(projects: PersistedProjectRecord[]) {
