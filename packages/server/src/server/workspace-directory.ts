@@ -136,6 +136,8 @@ export interface WorkspaceDirectoryDeps {
     | "listActive"
     | "listActiveForProject"
     | "hasVisibleWorkspaceForProject"
+    | "listColdProjectActivity"
+    | "listColdObservationRecords"
     | "get"
     | "getMany"
     | "isPublicationDeferred"
@@ -302,10 +304,9 @@ function normalizeFetchWorkspacesFilter(
   };
 }
 
-function activeWorkspaceRecords(
-  workspaces: PersistedWorkspaceRecord[],
-  projects: PersistedProjectRecord[],
-): PersistedWorkspaceRecord[] {
+function activeWorkspaceRecords<
+  T extends Pick<PersistedWorkspaceRecord, "projectId" | "archivedAt">,
+>(workspaces: T[], projects: PersistedProjectRecord[]): T[] {
   const archivedProjects = new Set(
     projects.filter((project) => project.archivedAt).map((project) => project.projectId),
   );
@@ -974,9 +975,13 @@ export class WorkspaceDirectory {
   async listObservationTargets(
     signal?: AbortSignal,
   ): Promise<Pick<WorkspaceDescriptorPayload, "id" | "workspaceDirectory" | "workspaceKind">[]> {
+    const { workspaceRegistry, projectRegistry } = this.deps;
     const [workspaces, projects] = await Promise.all([
-      this.deps.workspaceRegistry.listActive(),
-      this.deps.projectRegistry.list(),
+      workspaceRegistry
+        .listColdObservationRecords?.(signal)
+        .then((projected) => projected ?? workspaceRegistry.listActive()) ??
+        workspaceRegistry.listActive(),
+      projectRegistry.list(),
     ]);
     const candidates = activeWorkspaceRecords(workspaces, projects).filter(
       (workspace) => !this.deps.workspaceRegistry.isPublicationDeferred?.(workspace.workspaceId),
