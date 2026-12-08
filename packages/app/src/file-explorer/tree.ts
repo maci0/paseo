@@ -203,7 +203,11 @@ function rowsForDirectory(
     return cached.rows;
   }
   const visibleEntries = filterVisibleExplorerEntries(directory.entries, showHiddenFiles);
-  const sortedEntries = sortExplorerEntries(visibleEntries, sortOption);
+  const sortableEntries =
+    visibleEntries === directory.entries && sortOption !== "modified"
+      ? visibleEntries.slice()
+      : visibleEntries;
+  const sortedEntries = sortExplorerEntries(sortableEntries, sortOption);
   const rows = sortedEntries.map((entry) => ({ entry, depth }));
   directoryRows.set(directory.entries, { depth, sortOption, showHiddenFiles, rows });
   return rows;
@@ -220,8 +224,7 @@ function sortExplorerEntries(entries: ExplorerEntry[], sortOption: SortOption): 
     });
     return dated.map(({ entry }) => entry);
   }
-  const sorted = [...entries];
-  sorted.sort((a, b) => {
+  return entries.sort((a, b) => {
     if (a.kind !== b.kind) {
       return a.kind === "directory" ? -1 : 1;
     }
@@ -232,7 +235,6 @@ function sortExplorerEntries(entries: ExplorerEntry[], sortOption: SortOption): 
         return b.size - a.size;
     }
   });
-  return sorted;
 }
 
 /**
