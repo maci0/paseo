@@ -57,6 +57,23 @@ test("known missing placements stay synchronous and skipped on later rows", asyn
   expect(load).toHaveBeenCalledTimes(1);
 });
 
+test("a late placement cannot overwrite a newer lookup after eviction", async () => {
+  let finish!: (value: ProjectPlacementPayload) => void;
+  const slow = new Promise<ProjectPlacementPayload>((resolve) => (finish = resolve));
+  let calls = 0;
+  const lookup = cacheAgentPagePlacements((id) => {
+    if (id !== "slow") return null;
+    return calls++ === 0 ? slow : null;
+  });
+  const original = lookup("slow");
+  for (let index = 0; index < 4096; index++) lookup(String(index));
+  expect(lookup("slow")).toBeNull();
+  finish(placement);
+  expect(await original).toBe(placement);
+  expect(lookup("slow")).toBeNull();
+  expect(calls).toBe(2);
+});
+
 test("a large synchronous search yields before reading every candidate", async () => {
   let yielded = false;
   setImmediate(() => {

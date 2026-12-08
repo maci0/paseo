@@ -18,9 +18,12 @@ type Entry = Extract<
 type Placement = ProjectPlacementPayload | null;
 type PlacementLookup = (workspaceId: string | undefined) => Placement | Promise<Placement>;
 const CANDIDATES_PER_TURN = 8192;
+const MAX_CACHED_PLACEMENTS = 4096;
 
 export function cacheAgentPagePlacements(load: PlacementLookup): PlacementLookup {
   const placements = new Map<string, Placement | Promise<Placement>>();
+  const insertionOrder: string[] = [];
+  let nextSlot = 0;
   return (id) => {
     if (!id) return null;
     const existing = placements.get(id);
@@ -29,10 +32,15 @@ export function cacheAgentPagePlacements(load: PlacementLookup): PlacementLookup
     const value =
       result instanceof Promise
         ? result.then((resolved) => {
-            placements.set(id, resolved);
+            if (placements.get(id) === value) placements.set(id, resolved);
             return resolved;
           })
         : result;
+    // Sparse searches can touch every workspace in a single request.
+    const evicted = insertionOrder[nextSlot];
+    if (evicted !== undefined) placements.delete(evicted);
+    insertionOrder[nextSlot] = id;
+    nextSlot = (nextSlot + 1) % MAX_CACHED_PLACEMENTS;
     placements.set(id, value);
     return value;
   };
