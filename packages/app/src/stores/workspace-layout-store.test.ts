@@ -468,6 +468,31 @@ describe("workspace-layout-store helpers", () => {
     expect(getFocusedBrowserId({ root, focusedPaneId: "right" })).toBe("browser-b-id");
   });
 
+  it("does not read tabs in other panes when resolving browser focus", () => {
+    const other = createPane({ id: "other", tabIds: ["agent"] });
+    if (other.kind !== "pane") throw new Error("Expected a pane");
+    Object.defineProperty(other.pane, "tabs", {
+      get: () => {
+        throw new Error("Unfocused tab contents should not be read");
+      },
+    });
+    const focused = createPane({
+      id: "focused",
+      tabIds: ["browser"],
+      targetsByTabId: { browser: { kind: "browser", browserId: "window" } },
+    });
+    const root: SplitNode = {
+      kind: "group",
+      group: {
+        id: "group",
+        direction: "horizontal",
+        children: [other, focused],
+        sizes: [0.5, 0.5],
+      },
+    };
+    expect(getFocusedBrowserId({ root, focusedPaneId: "focused" })).toBe("window");
+  });
+
   it("returns null when the focused pane active tab is not a browser", () => {
     const root = createPane({
       id: "main",
