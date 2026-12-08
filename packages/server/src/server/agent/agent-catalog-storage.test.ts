@@ -550,6 +550,18 @@ test("archive search skips untitled records only when placement cannot match", a
       return ids;
     };
     expect(await read(async () => false)).toEqual(["titled"]);
+    const controller = new AbortController();
+    const cancelledPlacement = vi.fn(async () => {
+      controller.abort();
+      return true;
+    });
+    const positions = vi.spyOn(catalog, "searchWorkspacePositions");
+    await expect(
+      storage.archivedListingBatches(undefined, cancelledPlacement, controller.signal),
+    ).rejects.toMatchObject({ name: "AbortError" });
+    expect(cancelledPlacement).toHaveBeenCalledTimes(1);
+    expect(positions).not.toHaveBeenCalled();
+
     expect(await read(async (workspaceId) => workspaceId === "one")).toEqual([
       "untitled",
       "titled",
