@@ -19,6 +19,7 @@ import {
   resolveEffectiveThinkingOptionId,
 } from "./agent-projections.js";
 import type { AgentStorage, StoredAgentRecord } from "./agent-storage.js";
+import { prepareAgentHistoryQuery } from "../agent-history-search.js";
 
 /**
  * Which background agents a discovery read admits. An agent is effectively background when
@@ -518,13 +519,28 @@ export class AgentDirectory {
   async archivedCandidateBatches(
     filter: AgentDirectoryFilter,
     byUpdatedAt?: Parameters<AgentStorage["archivedListingBatches"]>[0],
+    search?: {
+      query: string;
+      getPlacement: (
+        workspaceId: string | undefined,
+      ) => ProjectPlacementPayload | null | Promise<ProjectPlacementPayload | null>;
+    },
   ): Promise<
     | (AsyncIterable<AgentDirectoryCandidate[]> & {
         historyBoundary?: () => { updatedAt: number; id?: string };
       })
     | null
   > {
-    const records = await this.deps.storage.archivedListingBatches?.(byUpdatedAt);
+    const matches = search && prepareAgentHistoryQuery(search.query);
+    const records = await this.deps.storage.archivedListingBatches?.(
+      byUpdatedAt,
+      search && matches
+        ? async (workspaceId) => {
+            const project = await search.getPlacement(workspaceId);
+            return project !== null && matches({ agent: {}, project });
+          }
+        : undefined,
+    );
     if (!records) return null;
     const candidates = this.selectCandidateBatches(records, filter, null);
     return Object.assign(candidates, { historyBoundary: records.historyBoundary });

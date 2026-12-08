@@ -6702,6 +6702,7 @@ export class Session {
         chronological
           ? { through: typeof updatedAt === "number" ? updatedAt : undefined, id: cursor?.id }
           : undefined,
+        search ? { query: search, getPlacement: options.getPlacement } : undefined,
       );
       if (batches) return collectAgentDirectoryBatches({ ...options, batches });
     }
