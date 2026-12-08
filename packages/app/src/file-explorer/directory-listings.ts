@@ -13,6 +13,30 @@ type UpdateExplorerState = (
   update: (state: AgentFileExplorerState) => AgentFileExplorerState,
 ) => AgentFileExplorerState | null;
 
+function createExplorerState(): AgentFileExplorerState {
+  return {
+    listingGeneration: 0,
+    directories: new Map(),
+    isLoading: false,
+    lastError: null,
+    pendingRequest: null,
+    currentPath: ".",
+    history: ["."],
+    lastVisitedPath: ".",
+    selectedEntryPath: null,
+  };
+}
+
+export function updateExplorerWorkspaceEntry(
+  workspaces: Map<string, AgentFileExplorerState>,
+  key: string,
+  update: (state: AgentFileExplorerState) => AgentFileExplorerState,
+): Map<string, AgentFileExplorerState> {
+  const current = workspaces.get(key);
+  const next = update(current ?? createExplorerState());
+  return next === current ? workspaces : new Map(workspaces).set(key, next);
+}
+
 export async function reloadExplorerDirectoryBatch({
   paths,
   getState,
@@ -55,6 +79,7 @@ export async function reloadExplorerDirectoryBatch({
           published.set(path, listing);
         }
       }
+      if (directories === state.directories && lastError === state.lastError) return state;
       return { ...state, directories, lastError };
     });
     loaded.clear();
