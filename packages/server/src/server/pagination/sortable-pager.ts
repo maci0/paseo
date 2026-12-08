@@ -81,8 +81,9 @@ export class SortablePager<TItem, K extends string> {
     sort: readonly SortSpec<K>[],
     prefixSize: number,
     cursor?: DecodedCursor<K>,
+    signal?: AbortSignal,
   ): Promise<Iterable<TItem>> {
-    const prefix = await this.preparePrefix(items, sort, prefixSize, cursor);
+    const prefix = await this.preparePrefix(items, sort, prefixSize, cursor, signal);
     return this.withRankedPrefix(items, sort, cursor, prefix);
   }
 
@@ -91,12 +92,15 @@ export class SortablePager<TItem, K extends string> {
     sort: readonly SortSpec<K>[],
     prefixSize: number,
     cursor?: DecodedCursor<K>,
+    signal?: AbortSignal,
   ): Promise<RankedPrefix<TItem> | null> {
+    signal?.throwIfAborted();
     if (!this.canRankPrefix(items, sort, prefixSize)) return null;
     const scan = this.scanSingleKey(items, sort[0]!, prefixSize, cursor, RANK_BATCH_SIZE);
     let step = scan.next();
     while (!step.done) {
       await setImmediate();
+      signal?.throwIfAborted();
       step = scan.next();
     }
     return step.value;

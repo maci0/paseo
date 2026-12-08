@@ -341,10 +341,12 @@ export class AgentStorage {
   async archivedListingBatches(
     byUpdatedAt?: { through?: number; id?: string },
     untitledMayMatch?: (workspaceId: string | undefined) => Promise<boolean>,
+    signal?: AbortSignal,
   ): Promise<
     (AsyncIterable<StoredAgentRecord[]> & { historyBoundary?: () => HistoryBatchBoundary }) | null
   > {
     await this.initialize();
+    signal?.throwIfAborted();
     const catalog = this.catalogReady ? this.catalog : undefined;
     if (!catalog) return null;
     const batchSize = 2048;
@@ -377,6 +379,7 @@ export class AgentStorage {
           sqlIdOrder && cursorId && isSqlOrderedHistoryId(cursorId) ? cursorId : undefined;
         let limit = 256;
         for (;;) {
+          signal?.throwIfAborted();
           const rows = catalog.readHistoryBatch(before, afterId, through, limit);
           const last = rows.at(-1);
           if (!last) return;
@@ -394,6 +397,7 @@ export class AgentStorage {
     return (async function* () {
       let after = 0;
       for (;;) {
+        signal?.throwIfAborted();
         // A record may move to a matching workspace while the consumer handles a batch.
         const usePlan = searchPlan && catalog.mutationVersion === searchPlan.version;
         const rows = usePlan

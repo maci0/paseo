@@ -56,6 +56,7 @@ interface CollectOptions {
   getPlacement: PlacementLookup;
   filter?: AgentFilter;
   search?: string;
+  signal?: AbortSignal;
   matchesSearch?: ReturnType<typeof prepareAgentHistoryQuery> | null;
   acceptsCandidate?: (candidate: AgentDirectoryCandidate) => boolean;
   onMatch?: (
@@ -82,6 +83,7 @@ export async function collectAgentDirectorySearchPage<K extends string>({
     sort,
     Math.max(25, (options.limit + 1) * 2),
     cursor,
+    options.signal,
   );
   if (!prefix) {
     return collectAgentDirectoryPage({
@@ -151,6 +153,7 @@ export async function collectAgentDirectoryBatches<K extends string>({
   let placements = new Map<AgentDirectoryCandidate, ProjectPlacementPayload>();
   const size = options.limit + 1;
   const matchesSearch = options.search ? prepareAgentHistoryQuery(options.search) : null;
+  options.signal?.throwIfAborted();
   for await (const candidates of batches) {
     const previousSize = ranked.length;
     const ordered = !options.search;
@@ -168,6 +171,7 @@ export async function collectAgentDirectoryBatches<K extends string>({
         return ordered && ranked.length - previousSize === size;
       },
     });
+    options.signal?.throwIfAborted();
     if (ranked.length !== previousSize) {
       ranked = pager.take(ranked, sort, size);
       placements = new Map(ranked.map((candidate) => [candidate, placements.get(candidate)!]));
@@ -198,10 +202,12 @@ export async function collectAgentDirectoryPage({
   getPlacement,
   filter,
   search,
+  signal,
   matchesSearch = search ? prepareAgentHistoryQuery(search) : null,
   acceptsCandidate,
   onMatch,
 }: CollectOptions): Promise<Entry[]> {
+  signal?.throwIfAborted();
   const entries: Entry[] = [];
   const iterator = candidates[Symbol.iterator]();
   let candidatesThisTurn = 0;
@@ -249,6 +255,7 @@ export async function collectAgentDirectoryPage({
       pending.push(placementFor(following.value));
     }
     const resolved = await Promise.all(pending);
+    signal?.throwIfAborted();
     for (let index = 0; index < batch.length && !complete; index++) {
       append(batch[index]!, resolved[index]!);
     }
@@ -269,6 +276,7 @@ export async function collectAgentDirectoryPage({
       if (++candidatesThisTurn >= CANDIDATES_PER_TURN) {
         candidatesThisTurn = 0;
         await setImmediate();
+        signal?.throwIfAborted();
       }
     }
     return entries;
