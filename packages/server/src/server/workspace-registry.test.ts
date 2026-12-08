@@ -176,6 +176,15 @@ test("chooses the cached scan for a dense project and keeps indexed order", asyn
       "workspace-8199",
     ]);
     expect(indexReads).toHaveBeenCalledOnce();
+    database.write((sql) =>
+      sql.run(
+        "UPDATE workspace_registry_records SET id = ?, record = json_set(record, '$.workspaceId', ?) WHERE id = ?",
+        "123",
+        123,
+        "workspace-8198",
+      ),
+    );
+    expect(await cold.listColdProjectActivity("dense", 200)).toBeNull();
   } finally {
     indexReads.mockRestore();
     database.close();
