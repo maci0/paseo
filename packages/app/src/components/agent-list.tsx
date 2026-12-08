@@ -4,7 +4,7 @@ import {
   Text,
   Pressable,
   RefreshControl,
-  FlatList,
+  VirtualizedList,
   type ListRenderItem,
   type PressableStateCallbackType,
 } from "react-native";
@@ -14,6 +14,8 @@ import { StyleSheet, useUnistyles } from "react-native-unistyles";
 import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 import { useIsCompactFormFactor } from "@/constants/layout";
+import { isWeb } from "@/constants/platform";
+import type { IndexedRows } from "@/hooks/history-page-rows";
 import { useTimeAgo } from "@/hooks/use-time-ago";
 import { type AggregatedAgent } from "@/hooks/use-aggregated-agents";
 import { useSessionStore } from "@/stores/session-store";
@@ -26,8 +28,14 @@ import { ArchivedBadge } from "@/components/archived-badge";
 import { StatusBadge, type StatusBadgeVariant } from "@/components/ui/status-badge";
 import { findHighlightRanges } from "@/components/ui/highlighted-text-segments";
 
+import {
+  getHistoryDateRow,
+  indexHistoryDateRows,
+  type DateSectionKey,
+} from "./agent-list-date-sections";
+
 interface AgentListProps {
-  agents: AggregatedAgent[];
+  agents: IndexedRows<AggregatedAgent>;
   showCheckoutInfo?: boolean;
   isRefreshing?: boolean;
   onRefresh?: () => void;
@@ -39,49 +47,11 @@ interface AgentListProps {
   search?: string;
 }
 
-type DateSectionKey = "today" | "yesterday" | "thisWeek" | "thisMonth" | "older";
-
-const DATE_SECTION_ORDER = [
-  "today",
-  "yesterday",
-  "thisWeek",
-  "thisMonth",
-  "older",
-] as const satisfies readonly DateSectionKey[];
-
 const HISTORY_MATCH_OPTIONS = { typoTolerant: true } as const;
 
-type FlatListItem =
-  | { type: "header"; key: string; section: DateSectionKey }
-  | { type: "agent"; key: string; agent: AggregatedAgent };
-
-function deriveDateSectionKey(lastActivityAt: Date): DateSectionKey {
-  const now = new Date();
-  const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-  const yesterdayStart = new Date(todayStart.getTime() - 24 * 60 * 60 * 1000);
-  const activityStart = new Date(
-    lastActivityAt.getFullYear(),
-    lastActivityAt.getMonth(),
-    lastActivityAt.getDate(),
-  );
-
-  if (activityStart.getTime() >= todayStart.getTime()) {
-    return "today";
-  }
-  if (activityStart.getTime() >= yesterdayStart.getTime()) {
-    return "yesterday";
-  }
-
-  const diffTime = todayStart.getTime() - activityStart.getTime();
-  const diffDays = Math.floor(diffTime / (1000 * 60 * 60 * 24));
-  if (diffDays <= 7) {
-    return "thisWeek";
-  }
-  if (diffDays <= 30) {
-    return "thisMonth";
-  }
-  return "older";
-}
+type HistoryRow = ReturnType<typeof getHistoryDateRow<AggregatedAgent>>;
+const getHistoryRowCount = (data: ReturnType<typeof indexHistoryDateRows<AggregatedAgent>>) =>
+  data.length;
 
 function formatDateSectionLabel(t: TFunction, section: DateSectionKey): string {
   switch (section) {
@@ -206,6 +176,14 @@ function SessionRow({
     [isSelected],
   );
 
+  const rowStyle = useMemo(
+    () =>
+      isWeb
+        ? [styles.row, isSelected && styles.rowSelected, styles.rowWebInteraction]
+        : pressableStyle,
+    [isSelected, pressableStyle],
+  );
+
   const handlePress = useCallback(() => onPress(agent), [onPress, agent]);
   const handleLongPress = useCallback(() => onLongPress(agent), [onLongPress, agent]);
 
@@ -229,7 +207,7 @@ function SessionRow({
 
   return (
     <Pressable
-      style={pressableStyle}
+      style={rowStyle}
       onPress={handlePress}
       onLongPress={handleLongPress}
       accessibilityRole="button"
@@ -405,32 +383,11 @@ export function AgentList({
     setActionAgent(null);
   }, [actionAgent, actionClient, archiveAgent]);
 
-  const flatItems = useMemo((): FlatListItem[] => {
-    const buckets = new Map<DateSectionKey, AggregatedAgent[]>();
-    for (const agent of agents) {
-      const section = deriveDateSectionKey(agent.lastActivityAt);
-      const existing = buckets.get(section) ?? [];
-      existing.push(agent);
-      buckets.set(section, existing);
-    }
+  const historyRows = useMemo(() => indexHistoryDateRows(agents), [agents]);
 
-    const result: FlatListItem[] = [];
-    for (const section of DATE_SECTION_ORDER) {
-      const data = buckets.get(section);
-      if (!data || data.length === 0) {
-        continue;
-      }
-      result.push({ type: "header", key: `header:${section}`, section });
-      for (const agent of data) {
-        result.push({ type: "agent", key: `${agent.serverId}:${agent.id}`, agent });
-      }
-    }
-    return result;
-  }, [agents]);
-
-  const renderItem: ListRenderItem<FlatListItem> = useCallback(
+  const renderItem: ListRenderItem<HistoryRow> = useCallback(
     ({ item }) => {
-      if (item.type === "header") {
+      if ("section" in item) {
         return (
           <View style={styles.sectionHeading}>
             <Text style={styles.sectionTitle}>{formatDateSectionLabel(t, item.section)}</Text>
@@ -439,7 +396,7 @@ export function AgentList({
       }
       return (
         <SessionRow
-          agent={item.agent}
+          agent={item}
           search={search}
           isMobile={isMobile}
           selectedAgentId={selectedAgentId}
@@ -462,7 +419,11 @@ export function AgentList({
     ],
   );
 
-  const keyExtractor = useCallback((item: FlatListItem) => item.key, []);
+  const keyExtractor = useCallback(
+    (item: HistoryRow) =>
+      "section" in item ? `header:${item.section}` : `${item.serverId}:${item.id}`,
+    [],
+  );
 
   const refreshColors = useMemo(
     () => [theme.colors.foregroundMuted],
@@ -492,8 +453,10 @@ export function AgentList({
 
   return (
     <>
-      <FlatList
-        data={flatItems}
+      <VirtualizedList<HistoryRow>
+        data={historyRows}
+        getItem={getHistoryDateRow}
+        getItemCount={getHistoryRowCount}
         style={styles.list}
         contentContainerStyle={styles.listContent}
         keyExtractor={keyExtractor}
@@ -624,6 +587,12 @@ const styles = StyleSheet.create((theme) => ({
   },
   rowSelected: {
     backgroundColor: theme.colors.surfaceSelected,
+  },
+  rowWebInteraction: {
+    _web: {
+      _hover: { backgroundColor: theme.colors.surfaceHover },
+      _active: { backgroundColor: theme.colors.surfaceSelected },
+    },
   },
   rowHovered: {
     backgroundColor: theme.colors.surfaceHover,

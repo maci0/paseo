@@ -14,7 +14,7 @@ import { AgentList } from "@/components/agent-list";
 import { SearchField } from "@/components/ui/search-field";
 import { HostFilter } from "@/components/hosts/host-filter";
 import { ALL_HOSTS_OPTION_ID } from "@/components/hosts/host-picker";
-import { type AgentHistoryHostError, useAgentHistory } from "@/hooks/use-agent-history";
+import { type AgentHistoryHostError, useIndexedAgentHistory } from "@/hooks/use-agent-history";
 import { useDebouncedValue } from "@/hooks/use-debounced-value";
 import { useImportSession } from "@/hooks/use-import-session";
 import { useHosts } from "@/runtime/host-runtime";
@@ -91,7 +91,7 @@ function SessionsScreenContent() {
     hostErrors,
     loadMore,
     refreshAll,
-  } = useAgentHistory({
+  } = useIndexedAgentHistory({
     serverId: historyServerId,
     search,
   });

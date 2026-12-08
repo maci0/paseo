@@ -14,8 +14,10 @@ import {
   useHosts,
 } from "@/runtime/host-runtime";
 import { useSessionStore } from "@/stores/session-store";
-import { buildAgentDirectoryState } from "@/utils/agent-directory-sync";
+import { normalizeAgentSnapshot } from "@/utils/agent-snapshots";
+import { resolveProjectPlacement } from "@/utils/project-placement";
 import { agentHistoryQueryKey, allAgentHistoryQueryKey } from "./agent-history-query-key";
+import { createCachedHistoryPageIndex } from "./history-page-rows";
 
 const AGENT_HISTORY_PAGE_LIMIT = 200;
 const AGENT_HISTORY_SORT: NonNullable<FetchAgentHistoryOptions["sort"]> = [
@@ -82,6 +84,7 @@ export async function fetchAgentHistoryPage(input: {
   client: AgentHistoryClient;
   serverId: string;
   cursor: string | null;
+  serverLabel?: string;
   search?: string;
 }): Promise<AgentHistoryPage> {
   const payload = await input.client.fetchAgentHistory({
@@ -92,17 +95,14 @@ export async function fetchAgentHistoryPage(input: {
       : { limit: AGENT_HISTORY_PAGE_LIMIT },
   });
 
-  const { agents } = buildAgentDirectoryState({
-    serverId: input.serverId,
-    entries: payload.entries,
-  });
-  return {
-    isSearchTruncated: payload.searchTruncated === true,
-    agents: Array.from(agents.values(), (agent) => ({
+  const agents = new Map<string, AggregatedAgent>();
+  for (const entry of payload.entries) {
+    const agent = normalizeAgentSnapshot(entry.agent, input.serverId);
+    agents.set(agent.id, {
       id: agent.id,
       serverId: input.serverId,
-      serverLabel: input.serverId,
-      title: agent.title ?? null,
+      serverLabel: input.serverLabel ?? input.serverId,
+      title: agent.title,
       status: agent.status,
       turn: agent.turn,
       lastActivityAt: agent.lastActivityAt,
@@ -112,18 +112,27 @@ export async function fetchAgentHistoryPage(input: {
       pendingPermissionCount: agent.pendingPermissions.length,
       requiresAttention: agent.requiresAttention,
       attentionReason: agent.attentionReason,
-      attentionTimestamp: agent.attentionTimestamp ?? null,
-      archivedAt: agent.archivedAt ?? null,
+      attentionTimestamp: agent.attentionTimestamp,
+      archivedAt: agent.archivedAt,
       createdAt: agent.createdAt,
       labels: agent.labels,
-      projectPlacement: agent.projectPlacement,
-    })),
+      projectPlacement: resolveProjectPlacement({
+        projectPlacement: entry.project,
+        cwd: agent.cwd,
+      }),
+    });
+  }
+  return {
+    isSearchTruncated: payload.searchTruncated === true,
+    agents: [...agents.values()],
     pageInfo: payload.pageInfo,
   };
 }
 
-function sortByLatestActivity(agents: AggregatedAgent[]): AggregatedAgent[] {
-  return [...agents].sort((a, b) => b.lastActivityAt.getTime() - a.lastActivityAt.getTime());
+function compareLatestActivity(a: AggregatedAgent, b: AggregatedAgent): number {
+  const left = a.lastActivityAt.getTime();
+  const right = b.lastActivityAt.getTime();
+  return (Number.isNaN(right) ? -Infinity : right) - (Number.isNaN(left) ? -Infinity : left);
 }
 
 /**
@@ -180,6 +189,7 @@ export async function fetchAgentHistoryBatch(input: {
       const page = await fetchAgentHistoryPage({
         client: host.client,
         serverId: host.serverId,
+        serverLabel: host.serverLabel,
         cursor: cursorByServerId[host.serverId] ?? null,
         ...(input.search ? { search: input.search } : {}),
       });
@@ -205,14 +215,12 @@ export async function fetchAgentHistoryBatch(input: {
       : [],
   );
 
-  const agents = pages.flatMap(({ host, page }) =>
-    page.agents.map((agent) => Object.assign({}, agent, { serverLabel: host.serverLabel })),
-  );
+  const agents = pages.flatMap(({ page }) => page.agents);
   const pageInfoByServerId = Object.fromEntries(
     pages.map(({ host, page }) => [host.serverId, page.pageInfo]),
   );
   return {
-    agents: sortByLatestActivity(agents),
+    agents: agents.sort(compareLatestActivity),
     pageInfoByServerId,
     hostErrors,
     ...(input.search
@@ -221,7 +229,7 @@ export async function fetchAgentHistoryBatch(input: {
   };
 }
 
-export function useAgentHistory(options: {
+interface AgentHistoryOptions {
   serverId?: string | null;
   enabled?: boolean;
   search?: string;
@@ -232,7 +240,11 @@ export function useAgentHistory(options: {
   searchableHostsOnly?: boolean;
   /** Keep the previous query's results until the next query's arrive. */
   keepPreviousResults?: boolean;
-}): AgentHistoryResult {
+}
+
+const EMPTY_PAGES: AgentHistoryBatchPage[] = [];
+
+function useAgentHistoryPages(options: AgentHistoryOptions) {
   const { t } = useTranslation();
   const daemons = useHosts();
   const runtime = getHostRuntimeStore();
@@ -358,18 +370,10 @@ export function useAgentHistory(options: {
     void fetchNextPage();
   }, [enabled, fetchNextPage, hasNextPage, isFetchingNextPage, targetHosts.length]);
 
-  const agents = useMemo(() => {
-    const pages = data?.pages ?? [];
-    const historyAgents = pages.flatMap((page) => page.agents);
-    const labelledAgents = historyAgents.map((agent) =>
-      Object.assign({}, agent, {
-        serverLabel: serverLabelById.get(agent.serverId) ?? agent.serverLabel,
-      }),
-    );
-    return sortByLatestActivity(labelledAgents);
-  }, [data?.pages, serverLabelById]);
-  const isInitialLoad = isLoading && agents.length === 0;
-  const isRevalidating = isFetching && !isFetchingNextPage && agents.length > 0;
+  const pages = data?.pages ?? EMPTY_PAGES;
+  const hasAgents = pages.some((page) => page.agents.length > 0);
+  const isInitialLoad = isLoading && !hasAgents;
+  const isRevalidating = isFetching && !isFetchingNextPage && hasAgents;
   const isSearchTruncated = Boolean(search && data?.pages.some((page) => page.isSearchTruncated));
   const hostErrors = useMemo(
     () => collectAgentHistoryHostErrors({ pages: data?.pages ?? [], unreachableHosts }),
@@ -377,7 +381,8 @@ export function useAgentHistory(options: {
   );
 
   return {
-    agents,
+    pages,
+    serverLabelById,
     isLoading,
     isInitialLoad,
     isRevalidating,
@@ -391,4 +396,45 @@ export function useAgentHistory(options: {
     refreshAll,
     loadMore,
   };
+}
+
+function relabelAgent(agent: AggregatedAgent, serverLabels: ReadonlyMap<string, string>) {
+  const serverLabel = serverLabels.get(agent.serverId) ?? agent.serverLabel;
+  return agent.serverLabel === serverLabel ? agent : { ...agent, serverLabel };
+}
+
+export function useAgentHistory(options: AgentHistoryOptions): AgentHistoryResult {
+  const { pages, serverLabelById, ...result } = useAgentHistoryPages(options);
+  const agents = useMemo(() => {
+    const rows = pages.flatMap((page) =>
+      page.agents.map((agent) => relabelAgent(agent, serverLabelById)),
+    );
+    return pages.length > 1 ? rows.sort(compareLatestActivity) : rows;
+  }, [pages, serverLabelById]);
+  return { ...result, agents };
+}
+
+const getIndexedHistoryPages = createCachedHistoryPageIndex(
+  (page: AgentHistoryBatchPage) => page.agents,
+  compareLatestActivity,
+);
+
+export function useIndexedAgentHistory(options: AgentHistoryOptions) {
+  const { pages, serverLabelById, ...result } = useAgentHistoryPages(options);
+  const rows = useMemo(() => getIndexedHistoryPages(pages), [pages]);
+  const agents = useMemo(() => {
+    const relabeled = new WeakMap<AggregatedAgent, AggregatedAgent>();
+    return {
+      length: rows.length,
+      getRow(index: number) {
+        const agent = rows.getRow(index);
+        const cached = relabeled.get(agent);
+        if (cached) return cached;
+        const row = relabelAgent(agent, serverLabelById);
+        if (row !== agent) relabeled.set(agent, row);
+        return row;
+      },
+    };
+  }, [rows, serverLabelById]);
+  return { ...result, agents };
 }

@@ -2,6 +2,7 @@ import { memo, useCallback, useEffect, useMemo, useState, useSyncExternalStore }
 import { Pressable, Text, View, type PointerEvent as RNPointerEvent } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
 import { useReducedMotion } from "react-native-reanimated";
+import { useTranslation } from "react-i18next";
 import { inlineUnistylesStyle } from "@/styles/unistyles-inline-style";
 import { CHAT_OUTLINE_RAIL_LEFT, CHAT_OUTLINE_RAIL_WIDTH } from "./geometry";
 import { createChatOutlineHoverIntent } from "./hover-intent";
@@ -25,8 +26,11 @@ const PREVIEW_GAP = 4;
 export const ChatOutlineRail = memo(function ChatOutlineRail({
   prompts,
   activePrompt,
+  loadOlder,
+  loadNewer,
   onJumpToPrompt,
 }: ChatOutlineRailProps) {
+  const { t } = useTranslation();
   const [hoveredIndex, setHoveredIndex] = useState<number | null>(null);
   const [focusedIndex, setFocusedIndex] = useState<number | null>(null);
   const activeSeq = useSyncExternalStore(activePrompt.subscribe, activePrompt.getActiveSeq);
@@ -73,31 +77,50 @@ export const ChatOutlineRail = memo(function ChatOutlineRail({
   return (
     <View
       style={styles.rail}
-      role="tablist"
       testID="chat-outline-rail"
       onPointerEnter={handlePointerEnterRail}
       onPointerMove={handlePointerMoveRail}
       onPointerLeave={handlePointerLeaveRail}
     >
-      {prompts.map((prompt, index) => (
-        <ChatOutlineTick
-          key={prompt.seq}
-          index={index}
-          seq={prompt.seq}
-          preview={prompt.preview}
-          label={`${index + 1} of ${prompts.length}: ${prompt.preview}`}
-          isActive={prompt.seq === activeSeq}
-          hasAttention={index === attentionIndex}
-          magnification={
-            prefersReducedMotion || attentionIndex === null
-              ? 0
-              : promptTickMagnification(index - attentionIndex)
-          }
-          onHover={handlePointerEnterTick}
-          onFocusChange={handleFocusChange}
-          onJumpToPrompt={onJumpToPrompt}
-        />
-      ))}
+      {loadOlder ? (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={t("agentStream.outlineOlder")}
+          onPress={loadOlder}
+        >
+          <Text style={styles.pageArrow}>↑</Text>
+        </Pressable>
+      ) : null}
+      <View role="tablist" style={styles.ticks}>
+        {prompts.map((prompt, index) => (
+          <ChatOutlineTick
+            key={prompt.seq}
+            index={index}
+            seq={prompt.seq}
+            preview={prompt.preview}
+            label={`${index + 1} of ${prompts.length}: ${prompt.preview}`}
+            isActive={prompt.seq === activeSeq}
+            hasAttention={index === attentionIndex}
+            magnification={
+              prefersReducedMotion || attentionIndex === null
+                ? 0
+                : promptTickMagnification(index - attentionIndex)
+            }
+            onHover={handlePointerEnterTick}
+            onFocusChange={handleFocusChange}
+            onJumpToPrompt={onJumpToPrompt}
+          />
+        ))}
+      </View>
+      {loadNewer ? (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={t("agentStream.outlineNewer")}
+          onPress={loadNewer}
+        >
+          <Text style={styles.pageArrow}>↓</Text>
+        </Pressable>
+      ) : null}
     </View>
   );
 });
@@ -175,6 +198,11 @@ const ChatOutlineTick = memo(function ChatOutlineTick({
 });
 
 const styles = StyleSheet.create((theme) => ({
+  pageArrow: {
+    color: theme.colors.foreground,
+    fontSize: theme.fontSize.sm,
+    paddingHorizontal: theme.spacing[1],
+  },
   rail: {
     position: "absolute",
     left: RAIL_LEFT,
@@ -187,6 +215,10 @@ const styles = StyleSheet.create((theme) => ({
   },
   // Slots tile the rail with no gaps, so every pixel of the column belongs to a prompt even
   // when a long conversation squeezes them well below their resting height.
+  ticks: {
+    flexShrink: 1,
+    alignItems: "center",
+  },
   slot: {
     width: RAIL_WIDTH,
     flexBasis: SLOT_HEIGHT,

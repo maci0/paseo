@@ -3,6 +3,8 @@ import type { ActivePromptSource, ChatOutlinePrompt } from "./model";
 export interface ChatOutlineRailProps {
   prompts: ChatOutlinePrompt[];
   activePrompt: ActivePromptSource;
+  loadOlder?: () => void;
+  loadNewer?: () => void;
   onJumpToPrompt: (seq: number) => void;
 }
 
