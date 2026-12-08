@@ -123,6 +123,18 @@ test("chooses the cached scan for a dense project and keeps indexed order", asyn
     const registry = new FileBackedWorkspaceRegistry(file, logger, { database });
     await registry.listAll();
     const cold = new FileBackedWorkspaceRegistry(file, logger, { database });
+    const visibleLookupPlan = database.read((sql) =>
+      sql.all<{ detail: string }>(
+        `EXPLAIN QUERY PLAN SELECT id FROM workspace_registry_records
+         WHERE coalesce(json_extract(record, '$.archivedAt'), '') = ''
+           AND json_extract(record, '$.projectId') = ?
+           AND coalesce(json_extract(record, '$.background'), 0) = 0`,
+        "sparse",
+      ),
+    );
+    expect(
+      visibleLookupPlan.some(({ detail }) => detail.includes("workspace_registry_visible_project")),
+    ).toBe(true);
     expect(await cold.hasVisibleWorkspaceForProject("missing")).toBe(false);
     expect(await cold.hasVisibleWorkspaceForProject("sparse")).toBe(true);
     await registry.update("workspace-8199", (record) => ({ ...record, background: true }));
@@ -283,6 +295,25 @@ test("migrates a legacy workspace snapshot and persists only changed SQLite rows
     } finally {
       scan.mockRestore();
       reopened.close();
+    }
+
+    // An additive lookup index does not strand a registry on downgrade.
+    const previousRegistry = {
+      ...workspaceRegistrySchema,
+      migrations: workspaceRegistrySchema.migrations.slice(0, 3),
+    };
+    const compatibleReader = openDaemonDatabase({
+      path: databasePath,
+      modules: [timelineSchema, previousRegistry],
+      logger,
+    });
+    try {
+      const registry = new FileBackedWorkspaceRegistry(file, logger, {
+        database: compatibleReader,
+      });
+      expect(await registry.hasVisibleWorkspaceForProject("other-project")).toBe(true);
+    } finally {
+      compatibleReader.close();
     }
 
     expect(timelineSchema.migrations.length).toBeGreaterThanOrEqual(
