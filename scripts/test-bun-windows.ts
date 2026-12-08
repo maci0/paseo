@@ -4,6 +4,7 @@ import { mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
+import { smokeDirectoryPlugin } from "./test-bun-plugin";
 
 assert.equal(process.platform, "win32");
 const dist = path.resolve(import.meta.dir, "../dist");
@@ -38,6 +39,7 @@ writeFileSync(
   path.join(home, "config.json"),
   JSON.stringify({
     version: 1,
+    pluginsEnabled: true,
     daemon: { listen: address, relay: { enabled: false }, mcp: { enabled: false } },
     features: {
       webUi: { enabled: true },
@@ -100,6 +102,7 @@ try {
   assert.equal((await (await fetch(ready.url + "/__paseo_ui/health")).json()).framework, "elysia");
   assert.deepEqual(JSON.parse(cli(["--host", new URL(ready.url).host, "ls", "--json"])), []);
   assert.equal((await fetch(`http://${address}/`)).status, 200);
+  smokeDirectoryPlugin(cli, temporary, address);
   const terminal = JSON.parse(
     cli(["--host", address, "terminal", "create", "--cwd", temporary, "--json"]),
   );
@@ -120,7 +123,9 @@ try {
   }
   assert.match(output, /paseo-aot-terminal-ok/);
   cli(["--host", address, "terminal", "kill", terminal.id]);
-  console.log("PASS Windows relocated native AOT CLI, daemon, providers, web assets and ConPTY");
+  console.log(
+    "PASS Windows relocated native AOT CLI, daemon, providers, directory plugin installation, web assets and ConPTY",
+  );
 } catch (error) {
   console.error("Windows native smoke failure:", error);
   for (const name of ["daemon.log", "terminal-worker.log"]) {
