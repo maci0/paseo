@@ -3620,8 +3620,8 @@ export class AgentManager {
   private async cancelRunningProviderSubagents(parentAgentId: string): Promise<void> {
     const running = this.runningProviderSubagents.get(parentAgentId);
     this.runningProviderSubagents.delete(parentAgentId);
-    for (const subagent of await this.providerSubagents.list(parentAgentId)) {
-      if (!running?.has(subagent.id)) continue;
+    if (!running?.size) return;
+    for (const subagent of await this.providerSubagents.list(parentAgentId, running)) {
       const event = await this.providerSubagents.apply(parentAgentId, subagent.provider, {
         type: "upsert",
         id: subagent.id,

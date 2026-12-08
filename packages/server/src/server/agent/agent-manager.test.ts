@@ -23,6 +23,7 @@ import {
 } from "./agent-manager.js";
 import { AgentStorage, parseStoredAgentRecord } from "./agent-storage.js";
 import { AgentTimeline, createStoredAgentTimeline } from "./timeline/index.js";
+import { ProviderSubagentStore } from "./provider-subagents/store.js";
 import { DeferredTimelineBackend, openTestTimelineDatabase } from "./timeline/testing.js";
 import { AgentTurnStartCanceledError } from "./agent-sdk-types.js";
 import { ForegroundPromptStart } from "./agent-run-state.js";
@@ -13939,7 +13940,10 @@ test("explicit close cancels running provider subagents before resume", async ()
         status: "completed",
       },
     });
+    const list = vi.spyOn(ProviderSubagentStore.prototype, "list");
+    onTestFinished(() => list.mockRestore());
     await manager.closeAgent(parent.id);
+    expect(list).toHaveBeenCalledExactlyOnceWith(parent.id, new Set(["provider-child-running"]));
     await ensureAgentLoaded(parent.id, {
       agentManager: manager,
       agentStorage: storage,
