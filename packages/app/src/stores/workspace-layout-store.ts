@@ -77,6 +77,7 @@ import { isSheetTabModified, resolveCompactSheetPolicy } from "@/workspace-tabs/
 import { panelResourceKey, type CompactSheetPolicy } from "@/panels/panel-manifest";
 import { createValidatedPersistStorage } from "@/storage/validated-persist-storage";
 import { deferWebPersistWrites } from "@/storage/deferred-web-persist-storage";
+import { createWorkspaceLayoutOverflowStorage } from "@/storage/workspace-layout-overflow";
 import { isWeb } from "@/constants/platform";
 import { panelTargetSupportsHostForWorkspaceKey } from "@/plugins/workspace-panels/locations";
 import {
@@ -416,23 +417,20 @@ function migrateVersionOneWorkspaceLayout(input: {
 }
 
 function migrateWorkspaceLayoutPersistedState(
-  persistedState: unknown,
+  persistedState: WorkspaceLayoutPersistedState,
   version: number,
   ids: WorkspaceLayoutIdSource,
-): z.infer<typeof WorkspaceLayoutPersistedStateSchema> {
-  const result = WorkspaceLayoutPersistedStateSchema.safeParse(persistedState);
-  if (!result.success || version >= WORKSPACE_LAYOUT_PERSIST_VERSION) {
-    return result.success ? result.data : { layoutByWorkspace: {} };
-  }
+): WorkspaceLayoutPersistedState {
+  if (version >= WORKSPACE_LAYOUT_PERSIST_VERSION) return persistedState;
 
   const layoutByWorkspace: Record<string, WorkspaceLayout> = {};
   const explorerPaneIdByWorkspace: Record<string, string | null> = {};
-  const sidePaneIdByWorkspace = { ...result.data.sidePaneIdByWorkspace };
-  for (const [workspaceKey, layout] of Object.entries(result.data.layoutByWorkspace)) {
+  const sidePaneIdByWorkspace = { ...persistedState.sidePaneIdByWorkspace };
+  for (const [workspaceKey, layout] of Object.entries(persistedState.layoutByWorkspace)) {
     const migrated = migrateVersionOneWorkspaceLayout({
       layout,
-      legacyExplorerPaneId: result.data.explorerPaneIdByWorkspace?.[workspaceKey],
-      rememberedSidePaneId: result.data.sidePaneIdByWorkspace?.[workspaceKey],
+      legacyExplorerPaneId: persistedState.explorerPaneIdByWorkspace?.[workspaceKey],
+      rememberedSidePaneId: persistedState.sidePaneIdByWorkspace?.[workspaceKey],
       ids,
     });
     layoutByWorkspace[workspaceKey] = migrated.layout;
@@ -441,7 +439,7 @@ function migrateWorkspaceLayoutPersistedState(
   }
 
   return {
-    ...result.data,
+    ...persistedState,
     layoutByWorkspace,
     explorerPaneIdByWorkspace,
     sidePaneIdByWorkspace,
@@ -1209,19 +1207,29 @@ export function createWorkspaceLayoutStore(
   ids: WorkspaceLayoutIdSource = defaultWorkspaceLayoutIds,
   storage: StateStorage = AsyncStorage,
 ) {
-  const validatedStorage = createValidatedPersistStorage(
-    storage,
-    WorkspaceLayoutPersistedStateSchema,
-    {
-      skipUnchanged: true,
-      writeSchema: createWorkspaceLayoutWriteSchema(),
-      serialize: createWorkspaceLayoutSerializer(),
-    },
-  );
-  const persistence =
-    isWeb && storage === AsyncStorage && typeof window !== "undefined"
-      ? deferWebPersistWrites(validatedStorage, window)
-      : validatedStorage;
+  const validatedReads = new WeakSet<object>();
+  const readSchema = WorkspaceLayoutPersistedStateSchema.transform((state) => {
+    validatedReads.add(state);
+    return state;
+  });
+  function readPersistedState(state: unknown): WorkspaceLayoutPersistedState | undefined {
+    // Replaced persist adapters can still return an unvalidated state.
+    if (typeof state === "object" && state !== null && validatedReads.has(state)) {
+      return state as WorkspaceLayoutPersistedState;
+    }
+    return readSchema.safeParse(state).data;
+  }
+  const browser = isWeb && storage === AsyncStorage && typeof window !== "undefined";
+  const backing =
+    browser && typeof indexedDB !== "undefined"
+      ? createWorkspaceLayoutOverflowStorage(() => window.localStorage, indexedDB)
+      : storage;
+  const validatedStorage = createValidatedPersistStorage(backing, readSchema, {
+    skipUnchanged: true,
+    writeSchema: createWorkspaceLayoutWriteSchema(),
+    serialize: createWorkspaceLayoutSerializer(),
+  });
+  const persistence = browser ? deferWebPersistWrites(validatedStorage, window) : validatedStorage;
   return create<WorkspaceLayoutStore>()(
     persist(
       (set, get) => ({
@@ -2490,22 +2498,25 @@ export function createWorkspaceLayoutStore(
         name: "workspace-layout-state",
         version: WORKSPACE_LAYOUT_PERSIST_VERSION,
         storage: persistence,
-        migrate: (persistedState, version) =>
-          migrateWorkspaceLayoutPersistedState(persistedState, version, ids),
+        migrate: (persistedState, version) => {
+          const state = readPersistedState(persistedState);
+          const migrated = state
+            ? migrateWorkspaceLayoutPersistedState(state, version, ids)
+            : { layoutByWorkspace: {} };
+          validatedReads.add(migrated);
+          return migrated;
+        },
         partialize: createPersistedStateProjection(),
         merge: (persistedState, currentState) => {
-          const result = WorkspaceLayoutPersistedStateSchema.safeParse(persistedState);
-          if (!result.success) {
+          const state = readPersistedState(persistedState);
+          if (!state) {
             return currentState;
           }
           const layoutByWorkspace: Record<string, WorkspaceLayout> = {};
           const explorerSidebarPaneIdByWorkspace: Record<string, string | null> = {
-            ...(result.data.explorerSidebarPaneIdByWorkspace ??
-              result.data.explorerPaneIdByWorkspace),
+            ...(state.explorerSidebarPaneIdByWorkspace ?? state.explorerPaneIdByWorkspace),
           };
-          for (const [workspaceKey, persistedLayout] of Object.entries(
-            result.data.layoutByWorkspace,
-          )) {
+          for (const [workspaceKey, persistedLayout] of Object.entries(state.layoutByWorkspace)) {
             const restoredLayout = restoreWorkspaceLayout(
               stripEphemeralTabsFromLayout(persistedLayout),
               resolveExplorerSidebarPaneId(
@@ -2528,23 +2539,20 @@ export function createWorkspaceLayoutStore(
             ...currentState,
             layoutByWorkspace,
             pinnedAgentIdsByWorkspace: Object.fromEntries(
-              Object.entries(result.data.pinnedAgentIdsByWorkspace ?? {}).map(([key, agentIds]) => [
+              Object.entries(state.pinnedAgentIdsByWorkspace ?? {}).map(([key, agentIds]) => [
                 key,
                 new Set(agentIds),
               ]),
             ),
-            splitSizesByWorkspace: result.data.splitSizesByWorkspace ?? {},
+            splitSizesByWorkspace: state.splitSizesByWorkspace ?? {},
             explorerSidebarWidthByWorkspace:
-              result.data.explorerSidebarWidthByWorkspace ??
+              state.explorerSidebarWidthByWorkspace ??
               convertLegacyExplorerSidebarRatios(
-                result.data.explorerSidebarRatioByWorkspace ??
-                  result.data.sidePanelRatioByWorkspace ??
-                  {},
+                state.explorerSidebarRatioByWorkspace ?? state.sidePanelRatioByWorkspace ?? {},
               ),
             explorerSidebarPaneIdByWorkspace,
-            sidePaneIdByWorkspace: result.data.sidePaneIdByWorkspace ?? {},
-            pullRequestTabAutoOpenedByWorkspace:
-              result.data.pullRequestTabAutoOpenedByWorkspace ?? {},
+            sidePaneIdByWorkspace: state.sidePaneIdByWorkspace ?? {},
+            pullRequestTabAutoOpenedByWorkspace: state.pullRequestTabAutoOpenedByWorkspace ?? {},
           };
         },
       },
