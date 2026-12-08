@@ -822,6 +822,25 @@ describe("deriveProjectStatusBucket", () => {
     expect(deriveProjectStatusBucket({ workspaces: [], sessions: {} })).toBe("done");
   });
 
+  it("skips later workspace lookups when a workspace needs input", () => {
+    const first = sessionWith({ workspaces: [projectWorkspace("ws-1", "needs_input")] });
+    const sessions = {
+      srv: first,
+      get later(): never {
+        throw new Error("A later workspace cannot outrank needs input");
+      },
+    };
+    expect(
+      deriveProjectStatusBucket({
+        workspaces: [
+          workspacePlacement({ workspaceId: "ws-1" }),
+          workspacePlacement({ workspaceId: "ws-2", serverId: "later" }),
+        ],
+        sessions,
+      }),
+    ).toBe("needs_input");
+  });
+
   it("is done when every workspace is done", () => {
     expect(
       deriveProjectStatusBucket({

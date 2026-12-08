@@ -204,39 +204,25 @@ export function deriveProjectStatusBucket(input: {
   sessions: Record<string, ProjectStatusSession | undefined>;
   pendingCreateAttempts?: Record<string, PendingCreateAttempt>;
 }): SidebarStateBucket {
-  const workspaceIdsByServer = new Map<string, string[]>();
-  for (const placement of input.workspaces) {
-    const existing = workspaceIdsByServer.get(placement.serverId);
-    if (existing) {
-      existing.push(placement.workspaceId);
-    } else {
-      workspaceIdsByServer.set(placement.serverId, [placement.workspaceId]);
-    }
-  }
-
-  const buckets: SidebarStateBucket[] = [];
-  for (const [serverId, workspaceIds] of workspaceIdsByServer) {
-    const session = input.sessions[serverId];
-    if (!session) continue;
-    for (const workspaceId of workspaceIds) {
+  function* workspaceStatuses(): Iterable<SidebarStateBucket> {
+    for (const { serverId, workspaceId } of input.workspaces) {
+      const session = input.sessions[serverId];
+      if (!session) continue;
       const workspaceKey = resolveWorkspaceMapKeyByIdentity({
         workspaces: session.workspaces,
         workspaceId,
       });
       const workspace = workspaceKey ? session.workspaces.get(workspaceKey) : undefined;
       if (!workspace) continue;
-      buckets.push(
-        deriveEffectiveWorkspaceStatus({
-          serverId,
-          workspace,
-          pendingCreateAttempts: input.pendingCreateAttempts,
-          workspaceAgentActivity: session.workspaceAgentActivity,
-        }).status,
-      );
+      yield deriveEffectiveWorkspaceStatus({
+        serverId,
+        workspace,
+        pendingCreateAttempts: input.pendingCreateAttempts,
+        workspaceAgentActivity: session.workspaceAgentActivity,
+      }).status;
     }
   }
-
-  return aggregateSidebarStateBuckets(buckets);
+  return aggregateSidebarStateBuckets(workspaceStatuses());
 }
 
 /** One bounded projection per sidebar; unchanged placements survive project reordering. */
