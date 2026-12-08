@@ -277,6 +277,7 @@ class FileBackedRegistry<TRecord extends RegistryRecord> {
   }
 
   async initialize(): Promise<void> {
+    if (this.coldStorage()) return;
     await this.load();
   }
 
@@ -296,15 +297,19 @@ class FileBackedRegistry<TRecord extends RegistryRecord> {
   }
 
   async listActive(): Promise<TRecord[]> {
+    const storage = this.coldStorage();
+    if (storage) {
+      const records: TRecord[] = [];
+      storage.readRecords((record) => records.push(this.schema.parse(record)), true);
+      return records;
+    }
     await this.load();
     return Array.from(this.activeIds, (id) => this.cache.get(id)!);
   }
 
   async get(id: string): Promise<TRecord | null> {
-    if (!this.loaded && !this.loadPromise && this.storage?.exists()) {
-      const record = this.storage.readRecord(id);
-      return record === undefined ? null : this.schema.parse(record);
-    }
+    const storage = this.coldStorage();
+    if (storage) return this.readStoredRecord(storage, id);
     await this.load();
     return this.cache.get(id) ?? null;
   }
@@ -314,8 +319,9 @@ class FileBackedRegistry<TRecord extends RegistryRecord> {
     getPath: (record: TRecord) => string,
   ): Promise<TRecord[]> {
     const target = resolvePath(cwd);
-    if (!this.loaded && !this.loadPromise && this.storage?.exists()) {
-      return this.storage.recordsAtPath(target).map((record) => this.schema.parse(record));
+    const storage = this.coldStorage();
+    if (storage) {
+      return storage.recordsAtPath(target).map((record) => this.schema.parse(record));
     }
     await this.load();
     if (!this.storage)
@@ -326,6 +332,16 @@ class FileBackedRegistry<TRecord extends RegistryRecord> {
       if (record) records.push(record);
     }
     return records;
+  }
+
+  private coldStorage(): SqliteWorkspaceRegistryStorage<TRecord> | undefined {
+    if (!this.loaded && !this.loadPromise && this.storage?.exists()) return this.storage;
+    return undefined;
+  }
+
+  private readStoredRecord(storage: SqliteWorkspaceRegistryStorage<TRecord>, id: string) {
+    const record = storage.readRecord(id);
+    return record === undefined ? null : this.schema.parse(record);
   }
 
   async upsert(record: TRecord): Promise<void> {
@@ -362,7 +378,10 @@ class FileBackedRegistry<TRecord extends RegistryRecord> {
     updater: (existing: TRecord | null) => { next: TRecord | null; result: TResult },
   ): Promise<TResult> {
     return this.withMutation(async () => {
-      const existing = this.cache.get(id) ?? null;
+      const coldStorage = this.loaded ? undefined : this.storage;
+      const existing = coldStorage
+        ? this.readStoredRecord(coldStorage, id)
+        : (this.cache.get(id) ?? null);
       const { next, result } = updater(existing);
       if (next === existing) return result;
       if (this.storage) {
@@ -376,9 +395,9 @@ class FileBackedRegistry<TRecord extends RegistryRecord> {
         if (next && !existing) records.push(next);
         await this.writeRecords(this.filePath, records);
       }
-      if (this.applyRecord(id, next)) this.rebuildActiveIndex();
+      if (!coldStorage && this.applyRecord(id, next)) this.rebuildActiveIndex();
       return result;
-    });
+    }, true);
   }
 
   private applyRecord(id: string, next: TRecord | null): boolean {
@@ -494,7 +513,10 @@ class FileBackedRegistry<TRecord extends RegistryRecord> {
     return this.withMutation(async () => read(this.cache));
   }
 
-  private async withMutation<TResult>(mutate: () => Promise<TResult>): Promise<TResult> {
+  private async withMutation<TResult>(
+    mutate: () => Promise<TResult>,
+    allowColdStorage = false,
+  ): Promise<TResult> {
     const previous = this.mutationQueue;
     let release!: () => void;
     this.mutationQueue = new Promise<void>((resolve) => {
@@ -502,7 +524,7 @@ class FileBackedRegistry<TRecord extends RegistryRecord> {
     });
     await previous;
     try {
-      await this.load();
+      if (!allowColdStorage || !this.coldStorage()) await this.load();
       if (this.mutationsBlockedUntilRestart) {
         throw new Error("Workspace registry mutations are blocked until daemon restart");
       }
