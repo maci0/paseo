@@ -69,7 +69,7 @@ interface ChildEntry {
   viaSymlink: boolean;
 }
 
-interface RawChildEntry {
+export interface RawChildEntry {
   name: string;
   kind: DirectorySuggestionKind | "symlink";
 }
@@ -91,12 +91,13 @@ interface TraversedEntry extends ChildEntry {
   depth: number;
 }
 
-interface RankedEntry extends DirectorySuggestionEntry {
+export interface RankedEntry extends DirectorySuggestionEntry {
   matchTier: number;
   segmentIndex: number;
   matchOffset: number;
   fuzzyScore: number;
   depth: number;
+  basename?: string;
 }
 
 interface RankFields {
@@ -136,6 +137,78 @@ const NO_FUZZY_SCORE = Number.MAX_SAFE_INTEGER;
 const NO_MATCH_TIER = 5;
 
 const DEFAULT_SEARCH_DEADLINE_MS = 5_000;
+
+const localeCollator = new Intl.Collator();
+const compareCollated = localeCollator.compare;
+const resolvedLocaleCollation = localeCollator.resolvedOptions();
+const canUseSimpleAsciiSort =
+  (resolvedLocaleCollation.locale === "en" ||
+    resolvedLocaleCollation.locale.startsWith("en-") ||
+    resolvedLocaleCollation.locale === "und") &&
+  resolvedLocaleCollation.usage === "sort" &&
+  resolvedLocaleCollation.sensitivity === "variant" &&
+  !resolvedLocaleCollation.ignorePunctuation &&
+  !resolvedLocaleCollation.numeric &&
+  resolvedLocaleCollation.collation === "default";
+
+const SIMPLE_ASCII_PRIMARY = (() => {
+  const table = new Uint8Array(128);
+  let weight = 1;
+  for (const ch of "_-./0123456789") {
+    table[ch.charCodeAt(0)] = weight++;
+  }
+  for (let code = 97; code <= 122; code += 1) {
+    table[code] = weight;
+    table[code - 32] = weight;
+    weight += 1;
+  }
+  return table;
+})();
+
+const NON_SIMPLE_ASCII = /[^-./0-9a-z]/;
+
+function compareCodeUnitStrings(left: string, right: string): number {
+  if (left === right) return 0;
+  return left < right ? -1 : 1;
+}
+
+function compareLocaleStrings(left: string, right: string): number {
+  if (left === right) return 0;
+  if (canUseSimpleAsciiSort) {
+    const leftCode = left.charCodeAt(0);
+    const rightCode = right.charCodeAt(0);
+    if (leftCode !== rightCode && leftCode < 128 && rightCode < 128) {
+      const leftPrimary = SIMPLE_ASCII_PRIMARY[leftCode]!;
+      const rightPrimary = SIMPLE_ASCII_PRIMARY[rightCode]!;
+      if (leftPrimary !== 0 && rightPrimary !== 0 && leftPrimary !== rightPrimary) {
+        return leftPrimary - rightPrimary;
+      }
+    }
+  }
+  return compareCollated(left, right);
+}
+
+export function compareRawChildEntries(left: RawChildEntry, right: RawChildEntry): number {
+  return compareLocaleStrings(left.name, right.name);
+}
+
+function compareRawChildEntriesSimpleAscii(left: RawChildEntry, right: RawChildEntry): number {
+  return compareCodeUnitStrings(left.name, right.name);
+}
+
+export function sortRawChildEntries(entries: RawChildEntry[]): RawChildEntry[] {
+  let allSimpleAscii = canUseSimpleAsciiSort;
+  if (allSimpleAscii) {
+    for (let index = 0; index < entries.length; index += 1) {
+      if (NON_SIMPLE_ASCII.test(entries[index]!.name)) {
+        allSimpleAscii = false;
+        break;
+      }
+    }
+  }
+  entries.sort(allSimpleAscii ? compareRawChildEntriesSimpleAscii : compareRawChildEntries);
+  return entries;
+}
 
 export const WORKSPACE_SEARCH_HIDDEN_DIRECTORIES = [
   ".agents",
@@ -440,6 +513,23 @@ function insertRankedEntry(
   if (ranked.length > limit) ranked.pop();
 }
 
+function getRankedEntryBasename(entry: RankedEntry): string {
+  let basename = entry.basename;
+  if (basename === undefined) {
+    basename = path.basename(entry.path);
+    entry.basename = basename;
+  }
+  return basename;
+}
+
+export function compareBrowseRank(left: RankedEntry, right: RankedEntry): number {
+  if (left === right) return 0;
+  // A stable rank tie previously inherited the input's name ordering.
+  return (
+    compareRank(left, right) ||
+    compareLocaleStrings(getRankedEntryBasename(left), getRankedEntryBasename(right))
+  );
+}
 async function searchTree(
   input: SearchInput,
   start: WalkStart = { visiblePath: input.root, resolvedPath: input.root },
@@ -575,7 +665,14 @@ function rankSuggestion(
   if (entry.kind === "directory" && !input.includeDirectories) return null;
   if (entry.kind === "file" && !input.includeFiles) return null;
   const query = input.plan.normalizedQuery;
-  if (blankQueryRank) return { ...blankQueryRank, path: entry.visiblePath, kind: entry.kind };
+  if (blankQueryRank) {
+    return {
+      ...blankQueryRank,
+      path: entry.visiblePath,
+      kind: entry.kind,
+      basename: entry.name,
+    };
+  }
   if (
     query &&
     input.matchMode === "suffix" &&
@@ -603,6 +700,7 @@ function rank(entry: TraversedEntry, input: SearchInput): RankedEntry {
     kind: entry.kind,
     ...rankFields,
     depth: relativePath === "." ? 0 : segments.length,
+    basename: entry.name,
   };
 }
 
@@ -710,13 +808,17 @@ function sortAndFormat(
   limit: number,
 ): DirectorySuggestionEntry[] {
   const unique = new Map<string, RankedEntry>();
+  let allSimpleAscii = canUseSimpleAsciiSort;
   for (const entry of entries) {
+    if (allSimpleAscii && NON_SIMPLE_ASCII.test(entry.path)) {
+      allSimpleAscii = false;
+    }
     const key = `${entry.kind}:${entry.path}`;
     const existing = unique.get(key);
     if (!existing || compareRank(entry, existing) < 0) unique.set(key, entry);
   }
   return [...unique.values()]
-    .sort(compareRank)
+    .sort(allSimpleAscii ? compareRankSimpleAscii : compareRank)
     .slice(0, limit)
     .map((entry) => formatEntry(entry, root, format));
 }
@@ -732,7 +834,8 @@ function formatEntry(
   };
 }
 
-function compareRank(left: RankedEntry, right: RankedEntry): number {
+export function compareRank(left: RankedEntry, right: RankedEntry): number {
+  if (left === right) return 0;
   return (
     left.matchTier - right.matchTier ||
     left.segmentIndex - right.segmentIndex ||
@@ -740,7 +843,20 @@ function compareRank(left: RankedEntry, right: RankedEntry): number {
     left.fuzzyScore - right.fuzzyScore ||
     left.depth - right.depth ||
     compareKinds(left.kind, right.kind) ||
-    left.path.localeCompare(right.path)
+    compareLocaleStrings(left.path, right.path)
+  );
+}
+
+function compareRankSimpleAscii(left: RankedEntry, right: RankedEntry): number {
+  if (left === right) return 0;
+  return (
+    left.matchTier - right.matchTier ||
+    left.segmentIndex - right.segmentIndex ||
+    left.matchOffset - right.matchOffset ||
+    left.fuzzyScore - right.fuzzyScore ||
+    left.depth - right.depth ||
+    compareKinds(left.kind, right.kind) ||
+    compareCodeUnitStrings(left.path, right.path)
   );
 }
 
@@ -883,9 +999,9 @@ async function* readChildren(directory: string, input: SearchInput): AsyncGenera
         : ([] as FilesystemEntry[]),
     );
     if (!listing) return;
-    rawEntries = listing
-      .filter((entry): entry is RawChildEntry => entry.kind !== "other")
-      .sort((left, right) => left.name.localeCompare(right.name));
+    rawEntries = sortRawChildEntries(
+      listing.filter((entry): entry is RawChildEntry => entry.kind !== "other"),
+    );
     if (CAN_VALIDATE_DIRECTORY_CACHE_FROM_METADATA) {
       directoryListCache.set(directory, {
         modifiedAtMs: directoryInfo.mtimeMs,
