@@ -7,6 +7,8 @@ import {
   copyPiSessionFileWithCwd,
   listPiImportableSessions,
   readPiImportSessionConfig,
+  type RankedSessionFile,
+  selectTopRankedSessionFiles,
 } from "./session-descriptor.js";
 
 async function writeSession(root: string, lines: unknown[]): Promise<string> {
@@ -462,5 +464,152 @@ test.skipIf(process.platform === "win32")("workspace filtering accepts a symlink
     expect(sessions).toEqual([expect.objectContaining({ providerHandleId: file, cwd })]);
   } finally {
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+function baselineSelectTopRankedSessionFiles(
+  entries: readonly RankedSessionFile[],
+  limit?: number,
+): RankedSessionFile[] {
+  const sorted = entries
+    .slice()
+    .sort((left, right) => right.mtime.getTime() - left.mtime.getTime());
+  if (limit === undefined) {
+    return sorted;
+  }
+  const maxResults = Math.floor(limit);
+  if (!(maxResults > 0)) {
+    return [];
+  }
+  return sorted.slice(0, maxResults);
+}
+
+function makeRankedEntry(index: number, mtimeMs: number): RankedSessionFile {
+  return {
+    file: `/sessions/project-${index % 8}/session-${index}.jsonl`,
+    mtime: new Date(mtimeMs),
+  };
+}
+
+function createMulberry32(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+test("selectTopRankedSessionFiles handles empty, single, and non-positive limits", () => {
+  expect(selectTopRankedSessionFiles([], 20)).toEqual([]);
+  expect(selectTopRankedSessionFiles([], undefined)).toEqual([]);
+
+  const single = [makeRankedEntry(0, 1_700_000_000_000)];
+  expect(selectTopRankedSessionFiles(single, 0)).toEqual([]);
+  expect(selectTopRankedSessionFiles(single, -5)).toEqual([]);
+  expect(selectTopRankedSessionFiles(single, Number.NaN)).toEqual([]);
+  expect(selectTopRankedSessionFiles(single, 1)).toEqual(single);
+  expect(selectTopRankedSessionFiles(single, 500)).toEqual(single);
+  expect(selectTopRankedSessionFiles(single, undefined)).toEqual(single);
+});
+
+test("selectTopRankedSessionFiles matches baseline across limits 0, 1, 20, 500, >N, and undefined", () => {
+  const rand = createMulberry32(0x1a2b3c4d);
+  const baseMs = 1_730_000_000_000;
+  const entries = Array.from({ length: 1_200 }, (_, i) =>
+    makeRankedEntry(i, baseMs + Math.floor(rand() * 100_000) * 1000),
+  );
+  const snapshot = entries.slice();
+
+  for (const limit of [0, 1, 2, 20, 500, 600, 601, 1_200, 2_500, undefined]) {
+    const actual = selectTopRankedSessionFiles(entries, limit);
+    const expected = baselineSelectTopRankedSessionFiles(entries, limit);
+    expect(actual).toEqual(expected);
+  }
+
+  expect(entries).toEqual(snapshot);
+});
+
+test("selectTopRankedSessionFiles preserves stable tie-breaking for equal mtimes", () => {
+  const entries = [
+    makeRankedEntry(0, 1_000),
+    makeRankedEntry(1, 2_000),
+    makeRankedEntry(2, 2_000),
+    makeRankedEntry(3, 3_000),
+    makeRankedEntry(4, 2_000),
+    makeRankedEntry(5, 3_000),
+    makeRankedEntry(6, 3_000),
+    makeRankedEntry(7, 1_000),
+    makeRankedEntry(8, 3_000),
+    makeRankedEntry(9, 2_000),
+  ];
+
+  for (const limit of [1, 2, 3, 4, 5, 6, 10, 20, undefined]) {
+    expect(selectTopRankedSessionFiles(entries, limit)).toEqual(
+      baselineSelectTopRankedSessionFiles(entries, limit),
+    );
+  }
+});
+
+test("selectTopRankedSessionFiles matches baseline with NaN dates in every position", () => {
+  const datasets: RankedSessionFile[][] = [
+    [
+      makeRankedEntry(0, Number.NaN),
+      makeRankedEntry(1, 1_000),
+      makeRankedEntry(2, 3_000),
+      makeRankedEntry(3, 2_000),
+      makeRankedEntry(4, 4_000),
+      makeRankedEntry(5, 5_000),
+    ],
+    [
+      makeRankedEntry(0, 1_000),
+      makeRankedEntry(1, Number.NaN),
+      makeRankedEntry(2, 3_000),
+      makeRankedEntry(3, 2_000),
+      makeRankedEntry(4, 4_000),
+      makeRankedEntry(5, 5_000),
+    ],
+    [
+      makeRankedEntry(0, 1_000),
+      makeRankedEntry(1, 3_000),
+      makeRankedEntry(2, 2_000),
+      makeRankedEntry(3, 4_000),
+      makeRankedEntry(4, Number.NaN),
+      makeRankedEntry(5, 5_000),
+    ],
+    [
+      makeRankedEntry(0, Number.NaN),
+      makeRankedEntry(1, Number.NaN),
+      makeRankedEntry(2, Number.NaN),
+    ],
+  ];
+
+  for (const entries of datasets) {
+    for (const limit of [0, 1, 2, 3, 5, 10, undefined]) {
+      expect(selectTopRankedSessionFiles(entries, limit)).toEqual(
+        baselineSelectTopRankedSessionFiles(entries, limit),
+      );
+    }
+  }
+});
+
+test("selectTopRankedSessionFiles matches baseline on ascending, descending, and heavy-ties inputs", () => {
+  const rand = createMulberry32(0x9e3779b9);
+  const baseMs = 1_730_000_000_000;
+  const ascending = Array.from({ length: 1_500 }, (_, i) => makeRankedEntry(i, baseMs + i * 1_000));
+  const descending = Array.from({ length: 1_500 }, (_, i) =>
+    makeRankedEntry(i, baseMs + (1_500 - i) * 1_000),
+  );
+  const heavyTies = Array.from({ length: 1_500 }, (_, i) =>
+    makeRankedEntry(i, baseMs + Math.floor(rand() * 8) * 60_000),
+  );
+
+  for (const entries of [ascending, descending, heavyTies]) {
+    for (const limit of [1, 20, 500, 1_500, undefined]) {
+      expect(selectTopRankedSessionFiles(entries, limit)).toEqual(
+        baselineSelectTopRankedSessionFiles(entries, limit),
+      );
+    }
   }
 });
