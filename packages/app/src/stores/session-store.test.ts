@@ -4,13 +4,19 @@ import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import type { WorkspaceDescriptorPayload } from "@getpaseo/protocol/messages";
 
 import {
+  areServerCapabilitiesEqual,
+  areServerInfoFeaturesEqual,
+  getSessionAgentBase,
+  isSessionServerInfoUnchanged,
   normalizeWorkspaceDescriptor,
+  projectAgentMapWithOverlays,
   selectAgentLoadingWait,
   selectAgentSentMessages,
   selectAgentTurnPresentation,
   selectAgentTimelineState,
   useSessionStore,
   type Agent,
+  type DaemonServerInfo,
   type WorkspaceDescriptor,
 } from "./session-store";
 import type { StreamItem } from "../types/stream";
@@ -1000,5 +1006,385 @@ describe("updateSessionServerInfo", () => {
     const updated = useSessionStore.getState().sessions["test-server"]?.serverInfo;
     expect(updated?.passwordConfigured).toBe(true);
     expect(updated?.localCredentialAuth).toBe(true);
+  });
+});
+
+describe("overlay projection optimization and reference semantics", () => {
+  it("preserves overlaid agent identity and avoids re-running overlays on unrelated changedAgentId updates", () => {
+    const store = useSessionStore.getState();
+    initializeTestSession();
+    const overlaidBase: Agent = { ...createTestAgent("agent-overlay"), thinkingOptionId: "low" };
+    const other: Agent = { ...createTestAgent("agent-other"), title: "initial" };
+    store.setAgents(
+      "test-server",
+      new Map<string, Agent>([
+        [overlaidBase.id, overlaidBase],
+        [other.id, other],
+      ]),
+    );
+
+    const overlayFn = vi.fn((agent: Agent) => ({ ...agent, thinkingOptionId: "high" }));
+    store.setAgentOverlay("test-server", overlaidBase.id, overlayFn);
+    expect(overlayFn).toHaveBeenCalledTimes(1);
+
+    const before = useSessionStore.getState().sessions["test-server"]!;
+    const overlaidBefore = before.agents.get(overlaidBase.id);
+
+    let returnedMap: Map<string, Agent> | null = null;
+    store.setAgents(
+      "test-server",
+      (prev) => {
+        const next = new Map(prev);
+        next.set(other.id, { ...prev.get(other.id)!, title: "updated" });
+        returnedMap = next;
+        return next;
+      },
+      other.id,
+    );
+
+    const after = useSessionStore.getState().sessions["test-server"]!;
+    expect(after.agents).toBe(returnedMap);
+    expect(after.agents.get(overlaidBase.id)).toBe(overlaidBefore);
+    expect(after.agents.get(overlaidBase.id)?.thinkingOptionId).toBe("high");
+    expect(after.agents.get(other.id)?.title).toBe("updated");
+    expect(after.agentOverlays).toBe(before.agentOverlays);
+    expect(after.agentOverlayBases).toBe(before.agentOverlayBases);
+    expect(getSessionAgentBase("test-server", overlaidBase.id)).toBe(overlaidBase);
+    expect(overlayFn).toHaveBeenCalledTimes(1);
+  });
+
+  it("uses cached base view for updater without changedAgentId and avoids copying on no-op", () => {
+    const store = useSessionStore.getState();
+    initializeTestSession();
+    const overlaidBase: Agent = { ...createTestAgent("agent-overlay"), thinkingOptionId: "low" };
+    const other: Agent = { ...createTestAgent("agent-other"), title: "initial" };
+    store.setAgents(
+      "test-server",
+      new Map<string, Agent>([
+        [overlaidBase.id, overlaidBase],
+        [other.id, other],
+      ]),
+    );
+
+    const overlayFn = vi.fn((agent: Agent) => ({ ...agent, thinkingOptionId: "high" }));
+    store.setAgentOverlay("test-server", overlaidBase.id, overlayFn);
+    const before = useSessionStore.getState().sessions["test-server"]!;
+
+    // No-op updater sees the un-overlaid base value and does not copy `before.agents`.
+    const iterateSpy = vi.spyOn(before.agents, Symbol.iterator);
+    try {
+      store.setAgents("test-server", (prev) => {
+        expect(prev.get(overlaidBase.id)).toBe(overlaidBase);
+        return prev;
+      });
+      expect(iterateSpy).not.toHaveBeenCalled();
+    } finally {
+      iterateSpy.mockRestore();
+    }
+    expect(useSessionStore.getState().sessions["test-server"]).toBe(before);
+
+    // Unrelated update without changedAgentId sees base view, keeps overlaid entry identity, and skips overlay re-run.
+    const overlaidBefore = before.agents.get(overlaidBase.id);
+    store.setAgents("test-server", (prev) => {
+      expect(prev.get(overlaidBase.id)).toBe(overlaidBase);
+      const next = new Map(prev);
+      next.set(other.id, { ...other, title: "v2" });
+      return next;
+    });
+
+    const after = useSessionStore.getState().sessions["test-server"]!;
+    expect(after.agents.get(overlaidBase.id)).toBe(overlaidBefore);
+    expect(after.agents.get(other.id)?.title).toBe("v2");
+    expect(after.agentOverlays).toBe(before.agentOverlays);
+    expect(after.agentOverlayBases).toBe(before.agentOverlayBases);
+    expect(overlayFn).toHaveBeenCalledTimes(1);
+  });
+
+  it("updates base and re-applies overlay when the overlaid agent itself changes", () => {
+    const store = useSessionStore.getState();
+    initializeTestSession();
+    const overlaidBase = {
+      ...createTestAgent("agent-overlay"),
+      thinkingOptionId: "low",
+      title: "v1",
+    };
+    store.setAgents("test-server", new Map([[overlaidBase.id, overlaidBase]]));
+    store.setAgentOverlay("test-server", overlaidBase.id, (agent) => ({
+      ...agent,
+      thinkingOptionId: "high",
+    }));
+
+    const updatedServerAgent = { ...overlaidBase, title: "v2" };
+    store.setAgents(
+      "test-server",
+      (prev) => {
+        // Even with changedAgentId === overlaidBase.id, updater must see the un-overlaid base.
+        expect(prev.get(overlaidBase.id)).toBe(overlaidBase);
+        const next = new Map(prev);
+        next.set(overlaidBase.id, updatedServerAgent);
+        return next;
+      },
+      overlaidBase.id,
+    );
+
+    const session = useSessionStore.getState().sessions["test-server"]!;
+    expect(session.agents.get(overlaidBase.id)?.title).toBe("v2");
+    expect(session.agents.get(overlaidBase.id)?.thinkingOptionId).toBe("high");
+    expect(session.agentOverlayBases.get(overlaidBase.id)).toBe(updatedServerAgent);
+  });
+
+  it("drops overlay when an overlaid agent is removed, archived, or switches provider", () => {
+    const store = useSessionStore.getState();
+    initializeTestSession();
+    const a1 = { ...createTestAgent("a1"), thinkingOptionId: "low" };
+    const a2 = { ...createTestAgent("a2"), thinkingOptionId: "low" };
+    const a3 = { ...createTestAgent("a3"), thinkingOptionId: "low" };
+    store.setAgents(
+      "test-server",
+      new Map([
+        [a1.id, a1],
+        [a2.id, a2],
+        [a3.id, a3],
+      ]),
+    );
+    for (const id of [a1.id, a2.id, a3.id]) {
+      store.setAgentOverlay("test-server", id, (agent) => ({
+        ...agent,
+        thinkingOptionId: "high",
+      }));
+    }
+
+    // Remove a1
+    store.setAgents(
+      "test-server",
+      (prev) => {
+        const next = new Map(prev);
+        next.delete(a1.id);
+        return next;
+      },
+      a1.id,
+    );
+    expect(useSessionStore.getState().sessions["test-server"]?.agentOverlays.has(a1.id)).toBe(
+      false,
+    );
+    expect(useSessionStore.getState().sessions["test-server"]?.agentOverlayBases.has(a1.id)).toBe(
+      false,
+    );
+
+    // Archive a2
+    store.setAgents("test-server", (prev) => {
+      const next = new Map(prev);
+      next.set(a2.id, { ...prev.get(a2.id)!, archivedAt: new Date(1000) });
+      return next;
+    });
+    const afterArchive = useSessionStore.getState().sessions["test-server"]!;
+    expect(afterArchive.agentOverlays.has(a2.id)).toBe(false);
+    expect(afterArchive.agents.get(a2.id)?.thinkingOptionId).toBe("low");
+
+    // Provider switch on a3
+    store.setAgents("test-server", (prev) => {
+      const next = new Map(prev);
+      next.set(a3.id, { ...prev.get(a3.id)!, provider: "claude" });
+      return next;
+    });
+    const afterSwitch = useSessionStore.getState().sessions["test-server"]!;
+    expect(afterSwitch.agentOverlays.has(a3.id)).toBe(false);
+    expect(afterSwitch.agents.get(a3.id)?.provider).toBe("claude");
+    expect(afterSwitch.agents.get(a3.id)?.thinkingOptionId).toBe("low");
+  });
+
+  it("does not mutate caller-provided Map when applying overlays directly", () => {
+    const store = useSessionStore.getState();
+    initializeTestSession();
+    const base = { ...createTestAgent("a1"), thinkingOptionId: "low" };
+    store.setAgents("test-server", new Map([[base.id, base]]));
+    store.setAgentOverlay("test-server", base.id, (agent) => ({
+      ...agent,
+      thinkingOptionId: "high",
+    }));
+
+    const replacement = { ...base, title: "server-title" };
+    const callerMap = new Map([[base.id, replacement]]);
+    store.setAgents("test-server", callerMap);
+
+    // Caller's Map must remain un-mutated.
+    expect(callerMap.get(base.id)).toBe(replacement);
+    expect(callerMap.get(base.id)?.thinkingOptionId).toBe("low");
+
+    // Store's Map has the overlay applied.
+    const session = useSessionStore.getState().sessions["test-server"]!;
+    expect(session.agents).not.toBe(callerMap);
+    expect(session.agents.get(base.id)?.title).toBe("server-title");
+    expect(session.agents.get(base.id)?.thinkingOptionId).toBe("high");
+  });
+
+  it("reuses direct Map without copying when no overlay applies to it", () => {
+    const a1 = createTestAgent("a1");
+    const a2 = createTestAgent("a2");
+    const overlays = new Map([["a1", (agent: Agent) => ({ ...agent, title: "overlaid" })]]);
+    const bases = new Map([["a1", a1]]);
+    const otherMap = new Map([["a1", a1]]);
+    const incoming = new Map([["a2", a2]]);
+
+    const result = projectAgentMapWithOverlays({
+      current: new Map(),
+      otherMap,
+      updater: incoming,
+      overlays,
+      bases,
+    });
+
+    expect(result).not.toBeNull();
+    expect(result!.agents).toBe(incoming);
+    expect(result!.overlays).toBe(overlays);
+    expect(result!.bases).toBe(bases);
+  });
+});
+
+describe("server-info structural equality", () => {
+  it("compares ServerCapabilities deeply with key-order and undefined tolerance", () => {
+    expect(areServerCapabilitiesEqual(undefined, undefined)).toBe(true);
+    expect(areServerCapabilitiesEqual(undefined, {})).toBe(false);
+    expect(areServerCapabilitiesEqual({}, undefined)).toBe(false);
+    expect(areServerCapabilitiesEqual({}, {})).toBe(true);
+
+    const capsA = {
+      voice: {
+        dictation: { enabled: true, reason: "" },
+        voice: { enabled: false, reason: "missing api key" },
+      },
+      extraFlag: true,
+      extraList: ["a", { nested: 1 }],
+    };
+    const capsSameDifferentOrder = {
+      extraList: ["a", { nested: 1 }],
+      extraFlag: true,
+      voice: {
+        voice: { reason: "missing api key", enabled: false },
+        dictation: { reason: "", enabled: true },
+      },
+      omitted: undefined,
+    };
+    expect(areServerCapabilitiesEqual(capsA, capsA)).toBe(true);
+    expect(areServerCapabilitiesEqual(capsA, capsSameDifferentOrder)).toBe(true);
+
+    expect(
+      areServerCapabilitiesEqual(capsA, {
+        ...capsA,
+        voice: {
+          ...capsA.voice,
+          dictation: { enabled: false, reason: "" },
+        },
+      }),
+    ).toBe(false);
+    expect(areServerCapabilitiesEqual(capsA, { ...capsA, extraFlag: false })).toBe(false);
+    expect(areServerCapabilitiesEqual(capsA, { ...capsA, extraList: ["a", { nested: 2 }] })).toBe(
+      false,
+    );
+    expect(areServerCapabilitiesEqual({ a: null }, { a: undefined })).toBe(false);
+    expect(areServerCapabilitiesEqual({ a: [1, 2] }, { a: { "0": 1, "1": 2 } })).toBe(false);
+  });
+
+  it("compares ServerInfo features deeply including frameCodecs arrays", () => {
+    expect(areServerInfoFeaturesEqual(undefined, undefined)).toBe(true);
+    expect(areServerInfoFeaturesEqual(undefined, {})).toBe(false);
+    expect(areServerInfoFeaturesEqual({}, undefined)).toBe(false);
+
+    const featuresA = {
+      plugins: true,
+      tailscale: false,
+      frameCodecs: ["zstd", "gzip"],
+      workspaceLabels: true,
+    };
+    const featuresEqual = {
+      workspaceLabels: true,
+      frameCodecs: ["zstd", "gzip"],
+      tailscale: false,
+      plugins: true,
+      networkTunnel: undefined,
+    };
+    expect(areServerInfoFeaturesEqual(featuresA, featuresA)).toBe(true);
+    expect(areServerInfoFeaturesEqual(featuresA, featuresEqual)).toBe(true);
+    expect(areServerInfoFeaturesEqual(featuresA, { ...featuresA, plugins: false })).toBe(false);
+    expect(areServerInfoFeaturesEqual(featuresA, { ...featuresA, networkTunnel: true })).toBe(
+      false,
+    );
+    expect(
+      areServerInfoFeaturesEqual(featuresA, { ...featuresA, frameCodecs: ["gzip", "zstd"] }),
+    ).toBe(false);
+    expect(areServerInfoFeaturesEqual(featuresA, { ...featuresA, frameCodecs: ["zstd"] })).toBe(
+      false,
+    );
+  });
+
+  it("evaluates isSessionServerInfoUnchanged across all fields", () => {
+    const currentServerInfo: DaemonServerInfo = {
+      serverId: "srv-1",
+      hostname: " devbox ",
+      version: " 0.20.0 ",
+      machineKind: " laptop ",
+      desktopManaged: true,
+      passwordConfigured: true,
+      passwordManagedByEnv: false,
+      localCredentialAuth: true,
+      permissions: ["daemon.manage", "access.manage"],
+      capabilities: {
+        voice: {
+          dictation: { enabled: true, reason: "" },
+          voice: { enabled: false, reason: "disabled" },
+        },
+      },
+      features: {
+        plugins: true,
+        frameCodecs: ["zstd", "gzip"],
+      },
+    };
+
+    const baseInput = {
+      currentServerInfo,
+      nextServerId: "srv-1",
+      nextHostname: "devbox",
+      nextVersion: "0.20.0",
+      nextMachineKind: "laptop",
+      nextDesktopManaged: true,
+      nextPasswordConfigured: true,
+      nextPasswordManagedByEnv: false,
+      nextLocalCredentialAuth: true,
+      nextPermissions: ["daemon.manage", "access.manage"] as DaemonServerInfo["permissions"],
+      nextCapabilities: {
+        voice: {
+          dictation: { enabled: true, reason: "" },
+          voice: { enabled: false, reason: "disabled" },
+        },
+      },
+      nextFeatures: {
+        frameCodecs: ["zstd", "gzip"],
+        plugins: true,
+      },
+    };
+
+    expect(isSessionServerInfoUnchanged(baseInput)).toBe(true);
+    expect(isSessionServerInfoUnchanged({ ...baseInput, currentServerInfo: null })).toBe(false);
+    expect(isSessionServerInfoUnchanged({ ...baseInput, nextVersion: "0.20.1" })).toBe(false);
+    expect(isSessionServerInfoUnchanged({ ...baseInput, nextPermissions: ["daemon.manage"] })).toBe(
+      false,
+    );
+    expect(
+      isSessionServerInfoUnchanged({
+        ...baseInput,
+        nextCapabilities: {
+          voice: {
+            dictation: { enabled: false, reason: "off" },
+            voice: { enabled: false, reason: "disabled" },
+          },
+        },
+      }),
+    ).toBe(false);
+    expect(
+      isSessionServerInfoUnchanged({
+        ...baseInput,
+        nextFeatures: { plugins: true, frameCodecs: ["zstd"] },
+      }),
+    ).toBe(false);
   });
 });
