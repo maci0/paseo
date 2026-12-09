@@ -19,8 +19,14 @@ import { isPlatform } from "../test-utils/platform.js";
 import { startPathContainmentMetrics, stopPathContainmentMetrics } from "./path.js";
 import { startGitCommandMetrics, stopGitCommandMetrics } from "./run-git-command.js";
 import {
+  compareBrowseRank,
+  compareRank,
+  compareRawChildEntries,
   searchDirectoryEntries,
+  sortRawChildEntries,
   WORKSPACE_SEARCH_HIDDEN_DIRECTORIES,
+  type RankedEntry,
+  type RawChildEntry,
 } from "./directory-suggestions.js";
 import type { FilesystemEntry, ReadDirectory } from "./search-filesystem.js";
 
@@ -1510,5 +1516,281 @@ describe("stalled folder reads", () => {
     await sleep(200);
 
     expect(startedReads.length - startedAtDeadline).toBeLessThanOrEqual(1);
+  });
+});
+
+describe("directory-suggestions comparator equivalence", () => {
+  function baselineCompareRawChildEntries(left: RawChildEntry, right: RawChildEntry): number {
+    return left.name.localeCompare(right.name);
+  }
+
+  function baselineCompareRank(left: RankedEntry, right: RankedEntry): number {
+    let kindDiff = 0;
+    if (left.kind !== right.kind) {
+      kindDiff = left.kind === "directory" ? -1 : 1;
+    }
+    return (
+      left.matchTier - right.matchTier ||
+      left.segmentIndex - right.segmentIndex ||
+      left.matchOffset - right.matchOffset ||
+      left.fuzzyScore - right.fuzzyScore ||
+      left.depth - right.depth ||
+      kindDiff ||
+      left.path.localeCompare(right.path)
+    );
+  }
+
+  function baselineCompareBrowseRank(left: RankedEntry, right: RankedEntry): number {
+    return (
+      baselineCompareRank(left, right) ||
+      path.basename(left.path).localeCompare(path.basename(right.path))
+    );
+  }
+
+  function sign(value: number): number {
+    if (value < 0) return -1;
+    if (value > 0) return 1;
+    return 0;
+  }
+
+  it("matches baseline localeCompare ordering in compareRawChildEntries across edge cases", () => {
+    const names = [
+      "",
+      ".env",
+      "_util",
+      "a-1",
+      "a_1",
+      "a10",
+      "a2",
+      "Alpha",
+      "alpha",
+      "Beta",
+      "beta",
+      "café",
+      "cafe\u0301",
+      "naïve",
+      "über",
+      "ä",
+      "z",
+      "Z",
+      "alpha",
+    ];
+    const kinds: RawChildEntry["kind"][] = ["directory", "file", "symlink"];
+    const entries: RawChildEntry[] = names.map((name, index) => ({
+      name,
+      kind: kinds[index % kinds.length]!,
+    }));
+
+    for (const left of entries) {
+      for (const right of entries) {
+        expect(sign(compareRawChildEntries(left, right))).toBe(
+          sign(baselineCompareRawChildEntries(left, right)),
+        );
+      }
+    }
+
+    expect(entries.slice().sort(compareRawChildEntries)).toEqual(
+      entries.slice().sort(baselineCompareRawChildEntries),
+    );
+    expect(sortRawChildEntries(entries.slice())).toEqual(
+      entries.slice().sort(baselineCompareRawChildEntries),
+    );
+
+    const simpleAsciiEntries: RawChildEntry[] = [
+      "z-file.ts",
+      "a-1.ts",
+      "a-10.ts",
+      "a-2.ts",
+      ".env",
+      "00-init.js",
+      "index.tsx",
+      "alpha",
+      "alpha.ts",
+      "beta-2.json",
+    ].map((name) => ({ name, kind: "file" }));
+    expect(sortRawChildEntries(simpleAsciiEntries.slice())).toEqual(
+      simpleAsciiEntries.slice().sort(baselineCompareRawChildEntries),
+    );
+  });
+
+  it("matches baseline compareRank across rank fields, kinds, and path collation", () => {
+    const entries: RankedEntry[] = [
+      {
+        path: "/root/Beta/file.ts",
+        kind: "file",
+        matchTier: 1,
+        segmentIndex: 0,
+        matchOffset: 2,
+        fuzzyScore: 3,
+        depth: 2,
+      },
+      {
+        path: "/root/alpha/file.ts",
+        kind: "file",
+        matchTier: 1,
+        segmentIndex: 0,
+        matchOffset: 2,
+        fuzzyScore: 3,
+        depth: 2,
+      },
+      {
+        path: "/root/alpha/file.ts",
+        kind: "directory",
+        matchTier: 1,
+        segmentIndex: 0,
+        matchOffset: 2,
+        fuzzyScore: 3,
+        depth: 2,
+      },
+      {
+        path: "/root/café",
+        kind: "file",
+        matchTier: 1,
+        segmentIndex: 0,
+        matchOffset: 2,
+        fuzzyScore: 3,
+        depth: 2,
+      },
+      {
+        path: "/root/cafe\u0301",
+        kind: "file",
+        matchTier: 1,
+        segmentIndex: 0,
+        matchOffset: 2,
+        fuzzyScore: 3,
+        depth: 2,
+      },
+      {
+        path: "/root/a",
+        kind: "file",
+        matchTier: 0,
+        segmentIndex: 1,
+        matchOffset: 0,
+        fuzzyScore: 0,
+        depth: 1,
+      },
+      {
+        path: "/root/b",
+        kind: "file",
+        matchTier: 1,
+        segmentIndex: 0,
+        matchOffset: 1,
+        fuzzyScore: 3,
+        depth: 2,
+      },
+      {
+        path: "/root/c",
+        kind: "file",
+        matchTier: 1,
+        segmentIndex: 0,
+        matchOffset: 2,
+        fuzzyScore: 1,
+        depth: 2,
+      },
+      {
+        path: "/root/d",
+        kind: "file",
+        matchTier: 1,
+        segmentIndex: 0,
+        matchOffset: 2,
+        fuzzyScore: 3,
+        depth: 1,
+      },
+    ];
+
+    for (const left of entries) {
+      expect(compareRank(left, left)).toBe(0);
+      for (const right of entries) {
+        expect(sign(compareRank(left, right))).toBe(sign(baselineCompareRank(left, right)));
+      }
+    }
+
+    expect(entries.slice().sort(compareRank)).toEqual(entries.slice().sort(baselineCompareRank));
+  });
+
+  it("matches baseline compareBrowseRank with precomputed and lazily cached basenames", () => {
+    const baseEntries: RankedEntry[] = [
+      "/root/Beta",
+      "/root/alpha",
+      "/root/Alpha",
+      "/root/_under",
+      "/root/a-1",
+      "/root/a_1",
+      "/root/café",
+      "/root/cafe\u0301",
+      "/root/naïve",
+      "/root/z",
+    ].map((entryPath, index) => ({
+      path: entryPath,
+      kind: index % 2 === 0 ? "directory" : "file",
+      matchTier: 5,
+      segmentIndex: Number.MAX_SAFE_INTEGER,
+      matchOffset: Number.MAX_SAFE_INTEGER,
+      fuzzyScore: Number.MAX_SAFE_INTEGER,
+      depth: 1,
+    }));
+
+    const precomputed = baseEntries.map((entry) => ({
+      ...entry,
+      basename: path.basename(entry.path),
+    }));
+    const lazy = baseEntries.map((entry) => ({ ...entry }));
+
+    for (let i = 0; i < baseEntries.length; i += 1) {
+      expect(compareBrowseRank(precomputed[i]!, precomputed[i]!)).toBe(0);
+      expect(compareBrowseRank(lazy[i]!, lazy[i]!)).toBe(0);
+      for (let j = 0; j < baseEntries.length; j += 1) {
+        const expectedSign = sign(baselineCompareBrowseRank(baseEntries[i]!, baseEntries[j]!));
+        expect(sign(compareBrowseRank(precomputed[i]!, precomputed[j]!))).toBe(expectedSign);
+        expect(sign(compareBrowseRank(lazy[i]!, lazy[j]!))).toBe(expectedSign);
+      }
+    }
+
+    const expectedPaths = baseEntries
+      .slice()
+      .sort(baselineCompareBrowseRank)
+      .map((entry) => `${entry.kind}:${entry.path}`);
+    expect(
+      precomputed
+        .slice()
+        .sort(compareBrowseRank)
+        .map((entry) => `${entry.kind}:${entry.path}`),
+    ).toEqual(expectedPaths);
+    expect(
+      lazy
+        .slice()
+        .sort(compareBrowseRank)
+        .map((entry) => `${entry.kind}:${entry.path}`),
+    ).toEqual(expectedPaths);
+  });
+
+  it("does not leak internal basename metadata from searchDirectoryEntries", async () => {
+    const tempRoot = realpathSync.native(mkdtempSync(path.join(tmpdir(), "dir-suggest-shape-")));
+    try {
+      mkdirSync(path.join(tempRoot, "Beta"));
+      mkdirSync(path.join(tempRoot, "alpha"));
+      writeFileSync(path.join(tempRoot, "café.txt"), "");
+      writeFileSync(path.join(tempRoot, "apple.txt"), "");
+
+      const browseResults = await searchDirectoryEntries({
+        root: tempRoot,
+        query: ".",
+        pathFormat: "relative",
+        includeDirectories: true,
+        includeFiles: true,
+      });
+
+      expect(browseResults).toEqual([
+        { path: "alpha", kind: "directory" },
+        { path: "Beta", kind: "directory" },
+        { path: "apple.txt", kind: "file" },
+        { path: "café.txt", kind: "file" },
+      ]);
+      for (const entry of browseResults) {
+        expect(Object.keys(entry).sort()).toEqual(["kind", "path"]);
+      }
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
   });
 });
