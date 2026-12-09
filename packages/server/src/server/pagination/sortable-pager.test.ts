@@ -1,6 +1,6 @@
 import { describe, expect, it, test } from "vitest";
-import { CursorError } from "./cursor.js";
-import { SortablePager, type SortSpec } from "./sortable-pager.js";
+import { CursorError, type CursorSortValue } from "./cursor.js";
+import { compareValues, SortablePager, type SortSpec } from "./sortable-pager.js";
 
 const KEYS = ["created_at", "title", "updated_at"] as const;
 type Key = (typeof KEYS)[number];
@@ -220,5 +220,209 @@ describe("SortablePager.compareWithCursor", () => {
     const token = pager.encode(rowA, sort);
     const cursor = pager.decode(token, sort);
     expect(pager.compareWithCursor(rowA, cursor, sort)).toBe(0);
+  });
+});
+
+function baselineCompareValues(left: CursorSortValue, right: CursorSortValue): number {
+  if (left === right) return 0;
+  if (left === null) return -1;
+  if (right === null) return 1;
+  if (typeof left === "number" && typeof right === "number") {
+    return left < right ? -1 : 1;
+  }
+  return String(left).localeCompare(String(right));
+}
+
+function baselineSortRows(rows: readonly Row[], sort: readonly SortSpec<Key>[]): Row[] {
+  return rows.slice().sort((left, right) => {
+    for (const spec of sort) {
+      const order = baselineCompareValues(left[spec.key], right[spec.key]);
+      if (order !== 0) {
+        return spec.direction === "asc" ? order : -order;
+      }
+    }
+    return left.id.localeCompare(right.id);
+  });
+}
+
+describe("SortablePager collation equivalence", () => {
+  it("matches String.prototype.localeCompare across ASCII, Unicode, null, and mixed values", () => {
+    const values: CursorSortValue[] = [
+      null,
+      "",
+      "a",
+      "A",
+      "b",
+      "B",
+      "alpha",
+      "Alpha",
+      "cafe",
+      "café",
+      "caff",
+      "resume",
+      "résumé",
+      "uber",
+      "über",
+      "Ä",
+      "ä",
+      "ß",
+      "ss",
+      "0",
+      "2",
+      "10",
+      "α",
+      "β",
+      "абв",
+      "日本語",
+      "🚀",
+      "✨",
+      0,
+      2,
+      10,
+      -5,
+    ];
+
+    for (const left of values) {
+      for (const right of values) {
+        expect(Math.sign(compareValues(left, right))).toBe(
+          Math.sign(baselineCompareValues(left, right)),
+        );
+      }
+    }
+  });
+
+  it("matches baseline localeCompare ordering on heavily tied timestamps across sorted, ordered, take, and prepareOrdered", async () => {
+    const idPool = [
+      "id-a",
+      "id-A",
+      "id-b",
+      "id-B",
+      "id-café",
+      "id-cafe",
+      "id-caff",
+      "id-über",
+      "id-uber",
+      "id-10",
+      "id-2",
+      "id-日本語",
+      "id-🚀",
+    ];
+    const rows: Row[] = Array.from({ length: 120 }, (_, index) => ({
+      id: `${idPool[index % idPool.length]}-${String(index).padStart(3, "0")}`,
+      created_at: index % 3,
+      title: index % 4 === 0 ? null : `title-${index % 7}`,
+      updated_at: 1_700_000_000 + (index % 3) * 1000,
+    }));
+
+    for (const direction of ["asc", "desc"] as const) {
+      const sort: SortSpec<Key>[] = [{ key: "updated_at", direction }];
+      const expected = baselineSortRows(rows, sort);
+
+      expect(pager.sorted(rows, sort)).toEqual(expected);
+      expect([...pager.ordered(rows, sort, 15)]).toEqual(expected);
+      expect(pager.take(rows, sort, 15)).toEqual(expected.slice(0, 15));
+      expect([...(await pager.prepareOrdered(rows, sort, 15))]).toEqual(expected);
+
+      // Walk through the entire dataset page-by-page using cursors inside tied timestamp blocks.
+      const paged: Row[] = [];
+      let cursor = undefined;
+      while (true) {
+        const iterator = pager.ordered(rows, sort, 11, cursor);
+        const page: Row[] = [];
+        for (const item of iterator) {
+          page.push(item);
+          if (page.length === 11) break;
+        }
+        if (page.length === 0) break;
+        paged.push(...page);
+        cursor = pager.decode(pager.encode(page[page.length - 1]!, sort), sort);
+      }
+      expect(paged).toEqual(expected);
+    }
+  });
+
+  it("matches baseline localeCompare ordering for Unicode string sorting and cursor boundaries", async () => {
+    const titles: (string | null)[] = [
+      null,
+      "",
+      "alpha",
+      "Alpha",
+      "bravo",
+      "Bravo",
+      "cafe",
+      "café",
+      "caff",
+      "resume",
+      "résumé",
+      "uber",
+      "über",
+      "Äpfel",
+      "apfel",
+      "Straße",
+      "strasse",
+      "item-2",
+      "item-10",
+      "日本語",
+      "🚀 launch",
+    ];
+    const rows: Row[] = Array.from({ length: 84 }, (_, index) => ({
+      id: `row-${titles[index % titles.length] ?? "null"}-${index}`,
+      created_at: index,
+      title: titles[index % titles.length]!,
+      updated_at: index % 5,
+    }));
+
+    for (const direction of ["asc", "desc"] as const) {
+      const sort: SortSpec<Key>[] = [{ key: "title", direction }];
+      const expected = baselineSortRows(rows, sort);
+
+      expect(pager.sorted(rows, sort)).toEqual(expected);
+      expect(pager.take(rows, sort, 12)).toEqual(expected.slice(0, 12));
+      expect([...pager.ordered(rows, sort, 12)]).toEqual(expected);
+      expect([...(await pager.prepareOrdered(rows, sort, 12))]).toEqual(expected);
+
+      // Test cursor boundaries at start, middle of tied Unicode titles, and near the end.
+      for (const boundaryIndex of [0, 1, 17, 41, expected.length - 2, expected.length - 1]) {
+        const cursor = pager.decode(pager.encode(expected[boundaryIndex]!, sort), sort);
+        const expectedAfter = expected.slice(boundaryIndex + 1);
+
+        expect(pager.sorted(rows, sort, cursor)).toEqual(expectedAfter);
+        expect([...pager.ordered(rows, sort, 10, cursor)]).toEqual(expectedAfter);
+        expect([...(await pager.prepareOrdered(rows, sort, 10, cursor))]).toEqual(expectedAfter);
+        expect(pager.compareWithCursor(expected[boundaryIndex]!, cursor, sort)).toBe(0);
+        if (boundaryIndex > 0) {
+          expect(pager.compareWithCursor(expected[boundaryIndex - 1]!, cursor, sort)).toBeLessThan(
+            0,
+          );
+        }
+        if (boundaryIndex + 1 < expected.length) {
+          expect(
+            pager.compareWithCursor(expected[boundaryIndex + 1]!, cursor, sort),
+          ).toBeGreaterThan(0);
+        }
+      }
+    }
+  });
+
+  it("handles exact duplicate IDs and tied sort keys consistently across cursor boundaries", () => {
+    const sort: SortSpec<Key>[] = [{ key: "updated_at", direction: "desc" }];
+    const rows: Row[] = [
+      { id: "dup", created_at: 1, title: "a", updated_at: 100 },
+      { id: "dup", created_at: 2, title: "b", updated_at: 100 },
+      { id: "before", created_at: 3, title: "c", updated_at: 100 },
+      { id: "zzz", created_at: 4, title: "d", updated_at: 100 },
+      { id: "other", created_at: 5, title: "e", updated_at: 50 },
+    ];
+    const cursor = pager.decode(pager.encode(rows[0]!, sort), sort);
+
+    expect(pager.compareWithCursor(rows[0]!, cursor, sort)).toBe(0);
+    expect(pager.compareWithCursor(rows[1]!, cursor, sort)).toBe(0);
+    expect(pager.compareWithCursor(rows[2]!, cursor, sort)).toBeLessThan(0);
+    expect(pager.compareWithCursor(rows[3]!, cursor, sort)).toBeGreaterThan(0);
+    expect(pager.compareWithCursor(rows[4]!, cursor, sort)).toBeGreaterThan(0);
+
+    const expectedAfter = [rows[3]!, rows[4]!];
+    expect(pager.sorted(rows, sort, cursor)).toEqual(expectedAfter);
+    expect([...pager.ordered(rows, sort, 1, cursor)]).toEqual(expectedAfter);
   });
 });

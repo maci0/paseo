@@ -26,6 +26,71 @@ interface RankedPrefix<T> {
 }
 
 const RANK_BATCH_SIZE = 8192;
+const defaultCollator = new Intl.Collator();
+const compareCollated = defaultCollator.compare;
+const resolvedDefaultCollation = defaultCollator.resolvedOptions();
+const canUseSimpleAsciiSort =
+  (resolvedDefaultCollation.locale === "en" ||
+    resolvedDefaultCollation.locale.startsWith("en-") ||
+    resolvedDefaultCollation.locale === "und") &&
+  resolvedDefaultCollation.usage === "sort" &&
+  resolvedDefaultCollation.sensitivity === "variant" &&
+  !resolvedDefaultCollation.ignorePunctuation &&
+  !resolvedDefaultCollation.numeric &&
+  resolvedDefaultCollation.collation === "default";
+const NON_SIMPLE_ASCII = /[^-./0-9a-z]/;
+const SIMPLE_ASCII_PRIMARY = (() => {
+  const table = new Uint8Array(128);
+  let weight = 1;
+  for (const ch of "-./0123456789") {
+    table[ch.charCodeAt(0)] = weight++;
+  }
+  for (let code = 97; code <= 122; code++) {
+    table[code] = weight;
+    table[code - 32] = weight;
+    weight++;
+  }
+  return table;
+})();
+
+function compareStrings(left: string, right: string): number {
+  if (left === right) return 0;
+  if (canUseSimpleAsciiSort) {
+    const leftCode = left.charCodeAt(0);
+    const rightCode = right.charCodeAt(0);
+    if (leftCode !== rightCode && leftCode < 128 && rightCode < 128) {
+      const leftPrimary = SIMPLE_ASCII_PRIMARY[leftCode]!;
+      const rightPrimary = SIMPLE_ASCII_PRIMARY[rightCode]!;
+      if (leftPrimary !== 0 && rightPrimary !== 0 && leftPrimary !== rightPrimary) {
+        return leftPrimary - rightPrimary;
+      }
+    }
+  }
+  return compareCollated(left, right);
+}
+
+function compareCodeUnitStrings(left: string, right: string): number {
+  if (left === right) return 0;
+  return left < right ? -1 : 1;
+}
+
+function compareSimpleValues(left: CursorSortValue, right: CursorSortValue): number {
+  if (left === right) {
+    return 0;
+  }
+  if (left === null) {
+    return -1;
+  }
+  if (right === null) {
+    return 1;
+  }
+  if (typeof left === "number" && typeof right === "number") {
+    return left < right ? -1 : 1;
+  }
+  const leftText = typeof left === "string" ? left : String(left);
+  const rightText = typeof right === "string" ? right : String(right);
+  return compareCodeUnitStrings(leftText, rightText);
+}
 
 export class SortablePager<TItem, K extends string> {
   constructor(private readonly config: SortablePagerConfig<TItem, K>) {}
@@ -96,14 +161,17 @@ export class SortablePager<TItem, K extends string> {
   ): Promise<RankedPrefix<TItem> | null> {
     signal?.throwIfAborted();
     if (!this.canRankPrefix(items, sort, prefixSize)) return null;
-    const scan = this.scanSingleKey(items, sort[0]!, prefixSize, cursor, RANK_BATCH_SIZE);
-    let step = scan.next();
-    while (!step.done) {
-      await setImmediate();
-      signal?.throwIfAborted();
-      step = scan.next();
+    const scanner = this.createSingleKeyScanner(items, sort[0]!, prefixSize, cursor);
+    for (let start = 0; start < items.length; start += RANK_BATCH_SIZE) {
+      if (start > 0) {
+        await setImmediate();
+        signal?.throwIfAborted();
+      }
+      if (!scanner.scanBatch(start, Math.min(start + RANK_BATCH_SIZE, items.length))) {
+        return null;
+      }
     }
-    return step.value;
+    return scanner.finish();
   }
 
   private canRankPrefix(items: readonly TItem[], sort: readonly SortSpec<K>[], prefixSize: number) {
@@ -148,22 +216,23 @@ export class SortablePager<TItem, K extends string> {
 
   private takeSingleKey(
     items: readonly TItem[],
-    { key, direction }: SortSpec<K>,
+    sortSpec: SortSpec<K>,
     limit: number,
     cursor?: DecodedCursor<K>,
-  ) {
-    const scan = this.scanSingleKey(items, { key, direction }, limit, cursor, Infinity).next();
-    return scan.done ? scan.value : null;
+  ): RankedPrefix<TItem> | null {
+    const scanner = this.createSingleKeyScanner(items, sortSpec, limit, cursor);
+    return scanner.scanBatch(0, items.length) ? scanner.finish() : null;
   }
 
-  private *scanSingleKey(
+  private createSingleKeyScanner(
     items: readonly TItem[],
     { key, direction }: SortSpec<K>,
     limit: number,
     cursor: DecodedCursor<K> | undefined,
-    batchSize: number,
-  ): Generator<void, RankedPrefix<TItem> | null> {
+  ): { scanBatch: (start: number, end: number) => boolean; finish: () => RankedPrefix<TItem> } {
     const sign = direction === "asc" ? 1 : -1;
+    const getSortValue = this.config.getSortValue;
+    const getId = this.config.getId;
     interface Row {
       value: CursorSortValue;
       id: string;
@@ -171,38 +240,66 @@ export class SortablePager<TItem, K extends string> {
     }
     const rows: Row[] = [];
     const compare = (left: Row, right: Row) =>
-      sign * compareValues(left.value, right.value) || left.id.localeCompare(right.id);
+      sign * compareValues(left.value, right.value) || compareStrings(left.id, right.id);
     let boundary: Row | undefined;
-    const cursorValue = cursor?.values[key] ?? null;
-    for (let start = 0; start < items.length; start += batchSize) {
-      if (start > 0) yield;
-      const end = Math.min(start + batchSize, items.length);
+    const cursorValue = cursor ? (cursor.values[key] ?? null) : null;
+    const cursorId = cursor?.id;
+    const flushLimit = 2 * limit;
+
+    const scanBatchWithoutCursor = (start: number, end: number): boolean => {
       for (let index = start; index < end; index++) {
         const item = items[index]!;
-        const value = this.config.getSortValue(item, key);
+        const value = getSortValue(item, key);
         // Invalid numeric keys preserve the existing full-sort behavior.
-        if (Number.isNaN(value)) return null;
-        const cursorOrder = cursor ? sign * compareValues(value, cursorValue) : 1;
-        if (cursorOrder < 0) continue;
+        if (Number.isNaN(value)) return false;
         const boundaryOrder = boundary ? sign * compareValues(value, boundary.value) : -1;
         if (boundaryOrder > 0) continue;
-        const id = this.config.getId(item);
-        if (cursor && cursorOrder === 0 && id.localeCompare(cursor.id) <= 0) continue;
-        if (boundary && boundaryOrder === 0 && id.localeCompare(boundary.id) >= 0) continue;
+        const id = getId(item);
+        if (boundary && boundaryOrder === 0 && compareStrings(id, boundary.id) >= 0) continue;
         rows.push({ value, id, item });
-        if (rows.length === 2 * limit) {
+        if (rows.length === flushLimit) {
           rows.sort(compare);
           rows.length = limit;
           boundary = rows[limit - 1];
         }
       }
-    }
+      return true;
+    };
+
+    const scanBatchWithCursor = (start: number, end: number): boolean => {
+      for (let index = start; index < end; index++) {
+        const item = items[index]!;
+        const value = getSortValue(item, key);
+        // Invalid numeric keys preserve the existing full-sort behavior.
+        if (Number.isNaN(value)) return false;
+        const cursorOrder = sign * compareValues(value, cursorValue);
+        if (cursorOrder < 0) continue;
+        const boundaryOrder = boundary ? sign * compareValues(value, boundary.value) : -1;
+        if (boundaryOrder > 0) continue;
+        const id = getId(item);
+        if (cursorOrder === 0 && compareStrings(id, cursorId!) <= 0) continue;
+        if (boundary && boundaryOrder === 0 && compareStrings(id, boundary.id) >= 0) continue;
+        rows.push({ value, id, item });
+        if (rows.length === flushLimit) {
+          rows.sort(compare);
+          rows.length = limit;
+          boundary = rows[limit - 1];
+        }
+      }
+      return true;
+    };
+
     return {
-      complete: boundary === undefined && rows.length <= limit,
-      items: rows
-        .sort(compare)
-        .slice(0, limit)
-        .map(({ item }) => item),
+      scanBatch: cursor === undefined ? scanBatchWithoutCursor : scanBatchWithCursor,
+      finish(): RankedPrefix<TItem> {
+        return {
+          complete: boundary === undefined && rows.length <= limit,
+          items: rows
+            .sort(compare)
+            .slice(0, limit)
+            .map(({ item }) => item),
+        };
+      },
     };
   }
 
@@ -219,21 +316,43 @@ export class SortablePager<TItem, K extends string> {
   ): Iterable<TItem> {
     // Date parsing and status projection are paid once per candidate.
     let hasInvalidNumber = false;
+    let allSimpleValues = canUseSimpleAsciiSort;
+    let allSimpleIds = canUseSimpleAsciiSort;
     const readValue = (item: TItem, key: K) => {
       const value = this.config.getSortValue(item, key);
-      if (typeof value === "number" && Number.isNaN(value)) hasInvalidNumber = true;
+      if (typeof value === "number") {
+        if (Number.isNaN(value)) {
+          hasInvalidNumber = true;
+          allSimpleValues = false;
+        } else if (allSimpleValues && !Number.isSafeInteger(value)) {
+          allSimpleValues = false;
+        }
+      } else if (allSimpleValues && typeof value === "string" && NON_SIMPLE_ASCII.test(value)) {
+        allSimpleValues = false;
+      }
       return value;
     };
-    const tieBreak = (left: TItem, right: TItem) =>
-      this.config.getId(left).localeCompare(this.config.getId(right));
+    const readId = (item: TItem) => {
+      const id = this.config.getId(item);
+      if (allSimpleIds && NON_SIMPLE_ASCII.test(id)) {
+        allSimpleIds = false;
+      }
+      return id;
+    };
     if (sort.length === 1) {
       const { key, direction } = sort[0]!;
       const sign = direction === "asc" ? 1 : -1;
-      const rows = items.map((item, index) => ({ item, index, value: readValue(item, key) }));
+      const rows = items.map((item, index) => ({
+        item,
+        index,
+        value: readValue(item, key),
+        id: readId(item),
+      }));
+      const cmpValue = allSimpleValues ? compareSimpleValues : compareValues;
+      const cmpId = allSimpleIds ? compareCodeUnitStrings : compareStrings;
       return rankRows(
         rows,
-        (left, right) =>
-          sign * compareValues(left.value, right.value) || tieBreak(left.item, right.item),
+        (left, right) => sign * cmpValue(left.value, right.value) || cmpId(left.id, right.id),
         incremental && !hasInvalidNumber,
       );
     }
@@ -241,15 +360,18 @@ export class SortablePager<TItem, K extends string> {
       item,
       index,
       values: sort.map(({ key }) => readValue(item, key)),
+      id: readId(item),
     }));
+    const cmpValue = allSimpleValues ? compareSimpleValues : compareValues;
+    const cmpId = allSimpleIds ? compareCodeUnitStrings : compareStrings;
     return rankRows(
       rows,
       (left, right) => {
         for (let i = 0; i < sort.length; i++) {
-          const order = compareValues(left.values[i]!, right.values[i]!);
+          const order = cmpValue(left.values[i]!, right.values[i]!);
           if (order !== 0) return sort[i]!.direction === "asc" ? order : -order;
         }
-        return tieBreak(left.item, right.item);
+        return cmpId(left.id, right.id);
       },
       incremental && !hasInvalidNumber,
     );
@@ -265,7 +387,7 @@ export class SortablePager<TItem, K extends string> {
       }
       return spec.direction === "asc" ? base : -base;
     }
-    return this.config.getId(item).localeCompare(cursor.id);
+    return compareStrings(this.config.getId(item), cursor.id);
   }
 
   encode(item: TItem, sort: readonly SortSpec<K>[]): string {
@@ -328,5 +450,8 @@ export function compareValues(left: CursorSortValue, right: CursorSortValue): nu
   if (typeof left === "number" && typeof right === "number") {
     return left < right ? -1 : 1;
   }
-  return String(left).localeCompare(String(right));
+  return compareStrings(
+    typeof left === "string" ? left : String(left),
+    typeof right === "string" ? right : String(right),
+  );
 }
