@@ -338,9 +338,13 @@ function Directory({
   const prefetchListing = usePrefetchPluginListing(serverId);
   const [category, setCategory] = useState<string>(ALL_CATEGORIES);
   const [sort, setSort] = useState<DirectorySort>("popular");
-  const listings = filterDirectory(index, { query, category, sort }, i18n.language);
+  const language = i18n.language;
+  const listings = useMemo(
+    () => filterDirectory(index, { query, category, sort }, language),
+    [index, query, category, sort, language],
+  );
   const browsing = !query.trim() && category === ALL_CATEGORIES;
-  const featured = browsing ? featuredListings(index) : [];
+  const featured = useMemo(() => (browsing ? featuredListings(index) : []), [browsing, index]);
   const categoryOptions = useMemo(
     () => [
       { value: ALL_CATEGORIES, label: t("settings.plugins.gallery.filters.allCategories") },
