@@ -4,9 +4,23 @@ import { runGitCommand, type GitCommandOptions } from "../../utils/run-git-comma
 
 interface Interpretation {
   config: string;
-  attributes: Map<string, string[]>;
+  serializedAttributes: Map<string, string>;
   fingerprint: string;
 }
+
+interface PairEntry {
+  raw: string;
+  quoted: string;
+  commaQuoted: string;
+}
+
+const HASH_CHUNK_BYTES = 32_768;
+
+const QUOTE_BYTE_TABLE: readonly string[] = Array.from({ length: 256 }, (_, byte) =>
+  byte >= 32 && byte <= 126 && byte !== 34 && byte !== 92
+    ? String.fromCharCode(byte)
+    : `\\${byte.toString(8).padStart(3, "0")}`,
+);
 
 // Reuse depends on Git's interpretation, not just filesystem metadata. Ask Git
 // for effective attributes/config and filtered blob identities without writing objects.
@@ -25,16 +39,17 @@ export async function readGitInputs({
 }: ReadGitInputsOptions) {
   const regular = hashedPaths.size ? paths.filter((path) => hashedPaths.has(path)) : [];
   const [interpretation, blobByPath] = await Promise.all([
-    readInterpretation(paths, options),
+    readInterpretation(paths, options, true),
     readBlobIdentities(regular, options),
   ]);
-  const defaultIdentity = fingerprint([interpretation.config, [], null]);
+  const quotedConfig = quoteJsonString(interpretation.config);
+  const defaultIdentity = computeInputIdentity(quotedConfig, undefined, null);
   return {
     identityFor(path: string) {
-      const attributes = interpretation.attributes.get(path);
+      const serializedAttributes = interpretation.serializedAttributes.get(path);
       const content = blobByPath.get(path) ?? literalContent.get(path) ?? null;
-      return attributes || content !== null
-        ? fingerprint([interpretation.config, attributes ?? [], content])
+      return serializedAttributes || content !== null
+        ? computeInputIdentity(quotedConfig, serializedAttributes, content)
         : defaultIdentity;
     },
     hasInterpretationChanged: interpretationCheck(paths, options.cwd, interpretation.fingerprint),
@@ -70,10 +85,14 @@ function interpretationCheck(
 ): () => Promise<boolean> {
   // Retain only the input description, never a comparison's patch/source pages.
   return async () => {
-    const current = await readInterpretation(paths, {
-      cwd,
-      envOverlay: { GIT_OPTIONAL_LOCKS: "0" },
-    });
+    const current = await readInterpretation(
+      paths,
+      {
+        cwd,
+        envOverlay: { GIT_OPTIONAL_LOCKS: "0" },
+      },
+      false,
+    );
     return current.fingerprint !== baseline;
   };
 }
@@ -81,9 +100,10 @@ function interpretationCheck(
 async function readInterpretation(
   paths: string[],
   options: GitCommandOptions,
+  retainSerialized: boolean,
 ): Promise<Interpretation> {
-  if (!paths.length) return { config: "", attributes: new Map(), fingerprint: "" };
-  const attributes = new Map<string, string[]>();
+  if (!paths.length) return { config: "", serializedAttributes: new Map(), fingerprint: "" };
+  const accumulator = createAttributeAccumulator();
   let path: string | undefined;
   let key: string | undefined;
   const fields = createGitOutputFields("\0", (field) => {
@@ -92,9 +112,7 @@ async function readInterpretation(
     } else if (key === undefined) {
       key = field;
     } else {
-      let values = attributes.get(path);
-      if (!values) attributes.set(path, (values = []));
-      values.push(JSON.stringify([key, field]));
+      accumulator.add(path, key, field);
       path = key = undefined;
     }
   });
@@ -113,28 +131,180 @@ async function readInterpretation(
   fields.finish(result.stdout);
   if (path !== undefined) throw new Error("Git returned invalid attributes");
   const configIdentity = createHash("sha256").update(config.stdout).digest("hex");
-  const hash = createHash("sha256").update(configIdentity);
-  for (const filename of [...attributes.keys()].sort()) {
-    hash.update(JSON.stringify([filename, attributes.get(filename)!.sort()])).update("\0");
-  }
+  const { fingerprint, serializedAttributes } = accumulator.fingerprint(
+    configIdentity,
+    retainSerialized,
+  );
   return {
     config: configIdentity,
-    attributes,
-    fingerprint: hash.digest("hex"),
+    serializedAttributes,
+    fingerprint,
   };
 }
 
-function fingerprint(value: unknown): string {
-  return createHash("sha256").update(JSON.stringify(value)).digest("hex");
+export interface AttributeAccumulator {
+  add(path: string, key: string, field: string): void;
+  fingerprint(
+    configIdentity: string,
+    retainSerialized?: boolean,
+  ): { fingerprint: string; serializedAttributes: Map<string, string> };
 }
 
-function quotePath(path: string): string {
-  let quoted = '"';
-  for (const byte of Buffer.from(path)) {
-    quoted +=
-      byte >= 32 && byte <= 126 && byte !== 34 && byte !== 92
-        ? String.fromCharCode(byte)
-        : `\\${byte.toString(8).padStart(3, "0")}`;
+export function createAttributeAccumulator(): AttributeAccumulator {
+  const attributes = new Map<string, PairEntry[]>();
+  const pairCache = new Map<string, Map<string, PairEntry>>();
+  let lastPath: string | undefined;
+  let lastValues: PairEntry[] | undefined;
+  let prevNewPath: string | undefined;
+  let keysSorted = true;
+
+  return {
+    add(path: string, key: string, field: string) {
+      let values: PairEntry[];
+      if (path === lastPath) {
+        values = lastValues!;
+      } else {
+        let existing = attributes.get(path);
+        if (!existing) {
+          attributes.set(path, (existing = []));
+          if (keysSorted && prevNewPath !== undefined && prevNewPath > path) {
+            keysSorted = false;
+          }
+          prevNewPath = path;
+        }
+        values = existing;
+        lastPath = path;
+        lastValues = values;
+      }
+      let byField = pairCache.get(key);
+      let entry = byField?.get(field);
+      if (entry === undefined) {
+        if (!byField) pairCache.set(key, (byField = new Map()));
+        const raw = formatAttributePair(key, field);
+        const quoted = JSON.stringify(raw);
+        entry = { raw, quoted, commaQuoted: `,${quoted}` };
+        byField.set(field, entry);
+      }
+      values.push(entry);
+    },
+
+    fingerprint(configIdentity: string, retainSerialized = false) {
+      const serializedAttributes = new Map<string, string>();
+      const hash = createHash("sha256").update(configIdentity);
+      let chunk = "";
+
+      const flushFile = (filename: string, values: PairEntry[]) => {
+        sortPairEntries(values);
+        if (retainSerialized) {
+          let serialized = `[${values[0]!.quoted}`;
+          for (let j = 1; j < values.length; j++) {
+            serialized += values[j]!.commaQuoted;
+          }
+          serialized += "]";
+          serializedAttributes.set(filename, serialized);
+          chunk += `[${quoteJsonString(filename)},${serialized}]\0`;
+        } else {
+          chunk += `[${quoteJsonString(filename)},[${values[0]!.quoted}`;
+          for (let j = 1; j < values.length; j++) {
+            chunk += values[j]!.commaQuoted;
+          }
+          chunk += "]]\0";
+        }
+        if (chunk.length >= HASH_CHUNK_BYTES) {
+          hash.update(chunk);
+          chunk = "";
+        }
+      };
+
+      if (keysSorted) {
+        for (const [filename, values] of attributes) {
+          flushFile(filename, values);
+        }
+      } else {
+        const filenames = Array.from(attributes.keys()).sort();
+        for (let i = 0; i < filenames.length; i++) {
+          const filename = filenames[i]!;
+          flushFile(filename, attributes.get(filename)!);
+        }
+      }
+
+      if (chunk.length > 0) hash.update(chunk);
+      return {
+        fingerprint: hash.digest("hex"),
+        serializedAttributes,
+      };
+    },
+  };
+}
+
+export function computeInputIdentity(
+  quotedConfig: string,
+  serializedAttributes: string | undefined,
+  content: string | null,
+): string {
+  const quotedContent = content === null ? "null" : quoteJsonString(content);
+  return createHash("sha256")
+    .update(`[${quotedConfig},${serializedAttributes ?? "[]"},${quotedContent}]`)
+    .digest("hex");
+}
+
+function isPlainJsonString(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code < 0x20 || code === 0x22 || code === 0x5c || (code >= 0xd800 && code <= 0xdfff)) {
+      return false;
+    }
   }
-  return quoted + '"';
+  return true;
+}
+
+function formatAttributePair(key: string, field: string): string {
+  if (isPlainJsonString(key) && isPlainJsonString(field)) {
+    return `["${key}","${field}"]`;
+  }
+  return JSON.stringify([key, field]);
+}
+
+export function quoteJsonString(value: string): string {
+  return isPlainJsonString(value) ? `"${value}"` : JSON.stringify(value);
+}
+
+function sortPairEntries(values: PairEntry[]): void {
+  const len = values.length;
+  if (len <= 1) return;
+  if (len <= 16) {
+    for (let i = 1; i < len; i++) {
+      const current = values[i]!;
+      const currentRaw = current.raw;
+      let j = i - 1;
+      if (values[j]!.raw <= currentRaw) continue;
+      while (j >= 0 && values[j]!.raw > currentRaw) {
+        values[j + 1] = values[j]!;
+        j--;
+      }
+      values[j + 1] = current;
+    }
+    return;
+  }
+  values.sort((a, b) => {
+    if (a.raw < b.raw) return -1;
+    if (a.raw > b.raw) return 1;
+    return 0;
+  });
+}
+
+export function quotePath(path: string): string {
+  const len = path.length;
+  for (let i = 0; i < len; i++) {
+    const code = path.charCodeAt(i);
+    if (code < 32 || code > 126 || code === 34 || code === 92) {
+      let quoted = `"${path.slice(0, i)}`;
+      const bytes = Buffer.from(path.slice(i));
+      for (let j = 0; j < bytes.length; j++) {
+        quoted += QUOTE_BYTE_TABLE[bytes[j]!]!;
+      }
+      return `${quoted}"`;
+    }
+  }
+  return `"${path}"`;
 }
