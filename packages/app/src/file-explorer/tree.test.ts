@@ -597,3 +597,190 @@ describe("revealing a file in the tree", () => {
     await expect(tree.reveal("missing/gone.csv")).resolves.toBe(false);
   });
 });
+
+describe("name sorting and binary search equivalence", () => {
+  function baselineSortByName(entries: readonly ExplorerEntry[]): ExplorerEntry[] {
+    return entries.slice().sort((a, b) => {
+      if (a.kind !== b.kind) return a.kind === "directory" ? -1 : 1;
+      return a.name.localeCompare(b.name);
+    });
+  }
+
+  function makeEntry(name: string, kind: ExplorerEntry["kind"], path = name): ExplorerEntry {
+    return {
+      name,
+      path,
+      kind,
+      size: 0,
+      modifiedAt: "2026-01-01T00:00:00.000Z",
+    };
+  }
+
+  it("matches localeCompare exactly for large unsorted mixed ASCII directories and files", () => {
+    const rawNames = [
+      "README.md",
+      "readme.md",
+      "Readme.md",
+      "App.tsx",
+      "app.tsx",
+      "APP.tsx",
+      "index",
+      "index.ts",
+      "Index.ts",
+      "index.test.ts",
+      "file-1.ts",
+      "file-10.ts",
+      "file-2.ts",
+      "_internal",
+      "-dash",
+      ".env",
+      ".gitignore",
+      "a b.txt",
+      "a-b.txt",
+      "a_b.txt",
+      "a.b.txt",
+      "z!@#.ts",
+      "~tilde.ts",
+    ];
+    const entries: ExplorerEntry[] = [];
+    for (let i = 0; i < 120; i++) {
+      const base = rawNames[i % rawNames.length]!;
+      const suffix = i < rawNames.length ? "" : `-${(i * 37) % 100}`;
+      const name = `${base}${suffix}`;
+      const kind: ExplorerEntry["kind"] = i % 4 === 0 ? "directory" : "file";
+      entries.push(makeEntry(name, kind, `pkg/${name}`));
+    }
+    // Reverse and interleave to force full partition + radix sort.
+    entries.reverse();
+
+    const expected = baselineSortByName(entries);
+    const rows = indexExplorerTree({
+      directories: new Map<string, ExplorerDirectory>([
+        [".", { path: ".", entries: [makeDirectoryEntry("pkg", "pkg")] }],
+        ["pkg", { path: "pkg", entries }],
+      ]),
+      expandedPaths: new Set([".", "pkg"]),
+      sortOption: "name",
+      showHiddenFiles: true,
+    });
+
+    const actual = Array.from({ length: rows.length - 1 }, (_, i) => rows.at(i + 1).entry);
+    expect(actual).toEqual(expected);
+    for (let i = 0; i < expected.length; i++) {
+      expect(rows.indexOfPath(expected[i]!.path)).toBe(i + 1);
+    }
+    expect(rows.indexOfPath("pkg/does-not-exist.ts")).toBe(-1);
+  });
+
+  it("breaks primary-weight ties by tertiary case order and preserves stability for >32 tied names", () => {
+    // 64 permutations of "abcdef" differing only in case, plus duplicates with distinct paths.
+    const entries: ExplorerEntry[] = [];
+    for (let mask = 63; mask >= 0; mask--) {
+      let name = "";
+      for (let bit = 0; bit < 6; bit++) {
+        const ch = String.fromCharCode(97 + bit);
+        name += (mask & (1 << bit)) !== 0 ? ch.toUpperCase() : ch;
+      }
+      entries.push(makeEntry(name, "file", `${name}-first`));
+      entries.push(makeEntry(name, "file", `${name}-second`));
+    }
+
+    const expected = baselineSortByName(entries);
+    const rows = indexExplorerTree({
+      directories: new Map<string, ExplorerDirectory>([[".", { path: ".", entries }]]),
+      expandedPaths: new Set(["."]),
+      sortOption: "name",
+      showHiddenFiles: true,
+    });
+
+    const actual = Array.from({ length: rows.length }, (_, i) => rows.at(i).entry);
+    expect(actual).toEqual(expected);
+  });
+
+  it("matches localeCompare exactly for large listings containing Unicode, combining marks, and control chars", () => {
+    const specialNames = [
+      "e\u0301",
+      "é",
+      "E\u0301",
+      "É",
+      "e",
+      "E",
+      "a\u0301",
+      "A\u0301",
+      "a\u0301b",
+      "Ab",
+      "ac",
+      "café",
+      "cafe",
+      "résumé.pdf",
+      "resume.pdf",
+      "=\u0338",
+      "=",
+      ">",
+      "a\x00b",
+      "a\tb",
+      "ab",
+      "日本語.txt",
+      "🚀.md",
+    ];
+    const entries: ExplorerEntry[] = [];
+    for (let i = 0; i < 80; i++) {
+      const name = i < specialNames.length ? specialNames[i]! : `item-${(i * 53) % 97}.ts`;
+      const kind: ExplorerEntry["kind"] = i % 5 === 0 ? "directory" : "file";
+      entries.push(makeEntry(name, kind, `${name}#${i}`));
+    }
+
+    const expected = baselineSortByName(entries);
+    const rows = indexExplorerTree({
+      directories: new Map<string, ExplorerDirectory>([[".", { path: ".", entries }]]),
+      expandedPaths: new Set(["."]),
+      sortOption: "name",
+      showHiddenFiles: true,
+    });
+
+    const actual = Array.from({ length: rows.length }, (_, i) => rows.at(i).entry);
+    expect(actual).toEqual(expected);
+    for (let i = 0; i < expected.length; i++) {
+      expect(rows.indexOfPath(expected[i]!.path)).toBe(i);
+    }
+  });
+
+  it("handles directory-only, file-only, and empty listings in indexOfPath", () => {
+    const dirOnly = indexExplorerTree({
+      directories: new Map<string, ExplorerDirectory>([
+        [
+          ".",
+          {
+            path: ".",
+            entries: [makeDirectoryEntry("alpha", "alpha"), makeDirectoryEntry("beta", "beta")],
+          },
+        ],
+      ]),
+      expandedPaths: new Set(["."]),
+      sortOption: "name",
+      showHiddenFiles: true,
+    });
+    expect(dirOnly.indexOfPath("beta")).toBe(1);
+    expect(dirOnly.indexOfPath("missing.ts")).toBe(-1);
+
+    const fileOnly = indexExplorerTree({
+      directories: new Map<string, ExplorerDirectory>([
+        [".", { path: ".", entries: [makeEntry("a.ts", "file"), makeEntry("b.ts", "file")] }],
+      ]),
+      expandedPaths: new Set(["."]),
+      sortOption: "name",
+      showHiddenFiles: true,
+    });
+    expect(fileOnly.indexOfPath("a.ts")).toBe(0);
+    expect(fileOnly.indexOfPath("b.ts")).toBe(1);
+    expect(fileOnly.indexOfPath("missing")).toBe(-1);
+
+    const empty = indexExplorerTree({
+      directories: new Map<string, ExplorerDirectory>([[".", { path: ".", entries: [] }]]),
+      expandedPaths: new Set(["."]),
+      sortOption: "name",
+      showHiddenFiles: true,
+    });
+    expect(empty.indexOfPath("anything")).toBe(-1);
+  });
+});
