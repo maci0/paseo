@@ -42,7 +42,7 @@ export interface ListedFile {
   identity: string;
   source: { kind: "tracked" } | { kind: "untracked"; size: number };
 }
-interface WorktreeInput {
+export interface WorktreeInput {
   /** Comparison-side mode, or null when the file is added/untracked on this side. */
   oldMode: string | null;
   /** Comparison-side blob, or null when the file is added/untracked on this side. */
@@ -667,7 +667,7 @@ async function readComparisonList(
     }
     for (const [path, input] of untracked.worktreeInputs) worktreeInputs.set(path, input);
   }
-  files.sort((a, b) => a.entry.path.localeCompare(b.entry.path));
+  sortComparisonFiles(files);
   // One-shot commit reads always ask Git for the patch and never reuse
   // file identities or poll interpretation changes.
   const gitInputs = compare.commitPaths
@@ -763,6 +763,98 @@ async function readComparisonList(
   };
 }
 
+const comparisonPathCollator = new Intl.Collator();
+const resolvedComparisonCollation = comparisonPathCollator.resolvedOptions();
+const canUseSimpleAsciiPathSort =
+  (resolvedComparisonCollation.locale === "en" ||
+    resolvedComparisonCollation.locale.startsWith("en-") ||
+    resolvedComparisonCollation.locale === "und") &&
+  resolvedComparisonCollation.usage === "sort" &&
+  resolvedComparisonCollation.sensitivity === "variant" &&
+  !resolvedComparisonCollation.ignorePunctuation &&
+  !resolvedComparisonCollation.numeric &&
+  resolvedComparisonCollation.collation === "default";
+const NON_SIMPLE_ASCII_PATH = /[^-./0-9a-z]/;
+
+function compareCodeUnitPaths(
+  a: { entry: { path: string } },
+  b: { entry: { path: string } },
+): number {
+  const pathA = a.entry.path;
+  const pathB = b.entry.path;
+  if (pathA < pathB) return -1;
+  if (pathA > pathB) return 1;
+  return 0;
+}
+
+function compareComparisonFilePaths(
+  a: { entry: { path: string } },
+  b: { entry: { path: string } },
+): number {
+  const pathA = a.entry.path;
+  const pathB = b.entry.path;
+  return pathA === pathB ? 0 : comparisonPathCollator.compare(pathA, pathB);
+}
+
+export function sortComparisonFiles<T extends { entry: { path: string } }>(files: T[]): T[] {
+  const len = files.length;
+  if (len <= 1) return files;
+  if (canUseSimpleAsciiPathSort) {
+    let allSimple = true;
+    let isAsc = true;
+    let prev = files[0]!.entry.path;
+    if (NON_SIMPLE_ASCII_PATH.test(prev)) {
+      allSimple = false;
+    } else {
+      for (let i = 1; i < len; i++) {
+        const curr = files[i]!.entry.path;
+        if (NON_SIMPLE_ASCII_PATH.test(curr)) {
+          allSimple = false;
+          break;
+        }
+        if (isAsc && curr < prev) isAsc = false;
+        prev = curr;
+      }
+    }
+    if (allSimple) {
+      return isAsc ? files : files.sort(compareCodeUnitPaths);
+    }
+  }
+  return files.sort(compareComparisonFilePaths);
+}
+
+export interface PartitionedWorktreeInputs {
+  paths: string[];
+  hashedPaths: Set<string>;
+  literalContent: Map<string, string>;
+}
+
+export function partitionWorktreeInputs(
+  interpretationPaths: ReadonlySet<string>,
+  worktreeInputs: ReadonlyMap<string, Pick<WorktreeInput, "hashed" | "literal">>,
+): PartitionedWorktreeInputs {
+  const hashedPaths = new Set<string>();
+  const literalContent = new Map<string, string>();
+  for (const [path, input] of worktreeInputs) {
+    if (input.hashed) hashedPaths.add(path);
+    if (input.literal !== null) literalContent.set(path, input.literal);
+  }
+
+  const paths: string[] = [];
+  let sorted = true;
+  let prev = "";
+  let first = true;
+  for (const path of interpretationPaths) {
+    paths.push(path);
+    if (!first && path < prev) sorted = false;
+    prev = path;
+    first = false;
+  }
+  if (!sorted) paths.sort();
+
+  return { paths, hashedPaths, literalContent };
+}
+
 async function readComparisonInputs(
   compare: Compare,
   { interpretationPaths }: { interpretationPaths: Set<string> },
@@ -770,16 +862,12 @@ async function readComparisonInputs(
   files: ListedFile[],
   options: GitCommandOptions,
 ) {
-  const hashedPaths = new Set(
-    [...worktreeInputs].filter(([, input]) => input.hashed).map(([path]) => path),
-  );
-  const literalContent = new Map(
-    [...worktreeInputs].flatMap(([path, input]) =>
-      input.literal === null ? [] : [[path, input.literal] as const],
-    ),
+  const { paths, hashedPaths, literalContent } = partitionWorktreeInputs(
+    interpretationPaths,
+    worktreeInputs,
   );
   const gitInputs = await readGitInputs({
-    paths: [...interpretationPaths].sort(),
+    paths,
     hashedPaths,
     options,
     literalContent,
