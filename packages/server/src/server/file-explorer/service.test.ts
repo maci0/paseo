@@ -14,17 +14,24 @@ import os from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { runGitCommand, snapshotGitCommandRuntimeMetrics } from "../../utils/run-git-command.js";
+import type { FileExplorerPageCursor, FileExplorerSort } from "@getpaseo/protocol/messages";
+import { DirectoryPage } from "./directory-page.js";
 import {
+  compareDirectoryEntries,
   createExplorerEntry,
   deleteExplorerEntry,
   duplicateExplorerEntry,
   getExplorerFileVersion,
   getDownloadableFileInfo,
+  listDirectoryEntries,
   readExplorerFileBytes,
   readExplorerFile,
   renameExplorerEntry,
+  resolveDirectoryOrder,
+  sortDirectoryEntries,
   streamExplorerFile,
   writeExplorerFile,
+  type FileExplorerEntry,
 } from "./service.js";
 
 async function createHomeTempDir(prefix: string): Promise<string> {
@@ -798,6 +805,215 @@ describe("file explorer service", () => {
       await expect(
         deleteExplorerEntry({ root, relativePath: "../outside" }),
       ).resolves.toMatchObject({ status: "error" });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("directory listing sorting and paging equivalence", () => {
+  const baselineDefaultLocale = new Intl.Collator().resolvedOptions().locale;
+
+  function baselineCompare(left: FileExplorerPageCursor, right: FileExplorerPageCursor): number {
+    if (left.modifiedAt !== right.modifiedAt) {
+      if (left.modifiedAt.length !== 24 || right.modifiedAt.length !== 24) {
+        return Date.parse(right.modifiedAt) - Date.parse(left.modifiedAt);
+      }
+      return left.modifiedAt < right.modifiedAt ? 1 : -1;
+    }
+    return left.name.localeCompare(right.name);
+  }
+
+  function baselineOrder(sort: FileExplorerSort): {
+    sort: FileExplorerSort;
+    compare: typeof baselineCompare;
+  } {
+    let collator: Intl.Collator | undefined;
+    if (sort.by === "name") collator = new Intl.Collator(sort.locale);
+    const locale = collator?.resolvedOptions().locale;
+    const compareName =
+      collator && locale !== baselineDefaultLocale
+        ? collator.compare
+        : (left: string, right: string) => left.localeCompare(right);
+    return {
+      sort: { by: sort.by, ...(locale ? { locale } : {}) },
+      compare(left, right) {
+        if (left.kind !== right.kind) return left.kind === "directory" ? -1 : 1;
+        if (sort.by === "name")
+          return compareName(left.name, right.name) || baselineCompare(left, right);
+        if (sort.by === "size") return right.size - left.size || baselineCompare(left, right);
+        return baselineCompare(left, right);
+      },
+    };
+  }
+
+  function makeEntry(name: string, overrides: Partial<FileExplorerEntry> = {}): FileExplorerEntry {
+    return {
+      name,
+      path: name,
+      kind: "file",
+      size: 100,
+      modifiedAt: "2026-04-01T12:00:00.000Z",
+      ...overrides,
+    };
+  }
+
+  it("matches baseline sorting across simple ASCII, mixed-case, punctuation, and Unicode entries", async () => {
+    const asciiEntries: FileExplorerEntry[] = [
+      makeEntry("src", { kind: "directory", size: 0 }),
+      makeEntry(".gitignore", { size: 12 }),
+      makeEntry("z-file.ts", { size: 64, modifiedAt: "2026-04-01T12:00:00.000Z" }),
+      makeEntry("a-file.ts", { size: 64, modifiedAt: "2026-04-01T12:00:00.000Z" }),
+      makeEntry("a.file.ts", { size: 128, modifiedAt: "2026-04-01T12:01:00.000Z" }),
+      makeEntry("01-init.ts", { size: 64, modifiedAt: "2026-04-01T12:00:00.000Z" }),
+      makeEntry("lib", { kind: "directory", size: 0, modifiedAt: "2026-04-01T12:02:00.000Z" }),
+    ];
+
+    const mixedEntries: FileExplorerEntry[] = [
+      ...asciiEntries,
+      makeEntry("README.md", { size: 256 }),
+      makeEntry("readme.md", { size: 256 }),
+      makeEntry("_private.ts", { size: 64 }),
+      makeEntry("-dash.ts", { size: 64 }),
+      makeEntry("café.txt", { size: 64 }),
+      makeEntry("cafe\u0301.txt", { size: 64, modifiedAt: "2026-04-01T11:59:00.000Z" }),
+      makeEntry("über.txt", { size: 64 }),
+      makeEntry("ångström.txt", { size: 64 }),
+      makeEntry("non-iso-date.txt", { modifiedAt: "2026-04-01T12:00:00+02:00" }),
+    ];
+
+    const sorts: Array<FileExplorerSort | undefined> = [
+      undefined,
+      { by: "name" },
+      { by: "name", locale: "en-US" },
+      { by: "name", locale: "de-DE" },
+      { by: "name", locale: "sv-SE" },
+      { by: "size" },
+      { by: "modified" },
+    ];
+
+    for (const dataset of [asciiEntries, mixedEntries]) {
+      for (const sort of sorts) {
+        const expectedOrder = sort ? baselineOrder(sort) : undefined;
+        const actualOrder = sort ? resolveDirectoryOrder(sort) : undefined;
+        if (sort) {
+          expect(actualOrder!.sort).toEqual(expectedOrder!.sort);
+        }
+        const expected = [...dataset].sort(expectedOrder?.compare ?? baselineCompare);
+        const actual = await sortDirectoryEntries(
+          [...dataset],
+          actualOrder?.compare ?? compareDirectoryEntries,
+        );
+        expect(actual).toEqual(expected);
+      }
+    }
+  });
+
+  it("preserves exact baseline order and stability across multi-batch merge sorts (>8192 entries)", async () => {
+    const count = 9_000;
+    const asciiEntries: FileExplorerEntry[] = Array.from({ length: count }, (_, index) => {
+      const bucket = (index * 7919) % 500;
+      const name = `item-${String(bucket).padStart(4, "0")}-${index % 7}.ts`;
+      return makeEntry(name, {
+        path: `${name}#${index}`,
+        kind: index % 15 === 0 ? "directory" : "file",
+        size: (index % 10) * 64,
+        modifiedAt: `2026-04-01T12:00:0${index % 3}.000Z`,
+      });
+    });
+
+    for (const sort of [
+      undefined,
+      { by: "name" as const },
+      { by: "size" as const },
+      { by: "modified" as const },
+    ]) {
+      const expectedCompare = sort ? baselineOrder(sort).compare : baselineCompare;
+      const actualCompare = sort ? resolveDirectoryOrder(sort).compare : compareDirectoryEntries;
+      const expected = [...asciiEntries].sort(expectedCompare);
+      const actual = await sortDirectoryEntries([...asciiEntries], actualCompare);
+      expect(actual).toEqual(expected);
+    }
+  });
+
+  it("matches baseline DirectoryPage cursor paging and throws on invalid locale", () => {
+    expect(() => resolveDirectoryOrder({ by: "name", locale: "" })).toThrow(RangeError);
+
+    const entries: FileExplorerEntry[] = [
+      makeEntry("zeta.ts", { size: 10 }),
+      makeEntry("Alpha.ts", { size: 20 }),
+      makeEntry("alpha.ts", { size: 20 }),
+      makeEntry("café.ts", { size: 30 }),
+      makeEntry("cafe\u0301.ts", { size: 30 }),
+      makeEntry("dir-b", { kind: "directory", size: 0 }),
+      makeEntry("dir-a", { kind: "directory", size: 0 }),
+    ];
+
+    for (const sort of [
+      undefined,
+      { by: "name" as const },
+      { by: "name" as const, locale: "de-DE" },
+      { by: "size" as const },
+    ]) {
+      const expectedCompare = sort ? baselineOrder(sort).compare : baselineCompare;
+      const actualCompare = sort ? resolveDirectoryOrder(sort).compare : compareDirectoryEntries;
+
+      const collectPages = (compare: typeof compareDirectoryEntries) => {
+        const all: FileExplorerEntry[] = [];
+        let after: FileExplorerPageCursor | undefined;
+        for (;;) {
+          const page = new DirectoryPage({ limit: 2, after }, compare);
+          for (const entry of entries) page.add(entry);
+          const finished = page.finish();
+          all.push(...finished.entries);
+          if (!finished.next) break;
+          after = finished.next;
+        }
+        return all;
+      };
+
+      expect(collectPages(actualCompare)).toEqual(collectPages(expectedCompare));
+    }
+  });
+
+  it("lists, sorts, filters, and paginates real directories with regular files and subdirectories", async () => {
+    const root = await createTempDir("paseo-dir-list-");
+    try {
+      await mkdir(path.join(root, "sub-b"));
+      await mkdir(path.join(root, "sub-a"));
+      await writeFile(path.join(root, ".env"), "SECRET=1\n", "utf8");
+      await writeFile(path.join(root, "b-file.txt"), "bb", "utf8");
+      await writeFile(path.join(root, "a-file.txt"), "aaaa", "utf8");
+
+      const full = await listDirectoryEntries({ root, sort: { by: "name" } });
+      expect(full.hasHiddenEntries).toBe(true);
+      expect(full.entries.map((entry) => entry.name)).toEqual([
+        "sub-a",
+        "sub-b",
+        ".env",
+        "a-file.txt",
+        "b-file.txt",
+      ]);
+
+      const page1 = await listDirectoryEntries({
+        root,
+        sort: { by: "name" },
+        page: { limit: 2 },
+      });
+      expect(page1.entries.map((entry) => entry.name)).toEqual(["sub-a", "sub-b"]);
+      expect(page1.page?.next).not.toBeNull();
+
+      const page2 = await listDirectoryEntries({
+        root,
+        sort: { by: "name" },
+        page: { limit: 10, after: page1.page?.next ?? undefined },
+      });
+      expect(page2.entries.map((entry) => entry.name)).toEqual([
+        ".env",
+        "a-file.txt",
+        "b-file.txt",
+      ]);
+      expect(page2.page?.next).toBeNull();
     } finally {
       await rm(root, { recursive: true, force: true });
     }
