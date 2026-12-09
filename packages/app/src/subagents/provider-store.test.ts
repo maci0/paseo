@@ -21,7 +21,7 @@ afterEach(() => {
     descriptors: new ProviderChildIndex(),
     timelines: new ProviderChildIndex(),
     hiddenFromTrack: new ProviderChildIndex(),
-    trackedParents: new Set(),
+    trackedParents: new Map(),
   });
 });
 
@@ -921,6 +921,31 @@ describe("resyncing after the update feed resubscribes", () => {
     await resyncProviderSubagents(daemon.client, SERVER_ID);
 
     expect(status(PARENT_ID, "child-1")).toBe("completed");
+  });
+
+  test("bounds concurrent reconnect requests and keeps going after a failed list", async () => {
+    const parentIds = Array.from({ length: 40 }, (_, index) => `parent-${index}`);
+    const store = useProviderSubagentStore.getState();
+    for (const parentId of parentIds) store.trackParent(SERVER_ID, parentId);
+    const daemon = fakeDaemon({});
+    let active = 0;
+    let peak = 0;
+    await resyncProviderSubagents(
+      {
+        async listProviderSubagents(parentId) {
+          active++;
+          peak = Math.max(peak, active);
+          await Promise.resolve();
+          active--;
+          const response = await daemon.client.listProviderSubagents(parentId);
+          if (parentId === parentIds[0]) throw new Error("archived");
+          return response;
+        },
+      },
+      SERVER_ID,
+    );
+    expect(daemon.requested).toEqual(parentIds);
+    expect(peak).toBe(8);
   });
 
   test("lists again only the parents this server was showing", async () => {
