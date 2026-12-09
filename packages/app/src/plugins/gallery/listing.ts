@@ -117,11 +117,9 @@ export function installedByListing(plugins: readonly PluginListItem[]) {
   return byListing;
 }
 
-function matches(listing: PluginListing, language: string, query: string): boolean {
-  if (!query) return true;
+function searchText(listing: PluginListing, language: string): string {
   const { name, description } = listingText(listing, language);
-  const haystack = [name, description, listing.id, listingAuthor(listing)].join("\n").toLowerCase();
-  return haystack.includes(query);
+  return [name, description, listing.id, listingAuthor(listing)].join("\n").toLowerCase();
 }
 
 const SORTS: Record<DirectorySort, (left: PluginListing, right: PluginListing) => number> = {
@@ -130,20 +128,47 @@ const SORTS: Record<DirectorySort, (left: PluginListing, right: PluginListing) =
   name: (left, right) => left.name.localeCompare(right.name),
 };
 
+const sortedDirectories = new WeakMap<
+  PluginListing[],
+  Map<DirectorySort, readonly PluginListing[]>
+>();
+const sortedSearchText = new WeakMap<
+  readonly PluginListing[],
+  { language: string; text: string[] }
+>();
+
 /** The directory's listings that pass the filter, in the chosen order. */
 export function filterDirectory(
   index: PluginListingIndex,
   filter: DirectoryFilter,
   language: string,
-): PluginListing[] {
+): readonly PluginListing[] {
   const query = filter.query.trim().toLowerCase();
-  return index.plugins
-    .filter(
-      (listing) =>
-        (filter.category === ALL_CATEGORIES || listing.categories.includes(filter.category)) &&
-        matches(listing, language, query),
-    )
-    .sort(SORTS[filter.sort]);
+  let sorted = sortedDirectories.get(index.plugins);
+  if (!sorted) {
+    sorted = new Map();
+    sortedDirectories.set(index.plugins, sorted);
+  }
+  const browsing = !query && filter.category === ALL_CATEGORIES;
+  let ordered = sorted.get(filter.sort);
+  if (browsing && !ordered) {
+    ordered = index.plugins.slice().sort(SORTS[filter.sort]);
+    sorted.set(filter.sort, ordered);
+  }
+  if (browsing && ordered) return ordered;
+  const source = ordered ?? index.plugins;
+  let search = query && ordered ? sortedSearchText.get(ordered) : undefined;
+  if (query && ordered && search?.language !== language) {
+    search = { language, text: ordered.map((listing) => searchText(listing, language)) };
+    sortedSearchText.set(ordered, search);
+  }
+  const filtered = source.filter((listing, position) => {
+    if (filter.category !== ALL_CATEGORIES && !listing.categories.includes(filter.category)) {
+      return false;
+    }
+    return !query || (search?.text[position] ?? searchText(listing, language)).includes(query);
+  });
+  return ordered ? filtered : filtered.sort(SORTS[filter.sort]);
 }
 
 const listingsByCatalog = new WeakMap<PluginListing[], ReadonlyMap<string, PluginListing>>();

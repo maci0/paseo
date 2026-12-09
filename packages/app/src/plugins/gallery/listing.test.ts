@@ -41,7 +41,7 @@ function directory(plugins: PluginListing[], featured: string[] = []): PluginLis
   };
 }
 
-const ids = (listings: PluginListing[]) => listings.map((entry) => entry.id);
+const ids = (listings: readonly PluginListing[]) => listings.map((entry) => entry.id);
 
 it("reuses the directory index until the catalog is replaced", () => {
   const original = [listing("acme/alpha")];
@@ -87,12 +87,27 @@ describe("filterDirectory", () => {
     ).toEqual(["acme/zeta"]);
   });
 
+  it("reuses the browse order and preserves ties when searching", () => {
+    const tied = directory([
+      listing("acme/zeta", { installs: 1 }),
+      listing("acme/alpha", { installs: 1 }),
+    ]);
+    const browse = { query: "", category: ALL_CATEGORIES, sort: "popular" } as const;
+    const ordered = filterDirectory(tied, browse, "en");
+    expect(filterDirectory(tied, browse, "en")).toBe(ordered);
+    expect(ids(filterDirectory(tied, { ...browse, query: "acme" }, "en"))).toEqual([
+      "acme/zeta",
+      "acme/alpha",
+    ]);
+  });
+
   it("matches the query against the author and the reader's translation", () => {
     const search = (query: string, language: string) =>
       ids(filterDirectory(index, { query, category: ALL_CATEGORIES, sort: "name" }, language));
     expect(search("  ACME ", "en")).toEqual(["acme/alpha", "acme/zeta"]);
     expect(search("revue", "fr-CA")).toEqual(["other/beta"]);
     expect(search("revue", "en")).toEqual([]);
+    expect(search("revue", "fr-CA")).toEqual(["other/beta"]);
   });
 });
 
