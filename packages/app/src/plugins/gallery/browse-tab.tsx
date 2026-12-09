@@ -1,5 +1,5 @@
 import { router } from "expo-router";
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Image, ScrollView, Text, View, type PressableStateCallbackType } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
@@ -19,6 +19,7 @@ import { ListingInstallControl } from "./install-control";
 import {
   ALL_CATEGORIES,
   categoryLabel,
+  createDirectorySearchPreparation,
   featuredListings,
   filterDirectory,
   formatInstallCount,
@@ -344,6 +345,14 @@ function Directory({
     [index, query, category, sort, language],
   );
   const browsing = !query.trim() && category === ALL_CATEGORIES;
+  useEffect(() => {
+    const prepare = createDirectorySearchPreparation(index, sort, language);
+    if (!prepare) return;
+    let timer = setTimeout(function step() {
+      if (!prepare()) timer = setTimeout(step, 16);
+    }, 16);
+    return () => clearTimeout(timer);
+  }, [index, sort, language]);
   const featured = useMemo(() => (browsing ? featuredListings(index) : []), [browsing, index]);
   const categoryOptions = useMemo(
     () => [
