@@ -87,6 +87,26 @@ export function installedListingId(plugin: PluginListItem): string | undefined {
   return identity.registry?.id;
 }
 
+/** Public GitHub installs can resolve the packaged PNG at their installed commit. */
+export function installedPluginIcon(plugin: PluginListItem | undefined): string | undefined {
+  const identity = plugin?.installation?.identity;
+  if (identity?.kind !== "git" || !plugin?.icon) return undefined;
+  const repository = /^https:\/\/github\.com\/([\w-]+)\/([\w.-]+?)(?:\.git)?\/?$/i.exec(
+    identity.remote,
+  );
+  const revision = plugin.installation?.currentRevision;
+  if (!repository || !revision || !/^[0-9a-f]{40,64}$/.test(revision)) return undefined;
+  const path = [identity.pluginPath, plugin.icon].filter((part) => part && part !== ".").join("/");
+  const parts = path.split("/");
+  if (
+    !/\.png$/i.test(path) ||
+    parts.some((part) => !part || part === "." || part === ".." || /[\\:?#%]/.test(part))
+  ) {
+    return undefined;
+  }
+  return `https://raw.githubusercontent.com/${repository[1]}/${repository[2]}/${revision}/${parts.map(encodeURIComponent).join("/")}`;
+}
+
 /** Installed plugins by the listing they came from. */
 export function installedByListing(plugins: readonly PluginListItem[]) {
   const byListing = new Map<string, PluginListItem>();
@@ -97,11 +117,71 @@ export function installedByListing(plugins: readonly PluginListItem[]) {
   return byListing;
 }
 
-function matches(listing: PluginListing, language: string, query: string): boolean {
-  if (!query) return true;
+const installedByCatalog = new WeakMap<
+  readonly PluginListItem[],
+  ReadonlyMap<string, PluginListItem>
+>();
+
+/** Installed plugins indexed by plugin ID, reused until the list is replaced. */
+export function installedPluginsById(
+  plugins: readonly PluginListItem[],
+): ReadonlyMap<string, PluginListItem> {
+  let byId = installedByCatalog.get(plugins);
+  if (!byId) {
+    const entries = new Map<string, PluginListItem>();
+    for (const plugin of plugins) entries.set(plugin.id, plugin);
+    installedByCatalog.set(plugins, entries);
+    byId = entries;
+  }
+  return byId;
+}
+
+function installedSearchText(plugin: PluginListItem): string {
+  return [plugin.id, plugin.name ?? "", plugin.description ?? ""].join("\n").toLowerCase();
+}
+
+const installedSearchCache = new WeakMap<readonly PluginListItem[], string[]>();
+
+/** Prepare normalized search text incrementally after Installed renders. */
+export function createInstalledSearchPreparation(
+  plugins: readonly PluginListItem[],
+): (() => boolean) | undefined {
+  if (!plugins.length || installedSearchCache.has(plugins)) return undefined;
+  const text: string[] = [];
+  return () => {
+    const deadline = performance.now() + 2;
+    while (text.length < plugins.length) {
+      const end = Math.min(text.length + 64, plugins.length);
+      while (text.length < end) text.push(installedSearchText(plugins[text.length]!));
+      if (text.length < plugins.length && performance.now() >= deadline) return false;
+    }
+    installedSearchCache.set(plugins, text);
+    return true;
+  };
+}
+
+/** Installed plugins matching `query` across id, name, and description. */
+export function filterInstalledPlugins(
+  plugins: readonly PluginListItem[],
+  query: string,
+): readonly PluginListItem[] {
+  const normalized = query.trim().toLowerCase();
+  if (!normalized || !plugins.length) return plugins;
+  let prepared = installedSearchCache.get(plugins);
+  if (!prepared) {
+    prepared = plugins.map(installedSearchText);
+    installedSearchCache.set(plugins, prepared);
+  }
+  const result: PluginListItem[] = [];
+  for (let i = 0; i < plugins.length; i++) {
+    if (prepared[i]!.includes(normalized)) result.push(plugins[i]!);
+  }
+  return result;
+}
+
+function searchText(listing: PluginListing, language: string): string {
   const { name, description } = listingText(listing, language);
-  const haystack = [name, description, listing.id, listingAuthor(listing)].join("\n").toLowerCase();
-  return haystack.includes(query);
+  return [name, description, listing.id, listingAuthor(listing)].join("\n").toLowerCase();
 }
 
 const SORTS: Record<DirectorySort, (left: PluginListing, right: PluginListing) => number> = {
@@ -110,28 +190,238 @@ const SORTS: Record<DirectorySort, (left: PluginListing, right: PluginListing) =
   name: (left, right) => left.name.localeCompare(right.name),
 };
 
+const EMPTY_LISTINGS: readonly PluginListing[] = [];
+
+interface OrderedCategoryBucket {
+  listings: PluginListing[];
+  positions: number[];
+}
+
+interface DirectoryCache {
+  sorted: Map<DirectorySort, readonly PluginListing[]>;
+  rawByCategory?: Map<string, PluginListing[]>;
+  lazySortedByCategory: Map<DirectorySort, Map<string, readonly PluginListing[]>>;
+}
+
+const directoryCaches = new WeakMap<PluginListing[], DirectoryCache>();
+const orderedCategoryBuckets = new WeakMap<
+  readonly PluginListing[],
+  Map<string, OrderedCategoryBucket>
+>();
+const sortedSearchText = new WeakMap<
+  readonly PluginListing[],
+  { language: string; text: string[] }
+>();
+
+function getDirectoryCache(plugins: PluginListing[]): DirectoryCache {
+  let cache = directoryCaches.get(plugins);
+  if (!cache) {
+    cache = { sorted: new Map(), lazySortedByCategory: new Map() };
+    directoryCaches.set(plugins, cache);
+  }
+  return cache;
+}
+
+function getOrderedCategoryBuckets(
+  ordered: readonly PluginListing[],
+): Map<string, OrderedCategoryBucket> {
+  let buckets = orderedCategoryBuckets.get(ordered);
+  if (!buckets) {
+    buckets = new Map();
+    for (let i = 0; i < ordered.length; i++) {
+      const listing = ordered[i]!;
+      const categories = listing.categories;
+      if (!categories?.length) continue;
+      for (let j = 0; j < categories.length; j++) {
+        const slug = categories[j]!;
+        if (j > 0 && categories.indexOf(slug) !== j) continue;
+        let bucket = buckets.get(slug);
+        if (!bucket) {
+          bucket = { listings: [], positions: [] };
+          buckets.set(slug, bucket);
+        }
+        bucket.listings.push(listing);
+        bucket.positions.push(i);
+      }
+    }
+    orderedCategoryBuckets.set(ordered, buckets);
+  }
+  return buckets;
+}
+
+function getRawByCategory(
+  cache: DirectoryCache,
+  plugins: PluginListing[],
+): Map<string, PluginListing[]> {
+  if (!cache.rawByCategory) {
+    const map = new Map<string, PluginListing[]>();
+    for (let i = 0; i < plugins.length; i++) {
+      const listing = plugins[i]!;
+      const categories = listing.categories;
+      if (!categories?.length) continue;
+      for (let j = 0; j < categories.length; j++) {
+        const slug = categories[j]!;
+        if (j > 0 && categories.indexOf(slug) !== j) continue;
+        let bucket = map.get(slug);
+        if (!bucket) {
+          bucket = [];
+          map.set(slug, bucket);
+        }
+        bucket.push(listing);
+      }
+    }
+    cache.rawByCategory = map;
+  }
+  return cache.rawByCategory;
+}
+
+function getLazySortedCategory(
+  cache: DirectoryCache,
+  plugins: PluginListing[],
+  sort: DirectorySort,
+  category: string,
+): readonly PluginListing[] {
+  let byCategory = cache.lazySortedByCategory.get(sort);
+  if (!byCategory) {
+    byCategory = new Map();
+    cache.lazySortedByCategory.set(sort, byCategory);
+  }
+  let sorted = byCategory.get(category);
+  if (!sorted) {
+    const raw = getRawByCategory(cache, plugins).get(category);
+    sorted = raw ? raw.slice().sort(SORTS[sort]) : EMPTY_LISTINGS;
+    byCategory.set(category, sorted);
+  }
+  return sorted;
+}
+
+/** Prepare ranked search text incrementally after Browse renders. */
+export function createDirectorySearchPreparation(
+  index: PluginListingIndex,
+  sort: DirectorySort,
+  language: string,
+): (() => boolean) | undefined {
+  const ordered = directoryCaches.get(index.plugins)?.sorted.get(sort);
+  if (!ordered || sortedSearchText.get(ordered)?.language === language) return undefined;
+  const text: string[] = [];
+  return () => {
+    const deadline = performance.now() + 2;
+    while (text.length < ordered.length) {
+      const end = Math.min(text.length + 64, ordered.length);
+      while (text.length < end) text.push(searchText(ordered[text.length]!, language));
+      if (text.length < ordered.length && performance.now() >= deadline) return false;
+    }
+    sortedSearchText.set(ordered, { language, text });
+    return true;
+  };
+}
+
+function filterCategoryWithQuery(
+  cache: DirectoryCache,
+  plugins: PluginListing[],
+  ordered: readonly PluginListing[] | undefined,
+  filter: DirectoryFilter,
+  query: string,
+  language: string,
+): readonly PluginListing[] {
+  if (ordered) {
+    const bucket = getOrderedCategoryBuckets(ordered).get(filter.category);
+    if (!bucket) return EMPTY_LISTINGS;
+    const search = sortedSearchText.get(ordered);
+    const preparedText = search?.language === language ? search.text : undefined;
+    const result: PluginListing[] = [];
+    const { listings, positions } = bucket;
+    for (let i = 0; i < listings.length; i++) {
+      const listing = listings[i]!;
+      const text = preparedText ? preparedText[positions[i]!]! : searchText(listing, language);
+      if (text.includes(query)) result.push(listing);
+    }
+    return result;
+  }
+  const categoryListings = getLazySortedCategory(cache, plugins, filter.sort, filter.category);
+  if (!categoryListings.length) return EMPTY_LISTINGS;
+  const result: PluginListing[] = [];
+  for (let i = 0; i < categoryListings.length; i++) {
+    const listing = categoryListings[i]!;
+    if (searchText(listing, language).includes(query)) result.push(listing);
+  }
+  return result;
+}
+
 /** The directory's listings that pass the filter, in the chosen order. */
 export function filterDirectory(
   index: PluginListingIndex,
   filter: DirectoryFilter,
   language: string,
-): PluginListing[] {
+): readonly PluginListing[] {
   const query = filter.query.trim().toLowerCase();
-  return index.plugins
-    .filter(
-      (listing) =>
-        (filter.category === ALL_CATEGORIES || listing.categories.includes(filter.category)) &&
-        matches(listing, language, query),
-    )
-    .sort(SORTS[filter.sort]);
+  const cache = getDirectoryCache(index.plugins);
+  let ordered = cache.sorted.get(filter.sort);
+
+  if (!query && filter.category === ALL_CATEGORIES) {
+    if (!ordered) {
+      ordered = index.plugins.slice().sort(SORTS[filter.sort]);
+      cache.sorted.set(filter.sort, ordered);
+    }
+    return ordered;
+  }
+
+  if (!query) {
+    return ordered
+      ? (getOrderedCategoryBuckets(ordered).get(filter.category)?.listings ?? EMPTY_LISTINGS)
+      : getLazySortedCategory(cache, index.plugins, filter.sort, filter.category);
+  }
+
+  if (filter.category !== ALL_CATEGORIES) {
+    return filterCategoryWithQuery(cache, index.plugins, ordered, filter, query, language);
+  }
+
+  const search = ordered ? sortedSearchText.get(ordered) : undefined;
+  const preparedText = search?.language === language ? search.text : undefined;
+  const ranked = preparedText ? ordered : undefined;
+  const source = ranked ?? index.plugins;
+  const filtered = source.filter((listing, position) =>
+    (preparedText?.[position] ?? searchText(listing, language)).includes(query),
+  );
+  return ranked ? filtered : filtered.sort(SORTS[filter.sort]);
+}
+
+const listingsByCatalog = new WeakMap<PluginListing[], ReadonlyMap<string, PluginListing>>();
+
+export function directoryListingsById(
+  plugins: PluginListing[],
+): ReadonlyMap<string, PluginListing> {
+  let byId = listingsByCatalog.get(plugins);
+  if (!byId) {
+    const entries = new Map<string, PluginListing>();
+    for (const listing of plugins) entries.set(listing.id, listing);
+    listingsByCatalog.set(plugins, entries);
+    byId = entries;
+  }
+  return byId;
 }
 
 /** Featured listings that exist, in the maintainer's order. */
 export function featuredListings(index: PluginListingIndex): PluginListing[] {
-  const byId = new Map(index.plugins.map((listing) => [listing.id, listing]));
+  if (!index.featured.length) return [];
+  const byId = directoryListingsById(index.plugins);
   return index.featured.flatMap((id) => byId.get(id) ?? []);
 }
 
+const categoryLabelsByList = new WeakMap<
+  PluginListingIndex["categories"],
+  ReadonlyMap<string, string>
+>();
+
 export function categoryLabel(index: PluginListingIndex, slug: string): string {
-  return index.categories.find((category) => category.slug === slug)?.label ?? slug;
+  let bySlug = categoryLabelsByList.get(index.categories);
+  if (!bySlug) {
+    const entries = new Map<string, string>();
+    for (const category of index.categories) {
+      if (!entries.has(category.slug)) entries.set(category.slug, category.label);
+    }
+    categoryLabelsByList.set(index.categories, entries);
+    bySlug = entries;
+  }
+  return bySlug.get(slug) ?? slug;
 }
