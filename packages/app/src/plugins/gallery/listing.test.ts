@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { PluginListingIndex, PluginListing } from "@getpaseo/protocol/plugin-registry";
 import {
   ALL_CATEGORIES,
+  directoryListingsById,
   featuredListings,
   filterDirectory,
   formatInstallCount,
@@ -41,6 +42,15 @@ function directory(plugins: PluginListing[], featured: string[] = []): PluginLis
 }
 
 const ids = (listings: PluginListing[]) => listings.map((entry) => entry.id);
+
+it("reuses the directory index until the catalog is replaced", () => {
+  const original = [listing("acme/alpha")];
+  const replacement = [listing("acme/alpha", { name: "Updated" })];
+  const first = directoryListingsById(original);
+  expect(directoryListingsById(original)).toBe(first);
+  expect(directoryListingsById(replacement).get("acme/alpha")).toBe(replacement[0]);
+  expect(featuredListings(directory(replacement, ["acme/alpha"]))).toEqual(replacement);
+});
 
 describe("filterDirectory", () => {
   const index = directory([

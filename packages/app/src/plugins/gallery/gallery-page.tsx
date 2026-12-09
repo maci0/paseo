@@ -14,13 +14,14 @@ import { useInstalledPlugins } from "@/plugins/registry";
 import { BrowseTab } from "./browse-tab";
 import { InstallPluginSheet, type InstallTarget } from "./install-sheet";
 import { InstalledTab } from "./installed-tab";
-import { installedByListing } from "./listing";
+import { directoryListingsById, installedByListing } from "./listing";
 import { PluginsOffAlert } from "./plugins-off-alert";
 import { useLivePluginList, usePluginDirectory } from "./queries";
 import { PluginRowsSkeleton } from "./skeletons";
 import { pluginErrorText } from "./error-text";
 
 type GalleryTab = "installed" | "browse";
+const EMPTY_LISTINGS: ReadonlyMap<string, PluginListing> = new Map();
 
 /**
  * Settings → Plugins: the plugins on this host and the directory to add more, behind one switch.
@@ -45,10 +46,6 @@ export function PluginGalleryPage({ serverId }: { serverId: string }) {
     setChosenTab(plugins.data.length === 0 ? "browse" : "installed");
   const tab: GalleryTab = chosenTab ?? "installed";
   const byListing = useMemo(() => installedByListing(installed), [installed]);
-  const listings = useMemo(
-    () => new Map((directory.query.data?.plugins ?? []).map((listing) => [listing.id, listing])),
-    [directory.query.data],
-  );
   const tabs = useMemo(
     () => [
       {
@@ -106,7 +103,11 @@ export function PluginGalleryPage({ serverId }: { serverId: string }) {
         <InstalledTab
           serverId={serverId}
           plugins={installed}
-          listings={listings}
+          listings={
+            directory.query.data
+              ? directoryListingsById(directory.query.data.plugins)
+              : EMPTY_LISTINGS
+          }
           query={query}
           onBrowse={browse}
         />
