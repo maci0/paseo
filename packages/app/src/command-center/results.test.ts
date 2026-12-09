@@ -1,14 +1,21 @@
+import { scoreMatch, tokenizeQuery } from "@getpaseo/protocol/search/text-match";
 import { describe, expect, it } from "vitest";
 import type { CommandCenterContribution } from "./contributions";
 import { COMMAND_CENTER_LIST_METRICS } from "./list-metrics";
 import {
   buildContributionSections,
+  compareCommandCenterScores,
+  CONTRIBUTION_SECTION_BAND,
   joinSubtitleParts,
+  LEADING_SECTION_BAND,
   moveActiveResultId,
   moveForArrowKey,
   PINNED_SECTION_BAND,
   preserveActiveResultId,
   projectCommandCenterRows,
+  scoreSearchFields,
+  type CommandCenterResultSection,
+  type CommandCenterScore,
   type CommandCenterWorkspaceResult,
 } from "./results";
 import { createWorkspaceRanker } from "./workspace-search";
@@ -805,5 +812,320 @@ describe("joinSubtitleParts", () => {
     expect(joinSubtitleParts(["host", "paseo", "master"])).toBe("host · paseo · master");
     // No branch: degrades to project (or host · project).
     expect(joinSubtitleParts([null, "paseo", null])).toBe("paseo");
+  });
+});
+
+describe("Command Center section ordering, tie-breaking, and baseline equivalence", () => {
+  function referenceScoreToken(
+    token: string,
+    field: string,
+    options?: { subsequence?: boolean },
+  ): number | null {
+    if (field.toLowerCase().startsWith(token)) return 0;
+    const score = scoreMatch(token, field, options);
+    if (!score) return null;
+    if (score.tier <= 3) return 1;
+    if (score.tier === 4) return 2;
+    return 3;
+  }
+
+  function referenceScoreFields(
+    query: string,
+    visible: readonly string[],
+    hidden: readonly string[],
+  ): CommandCenterScore | null {
+    const tokens = tokenizeQuery(query);
+    const scorePass = (withHidden: boolean): number | null => {
+      let total = 0;
+      for (const token of tokens) {
+        let best: number | null = null;
+        for (const field of visible) {
+          const rank = referenceScoreToken(token, field);
+          if (rank !== null && (best === null || rank < best)) best = rank;
+        }
+        if (withHidden && best !== 0) {
+          for (const field of hidden) {
+            const rank = referenceScoreToken(token, field, { subsequence: false });
+            if (rank !== null && (best === null || rank < best)) best = rank;
+          }
+        }
+        if (best === null) return null;
+        total += best;
+      }
+      return total;
+    };
+    const vis = scorePass(false);
+    if (vis !== null) return { fieldRank: 0, matchRank: vis };
+    if (hidden.length === 0) return null;
+    const hid = scorePass(true);
+    return hid !== null ? { fieldRank: 1, matchRank: hid } : null;
+  }
+
+  function referenceBuildContributionSections(
+    contributions: readonly CommandCenterContribution[],
+    query: string,
+    options: { includeQueryOnly?: boolean; hideSectionTitle?: boolean } = {},
+  ): CommandCenterResultSection[] {
+    const groups = new Map<
+      string,
+      {
+        id: string;
+        band: number;
+        rank: number;
+        title?: string;
+        score?: CommandCenterScore;
+        results: Array<{
+          kind: "contribution";
+          id: string;
+          contribution: CommandCenterContribution;
+          score?: CommandCenterScore;
+          run?: () => void | Promise<void>;
+        }>;
+      }
+    >();
+    const registryIndexById = new Map<string, number>();
+    const hasQuery = Boolean(query.trim());
+
+    for (const [index, item] of contributions.entries()) {
+      if (item.visibility === "query" && !hasQuery && !options.includeQueryOnly) continue;
+      let score: CommandCenterScore | undefined;
+      if (hasQuery) {
+        const visible =
+          item.presentation.kind === "action"
+            ? [item.presentation.title, item.presentation.subtitle ?? ""]
+            : [...item.presentation.path];
+        const matched = referenceScoreFields(query, visible, item.keywords);
+        if (!matched) continue;
+        score = matched;
+      }
+      const existing = groups.get(item.group);
+      const title =
+        !options.hideSectionTitle && item.presentation.kind === "action"
+          ? item.presentation.sectionTitle
+          : undefined;
+      const section = existing ?? {
+        id: item.group,
+        band: CONTRIBUTION_SECTION_BAND,
+        rank: item.groupRank,
+        title,
+        results: [],
+      };
+      registryIndexById.set(item.id, index);
+      section.results.push({
+        kind: "contribution",
+        id: item.id,
+        contribution: item,
+        score,
+        run: item.run,
+      });
+      if (score && (!section.score || compareCommandCenterScores(score, section.score) < 0)) {
+        section.score = score;
+      }
+      groups.set(item.group, section);
+    }
+
+    const sections = [...groups.values()];
+    if (!hasQuery) return sections;
+
+    for (const section of sections) {
+      section.results.sort((left, right) => {
+        const delta =
+          left.score && right.score ? compareCommandCenterScores(left.score, right.score) : 0;
+        if (delta !== 0) return delta;
+        return (registryIndexById.get(left.id) ?? 0) - (registryIndexById.get(right.id) ?? 0);
+      });
+    }
+    return sections.sort((left, right) => {
+      if (left.band !== right.band) return left.band - right.band;
+      if (left.score && right.score) {
+        const delta = compareCommandCenterScores(left.score, right.score);
+        if (delta !== 0) return delta;
+      }
+      return left.rank - right.rank || left.id.localeCompare(right.id);
+    });
+  }
+
+  it("handles empty and whitespace-only queries with hideSectionTitle and includeQueryOnly", () => {
+    const contributions = [
+      action({ id: "a", group: "z-group", groupRank: 2, title: "Alpha" }),
+      action({ id: "b", group: "a-group", groupRank: 1, title: "Beta", visibility: "query" }),
+      action({ id: "c", group: "z-group", groupRank: 2, title: "Gamma" }),
+    ];
+
+    for (const query of ["", "   ", "\t\n  "]) {
+      const sections = buildContributionSections(contributions, query, {
+        includeQueryOnly: true,
+        hideSectionTitle: true,
+      });
+      expect(sections.map((s) => s.id)).toEqual(["z-group", "a-group"]);
+      expect(sections.every((s) => s.title === undefined && s.score === undefined)).toBe(true);
+      expect(sectionResultIds(sections)).toEqual(["a", "c", "b"]);
+    }
+  });
+
+  it("retroactively improves earlier visible tokens via hidden keywords when a later token requires hidden", () => {
+    // Token 1 ("mod") matches visible inside-word ("Automodify" -> rank 2), and hidden field-start ("mod-sync" -> rank 0).
+    // Token 2 ("cron") misses visible and matches hidden field-start ("cron-job" -> rank 0).
+    // Because fieldRank falls back to KEYWORD_FIELD_RANK, token 1 must also benefit from hidden ("mod-sync" -> 0),
+    // yielding matchRank 0 + 0 = 0 instead of 2 + 0 = 2.
+    const score = scoreSearchFields("mod cron", {
+      visible: ["Automodify"],
+      hidden: ["mod-sync", "cron-job"],
+    });
+    expect(score).toEqual({ fieldRank: 1, matchRank: 0 });
+
+    // Contrast: when both tokens match visible, hidden keywords must NOT be used.
+    const visibleOnly = scoreSearchFields("mod auto", {
+      visible: ["Automodify"],
+      hidden: ["mod-sync"],
+    });
+    expect(visibleOnly).toEqual({ fieldRank: 0, matchRank: 2 });
+  });
+
+  it("orders sections by band, then score, then rank, then locale-collated id", () => {
+    const sections: CommandCenterResultSection[] = [
+      {
+        id: "pinned-b",
+        band: PINNED_SECTION_BAND,
+        rank: 0,
+        results: [workspace("ws:b")],
+      },
+      {
+        id: "pinned-a",
+        band: PINNED_SECTION_BAND,
+        rank: 0,
+        results: [workspace("ws:a")],
+      },
+      {
+        id: "contrib-z",
+        band: CONTRIBUTION_SECTION_BAND,
+        rank: 1,
+        score: { fieldRank: 0, matchRank: 1 },
+        results: [workspace("ws:cz")],
+      },
+      {
+        id: "contrib-a",
+        band: CONTRIBUTION_SECTION_BAND,
+        rank: 1,
+        score: { fieldRank: 0, matchRank: 1 },
+        results: [workspace("ws:ca")],
+      },
+      {
+        id: "contrib-best",
+        band: CONTRIBUTION_SECTION_BAND,
+        rank: 99,
+        score: { fieldRank: 0, matchRank: 0 },
+        results: [workspace("ws:cbest")],
+      },
+      {
+        id: "leading-b",
+        band: LEADING_SECTION_BAND,
+        rank: 0,
+        results: [workspace("ws:lb")],
+      },
+      {
+        id: "leading-a",
+        band: LEADING_SECTION_BAND,
+        rank: 0,
+        results: [workspace("ws:la")],
+      },
+    ];
+
+    const projection = projectCommandCenterRows(sections, metrics);
+    expect(projection.selectableResults.map((r) => r.id)).toEqual([
+      "ws:la",
+      "ws:lb",
+      "ws:cbest",
+      "ws:ca",
+      "ws:cz",
+      "ws:a",
+      "ws:b",
+    ]);
+  });
+
+  it("preserves exact registry-index tie-breaking when sorting out-of-order scores within a section", () => {
+    const contributions = [
+      action({ id: "z-mid-1", group: "actions", groupRank: 0, title: "Reset alpha" }),
+      action({ id: "a-mid-2", group: "actions", groupRank: 0, title: "Preset beta" }),
+      action({ id: "m-prefix-1", group: "actions", groupRank: 0, title: "Set one" }),
+      action({ id: "b-mid-3", group: "actions", groupRank: 0, title: "Asset gamma" }),
+      action({ id: "c-prefix-2", group: "actions", groupRank: 0, title: "Settings two" }),
+    ];
+
+    const sections = buildContributionSections(contributions, "set");
+    expect(sectionResultIds(sections)).toEqual([
+      "m-prefix-1",
+      "c-prefix-2",
+      "z-mid-1",
+      "a-mid-2",
+      "b-mid-3",
+    ]);
+  });
+
+  it("matches reference baseline exactly across diverse contributions and queries", () => {
+    const verbs = ["Open", "Toggle", "Switch", "Label", "Reset", "Review", "Auto"];
+    const nouns = ["Workspace", "Sidebar", "Mode", "Design", "Changes", "Schedules", "Settings"];
+    const keywordSets = [
+      ["automation", "recurring"],
+      ["mode", "permission", "access"],
+      ["git", "diff", "working-tree"],
+      ["litellm/anthropic/claude-haiku-latest"],
+      [],
+    ];
+    const contributions: CommandCenterContribution[] = [];
+    let state = 0x51a7c3d1;
+    for (let i = 0; i < 200; i += 1) {
+      state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+      const groupIdx = state % 12;
+      const group = `group-${String(groupIdx).padStart(2, "0")}`;
+      const groupRank = groupIdx % 3;
+      const verb = verbs[(state >>> 4) % verbs.length];
+      const noun = nouns[(state >>> 8) % nouns.length];
+      const keywords = keywordSets[(state >>> 12) % keywordSets.length];
+      const visibility = (state & 3) === 0 ? "query" : "always";
+      if ((state & 1) === 0) {
+        contributions.push(
+          choice({
+            id: `c:${i}`,
+            group,
+            groupRank,
+            path: [verb, `${noun} ${i}`],
+            keywords,
+          }),
+        );
+      } else {
+        contributions.push(
+          action({
+            id: `a:${i}`,
+            group,
+            groupRank,
+            title: `${verb} ${noun}`,
+            subtitle: (state & 2) === 0 ? `Subtitle for ${noun.toLowerCase()}` : undefined,
+            keywords,
+            visibility,
+          }),
+        );
+      }
+    }
+
+    const queries = [
+      "",
+      "   ",
+      "o",
+      "auto",
+      "open work",
+      "lbl dsgn",
+      "set git",
+      "mod perm",
+      "anthropic haiku",
+      "mode auto recurring",
+      "zzz nonexistent",
+    ];
+
+    for (const query of queries) {
+      const expected = referenceBuildContributionSections(contributions, query);
+      const actual = buildContributionSections(contributions, query);
+      expect(actual, `query=${JSON.stringify(query)}`).toEqual(expected);
+    }
   });
 });
