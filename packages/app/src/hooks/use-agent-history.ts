@@ -133,10 +133,13 @@ export async function fetchAgentHistoryPage(input: {
   };
 }
 
+function getActivityTime(agent: AggregatedAgent): number {
+  const time = agent.lastActivityAt.getTime();
+  return Number.isNaN(time) ? -Infinity : time;
+}
+
 function compareLatestActivity(a: AggregatedAgent, b: AggregatedAgent): number {
-  const left = a.lastActivityAt.getTime();
-  const right = b.lastActivityAt.getTime();
-  return (Number.isNaN(right) ? -Infinity : right) - (Number.isNaN(left) ? -Infinity : left);
+  return getActivityTime(b) - getActivityTime(a);
 }
 
 /**
@@ -410,19 +413,371 @@ function useAgentHistoryPages(options: AgentHistoryOptions) {
   };
 }
 
+function cloneAgentWithLabel(agent: AggregatedAgent, serverLabel: string): AggregatedAgent {
+  return { ...agent, serverLabel };
+}
+
 function relabelAgent(agent: AggregatedAgent, serverLabels: ReadonlyMap<string, string>) {
-  const serverLabel = serverLabels.get(agent.serverId) ?? agent.serverLabel;
-  return agent.serverLabel === serverLabel ? agent : { ...agent, serverLabel };
+  const serverLabel = serverLabels.get(agent.serverId);
+  if (serverLabel === undefined || agent.serverLabel === serverLabel) {
+    return agent;
+  }
+  return cloneAgentWithLabel(agent, serverLabel);
+}
+
+const LINEAR_MERGE_MAX_PAGES = 4;
+// Strictly less than any finite Date.getTime() value (±8.64e15) while strictly
+// greater than -Infinity (the exhausted-page sentinel in the loser tree).
+const NAN_ACTIVITY_TIME = -Number.MAX_VALUE;
+
+function getMergeActivityTime(agent: AggregatedAgent): number {
+  const time = agent.lastActivityAt.getTime();
+  return Number.isNaN(time) ? NAN_ACTIVITY_TIME : time;
+}
+
+function fillRelabeledPages(
+  pages: readonly Pick<AgentHistoryBatchPage, "agents">[],
+  serverLabelById: ReadonlyMap<string, string>,
+  result: AggregatedAgent[],
+  startPageIndex: number,
+  startAgentIndex: number,
+  startWriteIndex: number,
+): AggregatedAgent[] {
+  const hasServerLabels = serverLabelById.size > 0;
+  let writeIdx = startWriteIndex;
+  for (let p = startPageIndex; p < pages.length; p += 1) {
+    const agents = pages[p].agents;
+    const len = agents.length;
+    const initial = p === startPageIndex ? startAgentIndex : 0;
+    if (hasServerLabels) {
+      for (let i = initial; i < len; i += 1) {
+        result[writeIdx] = relabelAgent(agents[i], serverLabelById);
+        writeIdx += 1;
+      }
+    } else {
+      for (let i = initial; i < len; i += 1) {
+        result[writeIdx] = agents[i];
+        writeIdx += 1;
+      }
+    }
+  }
+  return result;
+}
+
+function mergePagesLinear(
+  nonEmptyPages: (readonly AggregatedAgent[])[],
+  pageLengths: Int32Array,
+  headTimes: Float64Array,
+  nonEmptyCount: number,
+  result: AggregatedAgent[],
+  serverLabelById: ReadonlyMap<string, string>,
+  hasServerLabels: boolean,
+): boolean {
+  const cursors = new Int32Array(nonEmptyCount);
+  let activeCount = nonEmptyCount;
+  let writeIdx = 0;
+
+  while (activeCount > 1) {
+    let best = 0;
+    let bestTime = headTimes[0];
+    for (let i = 1; i < activeCount; i += 1) {
+      const t = headTimes[i];
+      if (t > bestTime) {
+        bestTime = t;
+        best = i;
+      }
+    }
+
+    const bestAgents = nonEmptyPages[best];
+    const cursor = cursors[best];
+    const agent = bestAgents[cursor];
+    result[writeIdx] = hasServerLabels ? relabelAgent(agent, serverLabelById) : agent;
+    writeIdx += 1;
+
+    const nextCursor = cursor + 1;
+    if (nextCursor < pageLengths[best]) {
+      const nextTime = getMergeActivityTime(bestAgents[nextCursor]);
+      if (nextTime > bestTime) {
+        return false;
+      }
+      cursors[best] = nextCursor;
+      headTimes[best] = nextTime;
+    } else {
+      activeCount -= 1;
+      // Shift down to keep active pages in ascending page order for tie-breaking.
+      for (let i = best; i < activeCount; i += 1) {
+        nonEmptyPages[i] = nonEmptyPages[i + 1];
+        pageLengths[i] = pageLengths[i + 1];
+        cursors[i] = cursors[i + 1];
+        headTimes[i] = headTimes[i + 1];
+      }
+    }
+  }
+
+  const lastAgents = nonEmptyPages[0];
+  const lastLen = pageLengths[0];
+  let prevTime = headTimes[0];
+  const start = cursors[0];
+  if (start < lastLen) {
+    result[writeIdx] = hasServerLabels
+      ? relabelAgent(lastAgents[start], serverLabelById)
+      : lastAgents[start];
+    writeIdx += 1;
+    for (let i = start + 1; i < lastLen; i += 1) {
+      const agent = lastAgents[i];
+      const time = getMergeActivityTime(agent);
+      if (time > prevTime) {
+        return false;
+      }
+      prevTime = time;
+      result[writeIdx] = hasServerLabels ? relabelAgent(agent, serverLabelById) : agent;
+      writeIdx += 1;
+    }
+  }
+  return true;
+}
+
+/**
+ * K-way tournament loser tree keyed by (activityTime desc, pageOrder asc).
+ * Performs only 1 comparison per tree level (half the comparisons of a binary
+ * heap) and verifies internal descending order of each page inline.
+ */
+function mergePagesLoserTree(
+  nonEmptyPages: readonly (readonly AggregatedAgent[])[],
+  pageLengths: Int32Array,
+  headTimes: Float64Array,
+  nonEmptyCount: number,
+  totalLength: number,
+  result: AggregatedAgent[],
+  serverLabelById: ReadonlyMap<string, string>,
+  hasServerLabels: boolean,
+): boolean {
+  const tree = new Int32Array(nonEmptyCount);
+  const cursors = new Int32Array(nonEmptyCount);
+  tree.fill(-1);
+
+  // Build loser tree in O(K): first arrival parks at an internal node; second
+  // arrival plays against it, leaves the loser, and advances the winner upward.
+  for (let i = nonEmptyCount - 1; i >= 0; i -= 1) {
+    let winner = i;
+    let wTime = headTimes[winner];
+    let node = (i + nonEmptyCount) >>> 1;
+    while (node > 0) {
+      const opp = tree[node];
+      if (opp < 0) {
+        tree[node] = winner;
+        break;
+      }
+      const oTime = headTimes[opp];
+      if (oTime > wTime || (oTime === wTime && opp < winner)) {
+        tree[node] = winner;
+        winner = opp;
+        wTime = oTime;
+      }
+      node >>>= 1;
+    }
+    if (node === 0) {
+      tree[0] = winner;
+    }
+  }
+
+  for (let writeIdx = 0; writeIdx < totalLength; writeIdx += 1) {
+    const p = tree[0];
+    const cursor = cursors[p];
+    const currTime = headTimes[p];
+    const pageAgents = nonEmptyPages[p];
+    const agent = pageAgents[cursor];
+    result[writeIdx] = hasServerLabels ? relabelAgent(agent, serverLabelById) : agent;
+
+    const nextCursor = cursor + 1;
+    let nextTime: number;
+    if (nextCursor < pageLengths[p]) {
+      nextTime = getMergeActivityTime(pageAgents[nextCursor]);
+      if (nextTime > currTime) {
+        return false;
+      }
+      cursors[p] = nextCursor;
+    } else {
+      nextTime = -Infinity;
+    }
+    headTimes[p] = nextTime;
+
+    let winner = p;
+    let wTime = nextTime;
+    let node = (p + nonEmptyCount) >>> 1;
+    while (node > 0) {
+      const opp = tree[node];
+      const oTime = headTimes[opp];
+      if (oTime > wTime || (oTime === wTime && opp < winner)) {
+        tree[node] = winner;
+        winner = opp;
+        wTime = oTime;
+      }
+      node >>>= 1;
+    }
+    tree[0] = winner;
+  }
+
+  return true;
+}
+
+function mergeNonOverlappingPages(
+  pages: readonly Pick<AgentHistoryBatchPage, "agents">[],
+  serverLabelById: ReadonlyMap<string, string>,
+  hasServerLabels: boolean,
+  result: AggregatedAgent[],
+): AggregatedAgent[] {
+  let writeIdx = 0;
+  let prevTime = Infinity;
+  for (let p = 0; p < pages.length; p += 1) {
+    const agents = pages[p].agents;
+    const len = agents.length;
+    if (len === 0) {
+      continue;
+    }
+    for (let i = 0; i < len; i += 1) {
+      const agent = agents[i];
+      const time = getActivityTime(agent);
+      if (time > prevTime) {
+        fillRelabeledPages(pages, serverLabelById, result, p, i, writeIdx);
+        return result.sort(compareLatestActivity);
+      }
+      prevTime = time;
+      result[writeIdx] = hasServerLabels ? relabelAgent(agent, serverLabelById) : agent;
+      writeIdx += 1;
+    }
+  }
+  return result;
+}
+
+/**
+ * Merge paginated agent history batches into a single descending-by-activity array
+ * while applying live host labels inline.
+ *
+ * - Non-overlapping descending pages take a single-pass O(N) linear concatenation.
+ * - Overlapping sorted pages use a single-pass K-way merge (linear scan for K <= 4,
+ *   tournament loser tree for K > 4) with page-order tie-breaking matching stable Array.sort.
+ * - Any internally unsorted page falls back to stable `compareLatestActivity` sort.
+ */
+export function mergeAgentHistoryPages(
+  pages: readonly Pick<AgentHistoryBatchPage, "agents">[],
+  serverLabelById: ReadonlyMap<string, string>,
+): AggregatedAgent[] {
+  const pageCount = pages.length;
+  if (pageCount === 0) {
+    return [];
+  }
+
+  const hasServerLabels = serverLabelById.size > 0;
+
+  if (pageCount === 1) {
+    const agents = pages[0].agents;
+    const len = agents.length;
+    if (len === 0) {
+      return [];
+    }
+    const result: AggregatedAgent[] = [];
+    result.length = len;
+    if (hasServerLabels) {
+      for (let i = 0; i < len; i += 1) {
+        result[i] = relabelAgent(agents[i], serverLabelById);
+      }
+    } else {
+      for (let i = 0; i < len; i += 1) {
+        result[i] = agents[i];
+      }
+    }
+    return result;
+  }
+
+  let totalLength = 0;
+  let nonEmptyCount = 0;
+  let hasBoundaryOverlap = false;
+  let prevLastTime = Infinity;
+
+  for (let p = 0; p < pageCount; p += 1) {
+    const agents = pages[p].agents;
+    const len = agents.length;
+    if (len === 0) {
+      continue;
+    }
+    totalLength += len;
+    nonEmptyCount += 1;
+    if (!hasBoundaryOverlap) {
+      const firstTime = getActivityTime(agents[0]);
+      if (firstTime > prevLastTime) {
+        hasBoundaryOverlap = true;
+      } else {
+        prevLastTime = getActivityTime(agents[len - 1]);
+      }
+    }
+  }
+
+  if (totalLength === 0) {
+    return [];
+  }
+
+  const result: AggregatedAgent[] = [];
+  result.length = totalLength;
+
+  if (!hasBoundaryOverlap) {
+    return mergeNonOverlappingPages(pages, serverLabelById, hasServerLabels, result);
+  }
+
+  // Overlapping pages: collect non-empty pages and initial head timestamps in O(P).
+  const nonEmptyPages: (readonly AggregatedAgent[])[] = [];
+  nonEmptyPages.length = nonEmptyCount;
+  const pageLengths = new Int32Array(nonEmptyCount);
+  const headTimes = new Float64Array(nonEmptyCount);
+
+  let k = 0;
+  for (let p = 0; p < pageCount; p += 1) {
+    const agents = pages[p].agents;
+    const len = agents.length;
+    if (len === 0) {
+      continue;
+    }
+    nonEmptyPages[k] = agents;
+    pageLengths[k] = len;
+    headTimes[k] = getMergeActivityTime(agents[0]);
+    k += 1;
+  }
+
+  const merged =
+    nonEmptyCount <= LINEAR_MERGE_MAX_PAGES
+      ? mergePagesLinear(
+          nonEmptyPages,
+          pageLengths,
+          headTimes,
+          nonEmptyCount,
+          result,
+          serverLabelById,
+          hasServerLabels,
+        )
+      : mergePagesLoserTree(
+          nonEmptyPages,
+          pageLengths,
+          headTimes,
+          nonEmptyCount,
+          totalLength,
+          result,
+          serverLabelById,
+          hasServerLabels,
+        );
+
+  if (!merged) {
+    fillRelabeledPages(pages, serverLabelById, result, 0, 0, 0);
+    return result.sort(compareLatestActivity);
+  }
+  return result;
 }
 
 export function useAgentHistory(options: AgentHistoryOptions): AgentHistoryResult {
   const { pages, serverLabelById, ...result } = useAgentHistoryPages(options);
-  const agents = useMemo(() => {
-    const rows = pages.flatMap((page) =>
-      page.agents.map((agent) => relabelAgent(agent, serverLabelById)),
-    );
-    return pages.length > 1 ? rows.sort(compareLatestActivity) : rows;
-  }, [pages, serverLabelById]);
+  const agents = useMemo(
+    () => mergeAgentHistoryPages(pages, serverLabelById),
+    [pages, serverLabelById],
+  );
   return { ...result, agents };
 }
 

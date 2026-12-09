@@ -4,6 +4,7 @@ import type {
   FetchAgentHistoryEntry,
   FetchAgentHistoryOptions,
 } from "@getpaseo/client/internal/daemon-client";
+import type { AggregatedAgent } from "@/hooks/use-aggregated-agents";
 import type { AgentHistoryClient, AgentHistoryHost } from "./use-agent-history";
 import { allAgentHistoryQueryKey } from "./agent-history-query-key";
 
@@ -13,8 +14,12 @@ import { allAgentHistoryQueryKey } from "./agent-history-query-key";
   }
 ).__DEV__ = false;
 
-const { fetchAgentHistoryBatch, fetchAgentHistoryPage, collectAgentHistoryHostErrors } =
-  await import("./use-agent-history");
+const {
+  fetchAgentHistoryBatch,
+  fetchAgentHistoryPage,
+  collectAgentHistoryHostErrors,
+  mergeAgentHistoryPages,
+} = await import("./use-agent-history");
 
 type FetchAgentHistory = DaemonClient["fetchAgentHistory"];
 type FetchAgentHistoryResult = Awaited<ReturnType<FetchAgentHistory>>;
@@ -651,5 +656,432 @@ describe("fetchAgentHistoryPage", () => {
         cursorByServerId: null,
       }),
     ).rejects.toThrow("No connected hosts could load agent history");
+  });
+});
+
+function makeAggregatedAgent(input: {
+  id: string;
+  serverId?: string;
+  serverLabel?: string;
+  lastActivityMs: number;
+}): AggregatedAgent {
+  const timestamp = new Date(input.lastActivityMs);
+  return {
+    id: input.id,
+    serverId: input.serverId ?? "server-a",
+    serverLabel: input.serverLabel ?? "Server A",
+    title: input.id,
+    status: "closed",
+    turn: { phase: "idle", cancellationRequestId: null },
+    lastActivityAt: timestamp,
+    cwd: "/repo",
+    provider: "codex",
+    pendingPermissionCount: 0,
+    requiresAttention: false,
+    attentionReason: null,
+    attentionTimestamp: null,
+    archivedAt: null,
+    createdAt: timestamp,
+    labels: {},
+  };
+}
+
+function baselineMergeAgentHistoryPages(
+  pages: readonly { agents: AggregatedAgent[] }[],
+  serverLabelById: ReadonlyMap<string, string>,
+): AggregatedAgent[] {
+  const rows = pages.flatMap((page) =>
+    page.agents.map((agent) => {
+      const serverLabel = serverLabelById.get(agent.serverId) ?? agent.serverLabel;
+      return agent.serverLabel === serverLabel ? agent : { ...agent, serverLabel };
+    }),
+  );
+  return pages.length > 1
+    ? rows.sort((a, b) => {
+        const left = a.lastActivityAt.getTime();
+        const right = b.lastActivityAt.getTime();
+        return (Number.isNaN(right) ? -Infinity : right) - (Number.isNaN(left) ? -Infinity : left);
+      })
+    : rows;
+}
+
+describe("mergeAgentHistoryPages", () => {
+  it("returns an empty array for empty pages or pages with no agents", () => {
+    expect(mergeAgentHistoryPages([], new Map())).toEqual([]);
+    expect(mergeAgentHistoryPages([{ agents: [] }], new Map())).toEqual([]);
+    expect(mergeAgentHistoryPages([{ agents: [] }, { agents: [] }], new Map())).toEqual([]);
+  });
+
+  it("handles a single page without sorting and preserves object identity when labels are unchanged", () => {
+    const older = makeAggregatedAgent({
+      id: "older",
+      serverId: "s1",
+      serverLabel: "Host 1",
+      lastActivityMs: 100,
+    });
+    const newer = makeAggregatedAgent({
+      id: "newer",
+      serverId: "s2",
+      serverLabel: "Host 2",
+      lastActivityMs: 200,
+    });
+    const labels = new Map([
+      ["s1", "Host 1"],
+      ["s2", "Renamed Host 2"],
+    ]);
+
+    const merged = mergeAgentHistoryPages([{ agents: [older, newer] }], labels);
+    expect(merged.map((agent) => `${agent.id}:${agent.serverLabel}`)).toEqual([
+      "older:Host 1",
+      "newer:Renamed Host 2",
+    ]);
+    expect(merged[0]).toBe(older);
+    expect(merged[1]).not.toBe(newer);
+    expect(merged).toEqual(baselineMergeAgentHistoryPages([{ agents: [older, newer] }], labels));
+  });
+
+  it("merges non-overlapping descending pages in linear order and reuses unchanged agent objects", () => {
+    const a1 = makeAggregatedAgent({
+      id: "a1",
+      serverId: "s1",
+      serverLabel: "Alpha",
+      lastActivityMs: 500,
+    });
+    const a2 = makeAggregatedAgent({
+      id: "a2",
+      serverId: "s1",
+      serverLabel: "Alpha",
+      lastActivityMs: 400,
+    });
+    const b1 = makeAggregatedAgent({
+      id: "b1",
+      serverId: "s2",
+      serverLabel: "Old Beta",
+      lastActivityMs: 400,
+    });
+    const b2 = makeAggregatedAgent({
+      id: "b2",
+      serverId: "s2",
+      serverLabel: "Old Beta",
+      lastActivityMs: 200,
+    });
+    const c1 = makeAggregatedAgent({
+      id: "c1",
+      serverId: "s3",
+      serverLabel: "Gamma",
+      lastActivityMs: 100,
+    });
+    const pages = [{ agents: [a1, a2] }, { agents: [] }, { agents: [b1, b2] }, { agents: [c1] }];
+    const labels = new Map([
+      ["s1", "Alpha"],
+      ["s2", "Beta"],
+    ]);
+
+    const merged = mergeAgentHistoryPages(pages, labels);
+    expect(merged.map((agent) => `${agent.id}:${agent.serverLabel}`)).toEqual([
+      "a1:Alpha",
+      "a2:Alpha",
+      "b1:Beta",
+      "b2:Beta",
+      "c1:Gamma",
+    ]);
+    expect(merged[0]).toBe(a1);
+    expect(merged[1]).toBe(a2);
+    expect(merged[2]).not.toBe(b1);
+    expect(merged[3]).not.toBe(b2);
+    expect(merged[4]).toBe(c1);
+    expect(merged).toEqual(baselineMergeAgentHistoryPages(pages, labels));
+  });
+
+  it("merges interleaved multi-host pages for K <= 4 using linear scan with exact tie-breaking", () => {
+    const pages = [
+      {
+        agents: [
+          makeAggregatedAgent({
+            id: "p0-0",
+            serverId: "s0",
+            serverLabel: "S0",
+            lastActivityMs: 500,
+          }),
+          makeAggregatedAgent({
+            id: "p0-1",
+            serverId: "s0",
+            serverLabel: "S0",
+            lastActivityMs: 300,
+          }),
+          makeAggregatedAgent({
+            id: "p0-2",
+            serverId: "s0",
+            serverLabel: "S0",
+            lastActivityMs: 100,
+          }),
+        ],
+      },
+      {
+        agents: [
+          makeAggregatedAgent({
+            id: "p1-0",
+            serverId: "s1",
+            serverLabel: "S1",
+            lastActivityMs: 600,
+          }),
+          makeAggregatedAgent({
+            id: "p1-1",
+            serverId: "s1",
+            serverLabel: "S1",
+            lastActivityMs: 300,
+          }),
+          makeAggregatedAgent({
+            id: "p1-2",
+            serverId: "s1",
+            serverLabel: "S1",
+            lastActivityMs: 50,
+          }),
+        ],
+      },
+      {
+        agents: [
+          makeAggregatedAgent({
+            id: "p2-0",
+            serverId: "s2",
+            serverLabel: "S2",
+            lastActivityMs: 500,
+          }),
+          makeAggregatedAgent({
+            id: "p2-1",
+            serverId: "s2",
+            serverLabel: "S2",
+            lastActivityMs: 300,
+          }),
+        ],
+      },
+    ];
+    const labels = new Map([["s1", "Host One"]]);
+
+    const merged = mergeAgentHistoryPages(pages, labels);
+    const baseline = baselineMergeAgentHistoryPages(pages, labels);
+
+    expect(merged).toEqual(baseline);
+    expect(merged.map((agent) => agent.id)).toEqual([
+      "p1-0",
+      "p0-0",
+      "p2-0",
+      "p0-1",
+      "p1-1",
+      "p2-1",
+      "p0-2",
+      "p1-2",
+    ]);
+    expect(merged[0]).not.toBe(pages[1].agents[0]);
+    expect(merged[1]).toBe(pages[0].agents[0]);
+  });
+
+  it("merges interleaved multi-host pages for K > 4 using loser tree with exact tie-breaking", () => {
+    const pages: { agents: AggregatedAgent[] }[] = [];
+    for (let pageIndex = 0; pageIndex < 12; pageIndex += 1) {
+      const agents: AggregatedAgent[] = [];
+      for (let rowIndex = 0; rowIndex < 15; rowIndex += 1) {
+        // Create overlapping windows and frequent timestamp ties across pages.
+        const bucket = Math.floor((15 - rowIndex) / 2) * 100 + (pageIndex % 3) * 50;
+        agents.push(
+          makeAggregatedAgent({
+            id: `p${pageIndex}-r${rowIndex}`,
+            serverId: `host-${pageIndex % 4}`,
+            serverLabel: `Host ${pageIndex % 4}`,
+            lastActivityMs: bucket,
+          }),
+        );
+      }
+      pages.push({ agents });
+    }
+    const labels = new Map([
+      ["host-1", "Renamed Host 1"],
+      ["host-3", "Renamed Host 3"],
+    ]);
+
+    const merged = mergeAgentHistoryPages(pages, labels);
+    const baseline = baselineMergeAgentHistoryPages(pages, labels);
+
+    expect(merged).toEqual(baseline);
+  });
+
+  it("handles NaN timestamps consistently with compareLatestActivity across both linear and heap merges", () => {
+    const buildPages = (count: number) =>
+      Array.from({ length: count }, (_, pageIndex) => ({
+        agents: [
+          makeAggregatedAgent({
+            id: `p${pageIndex}-valid-hi`,
+            lastActivityMs: 1000 - pageIndex * 10,
+          }),
+          makeAggregatedAgent({
+            id: `p${pageIndex}-valid-lo`,
+            lastActivityMs: 500 + pageIndex * 5,
+          }),
+          makeAggregatedAgent({ id: `p${pageIndex}-nan-1`, lastActivityMs: Number.NaN }),
+          makeAggregatedAgent({ id: `p${pageIndex}-nan-2`, lastActivityMs: Number.NaN }),
+        ],
+      }));
+
+    const smallPages = buildPages(3);
+    expect(mergeAgentHistoryPages(smallPages, new Map())).toEqual(
+      baselineMergeAgentHistoryPages(smallPages, new Map()),
+    );
+
+    const largePages = buildPages(7);
+    expect(mergeAgentHistoryPages(largePages, new Map())).toEqual(
+      baselineMergeAgentHistoryPages(largePages, new Map()),
+    );
+  });
+
+  it("falls back to stable sort when any page is internally unsorted", () => {
+    const labels = new Map([["s1", "Renamed 1"]]);
+
+    // Case 1: non-overlapping boundaries, but page 1 is internally unsorted.
+    const nonOverlappingUnsorted = [
+      {
+        agents: [
+          makeAggregatedAgent({
+            id: "p0-0",
+            serverId: "s0",
+            serverLabel: "S0",
+            lastActivityMs: 500,
+          }),
+          makeAggregatedAgent({
+            id: "p0-1",
+            serverId: "s0",
+            serverLabel: "S0",
+            lastActivityMs: 400,
+          }),
+        ],
+      },
+      {
+        agents: [
+          makeAggregatedAgent({
+            id: "p1-0",
+            serverId: "s1",
+            serverLabel: "S1",
+            lastActivityMs: 100,
+          }),
+          makeAggregatedAgent({
+            id: "p1-1",
+            serverId: "s1",
+            serverLabel: "S1",
+            lastActivityMs: 300,
+          }),
+          makeAggregatedAgent({
+            id: "p1-2",
+            serverId: "s1",
+            serverLabel: "S1",
+            lastActivityMs: 300,
+          }),
+        ],
+      },
+    ];
+    expect(mergeAgentHistoryPages(nonOverlappingUnsorted, labels)).toEqual(
+      baselineMergeAgentHistoryPages(nonOverlappingUnsorted, labels),
+    );
+
+    // Case 2: overlapping boundaries AND an internally unsorted page.
+    const overlappingUnsorted = [
+      {
+        agents: [
+          makeAggregatedAgent({
+            id: "p0-0",
+            serverId: "s0",
+            serverLabel: "S0",
+            lastActivityMs: 200,
+          }),
+          makeAggregatedAgent({
+            id: "p0-1",
+            serverId: "s0",
+            serverLabel: "S0",
+            lastActivityMs: 100,
+          }),
+        ],
+      },
+      {
+        agents: [
+          makeAggregatedAgent({
+            id: "p1-0",
+            serverId: "s1",
+            serverLabel: "S1",
+            lastActivityMs: 400,
+          }),
+          makeAggregatedAgent({
+            id: "p1-1",
+            serverId: "s1",
+            serverLabel: "S1",
+            lastActivityMs: 150,
+          }),
+          makeAggregatedAgent({
+            id: "p1-2",
+            serverId: "s1",
+            serverLabel: "S1",
+            lastActivityMs: 250,
+          }),
+        ],
+      },
+    ];
+    expect(mergeAgentHistoryPages(overlappingUnsorted, labels)).toEqual(
+      baselineMergeAgentHistoryPages(overlappingUnsorted, labels),
+    );
+
+    // Case 3: multiple pages where only one is non-empty and unsorted.
+    const singleNonEmptyUnsorted = [
+      { agents: [] },
+      {
+        agents: [
+          makeAggregatedAgent({ id: "a", lastActivityMs: 100 }),
+          makeAggregatedAgent({ id: "b", lastActivityMs: 300 }),
+        ],
+      },
+    ];
+    expect(mergeAgentHistoryPages(singleNonEmptyUnsorted, labels)).toEqual(
+      baselineMergeAgentHistoryPages(singleNonEmptyUnsorted, labels),
+    );
+  });
+
+  it("matches baseline across deterministic mixed workloads with empty pages, ties, and relabeling", () => {
+    let seed = 0x12345678;
+    const nextRand = () => {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      return seed / 0x100000000;
+    };
+
+    const labels = new Map([
+      ["s0", "MacBook"],
+      ["s2", "Linux Box"],
+    ]);
+
+    for (const pageCount of [2, 4, 5, 16]) {
+      const pages: { agents: AggregatedAgent[] }[] = [];
+      for (let p = 0; p < pageCount; p += 1) {
+        if (p % 5 === 3) {
+          pages.push({ agents: [] });
+          continue;
+        }
+        let ts = 10_000 + Math.floor(nextRand() * 2000);
+        const agents: AggregatedAgent[] = [];
+        const len = 5 + Math.floor(nextRand() * 15);
+        for (let i = 0; i < len; i += 1) {
+          // Occasional ties (delta === 0)
+          ts -= Math.floor(nextRand() * 4) * 10;
+          const hostIndex = (p + i) % 4;
+          agents.push(
+            makeAggregatedAgent({
+              id: `k${pageCount}-p${p}-i${i}`,
+              serverId: `s${hostIndex}`,
+              serverLabel: `Old ${hostIndex}`,
+              lastActivityMs: ts,
+            }),
+          );
+        }
+        pages.push({ agents });
+      }
+
+      const merged = mergeAgentHistoryPages(pages, labels);
+      const baseline = baselineMergeAgentHistoryPages(pages, labels);
+      expect(merged).toEqual(baseline);
+    }
   });
 });
