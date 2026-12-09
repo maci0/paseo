@@ -3,7 +3,14 @@ import { mkdtemp, writeFile, rm, readFile, lstat, utimes } from "node:fs/promise
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { expect, test } from "vitest";
-import { listCommitPathComparison, listComparison, type Comparison } from "./git.js";
+import {
+  listCommitPathComparison,
+  listComparison,
+  partitionWorktreeInputs,
+  sortComparisonFiles,
+  type Comparison,
+  type WorktreeInput,
+} from "./git.js";
 
 test("working tree comparisons preserve staged deletions whose file remains on disk", async () => {
   const cwd = await mkdtemp(join(tmpdir(), "diff-comparison-"));
@@ -1016,4 +1023,127 @@ test("retains counts for oversized root and modified commit patches", async () =
   } finally {
     await rm(cwd, { recursive: true, force: true });
   }
+});
+
+test("sortComparisonFiles handles empty, single-element, ASCII, Unicode, and ties identically to localeCompare", () => {
+  expect(sortComparisonFiles([])).toEqual([]);
+
+  const single = [{ entry: { path: "only.ts" }, id: 1 }];
+  expect(sortComparisonFiles(single)).toBe(single);
+  expect(single).toEqual([{ entry: { path: "only.ts" }, id: 1 }]);
+
+  const paths = [
+    "src/z.ts",
+    "src/a.ts",
+    "src/A.ts",
+    "src/ä.ts",
+    "src/café.ts",
+    "src/cafe.ts",
+    "src/b-file.ts",
+    "src/b_file.ts",
+    "src/file10.ts",
+    "src/file2.ts",
+    "src/日本語/index.ts",
+    "src/中文/index.ts",
+    "src/a.ts",
+    "",
+    "README.md",
+  ];
+  const baseline = paths.map((path, index) => ({ entry: { path }, index }));
+  const optimized = paths.map((path, index) => ({ entry: { path }, index }));
+
+  baseline.sort((a, b) => a.entry.path.localeCompare(b.entry.path));
+  const returned = sortComparisonFiles(optimized);
+
+  expect(returned).toBe(optimized);
+  expect(optimized).toEqual(baseline);
+
+  const simpleUnsorted = [
+    "src/z-1.ts",
+    "src/a.ts",
+    "src/a-0.ts",
+    "src/a/0.ts",
+    "src/a.0.ts",
+    "src/a.ts",
+    "packages/server/index.ts",
+  ];
+  const simpleBaseline = simpleUnsorted.map((path, index) => ({ entry: { path }, index }));
+  const simpleOptimized = simpleUnsorted.map((path, index) => ({ entry: { path }, index }));
+  simpleBaseline.sort((a, b) => a.entry.path.localeCompare(b.entry.path));
+  expect(sortComparisonFiles(simpleOptimized)).toBe(simpleOptimized);
+  expect(simpleOptimized).toEqual(simpleBaseline);
+
+  // Already-sorted simple ASCII fast path preserves exact order without mutating order
+  const alreadySorted = simpleOptimized.slice();
+  expect(sortComparisonFiles(alreadySorted)).toBe(alreadySorted);
+  expect(alreadySorted).toEqual(simpleBaseline);
+});
+
+test("partitionWorktreeInputs partitions hashed, literal, and empty entries identically to baseline", () => {
+  const emptyResult = partitionWorktreeInputs(new Set(), new Map());
+  expect(emptyResult.paths).toEqual([]);
+  expect(emptyResult.hashedPaths).toEqual(new Set());
+  expect(emptyResult.literalContent).toEqual(new Map());
+
+  const singleResult = partitionWorktreeInputs(
+    new Set(["a.ts"]),
+    new Map<string, WorktreeInput>([
+      ["a.ts", { oldMode: "100644", oldBlob: "abc", hashed: true, literal: null }],
+    ]),
+  );
+  expect(singleResult.paths).toEqual(["a.ts"]);
+  expect(singleResult.hashedPaths).toEqual(new Set(["a.ts"]));
+  expect(singleResult.literalContent).toEqual(new Map());
+
+  const worktreeInputs = new Map<string, WorktreeInput>([
+    ["src/a.ts", { oldMode: "100644", oldBlob: "111", hashed: true, literal: null }],
+    ["src/deleted.ts", { oldMode: "100644", oldBlob: "222", hashed: false, literal: null }],
+    ["src/link", { oldMode: null, oldBlob: null, hashed: false, literal: "symlink:target.ts" }],
+    ["sub/mod", { oldMode: "160000", oldBlob: "333", hashed: false, literal: "submodule:clean" }],
+    ["src/empty-literal", { oldMode: null, oldBlob: null, hashed: false, literal: "" }],
+    ["src/both", { oldMode: null, oldBlob: null, hashed: true, literal: "literal-and-hashed" }],
+  ]);
+
+  const sortedPaths = new Set([
+    "",
+    "src/a.ts",
+    "src/both",
+    "src/deleted.ts",
+    "src/empty-literal",
+    "src/link",
+    "sub/mod",
+  ]);
+  const unsortedPaths = new Set([
+    "sub/mod",
+    "src/link",
+    "src/a.ts",
+    "",
+    "src/deleted.ts",
+    "src/both",
+    "src/empty-literal",
+  ]);
+
+  const baselineFor = (interpretationPaths: ReadonlySet<string>) => ({
+    paths: [...interpretationPaths].sort(),
+    hashedPaths: new Set(
+      [...worktreeInputs].filter(([, input]) => input.hashed).map(([path]) => path),
+    ),
+    literalContent: new Map(
+      [...worktreeInputs].flatMap(([path, input]) =>
+        input.literal === null ? [] : [[path, input.literal] as const],
+      ),
+    ),
+  });
+
+  const sortedActual = partitionWorktreeInputs(sortedPaths, worktreeInputs);
+  const sortedExpected = baselineFor(sortedPaths);
+  expect(sortedActual.paths).toEqual(sortedExpected.paths);
+  expect([...sortedActual.hashedPaths]).toEqual([...sortedExpected.hashedPaths]);
+  expect([...sortedActual.literalContent]).toEqual([...sortedExpected.literalContent]);
+
+  const unsortedActual = partitionWorktreeInputs(unsortedPaths, worktreeInputs);
+  const unsortedExpected = baselineFor(unsortedPaths);
+  expect(unsortedActual.paths).toEqual(unsortedExpected.paths);
+  expect([...unsortedActual.hashedPaths]).toEqual([...unsortedExpected.hashedPaths]);
+  expect([...unsortedActual.literalContent]).toEqual([...unsortedExpected.literalContent]);
 });
