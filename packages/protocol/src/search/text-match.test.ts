@@ -1,13 +1,19 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  compareMatchClasses,
   compareMatchScores,
   fuzzyPolicyForToken,
   matchRanges,
+  prepareTextFieldsMatchClass,
+  prepareTextFieldsScorer,
   scoreMatch,
   scorePathMatch,
   scoreTextFields,
   textFieldsMatchClass,
+  tokenizeQuery,
+  type MatchClass,
+  type TextFieldsOptions,
 } from "./text-match.js";
 
 function markUp(query: string, text: string, options?: Parameters<typeof scoreMatch>[2]): string {
@@ -271,7 +277,62 @@ describe("scoreTextFields", () => {
   });
 });
 
+describe("compareMatchClasses", () => {
+  const classes: readonly MatchClass[] = ["word", "inside-word", "scattered"];
+
+  it("matches index order delta across all 9 pairs", () => {
+    for (let i = 0; i < classes.length; i += 1) {
+      for (let j = 0; j < classes.length; j += 1) {
+        expect(compareMatchClasses(classes[i], classes[j])).toBe(i - j);
+      }
+    }
+  });
+
+  it("sorts classes from closest to loosest", () => {
+    const unsorted: MatchClass[] = ["scattered", "word", "inside-word", "scattered", "word"];
+    expect([...unsorted].sort(compareMatchClasses)).toEqual([
+      "word",
+      "word",
+      "inside-word",
+      "scattered",
+      "scattered",
+    ]);
+  });
+});
+
 describe("textFieldsMatchClass", () => {
+  const matchClassOrder: readonly MatchClass[] = ["word", "inside-word", "scattered"];
+
+  function baselineTextFieldsMatchClass(
+    query: string,
+    fields: string[],
+    options: TextFieldsOptions = {},
+  ): MatchClass | null {
+    let loosest: MatchClass = "word";
+    for (const token of tokenizeQuery(query)) {
+      const fuzzy = options.typoTolerant ? fuzzyPolicyForToken(token) : null;
+      const matchOptions = { fuzzy, subsequence: options.subsequence };
+      let best: ReturnType<typeof scoreMatch> = null;
+      for (const field of fields) {
+        const score = scoreMatch(token, field, matchOptions);
+        if (score?.tier === 0) {
+          best = score;
+          break;
+        }
+        if (score && (!best || compareMatchScores(score, best) < 0)) best = score;
+      }
+      if (!best) return null;
+      let tokenClass: MatchClass;
+      if (best.tier <= 3) tokenClass = "word";
+      else if (best.tier === 4) tokenClass = "inside-word";
+      else tokenClass = "scattered";
+      if (matchClassOrder.indexOf(tokenClass) > matchClassOrder.indexOf(loosest)) {
+        loosest = tokenClass;
+      }
+    }
+    return loosest;
+  }
+
   it("keeps positional tier differences inside one class", () => {
     expect(textFieldsMatchClass("lo", ["fix-login-bug"])).toBe("word");
     expect(textFieldsMatchClass("lo", ["Login page fix"])).toBe("word");
@@ -286,6 +347,107 @@ describe("textFieldsMatchClass", () => {
 
   it("returns null when a token matches no field", () => {
     expect(textFieldsMatchClass("fix zebra", ["fix"])).toBeNull();
+  });
+
+  it("upgrades an earlier inside-word match when a later field or occurrence starts a word", () => {
+    expect(textFieldsMatchClass("auth", ["oauth-refactor", "auth-service"])).toBe("word");
+    expect(textFieldsMatchClass("auth", ["oauth and auth-service"])).toBe("word");
+    expect(textFieldsMatchClass("lgn", ["login", "lgn-tool"])).toBe("word");
+  });
+
+  it("still returns null if a later token misses after an earlier scattered match", () => {
+    expect(textFieldsMatchClass("lgn missing", ["login", "other"])).toBeNull();
+    expect(
+      textFieldsMatchClass("stipe missing", ["stripe", "other"], { typoTolerant: true }),
+    ).toBeNull();
+  });
+
+  it("matches baseline and prepareTextFieldsMatchClass across all tiers and options", () => {
+    const queries = [
+      "",
+      "   ",
+      "pi",
+      "PI",
+      "lo",
+      "auth",
+      "lgn",
+      "stipe",
+      "mian",
+      "fix auth",
+      "fix lgn",
+      "lgn fix",
+      "auth fix",
+      "stipe bulling",
+      "stripe billing",
+      "fix zebra",
+      "lgn missing",
+      "lab des",
+      "labdes",
+      "confg editor",
+    ];
+    const fieldSets: string[][] = [
+      [],
+      [""],
+      ["pi"],
+      ["feat/pi-direct-sdk"],
+      ["Login page fix", "fix-login-bug"],
+      ["oauth-refactor"],
+      ["oauth-refactor", "auth-service"],
+      ["oauth and auth-service"],
+      ["fix", "oauth"],
+      ["fix", "login"],
+      ["add stripe billing", "switch to main"],
+      ["Label as Design"],
+      ["revamp configuration editor", "fix/ui"],
+      ["unrelated", "deploy", "quality checks"],
+      ["STRIPE", "workspaces/stripe-billing", "add stripe to billing", "stripe"],
+      ["starlight", "stripe integrations", "billing/internal/fixtures", "billing"],
+    ];
+    const optionSets: TextFieldsOptions[] = [
+      {},
+      { subsequence: false },
+      { typoTolerant: true },
+      { typoTolerant: true, subsequence: false },
+    ];
+
+    for (const options of optionSets) {
+      for (const query of queries) {
+        const prepared = prepareTextFieldsMatchClass(query, options);
+        for (const fields of fieldSets) {
+          const expected = baselineTextFieldsMatchClass(query, fields, options);
+          expect(textFieldsMatchClass(query, fields, options)).toBe(expected);
+          expect(prepared(fields)).toBe(expected);
+        }
+      }
+    }
+  });
+});
+
+describe("prepareTextFieldsScorer", () => {
+  it("matches scoreTextFields across single-token, multi-token, empty, and option cases", () => {
+    const queries = ["", "   ", "stripe", "stripe billing", "stipe bulling", "lab des", "labdes"];
+    const fieldSets: string[][] = [
+      [],
+      ["STRIPE", "workspaces/stripe-billing", "add stripe to billing", "stripe"],
+      ["add stripe billing", "main"],
+      ["Label as Design"],
+      ["unrelated", "deploy"],
+    ];
+    const optionSets: TextFieldsOptions[] = [
+      {},
+      { subsequence: false },
+      { typoTolerant: true },
+      { typoTolerant: true, subsequence: false },
+    ];
+
+    for (const options of optionSets) {
+      for (const query of queries) {
+        const prepared = prepareTextFieldsScorer(query, options);
+        for (const fields of fieldSets) {
+          expect(prepared(fields)).toEqual(scoreTextFields(query, fields, options));
+        }
+      }
+    }
   });
 });
 
