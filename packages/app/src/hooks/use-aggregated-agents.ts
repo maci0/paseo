@@ -90,6 +90,7 @@ function projectAgent(agent: Agent, serverId: string, serverLabel: string): Aggr
     title: agent.title ?? null,
     status: agent.status,
     backgroundWork: agent.backgroundWork,
+    waitingOn: agent.waitingOn,
     turn: agent.turn,
     lastActivityAt: agent.lastActivityAt,
     cwd: agent.cwd,
@@ -131,6 +132,7 @@ function areAggregatedAgentsEqual(prev: AggregatedAgent, next: AggregatedAgent):
   }
   return (
     (prev.turn === next.turn || equal(prev.turn, next.turn)) &&
+    prev.waitingOn === next.waitingOn &&
     (prev.backgroundWork === next.backgroundWork ||
       equal(prev.backgroundWork, next.backgroundWork)) &&
     (prev.labels === next.labels || equal(prev.labels, next.labels)) &&
@@ -343,7 +345,7 @@ function scanHostForPatch(params: {
         source: agent,
         serverLabel,
         projected: nextProjected,
-        isOpen: nextProjected.turn.phase === "open" ? 1 : 0,
+        isOpen: nextProjected.turn.phase !== "idle" ? 1 : 0,
         lastActivityMs,
         hostIndex,
         orderIndex,
@@ -468,7 +470,7 @@ function buildEntryForAgent(params: {
     source: agent,
     serverLabel,
     projected,
-    isOpen: projected.turn.phase === "open" ? 1 : 0,
+    isOpen: projected.turn.phase !== "idle" ? 1 : 0,
     lastActivityMs: projected.lastActivityAt.getTime(),
     hostIndex,
     orderIndex,
