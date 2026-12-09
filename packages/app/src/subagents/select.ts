@@ -141,8 +141,9 @@ export function selectProviderSubagentsForParent(
   const prefix = `${params.serverId}\0${params.parentAgentId}\0`;
   const bucket = state.descriptors.get(prefix);
   if (!bucket) return EMPTY_PROVIDER_SUBAGENT_ROWS;
+  const hidden = state.hiddenFromTrack.get(prefix);
   for (const [key, subagent] of bucket) {
-    if (state.hiddenFromTrack.has(key)) continue;
+    if (hidden?.has(key)) continue;
     if (
       nestingSupported &&
       (subagent.parentSubagentId ?? null) !== (params.providerParentSubagentId ?? null)

@@ -75,7 +75,7 @@ afterEach(() => {
   useProviderSubagentStore.setState({
     descriptors: new ProviderChildIndex(),
     timelines: new ProviderChildIndex(),
-    hiddenFromTrack: new Set(),
+    hiddenFromTrack: new ProviderChildIndex(),
   });
 });
 

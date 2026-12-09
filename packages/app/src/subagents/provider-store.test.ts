@@ -20,7 +20,7 @@ afterEach(() => {
   useProviderSubagentStore.setState({
     descriptors: new ProviderChildIndex(),
     timelines: new ProviderChildIndex(),
-    hiddenFromTrack: new Set(),
+    hiddenFromTrack: new ProviderChildIndex(),
     trackedParents: new Set(),
   });
 });
@@ -196,7 +196,7 @@ describe("provider subagent client store", () => {
     const state = useProviderSubagentStore.getState();
     const key = providerSubagentKey(SERVER_ID, PARENT_ID, SUBAGENT_ID);
     expect(state.descriptors.getItem(key)?.title).toBe("Finished child");
-    expect(state.hiddenFromTrack.has(key)).toBe(true);
+    expect(state.hiddenFromTrack.getItem(key)).toBe(true);
     expect(state.timelines.getItem(key)?.tail).toEqual([
       expect.objectContaining({ kind: "assistant_message", text: "Finished output." }),
     ]);
@@ -220,14 +220,14 @@ describe("provider subagent client store", () => {
     store.replaceList(SERVER_ID, PARENT_ID, [completed]);
 
     const key = providerSubagentKey(SERVER_ID, PARENT_ID, SUBAGENT_ID);
-    expect(useProviderSubagentStore.getState().hiddenFromTrack.has(key)).toBe(true);
+    expect(useProviderSubagentStore.getState().hiddenFromTrack.getItem(key)).toBe(true);
 
     store.applyUpdate(SERVER_ID, {
       kind: "upsert",
       subagent: { ...completed, status: "running", updatedAt: "2026-07-12T10:01:00.000Z" },
     });
 
-    expect(useProviderSubagentStore.getState().hiddenFromTrack.has(key)).toBe(false);
+    expect(useProviderSubagentStore.getState().hiddenFromTrack.getItem(key)).toBeUndefined();
   });
 
   test("keeps hidden state when a child temporarily disappears from the provider list", () => {
@@ -253,7 +253,7 @@ describe("provider subagent client store", () => {
     const state = useProviderSubagentStore.getState();
     const key = providerSubagentKey(SERVER_ID, PARENT_ID, SUBAGENT_ID);
     expect(state.descriptors.getItem(key)).toBeUndefined();
-    expect(state.hiddenFromTrack.has(key)).toBe(true);
+    expect(state.hiddenFromTrack.getItem(key)).toBe(true);
   });
 
   test("keeps a finished child hidden across remove and history replay", () => {
@@ -279,7 +279,7 @@ describe("provider subagent client store", () => {
     store.applyUpdate(SERVER_ID, { kind: "upsert", subagent: completed });
 
     const key = providerSubagentKey(SERVER_ID, PARENT_ID, SUBAGENT_ID);
-    expect(useProviderSubagentStore.getState().hiddenFromTrack.has(key)).toBe(true);
+    expect(useProviderSubagentStore.getState().hiddenFromTrack.getItem(key)).toBe(true);
   });
   test("applies terminal list status to a timeline received before its descriptor", () => {
     const store = useProviderSubagentStore.getState();

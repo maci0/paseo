@@ -28,7 +28,7 @@ export interface ProviderSubagentTimelineState {
 interface ProviderSubagentState {
   descriptors: ProviderChildIndex<ProviderSubagentDescriptorPayload>;
   timelines: ProviderChildIndex<ProviderSubagentTimelineState>;
-  hiddenFromTrack: Set<string>;
+  hiddenFromTrack: ProviderChildIndex<true>;
   /** Parents whose list this client asked for, so a resubscribed update feed can catch them up. */
   trackedParents: Set<string>;
   trackParent(serverId: string, parentAgentId: string): void;
@@ -172,7 +172,7 @@ function settleTimeline(
 export const useProviderSubagentStore = create<ProviderSubagentState>((set) => ({
   descriptors: new ProviderChildIndex(),
   timelines: new ProviderChildIndex(),
-  hiddenFromTrack: new Set(),
+  hiddenFromTrack: new ProviderChildIndex(),
   trackedParents: new Set(),
   trackParent(serverId, parentAgentId) {
     set((state) => {
@@ -183,24 +183,29 @@ export const useProviderSubagentStore = create<ProviderSubagentState>((set) => (
   },
   hideFromTrack(serverId, parentAgentId, subagentIds) {
     set((state) => {
-      const hiddenFromTrack = new Set(state.hiddenFromTrack);
+      const prefix = parentPrefix(serverId, parentAgentId);
+      const descriptors = state.descriptors.get(prefix);
+      const previous = state.hiddenFromTrack.get(prefix);
+      let hidden: Map<string, true> | undefined;
       for (const subagentId of subagentIds) {
         const key = providerSubagentKey(serverId, parentAgentId, subagentId);
-        if (state.descriptors.getItem(key)?.status !== "running") hiddenFromTrack.add(key);
+        if (descriptors?.get(key)?.status === "running" || previous?.has(key)) continue;
+        (hidden ??= new Map(previous)).set(key, true);
       }
-      return { hiddenFromTrack };
+      return hidden ? { hiddenFromTrack: state.hiddenFromTrack.withBucket(prefix, hidden) } : state;
     });
   },
   replaceList(serverId, parentAgentId, subagents) {
     set((state) => {
       const prefix = parentPrefix(serverId, parentAgentId);
       const bucket = new Map<string, ProviderSubagentDescriptorPayload>();
-      const hiddenFromTrack = new Set(state.hiddenFromTrack);
+      const previousHidden = state.hiddenFromTrack.get(prefix);
+      let hidden: Map<string, true> | undefined;
       for (const subagent of subagents) {
         const key = providerSubagentKey(serverId, parentAgentId, subagent.id);
         bucket.set(key, subagent);
-        if (subagent.status === "running") {
-          hiddenFromTrack.delete(key);
+        if (subagent.status === "running" && previousHidden?.has(key)) {
+          (hidden ??= new Map(previousHidden)).delete(key);
         }
       }
       const descriptors = state.descriptors.withBucket(prefix, bucket);
@@ -221,7 +226,13 @@ export const useProviderSubagentStore = create<ProviderSubagentState>((set) => (
         }
         timelines = timelines.withBucket(prefix, retained);
       }
-      return { descriptors, timelines, hiddenFromTrack };
+      return {
+        descriptors,
+        timelines,
+        hiddenFromTrack: hidden
+          ? state.hiddenFromTrack.withBucket(prefix, hidden)
+          : state.hiddenFromTrack,
+      };
     });
   },
   applyUpdate(serverId, payload) {
@@ -232,12 +243,12 @@ export const useProviderSubagentStore = create<ProviderSubagentState>((set) => (
           payload.subagent.parentAgentId,
           payload.subagent.id,
         );
-        const hiddenFromTrack = new Set(state.hiddenFromTrack);
+        const hiddenFromTrack =
+          payload.subagent.status === "running"
+            ? state.hiddenFromTrack.withItem(key)
+            : state.hiddenFromTrack;
         const previous = state.descriptors.getItem(key);
         const descriptors = state.descriptors.withItem(key, payload.subagent);
-        if (payload.subagent.status === "running") {
-          hiddenFromTrack.delete(key);
-        }
         let timelines = state.timelines;
         const current = state.timelines.getItem(key);
         if (current && previous?.status !== payload.subagent.status) {
