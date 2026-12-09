@@ -268,7 +268,7 @@ function ListingList({
   onPrepareOpen,
 }: {
   serverId: string;
-  listings: PluginListing[];
+  listings: readonly PluginListing[];
   installed: ReadonlyMap<string, PluginListItem>;
   onInstall(listing: PluginListing): void;
   onPrepareOpen(listingId: string): void;
