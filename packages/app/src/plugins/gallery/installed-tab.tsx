@@ -33,7 +33,6 @@ function shortRevision(revision: string | undefined): string | undefined {
 }
 
 function matchesQuery(plugin: PluginListItem, query: string): boolean {
-  if (!query) return true;
   return [plugin.id, plugin.name ?? "", plugin.description ?? ""]
     .join("\n")
     .toLowerCase()
@@ -67,7 +66,9 @@ function useUpdate(serverId: string) {
               ? t("settings.plugins.gallery.update.updated", {
                   name: pluginDisplayName(plugins[0]!),
                 })
-              : t("settings.plugins.gallery.update.updatedMany", { count: plugins.length }),
+              : t("settings.plugins.gallery.update.updatedMany", {
+                  count: plugins.length,
+                }),
             { variant: "success" },
           ),
       });
@@ -238,9 +239,20 @@ export function InstalledTab({
   const update = useUpdate(serverId);
   const prefetchListing = usePrefetchPluginListing(serverId);
   const normalizedQuery = query.trim().toLowerCase();
-  const shown = plugins.filter((plugin) => matchesQuery(plugin, normalizedQuery));
-  const byId = new Map(plugins.map((plugin) => [plugin.id, plugin]));
-  const pendingUpdates = (updates.data ?? []).filter((preview) => byId.has(preview.id));
+  const shown = useMemo(
+    () =>
+      normalizedQuery ? plugins.filter((plugin) => matchesQuery(plugin, normalizedQuery)) : plugins,
+    [plugins, normalizedQuery],
+  );
+  const showUpdates = !normalizedQuery && Boolean(updates.data?.length);
+  const byId = useMemo(
+    () => (showUpdates ? new Map(plugins.map((plugin) => [plugin.id, plugin])) : undefined),
+    [plugins, showUpdates],
+  );
+  const pendingUpdates = useMemo(
+    () => (byId && updates.data ? updates.data.filter((preview) => byId.has(preview.id)) : []),
+    [byId, updates.data],
+  );
   const listingOf = (plugin: PluginListItem) => {
     const id = installedListingId(plugin);
     return id ? listings.get(id) : undefined;
@@ -263,7 +275,7 @@ export function InstalledTab({
 
   return (
     <>
-      {pendingUpdates.length > 0 && !normalizedQuery ? (
+      {byId && pendingUpdates.length > 0 ? (
         <SettingsSection
           title={t("settings.plugins.gallery.sections.updates")}
           trailing={updatesTrailing}
