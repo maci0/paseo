@@ -64,7 +64,7 @@ import {
 import { useIsCompactFormFactor } from "@/constants/layout";
 import { isNative, isWeb } from "@/constants/platform";
 import { usesCompactBottomSheet } from "@/constants/presentation";
-import { useAggregatedAgents, type AggregatedAgent } from "@/hooks/use-aggregated-agents";
+import { useAggregatedAgents } from "@/hooks/use-aggregated-agents";
 import { useProjects } from "@/hooks/use-projects";
 import { useTimeAgo } from "@/hooks/use-time-ago";
 import { createProjectIconTarget } from "@/projects/icon-target";
@@ -114,6 +114,7 @@ import {
   type CommandCenterTab,
 } from "./tabs";
 import { createCommandCenterInteraction, type CommandCenterInteraction } from "./interaction";
+import { groupWorkspaceAgents } from "./group-workspace-agents";
 import { useWorkspaceFileSearch } from "./workspace-file-search";
 
 const ThemedCheck = withUnistyles(Check, (theme) => ({ color: theme.colors.foreground }));
@@ -141,25 +142,6 @@ function createAgentResultAction(serverId: string) {
 }
 
 const NO_WORKSPACE_AGENTS: readonly CommandCenterWorkspaceAgent[] = [];
-
-/** Each workspace's titled agents, most recent first, keyed `serverId:workspaceId`. */
-function groupWorkspaceAgents(
-  agents: readonly AggregatedAgent[],
-): Map<string, CommandCenterWorkspaceAgent[]> {
-  const byWorkspace = new Map<string, CommandCenterWorkspaceAgent[]>();
-  const newestFirst = [...agents].sort(
-    (left, right) => right.lastActivityAt.getTime() - left.lastActivityAt.getTime(),
-  );
-  for (const agent of newestFirst) {
-    const title = resolveAgentLabel(agent.title);
-    if (!agent.workspaceId || !title) continue;
-    const key = `${agent.serverId}:${agent.workspaceId}`;
-    const list = byWorkspace.get(key) ?? [];
-    list.push({ id: agent.id, title, provider: agent.provider });
-    byWorkspace.set(key, list);
-  }
-  return byWorkspace;
-}
 
 function createArchivedAgentAction(serverId: string, workspaceId: string) {
   // Opening on an agent with the tab pinned is what offers Unarchive, as History does.
