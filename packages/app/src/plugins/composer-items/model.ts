@@ -41,6 +41,7 @@ export function toPluginComposer(input: {
     ),
     // Provider options are JSON on the wire.
     agent: {
+      ...(state.agentId !== undefined ? { id: state.agentId } : {}),
       provider: state.provider,
       model: state.model,
       mode: state.mode,
