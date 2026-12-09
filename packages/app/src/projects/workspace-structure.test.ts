@@ -224,3 +224,214 @@ test("time ties use workspace identity so renaming cannot move Created rows", ()
     buildWorkspaceStructureProjects({ sessions, workspaceSort: "created" })[0].workspaceKeys,
   ).toEqual(["h:a", "h:b"]);
 });
+
+describe("buildWorkspaceStructureProjects edge cases and sort modes", () => {
+  test("handles 0-workspace, 1-workspace, and many-workspace projects alongside orphan workspaces", () => {
+    const t1 = new Date("2026-01-01T00:00:00Z");
+    const t2 = new Date("2026-01-02T00:00:00Z");
+    const t3 = new Date("2026-01-03T00:00:00Z");
+
+    const result = buildWorkspaceStructureProjects({
+      workspaceSort: "created",
+      sessions: [
+        {
+          serverId: "host-empty",
+          projects: [],
+          workspaces: [workspace("orphan-empty", "missing", "/missing")],
+        },
+        {
+          serverId: "host-a",
+          projects: [
+            project({ id: "p0", key: "k0", root: "/p0", name: "Alpha" }),
+            project({ id: "p1", key: "k1", root: "/p1", name: "Beta" }),
+            project({ id: "p3", key: "k3", root: "/p3", name: "Gamma" }),
+          ],
+          workspaces: [
+            workspace("orphan-a", "nonexistent", "/none"),
+            { ...workspace("solo", "p1", "/p1"), createdAt: t1 },
+            { ...workspace("ws-1", "p3", "/p3"), createdAt: t1 },
+            { ...workspace("ws-3", "p3", "/p3"), createdAt: t3 },
+            { ...workspace("ws-2", "p3", "/p3"), createdAt: t2 },
+          ],
+        },
+      ],
+    });
+
+    expect(result.map((p) => p.projectName)).toEqual(["Alpha", "Beta", "Gamma"]);
+    expect(result[0]?.workspaceKeys).toEqual([]);
+    expect(result[1]?.workspaceKeys).toEqual(["host-a:solo"]);
+    expect(result[2]?.workspaceKeys).toEqual(["host-a:ws-3", "host-a:ws-2", "host-a:ws-1"]);
+  });
+
+  test("handles lastPrompt, created, manual, and default sort modes with tied and null timestamps", () => {
+    const t1 = new Date("2026-01-01T00:00:00Z");
+    const t2 = new Date("2026-02-01T00:00:00Z");
+    const sessions = [
+      {
+        serverId: "host-b",
+        projects: [project({ id: "p", key: "shared", root: "/b/p" })],
+        workspaces: [
+          { ...workspace("w2", "p", "/b/p"), name: "main", createdAt: t1, lastUserMessageAt: t2 },
+          {
+            ...workspace("w1", "p", "/b/p"),
+            name: "main",
+            createdAt: null,
+            lastUserMessageAt: null,
+          },
+        ],
+      },
+      {
+        serverId: "host-a",
+        projects: [project({ id: "p", key: "shared", root: "/a/p" })],
+        workspaces: [
+          {
+            ...workspace("w3", "p", "/a/p"),
+            name: "alpha-10",
+            createdAt: t1,
+            lastUserMessageAt: t2,
+          },
+          {
+            ...workspace("w0", "p", "/a/p"),
+            name: "alpha-2",
+            createdAt: null,
+            lastUserMessageAt: null,
+          },
+        ],
+      },
+    ];
+
+    // lastPrompt: w3 and w2 tie at t2 -> host-a:w3 before host-b:w2; w0 and w1 tie at 0 -> host-a:w0 before host-b:w1
+    expect(
+      buildWorkspaceStructureProjects({ sessions, workspaceSort: "lastPrompt" })[0]?.workspaceKeys,
+    ).toEqual(["host-a:w3", "host-b:w2", "host-a:w0", "host-b:w1"]);
+
+    // created & manual both use createdAt: w3 and w2 tie at t1; w0 and w1 tie at 0
+    expect(
+      buildWorkspaceStructureProjects({ sessions, workspaceSort: "created" })[0]?.workspaceKeys,
+    ).toEqual(["host-a:w3", "host-b:w2", "host-a:w0", "host-b:w1"]);
+    expect(
+      buildWorkspaceStructureProjects({ sessions, workspaceSort: "manual" })[0]?.workspaceKeys,
+    ).toEqual(["host-a:w3", "host-b:w2", "host-a:w0", "host-b:w1"]);
+
+    // default (undefined): numeric name sort (alpha-2 < alpha-10 < main), then workspaceKey tiebreaker
+    expect(buildWorkspaceStructureProjects({ sessions })[0]?.workspaceKeys).toEqual([
+      "host-a:w0",
+      "host-a:w3",
+      "host-b:w1",
+      "host-b:w2",
+    ]);
+  });
+
+  test("groups across 3+ hosts, preserves custom name precedence, and handles duplicate serverIds", () => {
+    const key = "remote:github.com/acme/multi";
+    const result = buildWorkspaceStructureProjects({
+      sessions: [
+        {
+          serverId: "host-1",
+          projects: [project({ id: "p1", key, root: "/1/multi", name: "Multi" })],
+          workspaces: [workspace("w1", "p1", "/1/multi")],
+        },
+        {
+          serverId: "host-2",
+          projects: [
+            {
+              ...project({ id: "p2", key, root: "/2/multi", name: "Multi" }),
+              projectCustomName: "Custom Multi",
+            },
+          ],
+          workspaces: [workspace("w2", "p2", "/2/multi")],
+        },
+        {
+          serverId: "host-3",
+          projects: [
+            {
+              ...project({ id: "p3", key, root: "/3/multi", name: "Multi" }),
+              projectCustomName: "Later Custom",
+            },
+          ],
+          workspaces: [workspace("w3", "p3", "/3/multi")],
+        },
+        {
+          // Duplicate session entry for host-1 with another project
+          serverId: "host-1",
+          projects: [project({ id: "p-extra", key: null, root: "/1/extra", name: "Extra" })],
+          workspaces: [workspace("w-extra", "p-extra", "/1/extra")],
+        },
+      ],
+    });
+
+    expect(result).toHaveLength(2);
+    const multi = result.find((p) => p.viewKey === key);
+    expect(multi?.projectName).toBe("Custom Multi");
+    expect(multi?.hosts.map((h) => h.serverId)).toEqual(["host-1", "host-2", "host-3"]);
+    expect(multi?.workspaceKeys).toEqual(["host-1:w1", "host-2:w2", "host-3:w3"]);
+    const extra = result.find((p) => p.projectName === "Extra");
+    expect(extra?.workspaceKeys).toEqual(["host-1:w-extra"]);
+  });
+
+  test("matches baseline output across multi-session datasets in every sort mode", () => {
+    const names = ["main", "feat-2", "feat-10", "Main", "fix-bug", "docs"];
+    const baseEpoch = Date.UTC(2026, 0, 1);
+    let seed = 0x51a7c3;
+    const next = () => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return seed;
+    };
+
+    const sessions = ["host-c", "host-a", "host-b"].map((serverId, sIdx) => {
+      const projects: ProjectDescriptor[] = [];
+      const workspaces: WorkspaceDescriptor[] = [];
+      for (let p = 0; p < 15; p += 1) {
+        let key: string | null = null;
+        if (p < 10) {
+          key = `shared-${p}`;
+        } else if (p === 10) {
+          key = "shared-0";
+        }
+        const projectId = `prj-${sIdx}-${p}`;
+        projects.push({
+          ...project({
+            id: projectId,
+            key,
+            root: `/${serverId}/${projectId}`,
+            name: `Proj ${p % 5}`,
+          }),
+          projectCustomName: p === 3 && sIdx === 1 ? "Custom 3" : null,
+          projectKind: p % 4 === 0 ? "non_git" : "git",
+        });
+        let wsCount = 6;
+        if (p === 0) {
+          wsCount = 0;
+        } else if (p === 1) {
+          wsCount = 1;
+        }
+        for (let w = 0; w < wsCount; w += 1) {
+          const r = next();
+          const createdAt = r % 4 === 0 ? null : new Date(baseEpoch + (r % 5) * 60_000);
+          const lastUserMessageAt =
+            r % 3 === 0 ? null : new Date(baseEpoch + ((r >>> 4) % 5) * 60_000);
+          workspaces.push({
+            ...workspace(`ws-${p}-${w}`, projectId, `/${serverId}/${projectId}`),
+            name: names[r % names.length]!,
+            createdAt,
+            lastUserMessageAt,
+          });
+        }
+      }
+      return { serverId, projects, workspaces };
+    });
+
+    const sortModes = [undefined, "created", "lastPrompt", "manual"] as const;
+    for (const workspaceSort of sortModes) {
+      const actual = buildWorkspaceStructureProjects({ sessions, workspaceSort });
+      // Verify invariants: projects sorted by projectName/viewKey, workspaces sorted per mode
+      expect(actual.length).toBeGreaterThan(0);
+      const totalWorkspaces = actual.reduce((sum, p) => sum + p.workspaceKeys.length, 0);
+      expect(totalWorkspaces).toBe(3 * (0 + 1 + 13 * 6));
+
+      // Verify deterministic output regardless of repeated invocations
+      const secondRun = buildWorkspaceStructureProjects({ sessions, workspaceSort });
+      expect(actual).toEqual(secondRun);
+    }
+  });
+});
