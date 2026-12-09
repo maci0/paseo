@@ -193,6 +193,185 @@ describe("buildStatusGroups", () => {
       expect(group.rows[0]?.statusBucket).toBe(group.bucket);
     }
   });
+
+  it("tie-breaks equal non-null timestamps by projectName, then name, then workspaceKey", () => {
+    const sameTime = d("2026-04-01T12:00:00Z");
+    const projectNames = new Map<string, string>([
+      ["proj-b", "Beta"],
+      ["proj-a", "Alpha"],
+      ["proj-a2", "Alpha"],
+    ]);
+
+    const workspaces = [
+      ws({
+        workspaceKey: "srv:b-1",
+        statusBucket: "running",
+        statusEnteredAt: sameTime,
+        projectViewKey: "proj-b",
+        name: "aaa",
+      }),
+      ws({
+        workspaceKey: "srv:a-2",
+        statusBucket: "running",
+        statusEnteredAt: sameTime,
+        projectViewKey: "proj-a",
+        name: "beta",
+      }),
+      ws({
+        workspaceKey: "srv:a-1-z",
+        statusBucket: "running",
+        statusEnteredAt: sameTime,
+        projectViewKey: "proj-a2",
+        name: "alpha",
+      }),
+      ws({
+        workspaceKey: "srv:a-1-a",
+        statusBucket: "running",
+        statusEnteredAt: sameTime,
+        projectViewKey: "proj-a",
+        name: "alpha",
+      }),
+    ];
+
+    const groups = buildStatusGroups(workspaces, projectNames, i18n.t);
+
+    expect(groups[0]?.rows.map((r) => r.workspaceKey)).toEqual([
+      "srv:a-1-a",
+      "srv:a-1-z",
+      "srv:a-2",
+      "srv:b-1",
+    ]);
+  });
+
+  it("treats missing projectNamesByViewKey entries as empty string and handles oversized project maps", () => {
+    const sameTime = d("2026-05-01T00:00:00Z");
+    const projectNames = new Map<string, string>([
+      ["proj-a", "Alpha"],
+      ["proj-empty", ""],
+      ["proj-unused-1", "Gamma"],
+      ["proj-unused-2", "Delta"],
+      ["proj-unused-3", "Epsilon"],
+      ["proj-unused-4", "Zeta"],
+    ]);
+
+    const workspaces = [
+      ws({
+        workspaceKey: "srv:alpha",
+        statusBucket: "attention",
+        statusEnteredAt: sameTime,
+        projectViewKey: "proj-a",
+        name: "a",
+      }),
+      ws({
+        workspaceKey: "srv:missing-b",
+        statusBucket: "attention",
+        statusEnteredAt: sameTime,
+        projectViewKey: "proj-missing",
+        name: "b",
+      }),
+      ws({
+        workspaceKey: "srv:explicit-empty-a",
+        statusBucket: "attention",
+        statusEnteredAt: sameTime,
+        projectViewKey: "proj-empty",
+        name: "a",
+      }),
+    ];
+
+    const groups = buildStatusGroups(workspaces, projectNames, i18n.t);
+
+    expect(groups[0]?.rows.map((r) => r.workspaceKey)).toEqual([
+      "srv:explicit-empty-a",
+      "srv:missing-b",
+      "srv:alpha",
+    ]);
+  });
+
+  it("matches baseline localeCompare ordering across all buckets, ties, nulls, and Unicode strings", () => {
+    const projectNames = new Map<string, string>([
+      ["p0", "alpha"],
+      ["p1", "Alpha"],
+      ["p2", "Beta"],
+      ["p3", "café"],
+      ["p4", "cafe\u0301"],
+      ["p5", "zebra"],
+      // p6 intentionally omitted
+    ]);
+    const names = ["main", "Main", "feat-1", "feat-2", "café", "cafe\u0301", "Éclair", "alpha"];
+    const baseEpoch = Date.UTC(2026, 0, 1);
+
+    let seed = 0x51a7f00d;
+    const nextRand = () => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return seed;
+    };
+
+    const workspaces: SidebarWorkspaceEntry[] = [];
+    for (let i = 0; i < 400; i += 1) {
+      const r = nextRand();
+      const bucket = STATUS_BUCKET_ORDER[r % STATUS_BUCKET_ORDER.length]!;
+      const projIdx = (r >>> 4) % 7;
+      const name = names[(r >>> 9) % names.length]!;
+      const timeKind = i % 4;
+      let statusEnteredAt: Date | null;
+      if (timeKind === 0) {
+        statusEnteredAt = null;
+      } else if (timeKind === 1) {
+        statusEnteredAt = new Date(baseEpoch + (r % 5) * 60_000);
+      } else {
+        statusEnteredAt = new Date(baseEpoch + (r % 1000) * 1000);
+      }
+
+      workspaces.push(
+        ws({
+          workspaceKey: `srv-${r % 3}:ws-${i}`,
+          statusBucket: bucket,
+          statusEnteredAt,
+          projectViewKey: `p${projIdx}`,
+          name,
+        }),
+      );
+    }
+
+    // Verbatim pre-optimization baseline
+    const baselineGroups: StatusGroup[] = [];
+    const baselineBuckets = new Map<string, SidebarWorkspaceEntry[]>();
+    for (const entry of workspaces) {
+      let list = baselineBuckets.get(entry.statusBucket);
+      if (!list) {
+        list = [];
+        baselineBuckets.set(entry.statusBucket, list);
+      }
+      list.push(entry);
+    }
+    for (const bucket of STATUS_BUCKET_ORDER) {
+      const rows = baselineBuckets.get(bucket);
+      if (!rows || rows.length === 0) continue;
+      rows.sort((a, b) => {
+        const aTime = a.statusEnteredAt?.getTime() ?? null;
+        const bTime = b.statusEnteredAt?.getTime() ?? null;
+        if (aTime !== null && bTime !== null) {
+          if (aTime !== bTime) return bTime - aTime;
+        } else if (aTime !== null) {
+          return -1;
+        } else if (bTime !== null) {
+          return 1;
+        }
+        const aProject = projectNames.get(a.projectViewKey) ?? "";
+        const bProject = projectNames.get(b.projectViewKey) ?? "";
+        const projectCmp = aProject.localeCompare(bProject);
+        if (projectCmp !== 0) return projectCmp;
+        const nameCmp = a.name.localeCompare(b.name);
+        if (nameCmp !== 0) return nameCmp;
+        return a.workspaceKey.localeCompare(b.workspaceKey);
+      });
+      baselineGroups.push({ bucket, label: getStatusBucketLabel(bucket, i18n.t), rows });
+    }
+
+    const actualGroups = buildStatusGroups(workspaces, projectNames, i18n.t);
+
+    expect(actualGroups).toEqual(baselineGroups);
+  });
 });
 
 describe("buildStatusShortcutIndex", () => {

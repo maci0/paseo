@@ -24,61 +24,192 @@ export interface StatusGroup {
   rows: SidebarWorkspaceEntry[];
 }
 
+const compareLocaleStrings = new Intl.Collator().compare;
+
+function buildProjectRankMap(
+  projectNamesByViewKey: Map<string, string>,
+  workspaces: SidebarWorkspaceEntry[],
+): { rankByViewKey: Map<string, number>; emptyRank: number } {
+  const uniqueNames = new Set<string>();
+  uniqueNames.add("");
+
+  if (projectNamesByViewKey.size <= workspaces.length) {
+    for (const name of projectNamesByViewKey.values()) {
+      uniqueNames.add(name);
+    }
+  } else {
+    for (let i = 0; i < workspaces.length; i += 1) {
+      const name = projectNamesByViewKey.get(workspaces[i]!.projectViewKey);
+      if (name !== undefined) {
+        uniqueNames.add(name);
+      }
+    }
+  }
+
+  const sortedNames = Array.from(uniqueNames);
+  if (sortedNames.length > 1) {
+    sortedNames.sort(compareLocaleStrings);
+  }
+
+  const rankByName = new Map<string, number>();
+  let rank = 0;
+  let prev = sortedNames[0]!;
+  rankByName.set(prev, 0);
+  for (let i = 1; i < sortedNames.length; i += 1) {
+    const curr = sortedNames[i]!;
+    if (compareLocaleStrings(prev, curr) !== 0) {
+      rank += 1;
+      prev = curr;
+    }
+    rankByName.set(curr, rank);
+  }
+
+  const emptyRank = rankByName.get("")!;
+  const rankByViewKey = new Map<string, number>();
+
+  if (projectNamesByViewKey.size <= workspaces.length) {
+    for (const [viewKey, name] of projectNamesByViewKey) {
+      rankByViewKey.set(viewKey, rankByName.get(name)!);
+    }
+  } else {
+    for (let i = 0; i < workspaces.length; i += 1) {
+      const viewKey = workspaces[i]!.projectViewKey;
+      if (!rankByViewKey.has(viewKey)) {
+        const name = projectNamesByViewKey.get(viewKey);
+        rankByViewKey.set(viewKey, name !== undefined ? rankByName.get(name)! : emptyRank);
+      }
+    }
+  }
+
+  return { rankByViewKey, emptyRank };
+}
+
+function sortStatusRows(
+  rows: SidebarWorkspaceEntry[],
+  projectRankByViewKey: Map<string, number> | null,
+  emptyProjectRank: number,
+): SidebarWorkspaceEntry[] {
+  const len = rows.length;
+  const times = new Float64Array(len);
+  const indices = new Int32Array(len);
+
+  if (projectRankByViewKey !== null) {
+    const projectRanks = new Int32Array(len);
+    for (let i = 0; i < len; i += 1) {
+      const row = rows[i]!;
+      times[i] = row.statusEnteredAt ? row.statusEnteredAt.getTime() : -Infinity;
+      projectRanks[i] = projectRankByViewKey.get(row.projectViewKey) ?? emptyProjectRank;
+      indices[i] = i;
+    }
+
+    indices.sort((a, b) => {
+      const aTime = times[a]!;
+      const bTime = times[b]!;
+      if (aTime !== bTime) {
+        return bTime - aTime;
+      }
+
+      const projectCmp = projectRanks[a]! - projectRanks[b]!;
+      if (projectCmp !== 0) {
+        return projectCmp;
+      }
+
+      const aRow = rows[a]!;
+      const bRow = rows[b]!;
+      if (aRow.name !== bRow.name) {
+        const nameCmp = compareLocaleStrings(aRow.name, bRow.name);
+        if (nameCmp !== 0) return nameCmp;
+      }
+
+      if (aRow.workspaceKey !== bRow.workspaceKey) {
+        return compareLocaleStrings(aRow.workspaceKey, bRow.workspaceKey);
+      }
+
+      return 0;
+    });
+  } else {
+    for (let i = 0; i < len; i += 1) {
+      const row = rows[i]!;
+      times[i] = row.statusEnteredAt ? row.statusEnteredAt.getTime() : -Infinity;
+      indices[i] = i;
+    }
+
+    indices.sort((a, b) => {
+      const aTime = times[a]!;
+      const bTime = times[b]!;
+      if (aTime !== bTime) {
+        return bTime - aTime;
+      }
+
+      const aRow = rows[a]!;
+      const bRow = rows[b]!;
+      if (aRow.name !== bRow.name) {
+        const nameCmp = compareLocaleStrings(aRow.name, bRow.name);
+        if (nameCmp !== 0) return nameCmp;
+      }
+
+      if (aRow.workspaceKey !== bRow.workspaceKey) {
+        return compareLocaleStrings(aRow.workspaceKey, bRow.workspaceKey);
+      }
+
+      return 0;
+    });
+  }
+
+  const sorted: SidebarWorkspaceEntry[] = [];
+  for (let i = 0; i < len; i += 1) {
+    sorted.push(rows[indices[i]!]!);
+  }
+  return sorted;
+}
+
 export function buildStatusGroups(
   workspaces: SidebarWorkspaceEntry[],
   projectNamesByViewKey: Map<string, string>,
   t: TFunction,
 ): StatusGroup[] {
-  const bucketRows = new Map<StatusBucket, SidebarWorkspaceEntry[]>();
+  if (workspaces.length === 0) return [];
 
-  for (const ws of workspaces) {
-    const bucket: StatusBucket = ws.statusBucket;
-    let rows = bucketRows.get(bucket);
-    if (!rows) {
-      rows = [];
-      bucketRows.set(bucket, rows);
-    }
-    rows.push(ws);
+  const bucketRows: Record<StatusBucket, SidebarWorkspaceEntry[]> = {
+    needs_input: [],
+    failed: [],
+    attention: [],
+    running: [],
+    done: [],
+  };
+
+  for (let i = 0; i < workspaces.length; i += 1) {
+    const ws = workspaces[i]!;
+    bucketRows[ws.statusBucket]?.push(ws);
   }
+
+  let projectRankByViewKey: Map<string, number> | null = null;
+  let emptyProjectRank = 0;
+  let projectRanksInitialized = false;
 
   const groups: StatusGroup[] = [];
 
   for (const bucket of STATUS_BUCKET_ORDER) {
-    const rows = bucketRows.get(bucket);
-    if (!rows || rows.length === 0) continue;
+    const rows = bucketRows[bucket];
+    if (rows.length === 0) continue;
 
-    rows.sort((a, b) => compareStatusRows(a, b, projectNamesByViewKey));
-    groups.push({ bucket, label: getStatusBucketLabel(bucket, t), rows });
+    let sortedRows = rows;
+    if (rows.length > 1) {
+      if (!projectRanksInitialized) {
+        projectRanksInitialized = true;
+        if (projectNamesByViewKey.size > 0) {
+          const built = buildProjectRankMap(projectNamesByViewKey, workspaces);
+          projectRankByViewKey = built.rankByViewKey;
+          emptyProjectRank = built.emptyRank;
+        }
+      }
+      sortedRows = sortStatusRows(rows, projectRankByViewKey, emptyProjectRank);
+    }
+
+    groups.push({ bucket, label: getStatusBucketLabel(bucket, t), rows: sortedRows });
   }
 
   return groups;
-}
-
-function compareStatusRows(
-  a: SidebarWorkspaceEntry,
-  b: SidebarWorkspaceEntry,
-  projectNamesByViewKey: Map<string, string>,
-): number {
-  const aTime = a.statusEnteredAt?.getTime() ?? null;
-  const bTime = b.statusEnteredAt?.getTime() ?? null;
-
-  if (aTime !== null && bTime !== null) {
-    if (aTime !== bTime) return bTime - aTime;
-  } else if (aTime !== null) {
-    return -1;
-  } else if (bTime !== null) {
-    return 1;
-  }
-
-  const aProject = projectNamesByViewKey.get(a.projectViewKey) ?? "";
-  const bProject = projectNamesByViewKey.get(b.projectViewKey) ?? "";
-  const projectCmp = aProject.localeCompare(bProject);
-  if (projectCmp !== 0) return projectCmp;
-
-  const nameCmp = a.name.localeCompare(b.name);
-  if (nameCmp !== 0) return nameCmp;
-
-  return a.workspaceKey.localeCompare(b.workspaceKey);
 }
 
 export function buildStatusShortcutIndex(groups: StatusGroup[]): Map<string, number> {
