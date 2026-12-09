@@ -368,36 +368,317 @@ function parseTimestamp(value: string | null | undefined): number {
   return Number.isNaN(parsed) ? 0 : parsed;
 }
 
-function resolveAgentListActivityTime(agent: AgentListItemPayload): number {
-  return Math.max(
-    parseTimestamp(agent.updatedAt),
-    parseTimestamp(agent.lastUserMessageAt),
-    parseTimestamp(agent.attentionTimestamp),
-    parseTimestamp(agent.archivedAt),
-    parseTimestamp(agent.createdAt),
-  );
+const WINDOWS_DRIVE_PREFIX_RE = /^[a-zA-Z]:\//;
+
+interface AgentListCandidate {
+  agent: AgentSnapshotPayload;
+  attention: number;
+  statusRank: number;
+  activityTime: number;
+  index: number;
 }
 
-function compareAgentListItems(a: AgentListItemPayload, b: AgentListItemPayload): number {
-  const attentionDelta =
-    Number(b.requiresAttention ?? false) - Number(a.requiresAttention ?? false);
-  if (attentionDelta !== 0) {
-    return attentionDelta;
+function getAgentListStatusRank(status: string): number {
+  switch (status) {
+    case "running":
+      return 0;
+    case "initializing":
+      return 1;
+    case "idle":
+      return 2;
+    case "error":
+      return 3;
+    case "closed":
+      return 4;
+    default:
+      return 999;
+  }
+}
+
+function createCwdMatcher(basePath: string): (candidatePath: string) => boolean {
+  const normalizedBase = basePath.replace(/\\/g, "/").replace(/\/$/, "");
+  if (WINDOWS_DRIVE_PREFIX_RE.test(normalizedBase)) {
+    return (candidatePath: string) => isSameOrDescendantPath(basePath, candidatePath);
+  }
+  const basePrefix = `${normalizedBase}/`;
+  const baseLower = normalizedBase.toLowerCase();
+  const baseLowerPrefix = `${baseLower}/`;
+
+  return (candidatePath: string) => {
+    if (candidatePath.indexOf("\\") !== -1) {
+      return isSameOrDescendantPath(basePath, candidatePath);
+    }
+    const len = candidatePath.length;
+    const normalizedCandidate =
+      len > 0 && candidatePath.charCodeAt(len - 1) === 47
+        ? candidatePath.slice(0, len - 1)
+        : candidatePath;
+    if (
+      normalizedCandidate.length >= 3 &&
+      normalizedCandidate.charCodeAt(1) === 58 &&
+      normalizedCandidate.charCodeAt(2) === 47
+    ) {
+      const c0 = normalizedCandidate.charCodeAt(0);
+      if ((c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122)) {
+        const lowerCandidate = normalizedCandidate.toLowerCase();
+        return lowerCandidate === baseLower || lowerCandidate.startsWith(baseLowerPrefix);
+      }
+    }
+    return normalizedCandidate === normalizedBase || normalizedCandidate.startsWith(basePrefix);
+  };
+}
+
+function resolveAgentListActivityTime(agent: {
+  updatedAt: string;
+  lastUserMessageAt: string | null;
+  attentionTimestamp?: string | null;
+  archivedAt?: string | null;
+  createdAt: string;
+}): number {
+  const updatedAt = agent.updatedAt;
+  let maxTime = parseTimestamp(updatedAt);
+
+  const lastUserMessageAt = agent.lastUserMessageAt;
+  if (lastUserMessageAt) {
+    if (lastUserMessageAt !== updatedAt) {
+      const parsed = parseTimestamp(lastUserMessageAt);
+      if (parsed > maxTime) {
+        maxTime = parsed;
+      }
+    }
+  } else if (maxTime < 0) {
+    maxTime = 0;
   }
 
-  const statusOrder = {
-    running: 0,
-    initializing: 1,
-    idle: 2,
-    error: 3,
-    closed: 4,
-  } as Record<string, number>;
-  const statusDelta = (statusOrder[a.status] ?? 999) - (statusOrder[b.status] ?? 999);
-  if (statusDelta !== 0) {
-    return statusDelta;
+  const attentionTimestamp = agent.attentionTimestamp;
+  if (attentionTimestamp) {
+    if (attentionTimestamp !== updatedAt) {
+      const parsed = parseTimestamp(attentionTimestamp);
+      if (parsed > maxTime) {
+        maxTime = parsed;
+      }
+    }
+  } else if (maxTime < 0) {
+    maxTime = 0;
   }
 
-  return resolveAgentListActivityTime(b) - resolveAgentListActivityTime(a);
+  const archivedAt = agent.archivedAt;
+  if (archivedAt) {
+    if (archivedAt !== updatedAt) {
+      const parsed = parseTimestamp(archivedAt);
+      if (parsed > maxTime) {
+        maxTime = parsed;
+      }
+    }
+  } else if (maxTime < 0) {
+    maxTime = 0;
+  }
+
+  const createdAt = agent.createdAt;
+  if (createdAt) {
+    if (createdAt !== updatedAt && createdAt !== lastUserMessageAt) {
+      const parsed = parseTimestamp(createdAt);
+      if (parsed > maxTime) {
+        maxTime = parsed;
+      }
+    }
+  } else if (maxTime < 0) {
+    maxTime = 0;
+  }
+
+  return maxTime;
+}
+
+function compareAgentListCandidates(a: AgentListCandidate, b: AgentListCandidate): number {
+  if (a.attention !== b.attention) {
+    return b.attention - a.attention;
+  }
+  if (a.statusRank !== b.statusRank) {
+    return a.statusRank - b.statusRank;
+  }
+  if (a.activityTime !== b.activityTime) {
+    return b.activityTime - a.activityTime;
+  }
+  return a.index - b.index;
+}
+
+function isWorseCandidate(a: AgentListCandidate, b: AgentListCandidate): boolean {
+  if (a.attention !== b.attention) {
+    return a.attention < b.attention;
+  }
+  if (a.statusRank !== b.statusRank) {
+    return a.statusRank > b.statusRank;
+  }
+  if (a.activityTime !== b.activityTime) {
+    return a.activityTime < b.activityTime;
+  }
+  return a.index > b.index;
+}
+
+function siftDownMaxHeap(heap: AgentListCandidate[], startIndex: number, size: number): void {
+  let index = startIndex;
+  const item = heap[index];
+  while (true) {
+    const left = (index << 1) + 1;
+    if (left >= size) {
+      break;
+    }
+    let worstChild = left;
+    const right = left + 1;
+    if (right < size && isWorseCandidate(heap[right], heap[left])) {
+      worstChild = right;
+    }
+    if (!isWorseCandidate(heap[worstChild], item)) {
+      break;
+    }
+    heap[index] = heap[worstChild];
+    index = worstChild;
+  }
+  heap[index] = item;
+}
+
+function buildMaxHeap(heap: AgentListCandidate[], size: number): void {
+  for (let i = (size >> 1) - 1; i >= 0; i--) {
+    siftDownMaxHeap(heap, i, size);
+  }
+}
+
+function matchesStatusFilter(
+  status: AgentSnapshotPayload["status"],
+  singleStatus: AgentSnapshotPayload["status"] | null,
+  statusFilter: Set<AgentSnapshotPayload["status"]> | null,
+): boolean {
+  if (singleStatus !== null) {
+    return status === singleStatus;
+  }
+  return statusFilter === null || statusFilter.has(status);
+}
+
+function selectTopKAgentListCandidates(
+  agents: readonly AgentSnapshotPayload[],
+  maxItems: number,
+  singleStatus: AgentSnapshotPayload["status"] | null,
+  statusFilter: Set<AgentSnapshotPayload["status"]> | null,
+  matchesCwd: ((candidatePath: string) => boolean) | null,
+  sinceMs: number,
+): AgentListCandidate[] {
+  const candidates: AgentListCandidate[] = [];
+  let heapified = false;
+
+  for (let i = 0; i < agents.length; i++) {
+    const agent = agents[i];
+    if (!matchesStatusFilter(agent.status, singleStatus, statusFilter)) {
+      continue;
+    }
+    if (matchesCwd !== null && !matchesCwd(agent.cwd)) {
+      continue;
+    }
+
+    const attention = agent.requiresAttention ? 1 : 0;
+    const statusRank = getAgentListStatusRank(agent.status);
+
+    if (!heapified) {
+      const activityTime = resolveAgentListActivityTime(agent);
+      if (agent.archivedAt && activityTime < sinceMs) {
+        continue;
+      }
+
+      candidates.push({ agent, attention, statusRank, activityTime, index: i });
+      if (candidates.length === maxItems) {
+        buildMaxHeap(candidates, maxItems);
+        heapified = true;
+      }
+      continue;
+    }
+
+    const worst = candidates[0];
+    if (
+      attention < worst.attention ||
+      (attention === worst.attention && statusRank > worst.statusRank)
+    ) {
+      continue;
+    }
+
+    const activityTime = resolveAgentListActivityTime(agent);
+    if (agent.archivedAt && activityTime < sinceMs) {
+      continue;
+    }
+
+    if (
+      attention === worst.attention &&
+      statusRank === worst.statusRank &&
+      activityTime <= worst.activityTime
+    ) {
+      continue;
+    }
+
+    worst.agent = agent;
+    worst.attention = attention;
+    worst.statusRank = statusRank;
+    worst.activityTime = activityTime;
+    worst.index = i;
+    siftDownMaxHeap(candidates, 0, maxItems);
+  }
+
+  return candidates;
+}
+
+function collectAllAgentListCandidates(
+  agents: readonly AgentSnapshotPayload[],
+  singleStatus: AgentSnapshotPayload["status"] | null,
+  statusFilter: Set<AgentSnapshotPayload["status"]> | null,
+  matchesCwd: ((candidatePath: string) => boolean) | null,
+  sinceMs: number,
+): AgentListCandidate[] {
+  const candidates: AgentListCandidate[] = [];
+
+  for (let i = 0; i < agents.length; i++) {
+    const agent = agents[i];
+    if (!matchesStatusFilter(agent.status, singleStatus, statusFilter)) {
+      continue;
+    }
+    if (matchesCwd !== null && !matchesCwd(agent.cwd)) {
+      continue;
+    }
+
+    const activityTime = resolveAgentListActivityTime(agent);
+    if (agent.archivedAt && activityTime < sinceMs) {
+      continue;
+    }
+
+    candidates.push({
+      agent,
+      attention: agent.requiresAttention ? 1 : 0,
+      statusRank: getAgentListStatusRank(agent.status),
+      activityTime,
+      index: i,
+    });
+  }
+
+  return candidates;
+}
+
+function resolveAgentListResultCount(
+  candidateCount: number,
+  rawLimit: number,
+  hasFinitePositiveLimit: boolean,
+  maxItems: number,
+): number {
+  if (rawLimit < 0) {
+    return Math.max(0, candidateCount + Math.trunc(rawLimit));
+  }
+  if (hasFinitePositiveLimit && candidateCount > maxItems) {
+    return maxItems;
+  }
+  return candidateCount;
+}
+
+function shouldUseBoundedTopK(
+  hasFinitePositiveLimit: boolean,
+  maxItems: number,
+  count: number,
+): boolean {
+  return hasFinitePositiveLimit && maxItems < count && (maxItems <= 1024 || maxItems * 2 < count);
 }
 
 export function selectAgentListItems(
@@ -409,15 +690,48 @@ export function selectAgentListItems(
     limit?: number;
   } = {},
 ): AgentListItemPayload[] {
-  const statusFilter = options.statuses?.length ? new Set(options.statuses) : null;
+  const count = agents.length;
+  const rawLimit = options.limit ?? 50;
+  if (count === 0 || Number.isNaN(rawLimit) || rawLimit === 0) {
+    return [];
+  }
+
+  const hasFinitePositiveLimit = rawLimit > 0 && Number.isFinite(rawLimit);
+  const maxItems = hasFinitePositiveLimit ? Math.trunc(rawLimit) : count;
+  if (hasFinitePositiveLimit && maxItems === 0) {
+    return [];
+  }
+
+  const statuses = options.statuses;
+  const singleStatus = statuses?.length === 1 ? statuses[0] : null;
+  const statusFilter = statuses && statuses.length > 1 ? new Set(statuses) : null;
+  const matchesCwd = options.cwd ? createCwdMatcher(options.cwd) : null;
   const sinceMs = Date.now() - (options.sinceHours ?? 48) * 60 * 60 * 1000;
-  return agents
-    .map(toAgentListItemPayload)
-    .filter((agent) => !options.cwd || isSameOrDescendantPath(options.cwd, agent.cwd))
-    .filter((agent) => !statusFilter || statusFilter.has(agent.status))
-    .filter((agent) => !agent.archivedAt || resolveAgentListActivityTime(agent) >= sinceMs)
-    .sort(compareAgentListItems)
-    .slice(0, options.limit ?? 50);
+
+  const candidates = shouldUseBoundedTopK(hasFinitePositiveLimit, maxItems, count)
+    ? selectTopKAgentListCandidates(
+        agents,
+        maxItems,
+        singleStatus,
+        statusFilter,
+        matchesCwd,
+        sinceMs,
+      )
+    : collectAllAgentListCandidates(agents, singleStatus, statusFilter, matchesCwd, sinceMs);
+
+  candidates.sort(compareAgentListCandidates);
+
+  const resultCount = resolveAgentListResultCount(
+    candidates.length,
+    rawLimit,
+    hasFinitePositiveLimit,
+    maxItems,
+  );
+  const result: AgentListItemPayload[] = [];
+  for (let i = 0; i < resultCount; i++) {
+    result.push(toAgentListItemPayload(candidates[i].agent));
+  }
+  return result;
 }
 
 export function toRecentProviderSessionDescriptorPayload(

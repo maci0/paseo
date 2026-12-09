@@ -1,14 +1,17 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { AGENT_LIFECYCLE_STATUSES } from "./agent-manager.js";
 import {
   buildStoredAgentPayload,
+  selectAgentListItems,
   toAgentPayload,
   toAgentListItemPayload,
   toRecentProviderSessionDescriptorPayload,
   toStoredAgentRecord,
   type ManagedAgent,
 } from "./agent-projections.js";
+import type { AgentListItemPayload, AgentSnapshotPayload } from "../messages.js";
+import { isSameOrDescendantPath } from "../path-utils.js";
 import type { AgentSession } from "./agent-sdk-types.js";
 import type {
   AgentOptionControl,
@@ -685,5 +688,360 @@ it("omits unknown background work and preserves known summary in list items", ()
   expect(toAgentListItemPayload(snapshot)).not.toHaveProperty("backgroundWork");
   expect(toAgentListItemPayload({ ...snapshot, backgroundWork: { count: 2 } })).toMatchObject({
     backgroundWork: { count: 2 },
+  });
+});
+
+describe("selectAgentListItems", () => {
+  const FIXED_NOW_MS = Date.parse("2026-05-01T12:00:00.000Z");
+
+  function createSnapshot(overrides: Partial<AgentSnapshotPayload> = {}): AgentSnapshotPayload {
+    const base = toAgentPayload(createManagedAgent());
+    return {
+      ...base,
+      createdAt: "2026-05-01T10:00:00.000Z",
+      updatedAt: "2026-05-01T10:00:00.000Z",
+      lastUserMessageAt: "2026-05-01T10:00:00.000Z",
+      archivedAt: null,
+      requiresAttention: false,
+      attentionReason: null,
+      attentionTimestamp: null,
+      ...overrides,
+    };
+  }
+
+  function baselineParseTimestamp(value: string | null | undefined): number {
+    if (!value) {
+      return 0;
+    }
+    const parsed = Date.parse(value);
+    return Number.isNaN(parsed) ? 0 : parsed;
+  }
+
+  function baselineResolveActivityTime(agent: AgentListItemPayload): number {
+    return Math.max(
+      baselineParseTimestamp(agent.updatedAt),
+      baselineParseTimestamp(agent.lastUserMessageAt),
+      baselineParseTimestamp(agent.attentionTimestamp),
+      baselineParseTimestamp(agent.archivedAt),
+      baselineParseTimestamp(agent.createdAt),
+    );
+  }
+
+  function baselineCompare(a: AgentListItemPayload, b: AgentListItemPayload): number {
+    const attentionDelta =
+      Number(b.requiresAttention ?? false) - Number(a.requiresAttention ?? false);
+    if (attentionDelta !== 0) {
+      return attentionDelta;
+    }
+    const statusOrder: Record<string, number> = {
+      running: 0,
+      initializing: 1,
+      idle: 2,
+      error: 3,
+      closed: 4,
+    };
+    const statusDelta = (statusOrder[a.status] ?? 999) - (statusOrder[b.status] ?? 999);
+    if (statusDelta !== 0) {
+      return statusDelta;
+    }
+    return baselineResolveActivityTime(b) - baselineResolveActivityTime(a);
+  }
+
+  function baselineSelectAgentListItems(
+    agents: readonly AgentSnapshotPayload[],
+    options: {
+      cwd?: string;
+      statuses?: AgentSnapshotPayload["status"][];
+      sinceHours?: number;
+      limit?: number;
+    } = {},
+  ): AgentListItemPayload[] {
+    const statusFilter = options.statuses?.length ? new Set(options.statuses) : null;
+    const sinceMs = Date.now() - (options.sinceHours ?? 48) * 60 * 60 * 1000;
+    return agents
+      .map(toAgentListItemPayload)
+      .filter((agent) => !options.cwd || isSameOrDescendantPath(options.cwd, agent.cwd))
+      .filter((agent) => !statusFilter || statusFilter.has(agent.status))
+      .filter((agent) => !agent.archivedAt || baselineResolveActivityTime(agent) >= sinceMs)
+      .sort(baselineCompare)
+      .slice(0, options.limit ?? 50);
+  }
+
+  it("filters by cwd for POSIX, trailing slashes, non-descendant siblings, and Windows paths", () => {
+    const agents = [
+      createSnapshot({ id: "exact-1", cwd: "/repo/app" }),
+      createSnapshot({ id: "trail-2", cwd: "/repo/app/" }),
+      createSnapshot({ id: "child-3", cwd: "/repo/app/packages/server" }),
+      createSnapshot({ id: "sib-4", cwd: "/repo/app2" }),
+      createSnapshot({ id: "other-5", cwd: "/other/app" }),
+      createSnapshot({ id: "win-6", cwd: "C:\\Users\\Dev\\Project\\sub" }),
+      createSnapshot({ id: "win-7", cwd: "c:/users/dev/project" }),
+      createSnapshot({ id: "win-8", cwd: "D:\\Other" }),
+    ];
+
+    expect(selectAgentListItems(agents, { cwd: "/repo/app/" }).map((a) => a.id)).toEqual([
+      "exact-1",
+      "trail-2",
+      "child-3",
+    ]);
+
+    expect(
+      selectAgentListItems(agents, { cwd: "C:\\Users\\Dev\\Project" }).map((a) => a.id),
+    ).toEqual(["win-6", "win-7"]);
+
+    expect(selectAgentListItems(agents, { cwd: "" }).map((a) => a.id)).toHaveLength(agents.length);
+  });
+
+  it("filters by single status, multiple statuses, and treats empty statuses as unfiltered", () => {
+    const agents = [
+      createSnapshot({ id: "run-1", status: "running" }),
+      createSnapshot({ id: "init-2", status: "initializing" }),
+      createSnapshot({ id: "idle-3", status: "idle" }),
+      createSnapshot({ id: "err-4", status: "error" }),
+      createSnapshot({ id: "closed-5", status: "closed" }),
+    ];
+
+    expect(selectAgentListItems(agents, { statuses: ["idle"] }).map((a) => a.id)).toEqual([
+      "idle-3",
+    ]);
+    expect(
+      selectAgentListItems(agents, { statuses: ["error", "running"] }).map((a) => a.id),
+    ).toEqual(["run-1", "err-4"]);
+    expect(selectAgentListItems(agents, { statuses: [] }).map((a) => a.id)).toEqual([
+      "run-1",
+      "init-2",
+      "idle-3",
+      "err-4",
+      "closed-5",
+    ]);
+  });
+
+  it("applies sinceHours only to archived agents using the maximum of all 5 timestamp fields", () => {
+    const nowSpy = vi.spyOn(Date, "now").mockReturnValue(FIXED_NOW_MS);
+    try {
+      const agents = [
+        // Non-archived old agent is always retained
+        createSnapshot({
+          id: "active-old",
+          createdAt: "2020-01-01T00:00:00.000Z",
+          updatedAt: "2020-01-01T00:00:00.000Z",
+          lastUserMessageAt: null,
+          archivedAt: null,
+        }),
+        // Archived older than 24h on all timestamps -> excluded
+        createSnapshot({
+          id: "archived-stale",
+          createdAt: "2026-04-28T00:00:00.000Z",
+          updatedAt: "2026-04-28T00:00:00.000Z",
+          lastUserMessageAt: "2026-04-28T00:00:00.000Z",
+          archivedAt: "2026-04-29T00:00:00.000Z",
+        }),
+        // Archived exactly at cutoff via attentionTimestamp -> retained
+        createSnapshot({
+          id: "archived-boundary",
+          createdAt: "2026-04-20T00:00:00.000Z",
+          updatedAt: "2026-04-20T00:00:00.000Z",
+          lastUserMessageAt: null,
+          archivedAt: "2026-04-20T00:00:00.000Z",
+          attentionTimestamp: "2026-04-30T12:00:00.000Z",
+        }),
+        // Archived recently via archivedAt -> retained
+        createSnapshot({
+          id: "archived-recent",
+          createdAt: "2026-04-20T00:00:00.000Z",
+          updatedAt: "2026-04-20T00:00:00.000Z",
+          lastUserMessageAt: null,
+          archivedAt: "2026-05-01T11:00:00.000Z",
+        }),
+      ];
+
+      expect(selectAgentListItems(agents, { sinceHours: 24 }).map((a) => a.id)).toEqual([
+        "archived-recent",
+        "archived-boundary",
+        "active-old",
+      ]);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it("handles limit edge cases: 0, 1, 50, >N, undefined, Infinity, and large limits", () => {
+    const agents = Array.from({ length: 70 }, (_, i) =>
+      createSnapshot({
+        id: `agent-${String(i).padStart(3, "0")}`,
+        updatedAt: new Date(FIXED_NOW_MS - i * 1000).toISOString(),
+        lastUserMessageAt: null,
+        createdAt: "2026-01-01T00:00:00.000Z",
+      }),
+    );
+
+    expect(selectAgentListItems([], { limit: 10 })).toEqual([]);
+    expect(selectAgentListItems(agents, { limit: 0 })).toEqual([]);
+    expect(selectAgentListItems(agents, { limit: 1 }).map((a) => a.id)).toEqual(["agent-000"]);
+    expect(selectAgentListItems(agents).length).toBe(50);
+    expect(selectAgentListItems(agents, { limit: undefined }).length).toBe(50);
+    expect(selectAgentListItems(agents, { limit: 50 }).length).toBe(50);
+    expect(selectAgentListItems(agents, { limit: 60 }).length).toBe(60);
+    expect(selectAgentListItems(agents, { limit: 100 }).length).toBe(70);
+    expect(selectAgentListItems(agents, { limit: Number.POSITIVE_INFINITY }).length).toBe(70);
+  });
+
+  it("handles invalid, missing, and pre-1970 timestamps identically to baseline", () => {
+    const nowSpy = vi.spyOn(Date, "now").mockReturnValue(FIXED_NOW_MS);
+    try {
+      const agents = [
+        createSnapshot({
+          id: "invalid-1",
+          updatedAt: "not-a-date",
+          lastUserMessageAt: "also-bad",
+          createdAt: "",
+        }),
+        createSnapshot({
+          id: "pre1970-with-null",
+          updatedAt: "1969-01-01T00:00:00.000Z",
+          lastUserMessageAt: null,
+          attentionTimestamp: null,
+          archivedAt: null,
+          createdAt: "1969-01-01T00:00:00.000Z",
+        }),
+        createSnapshot({
+          id: "pre1970-all",
+          updatedAt: "1969-01-01T00:00:00.000Z",
+          lastUserMessageAt: "1969-01-01T00:00:00.000Z",
+          attentionTimestamp: "1969-01-01T00:00:00.000Z",
+          archivedAt: "1969-01-01T00:00:00.000Z",
+          createdAt: "1969-01-01T00:00:00.000Z",
+        }),
+        createSnapshot({
+          id: "valid-recent",
+          updatedAt: "2026-05-01T11:59:00.000Z",
+          lastUserMessageAt: null,
+          createdAt: "2026-05-01T11:00:00.000Z",
+        }),
+      ];
+
+      expect(selectAgentListItems(agents, { limit: 2 })).toEqual(
+        baselineSelectAgentListItems(agents, { limit: 2 }),
+      );
+      expect(selectAgentListItems(agents, { limit: 10 })).toEqual(
+        baselineSelectAgentListItems(agents, { limit: 10 }),
+      );
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it("preserves exact priority ordering and stable tie-breaking at the top-K boundary", () => {
+    const sameTime = "2026-05-01T10:00:00.000Z";
+    const agents = [
+      createSnapshot({
+        id: "closed-attn",
+        status: "closed",
+        requiresAttention: true,
+        updatedAt: sameTime,
+      }),
+      createSnapshot({ id: "idle-tie-1", status: "idle", updatedAt: sameTime }),
+      createSnapshot({ id: "idle-tie-2", status: "idle", updatedAt: sameTime }),
+      createSnapshot({ id: "idle-tie-3", status: "idle", updatedAt: sameTime }),
+      createSnapshot({
+        id: "running-old",
+        status: "running",
+        updatedAt: "2026-04-01T00:00:00.000Z",
+      }),
+      createSnapshot({ id: "init-1", status: "initializing", updatedAt: sameTime }),
+      createSnapshot({ id: "error-1", status: "error", updatedAt: sameTime }),
+      createSnapshot({ id: "closed-1", status: "closed", updatedAt: sameTime }),
+    ];
+
+    for (const limit of [1, 2, 3, 4, 5, 8]) {
+      expect(selectAgentListItems(agents, { limit })).toEqual(
+        baselineSelectAgentListItems(agents, { limit }),
+      );
+    }
+  });
+
+  it("matches baseline identically across randomized datasets, filters, and limits", () => {
+    const nowSpy = vi.spyOn(Date, "now").mockReturnValue(FIXED_NOW_MS);
+    try {
+      let seed = 0x5eed1234;
+      const nextRand = () => {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+        return seed / 0x100000000;
+      };
+      const pick = <T>(items: readonly T[]): T => items[Math.floor(nextRand() * items.length)];
+
+      const cwds = [
+        "/workspace/alpha",
+        "/workspace/alpha/",
+        "/workspace/alpha/sub",
+        "/workspace/alpha2",
+        "/workspace/beta",
+        "C:\\Work\\Alpha\\Sub",
+      ];
+      const statuses: AgentSnapshotPayload["status"][] = [
+        "running",
+        "initializing",
+        "idle",
+        "error",
+        "closed",
+      ];
+      const timestamps = [
+        "2026-05-01T11:59:00.000Z",
+        "2026-05-01T11:00:00.000Z",
+        "2026-04-30T12:00:00.000Z",
+        "2026-04-29T00:00:00.000Z",
+        "2026-04-20T00:00:00.000Z",
+        "invalid-ts",
+        "",
+      ];
+
+      for (let trial = 0; trial < 30; trial++) {
+        const n = 20 + Math.floor(nextRand() * 180);
+        const agents: AgentSnapshotPayload[] = [];
+        for (let i = 0; i < n; i++) {
+          const archived = nextRand() < 0.35;
+          const requiresAttention = nextRand() < 0.15;
+          agents.push(
+            createSnapshot({
+              id: `t${trial}-a${i}`,
+              cwd: pick(cwds),
+              status: pick(statuses),
+              requiresAttention,
+              attentionReason: requiresAttention ? "permission" : null,
+              attentionTimestamp: requiresAttention ? pick(timestamps) : null,
+              archivedAt: archived ? pick(timestamps) : null,
+              updatedAt: pick(timestamps),
+              lastUserMessageAt: nextRand() < 0.5 ? pick(timestamps) : null,
+              createdAt: pick(timestamps),
+            }),
+          );
+        }
+
+        const optionsList = [
+          { limit: 0 },
+          { limit: 1 },
+          { limit: 5 },
+          { limit: 50 },
+          { limit: n + 10 },
+          { cwd: "/workspace/alpha", limit: 15 },
+          { statuses: ["idle"] as AgentSnapshotPayload["status"][], limit: 20 },
+          {
+            cwd: "/workspace/alpha",
+            statuses: ["running", "idle", "closed"] as AgentSnapshotPayload["status"][],
+            sinceHours: 24,
+            limit: 12,
+          },
+          { sinceHours: 72, limit: Math.floor(n * 0.75) },
+        ];
+
+        for (const options of optionsList) {
+          expect(selectAgentListItems(agents, options)).toEqual(
+            baselineSelectAgentListItems(agents, options),
+          );
+        }
+      }
+    } finally {
+      nowSpy.mockRestore();
+    }
   });
 });
