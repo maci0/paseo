@@ -137,6 +137,27 @@ const sortedSearchText = new WeakMap<
   { language: string; text: string[] }
 >();
 
+/** Prepare ranked search text incrementally after Browse renders. */
+export function createDirectorySearchPreparation(
+  index: PluginListingIndex,
+  sort: DirectorySort,
+  language: string,
+): (() => boolean) | undefined {
+  const ordered = sortedDirectories.get(index.plugins)?.get(sort);
+  if (!ordered || sortedSearchText.get(ordered)?.language === language) return undefined;
+  const text: string[] = [];
+  return () => {
+    const deadline = performance.now() + 2;
+    while (text.length < ordered.length) {
+      const end = Math.min(text.length + 64, ordered.length);
+      while (text.length < end) text.push(searchText(ordered[text.length]!, language));
+      if (text.length < ordered.length && performance.now() >= deadline) return false;
+    }
+    sortedSearchText.set(ordered, { language, text });
+    return true;
+  };
+}
+
 /** The directory's listings that pass the filter, in the chosen order. */
 export function filterDirectory(
   index: PluginListingIndex,
@@ -156,19 +177,17 @@ export function filterDirectory(
     sorted.set(filter.sort, ordered);
   }
   if (browsing && ordered) return ordered;
-  const source = ordered ?? index.plugins;
-  let search = query && ordered ? sortedSearchText.get(ordered) : undefined;
-  if (query && ordered && search?.language !== language) {
-    search = { language, text: ordered.map((listing) => searchText(listing, language)) };
-    sortedSearchText.set(ordered, search);
-  }
+  const search = query && ordered ? sortedSearchText.get(ordered) : undefined;
+  const preparedText = search?.language === language ? search?.text : undefined;
+  const ranked = !query || preparedText ? ordered : undefined;
+  const source = ranked ?? index.plugins;
   const filtered = source.filter((listing, position) => {
     if (filter.category !== ALL_CATEGORIES && !listing.categories.includes(filter.category)) {
       return false;
     }
-    return !query || (search?.text[position] ?? searchText(listing, language)).includes(query);
+    return !query || (preparedText?.[position] ?? searchText(listing, language)).includes(query);
   });
-  return ordered ? filtered : filtered.sort(SORTS[filter.sort]);
+  return ranked ? filtered : filtered.sort(SORTS[filter.sort]);
 }
 
 const listingsByCatalog = new WeakMap<PluginListing[], ReadonlyMap<string, PluginListing>>();
