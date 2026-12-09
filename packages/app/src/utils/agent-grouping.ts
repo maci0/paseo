@@ -191,36 +191,72 @@ export function deriveProjectDisplayName(input: {
   return segments[segments.length - 1] ?? input.projectKey;
 }
 
+const MS_PER_DAY = 24 * 60 * 60 * 1000;
+const DATE_GROUP_LABELS = ["Recent", "Yesterday", "This week", "This month", "Older"] as const;
+
+interface DateGroupCutoffs {
+  recent: number;
+  yesterday: number;
+  thisWeek: number;
+  thisMonth: number;
+}
+
+function findCutoffForMaxDiffDays(
+  year: number,
+  month: number,
+  day: number,
+  todayMs: number,
+  maxDiffDays: number,
+): number {
+  const limitMs = (maxDiffDays + 1) * MS_PER_DAY;
+  for (let offset = maxDiffDays + 1; offset >= maxDiffDays - 1; offset--) {
+    const candidate = new Date(year, month, day - offset).getTime();
+    if (todayMs - candidate < limitMs) {
+      return candidate;
+    }
+  }
+  return new Date(year, month, day - maxDiffDays).getTime();
+}
+
+function computeDateGroupCutoffs(now: Date | number): DateGroupCutoffs {
+  const nowDate = typeof now === "number" ? new Date(now) : now;
+  const year = nowDate.getFullYear();
+  const month = nowDate.getMonth();
+  const day = nowDate.getDate();
+  const todayMs = new Date(year, month, day).getTime();
+  const yesterdayMidnight = new Date(year, month, day - 1).getTime();
+  const yesterdayCutoff = yesterdayMidnight >= todayMs - MS_PER_DAY ? yesterdayMidnight : todayMs;
+
+  return {
+    recent: todayMs,
+    yesterday: yesterdayCutoff,
+    thisWeek: findCutoffForMaxDiffDays(year, month, day, todayMs, 7),
+    thisMonth: findCutoffForMaxDiffDays(year, month, day, todayMs, 30),
+  };
+}
+
+function classifyDateGroupIndex(time: number, cutoffs: DateGroupCutoffs): number {
+  if (time >= cutoffs.recent) {
+    return 0;
+  }
+  if (time >= cutoffs.yesterday) {
+    return 1;
+  }
+  if (time >= cutoffs.thisWeek) {
+    return 2;
+  }
+  if (time >= cutoffs.thisMonth) {
+    return 3;
+  }
+  return 4;
+}
+
 /**
  * Determines the date group label for an agent based on lastActivityAt.
  */
-export function deriveDateGroup(lastActivityAt: Date): string {
-  const now = new Date();
-  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-  const yesterday = new Date(today.getTime() - 24 * 60 * 60 * 1000);
-  const activityDate = new Date(
-    lastActivityAt.getFullYear(),
-    lastActivityAt.getMonth(),
-    lastActivityAt.getDate(),
-  );
-
-  if (activityDate.getTime() >= today.getTime()) {
-    return "Recent";
-  }
-  if (activityDate.getTime() >= yesterday.getTime()) {
-    return "Yesterday";
-  }
-
-  const diffTime = today.getTime() - activityDate.getTime();
-  const diffDays = Math.floor(diffTime / (1000 * 60 * 60 * 24));
-
-  if (diffDays <= 7) {
-    return "This week";
-  }
-  if (diffDays <= 30) {
-    return "This month";
-  }
-  return "Older";
+export function deriveDateGroup(lastActivityAt: Date, now: Date | number = Date.now()): string {
+  const cutoffs = computeDateGroupCutoffs(now);
+  return DATE_GROUP_LABELS[classifyDateGroupIndex(lastActivityAt.getTime(), cutoffs)]!;
 }
 
 export interface ProjectGroup {
@@ -268,126 +304,277 @@ function activityStatus(agent: AggregatedAgent): AggregatedAgent["status"] {
   return agent.status === "running" ? "idle" : agent.status;
 }
 
-function isAgentTrulyActive(agent: AggregatedAgent): boolean {
-  return isSidebarActiveAgent({
-    status: activityStatus(agent),
-    backgroundWork: agent.backgroundWork,
-    requiresAttention: agent.requiresAttention,
-    attentionReason: agent.attentionReason,
-    pendingPermissionCount: agent.pendingPermissionCount,
-  });
+interface ActiveAgentStateInput {
+  status: AggregatedAgent["status"];
+  backgroundWork: AggregatedAgent["backgroundWork"];
+  requiresAttention: AggregatedAgent["requiresAttention"];
+  attentionReason: AggregatedAgent["attentionReason"];
+  pendingPermissionCount: AggregatedAgent["pendingPermissionCount"];
 }
 
-function partitionAgentsByActivity(
-  agents: AggregatedAgent[],
-  now: number,
-): { activeAgents: AggregatedAgent[]; inactiveAgents: AggregatedAgent[] } {
-  const activeAgents: AggregatedAgent[] = [];
-  const inactiveAgents: AggregatedAgent[] = [];
+function isAgentTrulyActive(agent: AggregatedAgent, scratch: ActiveAgentStateInput): boolean {
+  scratch.status = activityStatus(agent);
+  scratch.backgroundWork = agent.backgroundWork;
+  scratch.requiresAttention = agent.requiresAttention;
+  scratch.attentionReason = agent.attentionReason;
+  scratch.pendingPermissionCount = agent.pendingPermissionCount;
+  return isSidebarActiveAgent(scratch);
+}
 
-  for (const agent of agents) {
-    if (agent.archivedAt) {
-      inactiveAgents.push(agent);
-      continue;
-    }
-
-    const isRecentlyActive = now - agent.lastActivityAt.getTime() < ACTIVE_GRACE_PERIOD_MS;
-    if (isAgentTrulyActive(agent) || isRecentlyActive) {
-      activeAgents.push(agent);
-    } else {
-      inactiveAgents.push(agent);
-    }
-  }
-
-  return { activeAgents, inactiveAgents };
+interface TimedAgent {
+  agent: AggregatedAgent;
+  time: number;
 }
 
 interface ProjectActivityBucket {
-  trulyActive: AggregatedAgent[];
-  recentlyActive: AggregatedAgent[];
+  trulyActive: TimedAgent[];
+  topRecentAgents: AggregatedAgent[];
+  topRecentTimes: number[];
+  recentlyActiveCount: number;
 }
 
-function buildProjectActivityMap(
-  activeAgents: AggregatedAgent[],
-  options: GroupAgentsOptions | undefined,
-): Map<string, ProjectActivityBucket> {
-  const projectMap = new Map<string, ProjectActivityBucket>();
-  for (const agent of activeAgents) {
-    const remoteKey = deriveRemoteProjectKey(options?.getRemoteUrl?.(agent) ?? null);
-    const projectKey = remoteKey ?? deriveProjectKey(agent.cwd);
-    const existing = projectMap.get(projectKey) || { trulyActive: [], recentlyActive: [] };
+function byTimedActivityDescending(a: TimedAgent, b: TimedAgent): number {
+  return b.time - a.time;
+}
 
-    if (isAgentTrulyActive(agent)) {
-      existing.trulyActive.push(agent);
-    } else {
-      existing.recentlyActive.push(agent);
-    }
+function insertTopRecent(
+  bucket: ProjectActivityBucket,
+  agent: AggregatedAgent,
+  time: number,
+): void {
+  bucket.recentlyActiveCount++;
+  const times = bucket.topRecentTimes;
+  const agents = bucket.topRecentAgents;
+  const len = times.length;
 
-    projectMap.set(projectKey, existing);
+  if (len === MAX_INACTIVE_PER_PROJECT && !(time > times[MAX_INACTIVE_PER_PROJECT - 1]!)) {
+    return;
   }
-  return projectMap;
+
+  let pos = len < MAX_INACTIVE_PER_PROJECT ? len : MAX_INACTIVE_PER_PROJECT - 1;
+  while (pos > 0 && times[pos - 1]! < time) {
+    times[pos] = times[pos - 1]!;
+    agents[pos] = agents[pos - 1]!;
+    pos--;
+  }
+  times[pos] = time;
+  agents[pos] = agent;
 }
 
-function byLastActivityDescending(a: AggregatedAgent, b: AggregatedAgent): number {
-  return b.lastActivityAt.getTime() - a.lastActivityAt.getTime();
+function mergeSortedAgents(
+  trulyActive: TimedAgent[],
+  topRecentAgents: AggregatedAgent[],
+  topRecentTimes: number[],
+): AggregatedAgent[] {
+  const activeLen = trulyActive.length;
+  const recentLen = topRecentAgents.length;
+
+  if (activeLen === 0) {
+    return topRecentAgents;
+  }
+
+  if (activeLen > 1) {
+    trulyActive.sort(byTimedActivityDescending);
+  }
+
+  if (recentLen === 0) {
+    const result: AggregatedAgent[] = [];
+    for (let i = 0; i < activeLen; i++) {
+      result.push(trulyActive[i]!.agent);
+    }
+    return result;
+  }
+
+  const combined: AggregatedAgent[] = [];
+  let i = 0;
+  let j = 0;
+
+  while (i < activeLen && j < recentLen) {
+    if (trulyActive[i]!.time >= topRecentTimes[j]!) {
+      combined.push(trulyActive[i++]!.agent);
+    } else {
+      combined.push(topRecentAgents[j++]!);
+    }
+  }
+
+  while (i < activeLen) {
+    combined.push(trulyActive[i++]!.agent);
+  }
+
+  while (j < recentLen) {
+    combined.push(topRecentAgents[j++]!);
+  }
+
+  return combined;
+}
+
+interface TimedProjectGroup {
+  group: ProjectGroup;
+  mostRecent: number;
+}
+
+function byMostRecentDescending(a: TimedProjectGroup, b: TimedProjectGroup): number {
+  return b.mostRecent - a.mostRecent;
 }
 
 function buildActiveProjectGroups(projectMap: Map<string, ProjectActivityBucket>): ProjectGroup[] {
-  const activeGroups: ProjectGroup[] = [];
-  for (const [projectKey, { trulyActive, recentlyActive }] of projectMap) {
-    trulyActive.sort(byLastActivityDescending);
-    recentlyActive.sort(byLastActivityDescending);
+  const groupCount = projectMap.size;
+  if (groupCount === 0) {
+    return [];
+  }
 
-    const limitedRecentlyActive = recentlyActive.slice(0, MAX_INACTIVE_PER_PROJECT);
-    const combinedAgents = [...trulyActive, ...limitedRecentlyActive];
-    combinedAgents.sort(byLastActivityDescending);
+  const timedGroups: TimedProjectGroup[] = [];
 
-    activeGroups.push({
-      projectKey,
-      projectName: deriveProjectName(projectKey),
-      agents: combinedAgents,
-      activeCount: trulyActive.length,
-      totalCount: trulyActive.length + recentlyActive.length,
+  for (const [projectKey, bucket] of projectMap) {
+    const { trulyActive, topRecentAgents, topRecentTimes, recentlyActiveCount } = bucket;
+    const combinedAgents = mergeSortedAgents(trulyActive, topRecentAgents, topRecentTimes);
+
+    let mostRecent = 0;
+    if (trulyActive.length > 0 && topRecentTimes.length > 0) {
+      mostRecent =
+        trulyActive[0]!.time >= topRecentTimes[0]! ? trulyActive[0]!.time : topRecentTimes[0]!;
+    } else if (trulyActive.length > 0) {
+      mostRecent = trulyActive[0]!.time;
+    } else if (topRecentTimes.length > 0) {
+      mostRecent = topRecentTimes[0]!;
+    }
+
+    timedGroups.push({
+      group: {
+        projectKey,
+        projectName: deriveProjectName(projectKey),
+        agents: combinedAgents,
+        activeCount: trulyActive.length,
+        totalCount: trulyActive.length + recentlyActiveCount,
+      },
+      mostRecent,
     });
   }
 
-  activeGroups.sort((a, b) => {
-    const aRecent = a.agents[0]?.lastActivityAt.getTime() ?? 0;
-    const bRecent = b.agents[0]?.lastActivityAt.getTime() ?? 0;
-    return bRecent - aRecent;
-  });
+  if (groupCount > 1) {
+    timedGroups.sort(byMostRecentDescending);
+  }
 
+  const activeGroups: ProjectGroup[] = [];
+  for (let i = 0; i < groupCount; i++) {
+    activeGroups.push(timedGroups[i]!.group);
+  }
   return activeGroups;
 }
 
-function buildInactiveDateGroups(inactiveAgents: AggregatedAgent[]): DateGroup[] {
-  const dateMap = new Map<string, AggregatedAgent[]>();
-  for (const agent of inactiveAgents) {
-    const dateLabel = deriveDateGroup(agent.lastActivityAt);
-    const existing = dateMap.get(dateLabel) || [];
-    existing.push(agent);
-    dateMap.set(dateLabel, existing);
-  }
-
-  const dateOrder = ["Recent", "Yesterday", "This week", "This month", "Older"];
+function buildInactiveDateGroups(inactiveBuckets: TimedAgent[][]): DateGroup[] {
   const inactiveGroups: DateGroup[] = [];
-  for (const label of dateOrder) {
-    const dateAgents = dateMap.get(label);
-    if (dateAgents && dateAgents.length > 0) {
-      dateAgents.sort(byLastActivityDescending);
-      inactiveGroups.push({ label, agents: dateAgents });
+  for (let b = 0; b < DATE_GROUP_LABELS.length; b++) {
+    const bucket = inactiveBuckets[b]!;
+    const len = bucket.length;
+    if (len === 0) {
+      continue;
     }
+
+    if (len > 1) {
+      bucket.sort(byTimedActivityDescending);
+    }
+
+    const sortedAgents: AggregatedAgent[] = [];
+    for (let i = 0; i < len; i++) {
+      sortedAgents.push(bucket[i]!.agent);
+    }
+
+    inactiveGroups.push({
+      label: DATE_GROUP_LABELS[b]!,
+      agents: sortedAgents,
+    });
   }
   return inactiveGroups;
+}
+
+function resolveProjectKey(
+  agent: AggregatedAgent,
+  getRemoteUrl: ((agent: AggregatedAgent) => string | null) | undefined,
+  remoteKeyCache: Map<string, string | null> | null,
+): string {
+  if (!getRemoteUrl) {
+    return deriveProjectKey(agent.cwd);
+  }
+
+  const remoteUrl = getRemoteUrl(agent);
+  if (!remoteUrl) {
+    return deriveProjectKey(agent.cwd);
+  }
+
+  let remoteKey = remoteKeyCache!.get(remoteUrl);
+  if (remoteKey === undefined) {
+    remoteKey = deriveRemoteProjectKey(remoteUrl);
+    remoteKeyCache!.set(remoteUrl, remoteKey);
+  }
+  return remoteKey ?? deriveProjectKey(agent.cwd);
 }
 
 export function groupAgents(
   agents: AggregatedAgent[],
   options?: GroupAgentsOptions,
 ): GroupedAgents {
-  const { activeAgents, inactiveAgents } = partitionAgentsByActivity(agents, Date.now());
-  const projectMap = buildProjectActivityMap(activeAgents, options);
+  if (agents.length === 0) {
+    return { activeGroups: [], inactiveGroups: [] };
+  }
+
+  const now = Date.now();
+  const getRemoteUrl = options?.getRemoteUrl;
+  const remoteKeyCache = getRemoteUrl ? new Map<string, string | null>() : null;
+  const projectMap = new Map<string, ProjectActivityBucket>();
+  const inactiveBuckets: TimedAgent[][] = [[], [], [], [], []];
+  let dateCutoffs: DateGroupCutoffs | null = null;
+  const stateInput: ActiveAgentStateInput = {
+    status: "idle",
+    backgroundWork: undefined,
+    requiresAttention: false,
+    attentionReason: null,
+    pendingPermissionCount: 0,
+  };
+
+  for (let i = 0; i < agents.length; i++) {
+    const agent = agents[i]!;
+    const time = agent.lastActivityAt.getTime();
+
+    if (agent.archivedAt) {
+      if (dateCutoffs === null) {
+        dateCutoffs = computeDateGroupCutoffs(now);
+      }
+      inactiveBuckets[classifyDateGroupIndex(time, dateCutoffs)]!.push({ agent, time });
+      continue;
+    }
+
+    const isRecentlyActive = now - time < ACTIVE_GRACE_PERIOD_MS;
+    const trulyActive = isAgentTrulyActive(agent, stateInput);
+
+    if (trulyActive || isRecentlyActive) {
+      const projectKey = resolveProjectKey(agent, getRemoteUrl, remoteKeyCache);
+
+      let bucket = projectMap.get(projectKey);
+      if (!bucket) {
+        bucket = {
+          trulyActive: [],
+          topRecentAgents: [],
+          topRecentTimes: [],
+          recentlyActiveCount: 0,
+        };
+        projectMap.set(projectKey, bucket);
+      }
+
+      if (trulyActive) {
+        bucket.trulyActive.push({ agent, time });
+      } else {
+        insertTopRecent(bucket, agent, time);
+      }
+    } else {
+      if (dateCutoffs === null) {
+        dateCutoffs = computeDateGroupCutoffs(now);
+      }
+      inactiveBuckets[classifyDateGroupIndex(time, dateCutoffs)]!.push({ agent, time });
+    }
+  }
+
   const activeGroups = buildActiveProjectGroups(projectMap);
-  const inactiveGroups = buildInactiveDateGroups(inactiveAgents);
+  const inactiveGroups = buildInactiveDateGroups(inactiveBuckets);
   return { activeGroups, inactiveGroups };
 }
