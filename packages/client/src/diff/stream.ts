@@ -99,21 +99,19 @@ export class DiffStream {
     let files: ParsedDiffFile[] | undefined;
     pending.entryPaths = null;
     pending.bodyCandidates.length = 0;
-    const omitted = pending.omitted ?? new Set();
-    for (const path of frame.omitted) omitted.add(path);
+    const omitted = collectOmitted(pending.omitted, frame.omitted);
     for (let index = 0; index < entries.length; index++) {
       const entry = entries[index]!;
       const atIndex = previous?.[index];
       const old =
         atIndex?.path === entry.path
           ? atIndex
-          : previous &&
-            (previousByPath ??= new Map(previous.map((file) => [file.path, file]))).get(entry.path);
-      const file = resolveEntry(pending, entry, old, omitted.delete(entry.path));
+          : previous && (previousByPath ??= indexFilesByPath(previous)).get(entry.path);
+      const file = resolveEntry(pending, entry, old, Boolean(omitted?.delete(entry.path)));
       if (!files && file !== atIndex) files = previous?.slice(0, index) ?? [];
       files?.push(file);
     }
-    if (omitted.size > 0) throw new Error("Unknown omitted diff path");
+    if (omitted?.size) throw new Error("Unknown omitted diff path");
     if (!files) {
       files = previous ?? [];
       if (files.length > entries.length) files = files.slice(0, entries.length);
@@ -129,6 +127,26 @@ export class DiffStream {
     this.publish(this.committed);
   }
 }
+
+function collectOmitted(
+  pendingOmitted: Set<string> | undefined,
+  frameOmitted: readonly string[],
+): Set<string> | undefined {
+  if (frameOmitted.length === 0) return pendingOmitted;
+  const omitted = pendingOmitted ?? new Set<string>();
+  for (let i = 0; i < frameOmitted.length; i++) omitted.add(frameOmitted[i]!);
+  return omitted;
+}
+
+function indexFilesByPath(files: readonly ParsedDiffFile[]): Map<string, ParsedDiffFile> {
+  const byPath = new Map<string, ParsedDiffFile>();
+  for (let i = 0; i < files.length; i++) {
+    const file = files[i]!;
+    byPath.set(file.path, file);
+  }
+  return byPath;
+}
+
 function resolveEntry(
   pending: PendingDiff,
   entry: DiffBegin["entries"][number],
@@ -158,7 +176,8 @@ function resolveEntry(
   return old && sameFile(old, file) ? old : file;
 }
 
-function sameFile(a: ParsedDiffFile, b: ParsedDiffFile): boolean {
+export function sameFile(a: ParsedDiffFile, b: ParsedDiffFile): boolean {
+  if (a === b) return true;
   if (
     a.path !== b.path ||
     a.oldPath !== b.oldPath ||
@@ -169,6 +188,57 @@ function sameFile(a: ParsedDiffFile, b: ParsedDiffFile): boolean {
     a.status !== b.status
   )
     return false;
-  if (a.hunks === b.hunks) return true;
-  return JSON.stringify(a.hunks) === JSON.stringify(b.hunks);
+  return sameHunks(a.hunks, b.hunks);
+}
+
+function sameHunks(a: ParsedDiffFile["hunks"], b: ParsedDiffFile["hunks"]): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const ah = a[i]!;
+    const bh = b[i]!;
+    if (ah === bh) continue;
+    if (
+      ah.oldStart !== bh.oldStart ||
+      ah.oldCount !== bh.oldCount ||
+      ah.newStart !== bh.newStart ||
+      ah.newCount !== bh.newCount ||
+      !sameLines(ah.lines, bh.lines)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function sameLines(
+  a: ParsedDiffFile["hunks"][number]["lines"],
+  b: ParsedDiffFile["hunks"][number]["lines"],
+): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const al = a[i]!;
+    const bl = b[i]!;
+    if (al === bl) continue;
+    if (al.type !== bl.type || al.content !== bl.content || !sameTokens(al.tokens, bl.tokens)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function sameTokens(
+  a: ParsedDiffFile["hunks"][number]["lines"][number]["tokens"],
+  b: ParsedDiffFile["hunks"][number]["lines"][number]["tokens"],
+): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const at = a[i]!;
+    const bt = b[i]!;
+    if (at === bt) continue;
+    if (at.text !== bt.text || at.style !== bt.style) return false;
+  }
+  return true;
 }
