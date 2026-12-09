@@ -1,13 +1,18 @@
 import { describe, expect, it } from "vitest";
+import type { PluginListItem } from "@getpaseo/protocol/messages";
 import type { PluginListingIndex, PluginListing } from "@getpaseo/protocol/plugin-registry";
 import {
   ALL_CATEGORIES,
+  categoryLabel,
   createDirectorySearchPreparation,
+  createInstalledSearchPreparation,
   directoryListingsById,
   featuredListings,
   filterDirectory,
+  filterInstalledPlugins,
   formatInstallCount,
   installedPluginIcon,
+  installedPluginsById,
   listingFirstImage,
   listingImages,
   listingText,
@@ -206,4 +211,172 @@ it("resolves a packaged icon at the installed GitHub revision only", () => {
   );
   expect(installedPluginIcon({ ...plugin, icon: "../asset.png" })).toBeUndefined();
   expect(installedPluginIcon({ ...plugin, icon: "asset.svg" })).toBeUndefined();
+});
+
+describe("category filtering and labels", () => {
+  it("caches category buckets in warm and cold sort orders and deduplicates repeated slugs", () => {
+    const plugins = [
+      listing("acme/git-low", {
+        installs: 10,
+        updatedAt: "2026-02-01T00:00:00Z",
+        categories: ["git", "ai", "git"],
+      }),
+      listing("acme/git-high", {
+        installs: 90,
+        updatedAt: "2026-01-01T00:00:00Z",
+        categories: ["git"],
+      }),
+      listing("acme/ai-only", {
+        installs: 50,
+        updatedAt: "2026-03-01T00:00:00Z",
+        categories: ["ai"],
+      }),
+      listing("acme/git-tie", {
+        installs: 10,
+        updatedAt: "2026-02-01T00:00:00Z",
+        categories: ["git"],
+      }),
+    ];
+    const index = directory(plugins);
+
+    // Cold category lookup (before ALL_CATEGORIES browse for "popular")
+    const coldGit = filterDirectory(index, { query: "", category: "git", sort: "popular" }, "en");
+    expect(ids(coldGit)).toEqual(["acme/git-high", "acme/git-low", "acme/git-tie"]);
+    expect(filterDirectory(index, { query: "", category: "git", sort: "popular" }, "en")).toBe(
+      coldGit,
+    );
+    expect(
+      filterDirectory(index, { query: "", category: "missing", sort: "popular" }, "en"),
+    ).toEqual([]);
+
+    // Warm category lookup (after ALL_CATEGORIES browse for "recent")
+    filterDirectory(index, { query: "", category: ALL_CATEGORIES, sort: "recent" }, "en");
+    const warmGit = filterDirectory(index, { query: "", category: "git", sort: "recent" }, "en");
+    expect(ids(warmGit)).toEqual(["acme/git-low", "acme/git-tie", "acme/git-high"]);
+    expect(filterDirectory(index, { query: "", category: "git", sort: "recent" }, "en")).toBe(
+      warmGit,
+    );
+    const warmAi = filterDirectory(index, { query: "", category: "ai", sort: "recent" }, "en");
+    expect(ids(warmAi)).toEqual(["acme/ai-only", "acme/git-low"]);
+    expect(
+      filterDirectory(index, { query: "", category: "missing", sort: "recent" }, "en"),
+    ).toEqual([]);
+  });
+
+  it("searches within a category using prepared localized search text when available", () => {
+    const index = directory([
+      listing("acme/one", {
+        installs: 5,
+        categories: ["git"],
+        translations: { fr: { name: "Outil Git", description: "Revue rapide" } },
+      }),
+      listing("acme/two", {
+        installs: 50,
+        categories: ["git"],
+        translations: { fr: { name: "Deux", description: "Autre" } },
+      }),
+      listing("acme/three", {
+        installs: 100,
+        categories: ["ai"],
+        translations: { fr: { name: "IA", description: "Revue IA" } },
+      }),
+    ]);
+
+    // Cold category + query (before ALL_CATEGORIES browse)
+    expect(
+      ids(filterDirectory(index, { query: "revue", category: "git", sort: "popular" }, "fr")),
+    ).toEqual(["acme/one"]);
+    expect(
+      ids(filterDirectory(index, { query: "revue", category: "missing", sort: "popular" }, "fr")),
+    ).toEqual([]);
+
+    // Warm ordered + prepared search text
+    filterDirectory(index, { query: "", category: ALL_CATEGORIES, sort: "popular" }, "fr");
+    const prepare = createDirectorySearchPreparation(index, "popular", "fr");
+    expect(prepare?.()).toBe(true);
+    expect(
+      ids(filterDirectory(index, { query: "revue", category: "git", sort: "popular" }, "fr")),
+    ).toEqual(["acme/one"]);
+    expect(
+      ids(filterDirectory(index, { query: "acme", category: "git", sort: "popular" }, "fr")),
+    ).toEqual(["acme/two", "acme/one"]);
+    expect(
+      ids(filterDirectory(index, { query: "revue", category: "git", sort: "popular" }, "en")),
+    ).toEqual([]);
+  });
+
+  it("resolves category labels via cached map and falls back to the slug", () => {
+    const index = directory([]);
+    index.categories = [
+      { slug: "git", label: "Git Tools" },
+      { slug: "ai", label: "AI Assistants" },
+      { slug: "git", label: "Duplicate Ignored" },
+    ];
+    expect(categoryLabel(index, "git")).toBe("Git Tools");
+    expect(categoryLabel(index, "ai")).toBe("AI Assistants");
+    expect(categoryLabel(index, "unknown")).toBe("unknown");
+
+    // Replacing the categories array invalidates the cached map
+    const updated = { ...index, categories: [{ slug: "git", label: "Version Control" }] };
+    expect(categoryLabel(updated, "git")).toBe("Version Control");
+    expect(categoryLabel(updated, "ai")).toBe("ai");
+  });
+});
+
+describe("installed plugin helpers", () => {
+  function installed(id: string, overrides: Partial<PluginListItem> = {}): PluginListItem {
+    return {
+      id,
+      path: `/plugins/${id}`,
+      enabled: true,
+      status: "running",
+      ...overrides,
+    };
+  }
+
+  it("reuses installedPluginsById map until the plugins array is replaced", () => {
+    const original = [installed("alpha"), installed("beta")];
+    const replacement = [installed("alpha"), installed("gamma")];
+    const first = installedPluginsById(original);
+    expect(installedPluginsById(original)).toBe(first);
+    expect(first.get("beta")).toBe(original[1]);
+    expect(first.has("gamma")).toBe(false);
+
+    const second = installedPluginsById(replacement);
+    expect(second).not.toBe(first);
+    expect(second.get("gamma")).toBe(replacement[1]);
+  });
+
+  it("filters installed plugins across id, name, and description with cached preparation", () => {
+    const plugins = [
+      installed("acme/git", { name: "Git Helper", description: "Diff and commit tools" }),
+      installed("acme/notes", { name: "Quick Notes" }),
+      installed("bare-id"),
+    ];
+
+    expect(filterInstalledPlugins(plugins, "")).toBe(plugins);
+    expect(filterInstalledPlugins(plugins, "   ")).toBe(plugins);
+
+    const empty: PluginListItem[] = [];
+    expect(filterInstalledPlugins(empty, "git")).toBe(empty);
+    expect(createInstalledSearchPreparation(empty)).toBeUndefined();
+
+    // Incremental preparation before first query
+    const prepare = createInstalledSearchPreparation(plugins);
+    expect(prepare).toBeDefined();
+    while (!prepare!()) {
+      // finish chunks
+    }
+    expect(createInstalledSearchPreparation(plugins)).toBeUndefined();
+
+    expect(filterInstalledPlugins(plugins, "  COMMIT ").map((p) => p.id)).toEqual(["acme/git"]);
+    expect(filterInstalledPlugins(plugins, "quick").map((p) => p.id)).toEqual(["acme/notes"]);
+    expect(filterInstalledPlugins(plugins, "BARE-ID").map((p) => p.id)).toEqual(["bare-id"]);
+    expect(filterInstalledPlugins(plugins, "missing")).toEqual([]);
+
+    // Works without prior preparation and invalidates when array reference changes
+    const fresh = [installed("delta", { name: "Delta Tool" })];
+    expect(filterInstalledPlugins(fresh, "delta").map((p) => p.id)).toEqual(["delta"]);
+    expect(createInstalledSearchPreparation(fresh)).toBeUndefined();
+  });
 });
