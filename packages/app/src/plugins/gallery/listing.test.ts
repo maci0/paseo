@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { PluginListingIndex, PluginListing } from "@getpaseo/protocol/plugin-registry";
 import {
   ALL_CATEGORIES,
+  createDirectorySearchPreparation,
   directoryListingsById,
   featuredListings,
   filterDirectory,
@@ -106,6 +107,10 @@ describe("filterDirectory", () => {
       ids(filterDirectory(index, { query, category: ALL_CATEGORIES, sort: "name" }, language));
     expect(search("  ACME ", "en")).toEqual(["acme/alpha", "acme/zeta"]);
     expect(search("revue", "fr-CA")).toEqual(["other/beta"]);
+    filterDirectory(index, { query: "", category: ALL_CATEGORIES, sort: "name" }, "fr-CA");
+    const prepare = createDirectorySearchPreparation(index, "name", "fr-CA");
+    expect(prepare?.()).toBe(true);
+    expect(createDirectorySearchPreparation(index, "name", "fr-CA")).toBeUndefined();
     expect(search("revue", "en")).toEqual([]);
     expect(search("revue", "fr-CA")).toEqual(["other/beta"]);
   });
