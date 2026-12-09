@@ -1,7 +1,8 @@
-import { type MatchClass, scoreMatch, tokenizeQuery } from "@getpaseo/protocol/search/text-match";
+import { type MatchClass, tokenizeQuery } from "@getpaseo/protocol/search/text-match";
 import type { CommandCenterContribution } from "./contributions";
 import type { CommandCenterListMetrics } from "./list-metrics";
 import type { ProjectIconTarget } from "@/projects/icon-target";
+import { compareText } from "@/utils/collation";
 
 /** Sections pinned above every contribution section. */
 export const LEADING_SECTION_BAND = -1;
@@ -29,6 +30,52 @@ const FIELD_START_RANK = 0;
 const WORD_START_RANK = 1;
 const INSIDE_WORD_RANK = 2;
 const SCATTERED_RANK = 3;
+
+const WHITESPACE_RE = /\s/u;
+
+const lowerVisibleScratch: string[] = [];
+const lowerHiddenScratch: string[] = [];
+const visibleRanksScratch: number[] = [];
+const actionVisibleOne: [string] = [""];
+const actionVisibleTwo: [string, string] = ["", ""];
+
+function isWordCharCode(code: number): boolean {
+  return (code >= 97 && code <= 122) || (code >= 48 && code <= 57);
+}
+
+function isWhitespaceCharCode(code: number, text: string, index: number): boolean {
+  if (code < 128) {
+    return code === 32 || (code >= 9 && code <= 13);
+  }
+  return WHITESPACE_RE.test(text[index]);
+}
+
+function hasSubsequenceMatch(token: string, text: string): boolean {
+  const tokenLen = token.length;
+  const first = token[0];
+  let start = text.indexOf(first);
+  if (start === -1) return false;
+  const end = text.lastIndexOf(token[tokenLen - 1]);
+  const latestStart = end - tokenLen + 1;
+  if (start > latestStart || isWhitespaceCharCode(token.charCodeAt(0), token, 0)) return false;
+  while (start !== -1 && start <= latestStart) {
+    let tokenIndex = 1;
+    let index = start + 1;
+    let expectedCode = token.charCodeAt(1);
+    while (tokenIndex < tokenLen && index <= end) {
+      const charCode = text.charCodeAt(index);
+      index += 1;
+      if (isWhitespaceCharCode(charCode, text, index - 1)) break;
+      if (charCode === expectedCode) {
+        tokenIndex += 1;
+        if (tokenIndex < tokenLen) expectedCode = token.charCodeAt(tokenIndex);
+      }
+    }
+    if (tokenIndex === tokenLen) return true;
+    start = text.indexOf(first, index);
+  }
+  return false;
+}
 
 export interface CommandCenterScore {
   /** VISIBLE_FIELD_RANK or KEYWORD_FIELD_RANK. Compared before match quality. */
@@ -131,13 +178,13 @@ export interface CommandCenterResultSection {
   results: readonly CommandCenterResult[];
 }
 
-interface MutableCommandCenterResultSection {
+interface MutableContributionSection {
   id: string;
   band: number;
   rank: number;
   title?: string;
   score?: CommandCenterScore;
-  results: CommandCenterResult[];
+  results: CommandCenterContributionResult[];
 }
 
 export type CommandCenterListRow =
@@ -160,31 +207,56 @@ export interface CommandCenterSearchFields {
   hidden: readonly string[];
 }
 
-function scoreTokenInField(
+function scoreLowerTokenInLowerField(
   token: string,
-  field: string,
-  options?: { subsequence?: boolean },
+  lowerField: string,
+  allowSubsequence: boolean,
+  currentBest: number | null,
 ): number | null {
+  if (lowerField.length < token.length) return null;
   // Check start-of-field first: `scoreMatch` prefers a later whole word (tier 1) over a leading
   // prefix (tier 2), which would otherwise demote a field starting with the token when the same
   // token also appears as a standalone word later in the field.
-  if (field.toLowerCase().startsWith(token)) return FIELD_START_RANK;
-  const score = scoreMatch(token, field, options);
-  if (!score) return null;
-  if (score.tier <= 3) return WORD_START_RANK;
-  if (score.tier === 4) return INSIDE_WORD_RANK;
-  return SCATTERED_RANK;
+  if (lowerField.startsWith(token)) return FIELD_START_RANK;
+  // Nothing below FIELD_START_RANK can beat WORD_START_RANK.
+  if (currentBest === WORD_START_RANK) return null;
+
+  let found = lowerField.indexOf(token);
+  if (found !== -1) {
+    // found > 0 because startsWith(token) was already false.
+    if (!isWordCharCode(lowerField.charCodeAt(found - 1))) return WORD_START_RANK;
+    const maxPos = lowerField.length - token.length;
+    let pos = found + 1;
+    while (pos <= maxPos) {
+      found = lowerField.indexOf(token, pos);
+      if (found === -1) break;
+      if (!isWordCharCode(lowerField.charCodeAt(found - 1))) return WORD_START_RANK;
+      pos = found + 1;
+    }
+    return INSIDE_WORD_RANK;
+  }
+
+  if (
+    !allowSubsequence ||
+    token.length <= 1 ||
+    (currentBest !== null && currentBest <= INSIDE_WORD_RANK)
+  ) {
+    return null;
+  }
+  return hasSubsequenceMatch(token, lowerField) ? SCATTERED_RANK : null;
 }
 
 function bestFieldRank(
   token: string,
   fields: readonly string[],
   currentBest: number | null,
-  options?: { subsequence?: boolean },
+  allowSubsequence = true,
 ): number | null {
   let best = currentBest;
-  for (const field of fields) {
-    const rank = scoreTokenInField(token, field, options);
+  for (let i = 0; i < fields.length; i += 1) {
+    const field = fields[i];
+    if (field.length === 0) continue;
+    const rank = scoreLowerTokenInLowerField(token, field.toLowerCase(), allowSubsequence, best);
     if (rank !== null && (best === null || rank < best)) {
       best = rank;
       if (best === FIELD_START_RANK) return best;
@@ -193,23 +265,115 @@ function bestFieldRank(
   return best;
 }
 
-function scoreFieldsLeftEdge(
-  tokens: readonly string[],
-  visibleFields: readonly string[],
-  hiddenFields: readonly string[] = [],
+let loweredVisibleCount = 0;
+let loweredHiddenCount = 0;
+
+function bestScratchFieldRank(
+  token: string,
+  fields: readonly string[],
+  scratch: string[],
+  isHidden: boolean,
+  currentBest: number | null,
 ): number | null {
-  let total = 0;
-  for (const token of tokens) {
-    let best = bestFieldRank(token, visibleFields, null);
-    if (best !== FIELD_START_RANK && hiddenFields.length > 0) {
-      // Hidden keywords (such as raw model IDs or action synonyms) are invisible on the row, so
-      // require a contiguous substring match rather than scattered character coincidences.
-      best = bestFieldRank(token, hiddenFields, best, { subsequence: false });
+  let best = currentBest;
+  let loweredCount = isHidden ? loweredHiddenCount : loweredVisibleCount;
+  const allowSubsequence = !isHidden;
+  for (let j = 0; j < fields.length; j += 1) {
+    let lowerField: string;
+    if (j < loweredCount) {
+      lowerField = scratch[j];
+    } else {
+      lowerField = fields[j].toLowerCase();
+      scratch[j] = lowerField;
+      loweredCount = j + 1;
     }
-    if (best === null) return null;
-    total += best;
+    if (lowerField.length === 0) continue;
+    const rank = scoreLowerTokenInLowerField(token, lowerField, allowSubsequence, best);
+    if (rank !== null && (best === null || rank < best)) {
+      best = rank;
+      if (best === FIELD_START_RANK) break;
+    }
   }
-  return total;
+  if (isHidden) {
+    loweredHiddenCount = loweredCount;
+  } else {
+    loweredVisibleCount = loweredCount;
+  }
+  return best;
+}
+
+function sumPreviousWithHidden(
+  tokens: readonly string[],
+  upTo: number,
+  hidden: readonly string[],
+): number {
+  let sum = 0;
+  for (let prev = 0; prev < upTo; prev += 1) {
+    let prevBest = visibleRanksScratch[prev];
+    if (prevBest !== FIELD_START_RANK) {
+      prevBest =
+        bestScratchFieldRank(tokens[prev], hidden, lowerHiddenScratch, true, prevBest) ?? prevBest;
+    }
+    sum += prevBest;
+  }
+  return sum;
+}
+
+function scoreSearchFieldsForTokens(
+  tokens: readonly string[],
+  visible: readonly string[],
+  hidden: readonly string[],
+): CommandCenterScore | null {
+  const tokenCount = tokens.length;
+  if (tokenCount === 0) return { fieldRank: VISIBLE_FIELD_RANK, matchRank: 0 };
+
+  const hiddenCount = hidden.length;
+  if (tokenCount === 1) {
+    const token = tokens[0];
+    const visibleRank = bestFieldRank(token, visible, null, true);
+    if (visibleRank !== null) {
+      return { fieldRank: VISIBLE_FIELD_RANK, matchRank: visibleRank };
+    }
+    if (hiddenCount === 0) return null;
+    // Hidden keywords (such as raw model IDs or action synonyms) are invisible on the row, so
+    // require a contiguous substring match rather than scattered character coincidences.
+    const hiddenRank = bestFieldRank(token, hidden, null, false);
+    return hiddenRank !== null ? { fieldRank: KEYWORD_FIELD_RANK, matchRank: hiddenRank } : null;
+  }
+
+  loweredVisibleCount = 0;
+  loweredHiddenCount = 0;
+  let visibleTotal = 0;
+  let usedHidden = false;
+  let total = 0;
+
+  for (let i = 0; i < tokenCount; i += 1) {
+    const token = tokens[i];
+    let best = bestScratchFieldRank(token, visible, lowerVisibleScratch, false, null);
+
+    if (!usedHidden) {
+      if (best !== null) {
+        visibleRanksScratch[i] = best;
+        visibleTotal += best;
+        continue;
+      }
+      if (hiddenCount === 0) return null;
+      const hiddenBest = bestScratchFieldRank(token, hidden, lowerHiddenScratch, true, null);
+      if (hiddenBest === null) return null;
+      usedHidden = true;
+      total = hiddenBest + sumPreviousWithHidden(tokens, i, hidden);
+    } else {
+      if (best !== FIELD_START_RANK) {
+        best = bestScratchFieldRank(token, hidden, lowerHiddenScratch, true, best);
+      }
+      if (best === null) return null;
+      total += best;
+    }
+  }
+
+  return usedHidden
+    ? { fieldRank: KEYWORD_FIELD_RANK, matchRank: total }
+    : { fieldRank: VISIBLE_FIELD_RANK, matchRank: visibleTotal };
 }
 
 /**
@@ -230,12 +394,7 @@ export function scoreSearchFields(
   query: string,
   fields: CommandCenterSearchFields,
 ): CommandCenterScore | null {
-  const tokens = tokenizeQuery(query);
-  const visible = scoreFieldsLeftEdge(tokens, fields.visible);
-  if (visible !== null) return { fieldRank: VISIBLE_FIELD_RANK, matchRank: visible };
-  if (fields.hidden.length === 0) return null;
-  const matchRank = scoreFieldsLeftEdge(tokens, fields.visible, fields.hidden);
-  return matchRank !== null ? { fieldRank: KEYWORD_FIELD_RANK, matchRank } : null;
+  return scoreSearchFieldsForTokens(tokenizeQuery(query), fields.visible, fields.hidden);
 }
 
 /** Reuse the common visible fields when testing an optional agent title against this workspace. */
@@ -244,17 +403,19 @@ export function prepareWorkspaceTextMatch(tokens: readonly string[], fields: rea
   // Reject titles missing a required token before checking whether they improve an existing match.
   tokenRanks.sort((left, right) => Number(left.base !== null) - Number(right.base !== null));
   return (title?: string): { matchClass: MatchClass; score: CommandCenterScore } | null => {
+    const lowerTitle = title !== undefined ? title.toLowerCase() : undefined;
     let matchRank = 0;
     let weakest = FIELD_START_RANK;
-    for (const { token, base } of tokenRanks) {
+    for (let i = 0; i < tokenRanks.length; i += 1) {
+      const { token, base } = tokenRanks[i];
       let rank = base;
-      if (title !== undefined && rank !== FIELD_START_RANK) {
-        const titleRank = scoreTokenInField(token, title);
+      if (lowerTitle !== undefined && lowerTitle.length > 0 && rank !== FIELD_START_RANK) {
+        const titleRank = scoreLowerTokenInLowerField(token, lowerTitle, true, rank);
         if (titleRank !== null && (rank === null || titleRank < rank)) rank = titleRank;
       }
       if (rank === null) return null;
       matchRank += rank;
-      weakest = Math.max(weakest, rank);
+      if (rank > weakest) weakest = rank;
     }
     let matchClass: MatchClass = "word";
     if (weakest === INSIDE_WORD_RANK) matchClass = "inside-word";
@@ -272,14 +433,17 @@ export function joinSubtitleParts(parts: readonly (string | null | undefined)[])
  * Field order carries no meaning: every token is scored against each field on its own, so
  * ["Mode", "Auto mode"] and its reverse both match "mode auto" and "auto mode".
  */
-function contributionSearchFields(
-  contribution: CommandCenterContribution,
-): CommandCenterSearchFields {
-  const visible =
-    contribution.presentation.kind === "action"
-      ? [contribution.presentation.title, contribution.presentation.subtitle ?? ""]
-      : [...contribution.presentation.path];
-  return { visible, hidden: contribution.keywords };
+function contributionVisibleFields(contribution: CommandCenterContribution): readonly string[] {
+  const presentation = contribution.presentation;
+  if (presentation.kind !== "action") return presentation.path;
+  const subtitle = presentation.subtitle;
+  if (subtitle) {
+    actionVisibleTwo[0] = presentation.title;
+    actionVisibleTwo[1] = subtitle;
+    return actionVisibleTwo;
+  }
+  actionVisibleOne[0] = presentation.title;
+  return actionVisibleOne;
 }
 
 /** How many lines of text the row draws, which decides its height. */
@@ -311,11 +475,38 @@ function compareResultSections(
     const delta = compareCommandCenterScores(left.score, right.score);
     if (delta !== 0) return delta;
   }
-  return left.rank - right.rank || left.id.localeCompare(right.id);
+  if (left.rank !== right.rank) return left.rank - right.rank;
+  return left.id === right.id ? 0 : compareText(left.id, right.id);
 }
 
-function resultScore(result: CommandCenterResult): CommandCenterScore | undefined {
-  return result.kind === "contribution" ? result.score : undefined;
+function compareContributionResultScores(
+  left: CommandCenterContributionResult,
+  right: CommandCenterContributionResult,
+): number {
+  const leftScore = left.score!;
+  const rightScore = right.score!;
+  return leftScore.fieldRank - rightScore.fieldRank || leftScore.matchRank - rightScore.matchRank;
+}
+
+function updateSectionScore(
+  section: MutableContributionSection,
+  sectionIndex: number,
+  score: CommandCenterScore,
+  lastScores: (CommandCenterScore | undefined)[],
+  sectionNeedsSort: boolean[],
+): void {
+  if (!section.score || compareCommandCenterScores(score, section.score) < 0) {
+    section.score = score;
+  }
+  const prevScore = lastScores[sectionIndex];
+  if (
+    !sectionNeedsSort[sectionIndex] &&
+    prevScore !== undefined &&
+    compareCommandCenterScores(score, prevScore) < 0
+  ) {
+    sectionNeedsSort[sectionIndex] = true;
+  }
+  lastScores[sectionIndex] = score;
 }
 
 /** A built-in row that orders by how recently it saw activity. */
@@ -337,32 +528,60 @@ export function buildContributionSections(
   query: string,
   options: { includeQueryOnly?: boolean; hideSectionTitle?: boolean } = {},
 ): CommandCenterResultSection[] {
-  const groups = new Map<string, MutableCommandCenterResultSection>();
-  const registryIndexById = new Map<string, number>();
-  const hasQuery = Boolean(query.trim());
+  const tokens = tokenizeQuery(query);
+  const hasQuery = tokens.length > 0;
+  const includeQueryOnly = Boolean(options.includeQueryOnly);
+  const hideSectionTitle = Boolean(options.hideSectionTitle);
 
-  for (const [index, contribution] of contributions.entries()) {
-    if (contribution.visibility === "query" && !hasQuery && !options.includeQueryOnly) continue;
+  const groupIndexById = new Map<string, number>();
+  const sections: MutableContributionSection[] = [];
+  const lastScores: (CommandCenterScore | undefined)[] = [];
+  const sectionNeedsSort: boolean[] = [];
+
+  for (let index = 0; index < contributions.length; index += 1) {
+    const contribution = contributions[index];
+    if (contribution.visibility === "query" && !hasQuery && !includeQueryOnly) continue;
     let score: CommandCenterScore | undefined;
     if (hasQuery) {
       // The score is the filter: null means no token found a home, so the row is out.
-      const matched = scoreSearchFields(query, contributionSearchFields(contribution));
+      const matched = scoreSearchFieldsForTokens(
+        tokens,
+        contributionVisibleFields(contribution),
+        contribution.keywords,
+      );
       if (!matched) continue;
       score = matched;
     }
-    const existing = groups.get(contribution.group);
-    const title =
-      !options.hideSectionTitle && contribution.presentation.kind === "action"
-        ? contribution.presentation.sectionTitle
-        : undefined;
-    const section = existing ?? {
-      id: contribution.group,
-      band: CONTRIBUTION_SECTION_BAND,
-      rank: contribution.groupRank,
-      title,
-      results: [],
-    };
-    registryIndexById.set(contribution.id, index);
+
+    let sectionIndex = groupIndexById.get(contribution.group);
+    let section: MutableContributionSection;
+    if (sectionIndex === undefined) {
+      const title =
+        !hideSectionTitle && contribution.presentation.kind === "action"
+          ? contribution.presentation.sectionTitle
+          : undefined;
+      section = {
+        id: contribution.group,
+        band: CONTRIBUTION_SECTION_BAND,
+        rank: contribution.groupRank,
+        title,
+        results: [],
+      };
+      if (score) {
+        section.score = score;
+      }
+      sectionIndex = sections.length;
+      sections.push(section);
+      lastScores.push(score);
+      sectionNeedsSort.push(false);
+      groupIndexById.set(contribution.group, sectionIndex);
+    } else {
+      section = sections[sectionIndex];
+      if (score) {
+        updateSectionScore(section, sectionIndex, score, lastScores, sectionNeedsSort);
+      }
+    }
+
     section.results.push({
       kind: "contribution",
       id: contribution.id,
@@ -370,42 +589,52 @@ export function buildContributionSections(
       score,
       run: contribution.run,
     });
-    if (score && (!section.score || compareCommandCenterScores(score, section.score) < 0)) {
-      section.score = score;
-    }
-    groups.set(contribution.group, section);
   }
 
-  const sections = [...groups.values()];
   // With no query there is nothing to rank by, so leave the registry order untouched.
   if (!hasQuery) return sections;
 
-  for (const section of sections) {
-    section.results.sort((left, right) => {
-      const leftScore = resultScore(left);
-      const rightScore = resultScore(right);
-      const delta = leftScore && rightScore ? compareCommandCenterScores(leftScore, rightScore) : 0;
-      if (delta !== 0) return delta;
-      return (registryIndexById.get(left.id) ?? 0) - (registryIndexById.get(right.id) ?? 0);
-    });
+  // Results were pushed in registry order, so ES2019 stable sort preserves registry-index
+  // tie-breaking without an auxiliary Map lookup per comparison.
+  for (let i = 0; i < sections.length; i += 1) {
+    if (sectionNeedsSort[i]) {
+      sections[i].results.sort(compareContributionResultScores);
+    }
   }
-  return sections.sort(compareResultSections);
+  if (sections.length > 1) {
+    sections.sort(compareResultSections);
+  }
+  return sections;
 }
 
 export function projectCommandCenterRows(
   sections: readonly CommandCenterResultSection[],
   metrics: CommandCenterListMetrics,
 ): CommandCenterListProjection {
-  const populated = sections
-    .filter((section) => section.results.length > 0)
-    .sort(compareResultSections);
+  const populated: CommandCenterResultSection[] = [];
+  let needsSort = false;
+  let previous: CommandCenterResultSection | undefined;
+  for (let i = 0; i < sections.length; i += 1) {
+    const section = sections[i];
+    if (section.results.length === 0) continue;
+    if (previous !== undefined && compareResultSections(previous, section) > 0) {
+      needsSort = true;
+    }
+    previous = section;
+    populated.push(section);
+  }
+  if (needsSort) {
+    populated.sort(compareResultSections);
+  }
+
   const rows: CommandCenterListRow[] = [];
   const selectableResults: CommandCenterResult[] = [];
   const rowIndexByResultId = new Map<string, number>();
   const offsets: number[] = [];
   let offset = 0;
 
-  for (const [sectionIndex, section] of populated.entries()) {
+  for (let sectionIndex = 0; sectionIndex < populated.length; sectionIndex += 1) {
+    const section = populated[sectionIndex];
     const divider = sectionIndex > 0;
     const sectionHeight =
       (divider ? metrics.sectionDivider : 0) + (section.title ? metrics.sectionTitle : 0);
@@ -420,7 +649,9 @@ export function projectCommandCenterRows(
       });
       offset += sectionHeight;
     }
-    for (const result of section.results) {
+    const results = section.results;
+    for (let j = 0; j < results.length; j += 1) {
+      const result = results[j];
       const height = resultHeight(result, metrics);
       offsets.push(offset);
       rowIndexByResultId.set(result.id, rows.length);
