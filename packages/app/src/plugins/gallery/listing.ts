@@ -146,9 +146,25 @@ export function filterDirectory(
     .sort(SORTS[filter.sort]);
 }
 
+const listingsByCatalog = new WeakMap<PluginListing[], ReadonlyMap<string, PluginListing>>();
+
+export function directoryListingsById(
+  plugins: PluginListing[],
+): ReadonlyMap<string, PluginListing> {
+  let byId = listingsByCatalog.get(plugins);
+  if (!byId) {
+    const entries = new Map<string, PluginListing>();
+    for (const listing of plugins) entries.set(listing.id, listing);
+    listingsByCatalog.set(plugins, entries);
+    byId = entries;
+  }
+  return byId;
+}
+
 /** Featured listings that exist, in the maintainer's order. */
 export function featuredListings(index: PluginListingIndex): PluginListing[] {
-  const byId = new Map(index.plugins.map((listing) => [listing.id, listing]));
+  if (!index.featured.length) return [];
+  const byId = directoryListingsById(index.plugins);
   return index.featured.flatMap((id) => byId.get(id) ?? []);
 }
 
