@@ -29,8 +29,8 @@ interface ProviderSubagentState {
   descriptors: ProviderChildIndex<ProviderSubagentDescriptorPayload>;
   timelines: ProviderChildIndex<ProviderSubagentTimelineState>;
   hiddenFromTrack: ProviderChildIndex<true>;
-  /** Parents whose list this client asked for, so a resubscribed update feed can catch them up. */
-  trackedParents: Set<string>;
+  /** Reconnect bookkeeping. Mutated in place because UI selectors never observe it. */
+  trackedParents: Map<string, Set<string>>;
   trackParent(serverId: string, parentAgentId: string): void;
   hideFromTrack(serverId: string, parentAgentId: string, subagentIds: readonly string[]): void;
   replaceList(
@@ -115,16 +115,26 @@ export async function resyncProviderSubagents(
   client: ProviderSubagentListClient,
   serverId: string,
 ): Promise<void> {
-  const serverPrefix = `${serverId}\0`;
-  const parentAgentIds = [...useProviderSubagentStore.getState().trackedParents]
-    .filter((key) => key.startsWith(serverPrefix))
-    .map((key) => key.slice(serverPrefix.length, -1));
-  await Promise.all(
-    parentAgentIds.map((parentAgentId) =>
-      // A parent that was archived meanwhile has nothing left to catch up.
-      refreshProviderSubagents(client, serverId, parentAgentId).catch(() => undefined),
-    ),
-  );
+  const parents = useProviderSubagentStore.getState().trackedParents.get(serverId);
+  if (!parents?.size) return;
+
+  const parentIds = parents.values();
+  let remaining = parents.size;
+  const workerCount = Math.min(8, remaining);
+  async function refreshNext() {
+    while (remaining > 0) {
+      remaining--;
+      const next = parentIds.next();
+      if (next.done) return;
+      // A parent may have been archived since it was first tracked.
+      try {
+        await refreshProviderSubagents(client, serverId, next.value);
+      } catch {
+        // Continue refreshing the other parents if one list fails.
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: workerCount }, refreshNext));
 }
 
 const EMPTY_TIMELINE: ProviderSubagentTimelineState = {
@@ -169,17 +179,19 @@ function settleTimeline(
   };
 }
 
-export const useProviderSubagentStore = create<ProviderSubagentState>((set) => ({
+export const useProviderSubagentStore = create<ProviderSubagentState>((set, get) => ({
   descriptors: new ProviderChildIndex(),
   timelines: new ProviderChildIndex(),
   hiddenFromTrack: new ProviderChildIndex(),
-  trackedParents: new Set(),
+  trackedParents: new Map(),
   trackParent(serverId, parentAgentId) {
-    set((state) => {
-      const prefix = parentPrefix(serverId, parentAgentId);
-      if (state.trackedParents.has(prefix)) return state;
-      return { trackedParents: new Set(state.trackedParents).add(prefix) };
-    });
+    const tracked = get().trackedParents;
+    let parents = tracked.get(serverId);
+    if (!parents) {
+      parents = new Set();
+      tracked.set(serverId, parents);
+    }
+    parents.add(parentAgentId);
   },
   hideFromTrack(serverId, parentAgentId, subagentIds) {
     set((state) => {
