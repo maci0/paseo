@@ -34,6 +34,8 @@ export interface PluginComposer {
   /** This plugin's attachments only. */
   readonly attachments: readonly PluginComposerAttachment[];
   readonly agent: {
+    /** Present for a composer backed by an existing agent. */
+    readonly id?: string;
     readonly provider: string | null;
     readonly model: string | null;
     readonly mode: string | null;

@@ -434,6 +434,7 @@ describe("agent composer", () => {
     const model = composer();
     expect(model.getState()).toMatchObject({
       context: "agent",
+      agentId: "agent-1",
       provider: "claude",
       mode: "plan",
       options: { effort: "high" },

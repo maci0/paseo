@@ -6,6 +6,7 @@ import type { UserComposerAttachment } from "@/attachments/types";
 export interface ComposerState {
   /** `"agent"`: a running agent. `"draft"`: a new agent in a workspace. `"new-workspace"`: the New workspace screen. */
   context: "agent" | "draft" | "new-workspace";
+  agentId?: string;
   prompt: string;
   attachments: readonly UserComposerAttachment[];
   provider: string | null;
