@@ -326,6 +326,14 @@ export function runSupervisor(options: SupervisorOptions): SupervisorController 
         stdio: ["inherit", "pipe", "pipe", "ipc"],
         env: spawnSpec.env ?? workerEnv,
       });
+    } else if ("paseoAot" in globalThis) {
+      const aotEnv = { ...workerEnv };
+      delete aotEnv.BUN_BE_BUN;
+      child = spawn(process.execPath, [workerEntry, ...workerArgs], {
+        detached,
+        stdio: ["inherit", "pipe", "pipe", "ipc"],
+        env: aotEnv,
+      });
     } else {
       child = fork(workerEntry, workerArgs, {
         detached,

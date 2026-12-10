@@ -31,7 +31,7 @@ import type {
 } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import { validateBeforeRequest, validateBeforeResult } from "./lifecycle/index.js";
-import { fork } from "node:child_process";
+import { fork, spawn } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createHash, randomUUID } from "node:crypto";
@@ -323,7 +323,17 @@ function resolveWorkerExecArgv(): string[] {
 }
 
 function spawnPluginChild(): PluginChild {
-  return fork(fileURLToPath(resolveWorkerUrl()), [], {
+  const workerPath = fileURLToPath(resolveWorkerUrl());
+  if ("paseoAot" in globalThis) {
+    const aotEnv = { ...process.env };
+    delete aotEnv.BUN_BE_BUN;
+    return spawn(process.execPath, [workerPath], {
+      env: aotEnv,
+      serialization: "advanced",
+      stdio: ["ignore", "pipe", "pipe", "ipc"],
+    }) as PluginChild;
+  }
+  return fork(workerPath, [], {
     execArgv: resolveWorkerExecArgv(),
     serialization: "advanced",
     stdio: ["ignore", "pipe", "pipe", "ipc"],

@@ -1,6 +1,6 @@
-import { type ChildProcess, fork } from "node:child_process";
+import { type ChildProcess, fork, spawn } from "node:child_process";
 import { createRequire } from "node:module";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import pLimit from "p-limit";
 import { ZodError } from "zod";
 import type * as build from "./compiler-build.js";
@@ -79,11 +79,22 @@ class PluginCompiler {
     const workerExecArgv = source
       ? ["--import", pathToFileURL(createRequire(import.meta.url).resolve("tsx")).href]
       : [];
-    const child = fork(workerUrl, [], {
-      execArgv: workerExecArgv,
-      serialization: "advanced",
-      stdio: ["ignore", "inherit", "inherit", "ipc"],
-    });
+    let child: ChildProcess;
+    if ("paseoAot" in globalThis) {
+      const aotEnv = { ...process.env };
+      delete aotEnv.BUN_BE_BUN;
+      child = spawn(process.execPath, [fileURLToPath(workerUrl)], {
+        env: aotEnv,
+        serialization: "advanced",
+        stdio: ["ignore", "inherit", "inherit", "ipc"],
+      });
+    } else {
+      child = fork(workerUrl, [], {
+        execArgv: workerExecArgv,
+        serialization: "advanced",
+        stdio: ["ignore", "inherit", "inherit", "ipc"],
+      });
+    }
     const exited = new Promise<void>((resolve) => {
       child.once("exit", () => resolve());
       child.on("error", () => {
