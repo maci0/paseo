@@ -16,6 +16,53 @@ fn stop_host(child: &Arc<Mutex<Option<Child>>>) {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn resolve_macos_path() -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut push_unique = |entry: &str| {
+        if !entry.is_empty() && !parts.iter().any(|existing| existing == entry) {
+            parts.push(entry.to_owned());
+        }
+    };
+    if let Ok(current) = std::env::var("PATH") {
+        for entry in current.split(':') {
+            push_unique(entry);
+        }
+    }
+    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_owned());
+    if let Ok(output) = Command::new(&shell)
+        .args(["-lc", "printf '%s' \"$PATH\""])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    {
+        if output.status.success() {
+            if let Ok(shell_path) = String::from_utf8(output.stdout) {
+                for entry in shell_path.split(':') {
+                    push_unique(entry);
+                }
+            }
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        for rel in [".local/bin", ".bun/bin", ".cargo/bin"] {
+            push_unique(&format!("{home}/{rel}"));
+        }
+    }
+    for entry in [
+        "/opt/homebrew/bin",
+        "/opt/homebrew/sbin",
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
+        "/usr/sbin",
+        "/sbin",
+    ] {
+        push_unique(entry);
+    }
+    parts.join(":")
+}
+
 /// WebKit runs the navigation handler for iframes too, so loopback pages must
 /// pass for the browser pane to frame them. The pane's sandbox forbids top
 /// navigation, and the app never navigates its own window to another origin.
@@ -87,90 +134,102 @@ fn main() {
             }
         }))
         .setup(move |app| {
-            let executable = std::env::current_exe()?;
-            let engine_directory = executable
-                .parent()
-                .ok_or("Missing installation directory")?;
-            #[cfg(target_os = "macos")]
-            let engine_directory = engine_directory.join("../Resources/runtime");
-            let engine =
-                engine_directory.join(format!("paseo-bun{}", std::env::consts::EXE_SUFFIX));
-            let mut command = Command::new(engine);
-            command
-                .arg("ui-host")
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::inherit());
-            #[cfg(target_os = "windows")]
-            {
-                use std::os::windows::process::CommandExt;
-                command.creation_flags(0x08000000);
-            }
-            #[cfg(target_os = "linux")]
-            {
-                use std::os::unix::process::CommandExt;
-                let parent = std::process::id() as libc::pid_t;
-                // An abruptly terminated window must not leave its UI host running.
-                unsafe {
-                    command.pre_exec(move || {
-                        if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
-                            return Err(std::io::Error::last_os_error());
-                        }
-                        if libc::getppid() != parent {
-                            return Err(std::io::Error::other("Desktop parent exited"));
-                        }
-                        Ok(())
-                    });
+            let result: Result<(), Box<dyn std::error::Error>> = (|| {
+                let executable = std::env::current_exe()?;
+                let engine_directory = executable
+                    .parent()
+                    .ok_or("Missing installation directory")?;
+                #[cfg(target_os = "macos")]
+                let engine_directory = engine_directory.join("../Resources/runtime");
+                let engine =
+                    engine_directory.join(format!("paseo-bun{}", std::env::consts::EXE_SUFFIX));
+                let mut command = Command::new(engine);
+                command
+                    .arg("ui-host")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::inherit());
+                #[cfg(target_os = "macos")]
+                {
+                    command.env("PATH", resolve_macos_path());
                 }
-            }
-            let mut process = command.spawn()?;
-            let output = process.stdout.take().ok_or("Missing UI host output")?;
-            *setup_child.lock().expect("UI host lock") = Some(process);
-            let (sender, receiver) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
-                for line in BufReader::new(output).lines().map_while(Result::ok) {
-                    if let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) {
-                        if value["type"] == "paseo-ui-ready" {
-                            if let Some(url) = value["url"].as_str() {
-                                let _ = sender.send(url.to_owned());
+                #[cfg(target_os = "windows")]
+                {
+                    use std::os::windows::process::CommandExt;
+                    command.creation_flags(0x08000000);
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    use std::os::unix::process::CommandExt;
+                    let parent = std::process::id() as libc::pid_t;
+                    // An abruptly terminated window must not leave its UI host running.
+                    unsafe {
+                        command.pre_exec(move || {
+                            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+                                return Err(std::io::Error::last_os_error());
+                            }
+                            if libc::getppid() != parent {
+                                return Err(std::io::Error::other("Desktop parent exited"));
+                            }
+                            Ok(())
+                        });
+                    }
+                }
+                let mut process = command.spawn()?;
+                let output = process.stdout.take().ok_or("Missing UI host output")?;
+                *setup_child.lock().expect("UI host lock") = Some(process);
+                let (sender, receiver) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    for line in BufReader::new(output).lines().map_while(Result::ok) {
+                        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) {
+                            if value["type"] == "paseo-ui-ready" {
+                                if let Some(url) = value["url"].as_str() {
+                                    let _ = sender.send(url.to_owned());
+                                }
                             }
                         }
                     }
+                });
+                let address = receiver.recv_timeout(Duration::from_secs(100))?;
+                let url: tauri::Url = address.parse()?;
+                if url.scheme() != "http" || url.host_str() != Some("127.0.0.1") {
+                    return Err("UI host returned an invalid local address".into());
                 }
-            });
-            let address = receiver.recv_timeout(Duration::from_secs(40))?;
-            let url: tauri::Url = address.parse()?;
-            if url.scheme() != "http" || url.host_str() != Some("127.0.0.1") {
-                return Err("UI host returned an invalid local address".into());
-            }
-            let allowed_origin = url.origin();
-            let opener = app.handle().clone();
-            let popup_opener = opener.clone();
-            WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
-                .title("Paseo Bun — AOT + Elysia + Tauri v2")
-                .inner_size(1280.0, 860.0)
-                .min_inner_size(900.0, 600.0)
-                .on_navigation(move |target| {
-                    if target.origin() == allowed_origin || is_loopback_http(target) {
-                        return true;
-                    }
-                    if matches!(target.scheme(), "https" | "http") {
-                        let _ = opener.opener().open_url(target.as_str(), None::<String>);
-                    }
-                    false
-                })
-                .on_new_window(move |target, _| {
-                    if matches!(target.scheme(), "https" | "http") {
-                        if let Err(error) = popup_opener
-                            .opener()
-                            .open_url(target.as_str(), None::<String>)
-                        {
-                            eprintln!("Could not open external link: {error}");
+                let allowed_origin = url.origin();
+                let opener = app.handle().clone();
+                let popup_opener = opener.clone();
+                WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
+                    .title("Paseo Bun — AOT + Elysia + Tauri v2")
+                    .inner_size(1280.0, 860.0)
+                    .min_inner_size(900.0, 600.0)
+                    .on_navigation(move |target| {
+                        if target.origin() == allowed_origin || is_loopback_http(target) {
+                            return true;
                         }
-                    }
-                    tauri::webview::NewWindowResponse::Deny
-                })
-                .build()?;
+                        if matches!(target.scheme(), "https" | "http") {
+                            let _ = opener.opener().open_url(target.as_str(), None::<String>);
+                        }
+                        false
+                    })
+                    .on_new_window(move |target, _| {
+                        if matches!(target.scheme(), "https" | "http") {
+                            if let Err(error) = popup_opener
+                                .opener()
+                                .open_url(target.as_str(), None::<String>)
+                            {
+                                eprintln!("Could not open external link: {error}");
+                            }
+                        }
+                        tauri::webview::NewWindowResponse::Deny
+                    })
+                    .build()?;
+                Ok(())
+            })();
+            if let Err(error) = result {
+                stop_host(&setup_child);
+                eprintln!("Paseo desktop startup failed: {error}");
+                app.handle().exit(1);
+            }
             Ok(())
         })
         .build(tauri::generate_context!());
