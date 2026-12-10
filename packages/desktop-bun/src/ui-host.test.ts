@@ -132,6 +132,34 @@ describe("Elysia desktop UI host", () => {
     ).toBe(200);
     expect((await fetch(host.url + "/%2e%2e%2fsecret")).status).toBe(403);
   });
+  test("guards the desktop clipboard bridge and injects matchMedia caching", async () => {
+    const host = fixture();
+    const html = await (await fetch(host.url)).text();
+    expect(html).toContain("window.matchMedia");
+    expect((await fetch(host.url + "/__paseo_ui/clipboard")).status).toBe(403);
+    expect(
+      (
+        await fetch(host.url + "/__paseo_ui/clipboard", {
+          headers: {
+            "x-paseo-clipboard": "1",
+            origin: "https://evil.example",
+          },
+        })
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await fetch(host.url + "/__paseo_ui/clipboard", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-paseo-clipboard": "1",
+          },
+          body: JSON.stringify({ text: 123 }),
+        })
+      ).status,
+    ).toBe(400);
+  });
   test("proxies JSON and binary WebSocket frames without changing wire types", async () => {
     const host = fixture();
     const socket = new WebSocket(

@@ -187,6 +187,16 @@ try {
       "--json",
     ]),
   );
+  if (process.platform === "darwin") {
+    const unixTerminal = readFileSync(
+      path.join(bundle, "packages/server/node_modules/node-pty/lib/unixTerminal.js"),
+      "utf8",
+    );
+    assert.ok(
+      unixTerminal.includes("globalThis.paseoModuleUrl"),
+      "macOS node-pty unixTerminal.js must resolve spawn-helper via paseoModuleUrl",
+    );
+  }
   assert.ok(terminal.id, JSON.stringify(terminal));
   cli([
     "--host",
