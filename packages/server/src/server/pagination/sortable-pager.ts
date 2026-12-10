@@ -111,6 +111,18 @@ export class SortablePager<TItem, K extends string> {
     return deduped.length > 0 ? deduped : [...this.config.defaultSort];
   }
 
+  compare(left: TItem, right: TItem, sort: readonly SortSpec<K>[]): number {
+    for (const entry of sort) {
+      const leftVal = this.config.getSortValue(left, entry.key);
+      const rightVal = this.config.getSortValue(right, entry.key);
+      const delta = compareValues(leftVal, rightVal);
+      if (delta !== 0) {
+        return entry.direction === "asc" ? delta : -delta;
+      }
+    }
+    return compareStrings(this.config.getId(left), this.config.getId(right));
+  }
+
   sorted(
     items: readonly TItem[],
     sort: readonly SortSpec<K>[],

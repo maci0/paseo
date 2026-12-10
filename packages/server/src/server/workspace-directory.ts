@@ -1,4 +1,5 @@
 import { basename, resolve } from "node:path";
+import { setImmediate } from "node:timers/promises";
 import { parseWorkspaceObservationTimestamp } from "./workspace-observation-time.js";
 import type pino from "pino";
 import type { JsonValue } from "@getpaseo/protocol/agent-types";
@@ -1075,7 +1076,7 @@ export class WorkspaceDirectory {
   }
 
   matchesFilter(input: {
-    workspace: WorkspacePageFields;
+    workspace: WorkspaceDescriptorPayload;
     filter: FetchWorkspacesRequestFilter | undefined;
   }): boolean {
     const { workspace, filter } = input;
@@ -1240,50 +1241,6 @@ export class WorkspaceDirectory {
       nextCursor,
       listedCount: activeRecords.length,
     };
-  }
-
-  private async hydratePageScripts(
-    page: WorkspaceDescriptorPayload[],
-    records: PersistedWorkspaceRecord[],
-  ): Promise<WorkspaceDescriptorPayload[]> {
-    const readScripts = this.deps.workspaceScriptsSnapshot;
-    if (!readScripts || page.length === 0) return page;
-    const pageIds = new Set(page.map(({ id }) => id));
-    const recordsById = new Map<string, PersistedWorkspaceRecord>();
-    for (const record of records) {
-      if (pageIds.has(record.workspaceId)) recordsById.set(record.workspaceId, record);
-      if (recordsById.size === pageIds.size) break;
-    }
-    return Promise.all(
-      page.map(async (workspace) => ({
-        ...workspace,
-        scripts: await readScripts(recordsById.get(workspace.id)!),
-      })),
-    );
-  }
-
-  private async hydratePage(
-    page: WorkspacePageCandidate[],
-    records: PersistedWorkspaceRecord[],
-    deferScripts: boolean,
-    preview: boolean,
-  ): Promise<WorkspaceDescriptorPayload[]> {
-    if (!preview) {
-      const descriptors = page as WorkspaceDescriptorPayload[];
-      return deferScripts ? this.hydratePageScripts(descriptors, records) : descriptors;
-    }
-    return Promise.all(
-      page.map(async (candidate) => {
-        if (!("record" in candidate)) return candidate;
-        const { record, projectRecord, name, ...fields } = candidate;
-        const descriptor = await this.deps.buildWorkspaceDescriptor({
-          workspace: record,
-          projectRecord,
-          includeGitData: true,
-        });
-        return { ...descriptor, ...fields, name: name ?? descriptor.name };
-      }),
-    );
   }
 
   private readPageRecords(projectId: string | undefined) {
