@@ -98,16 +98,22 @@ const ptyLibrary = path.join(output, ptyLibraryRelative);
 // dsh-bun's PTY adapter retries EAGAIN instead of closing an idle terminal.
 if (process.platform !== "win32") {
   const unixTerminal = path.join(ptyLibrary, "unixTerminal.js");
-  const source = readFileSync(unixTerminal, "utf8");
+  let source = readFileSync(unixTerminal, "utf8");
   if (!source.includes("new tty.ReadStream(term.fd)"))
     throw new Error("node-pty stream construction changed");
-  writeFileSync(
-    unixTerminal,
-    source.replace(
-      /new tty\.ReadStream\((term\.(?:fd|master|slave))\)/g,
-      'process.versions.bun ? require("./bunReadStream").createReadStream($1) : new tty.ReadStream($1)',
-    ),
+  source = source.replace(
+    /new tty\.ReadStream\((term\.(?:fd|master|slave))\)/g,
+    'process.versions.bun ? require("./bunReadStream").createReadStream($1) : new tty.ReadStream($1)',
   );
+  if (process.platform === "darwin") {
+    const helperAnchor = "helperPath = path.resolve(__dirname, helperPath);";
+    if (!source.includes(helperAnchor)) throw new Error("node-pty spawn-helper path changed");
+    source = source.replace(
+      helperAnchor,
+      `helperPath = path.resolve(globalThis.paseoModuleUrl ? path.dirname(require("node:url").fileURLToPath(globalThis.paseoModuleUrl(${JSON.stringify(ptyLibraryRelative + "/unixTerminal.js")}))) : __dirname, helperPath);`,
+    );
+  }
+  writeFileSync(unixTerminal, source);
   cpSync(
     path.join(root, "scripts/node-pty-bun-readstream.cjs"),
     path.join(ptyLibrary, "bunReadStream.js"),
