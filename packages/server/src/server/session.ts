@@ -3,6 +3,7 @@ import { type WorkspaceRuntimeStore } from "./workspace-runtime-store/index.js";
 import type { AgentMessageBehavior, AgentMessageDelivery } from "./agent/agent-messages/index.js";
 import {
   AgentDirectory,
+  FETCH_AGENTS_SORT_KEYS,
   candidateStatusPriority,
   candidateUpdatedAtMs,
   type AgentDirectoryCandidate,
@@ -222,11 +223,7 @@ import {
 } from "./agent/import-sessions.js";
 import { listProjectSuggestions, ProjectSuggestionsRequestError } from "./project-suggestions.js";
 import { DaemonStateGuard } from "./daemon-state-guard.js";
-import {
-  checkoutLiteFromGitSnapshot,
-  checkoutFromPersistedWorkspacePlacement,
-  deriveWorkspaceDisplayName,
-} from "./workspace-registry-model.js";
+import { checkoutFromPersistedWorkspacePlacement } from "./workspace-registry-model.js";
 import { resolveRegisteredWorkspaceIdForPath } from "./resolve-workspace-id-for-path.js";
 import {
   listActiveWorkspacesForProject,
@@ -296,6 +293,7 @@ import {
 import {
   createAgentUpdatesService,
   type AgentUpdatesService,
+  type AgentUpdatesFilter,
 } from "./session/agent-updates/agent-updates-service.js";
 import {
   createRealpathAwarePathMatcher,
