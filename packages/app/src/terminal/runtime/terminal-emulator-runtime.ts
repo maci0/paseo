@@ -196,6 +196,35 @@ export interface TerminalClipboard {
   writeText(text: string): Promise<void>;
 }
 
+function isBunDesktop(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    Boolean((window as { __PASEO_BUN_DESKTOP__?: boolean }).__PASEO_BUN_DESKTOP__)
+  );
+}
+
+async function readDesktopClipboardText(): Promise<string> {
+  const response = await fetch("/__paseo_ui/clipboard", {
+    headers: { "x-paseo-clipboard": "1" },
+  });
+  if (!response.ok) throw new Error("Desktop clipboard read failed");
+  const payload = (await response.json()) as { text?: unknown };
+  if (typeof payload.text !== "string") throw new Error("Invalid desktop clipboard payload");
+  return payload.text;
+}
+
+async function writeDesktopClipboardText(text: string): Promise<void> {
+  const response = await fetch("/__paseo_ui/clipboard", {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "x-paseo-clipboard": "1",
+    },
+    body: JSON.stringify({ text }),
+  });
+  if (!response.ok) throw new Error("Desktop clipboard write failed");
+}
+
 function getBrowserClipboard(): Clipboard | undefined {
   return typeof navigator !== "undefined" ? navigator.clipboard : undefined;
 }
@@ -205,10 +234,29 @@ function rejectUnavailableClipboard(): Promise<never> {
 }
 
 const browserClipboard: TerminalClipboard = {
-  isAvailable: () => !!getBrowserClipboard(),
-  readText: () => getBrowserClipboard()?.readText() ?? rejectUnavailableClipboard(),
+  isAvailable: () => isBunDesktop() || !!getBrowserClipboard(),
+  readText: async () => {
+    if (isBunDesktop()) {
+      try {
+        return await readDesktopClipboardText();
+      } catch {
+        // Fall through to the browser Clipboard API.
+      }
+    }
+    return getBrowserClipboard()?.readText() ?? rejectUnavailableClipboard();
+  },
   read: () => getBrowserClipboard()?.read() ?? rejectUnavailableClipboard(),
-  writeText: (text) => getBrowserClipboard()?.writeText(text) ?? rejectUnavailableClipboard(),
+  writeText: async (text) => {
+    if (isBunDesktop()) {
+      try {
+        await writeDesktopClipboardText(text);
+        return;
+      } catch {
+        // Fall through to the browser Clipboard API.
+      }
+    }
+    return getBrowserClipboard()?.writeText(text) ?? rejectUnavailableClipboard();
+  },
 };
 
 async function readClipboardImage(clipboard: TerminalClipboard): Promise<TerminalFile | null> {
@@ -263,6 +311,7 @@ export class TerminalEmulatorRuntime {
   private searchAddon: SearchAddon | null = null;
   private findResult = { resultIndex: -1, resultCount: 0 };
   private findQuery = "";
+  private lastProgrammaticPasteAt = 0;
   private findOutputAnchor: IMarker | undefined;
   private findWidgetSize = { width: 0, height: 0 };
 
@@ -405,11 +454,32 @@ export class TerminalEmulatorRuntime {
       if (
         !this.options.isMac &&
         event.ctrlKey &&
-        !event.shiftKey &&
         !event.altKey &&
         !event.metaKey
       ) {
         return !this.handleCtrlClipboardShortcut(terminal, event);
+      }
+
+      if (
+        this.options.isMac &&
+        isBunDesktop() &&
+        event.metaKey &&
+        !event.ctrlKey &&
+        !event.altKey &&
+        !event.shiftKey
+      ) {
+        const key = event.key.toLowerCase();
+        if (key === "c" && terminal.hasSelection()) {
+          event.preventDefault();
+          void this.clipboard.writeText(terminal.getSelection()).catch(() => undefined);
+          return false;
+        }
+        if (key === "v") {
+          event.preventDefault();
+          this.lastProgrammaticPasteAt = Date.now();
+          this.pasteClipboard(terminal);
+          return false;
+        }
       }
 
       if (this.maybeSendMacEditingShortcut(terminal, event)) {
@@ -468,18 +538,23 @@ export class TerminalEmulatorRuntime {
     // copy/paste events still fire and xterm handles them, so leave the default action.
     const clipboardAvailable = this.clipboard.isAvailable?.() ?? true;
 
-    // Ctrl+C: copy selection to clipboard if text is selected, otherwise let xterm send SIGINT
-    if (key === "c" && terminal.hasSelection()) {
-      if (clipboardAvailable) {
-        void this.clipboard.writeText(terminal.getSelection());
+    // Ctrl+C / Ctrl+Shift+C: copy selection to clipboard if text is selected.
+    // Plain Ctrl+C without a selection still sends SIGINT; Ctrl+Shift+C without a selection is a no-op.
+    if (key === "c" && (terminal.hasSelection() || event.shiftKey)) {
+      if (terminal.hasSelection() && clipboardAvailable) {
+        if (event.shiftKey || isBunDesktop()) {
+          event.preventDefault();
+        }
+        void this.clipboard.writeText(terminal.getSelection()).catch(() => undefined);
       }
       return true;
     }
 
-    // Ctrl+V: paste clipboard text, or the clipboard image when there is no text
+    // Ctrl+V / Ctrl+Shift+V: paste clipboard text, or the clipboard image when there is no text
     if (key === "v") {
       if (clipboardAvailable) {
         event.preventDefault();
+        this.lastProgrammaticPasteAt = Date.now();
         this.pasteClipboard(terminal);
       }
       return true;
@@ -774,9 +849,26 @@ export class TerminalEmulatorRuntime {
 
     this.attachKeyEventHandler(terminal);
 
+    const copyHandler = (event: ClipboardEvent): void => {
+      if (!terminal.hasSelection()) return;
+      const selected = terminal.getSelection();
+      if (!selected) return;
+      event.clipboardData?.setData("text/plain", selected);
+      event.preventDefault();
+      if (isBunDesktop()) {
+        void this.clipboard.writeText(selected).catch(() => undefined);
+      }
+    };
+    input.host.addEventListener("copy", copyHandler, true);
+
     // Cmd+V and context-menu paste arrive as DOM paste events. Take file-only
     // pastes before xterm's own listener consumes them as empty text.
     const filePasteHandler = (event: ClipboardEvent): void => {
+      if (Date.now() - this.lastProgrammaticPasteAt < 50) {
+        event.preventDefault();
+        event.stopPropagation();
+        return;
+      }
       const onFilePaste = this.callbacks.onFilePaste;
       const file = findFileOnlyPaste(event.clipboardData);
       if (!onFilePaste || !file) {
@@ -888,6 +980,7 @@ export class TerminalEmulatorRuntime {
         fontSet?.removeEventListener?.("loadingdone", fontReadyHandler);
       },
       removeFilePasteListener: () => {
+        input.host.removeEventListener("copy", copyHandler, true);
         input.host.removeEventListener("paste", filePasteHandler, true);
       },
       removeMiddleClickListeners: () => {
