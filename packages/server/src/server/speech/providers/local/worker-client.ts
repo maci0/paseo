@@ -1,4 +1,4 @@
-import { fork } from "node:child_process";
+import { fork, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { Readable } from "node:stream";
@@ -94,7 +94,16 @@ function resolveWorkerExecArgv(): string[] {
 export function forkLocalSpeechWorker(forkChild: typeof fork = fork): LocalSpeechWorkerProcess {
   const env = { ...process.env };
   applySherpaLoaderEnv(env);
-  return forkChild(fileURLToPath(resolveWorkerUrl()), [], {
+  const workerPath = fileURLToPath(resolveWorkerUrl());
+  if ("paseoAot" in globalThis) {
+    delete env.BUN_BE_BUN;
+    return spawn(process.execPath, [workerPath], {
+      env,
+      serialization: "advanced",
+      stdio: ["ignore", "ignore", "pipe", "ipc"],
+    }) as LocalSpeechWorkerProcess;
+  }
+  return forkChild(workerPath, [], {
     env,
     execArgv: resolveWorkerExecArgv(),
     serialization: "advanced",
