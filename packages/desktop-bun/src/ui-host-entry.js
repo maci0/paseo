@@ -29,7 +29,7 @@ if (!daemonUrl) {
     args: [path.join(root, "packages/server/dist/scripts/supervisor-entrypoint.js")],
     env: process.env,
     mode: "managed",
-    timeoutMs: 30_000,
+    timeoutMs: 90_000,
   });
   localServerId = (await readFile(path.join(home, "server-id"), "utf8")).trim();
   if (!localServerId) throw new Error("Local daemon has no server identity");
