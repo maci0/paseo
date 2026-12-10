@@ -1,7 +1,71 @@
 import { Elysia } from "elysia";
 import { WebSocket } from "ws";
+import { spawnSync } from "node:child_process";
 import path from "node:path";
 import { MAX_WEBSOCKET_MESSAGE_BYTES } from "@getpaseo/protocol/websocket-message-limit";
+
+function readSystemClipboardText() {
+  const candidates =
+    process.platform === "darwin"
+      ? [["pbpaste"]]
+      : process.platform === "win32"
+        ? [["powershell.exe", "-NoProfile", "-Command", "Get-Clipboard -Raw"]]
+        : process.env.WAYLAND_DISPLAY
+          ? [
+              ["wl-paste", "--no-newline"],
+              ["xclip", "-o", "-selection", "clipboard"],
+              ["xsel", "-ob"],
+            ]
+          : [
+              ["xclip", "-o", "-selection", "clipboard"],
+              ["xsel", "-ob"],
+              ["wl-paste", "--no-newline"],
+            ];
+  for (const [command, ...args] of candidates) {
+    const result = spawnSync(command, args, {
+      encoding: "utf8",
+      timeout: 2000,
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    if (!result.error && result.status === 0) {
+      return result.stdout ?? "";
+    }
+  }
+  return null;
+}
+
+function writeSystemClipboardText(text) {
+  const candidates =
+    process.platform === "darwin"
+      ? [["pbcopy"]]
+      : process.platform === "win32"
+        ? [["clip.exe"]]
+        : process.env.WAYLAND_DISPLAY
+          ? [
+              ["wl-copy"],
+              ["xclip", "-i", "-selection", "clipboard"],
+              ["xsel", "-ib"],
+            ]
+          : [
+              ["xclip", "-i", "-selection", "clipboard"],
+              ["xsel", "-ib"],
+              ["wl-copy"],
+            ];
+  for (const [command, ...args] of candidates) {
+    const result = spawnSync(command, args, {
+      input: text,
+      encoding: "utf8",
+      timeout: 2000,
+      windowsHide: true,
+      stdio: ["pipe", "ignore", "ignore"],
+    });
+    if (!result.error && result.status === 0) {
+      return true;
+    }
+  }
+  return false;
+}
 
 function assetCacheControl(pathname) {
   if (pathname.endsWith(".html")) return "no-cache";
@@ -50,13 +114,48 @@ export function createUiHost({
     const html = await Bun.file(path.join(root, "index.html")).text();
     const hint = { listen: `127.0.0.1:${server.port}`, useTls: false, label: "Paseo Bun" };
     const identity = JSON.stringify(localServerId).replace(/</g, "\\u003c");
-    const script = `<script>window.__PASEO_INITIAL_DAEMON_CONNECTION__=${JSON.stringify(hint)};window.__PASEO_LOCAL_DAEMON_SERVER_ID__=${identity};window.__PASEO_BUN_DESKTOP__=true</script>`;
+    const matchMediaCache = `(()=>{const o=window.matchMedia?.bind(window);if(!o)return;const c=new Map();window.matchMedia=(q)=>{let m=c.get(q);if(!m){m=o(q);if(c.size<64)c.set(q,m);}return m;};})();`;
+    const script = `<script>${matchMediaCache}window.__PASEO_INITIAL_DAEMON_CONNECTION__=${JSON.stringify(hint)};window.__PASEO_LOCAL_DAEMON_SERVER_ID__=${identity};window.__PASEO_BUN_DESKTOP__=true</script>`;
     return new Response(html.replace(/<\/head>/i, `${script}</head>`), {
       headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-cache" },
     });
   };
   const app = new Elysia()
     .get("/__paseo_ui/health", () => ({ ok: true, framework: "elysia", daemon: target.origin }))
+    .get("/__paseo_ui/clipboard", ({ request, set }) => {
+      if (!allowed(request) || request.headers.get("x-paseo-clipboard") !== "1") {
+        set.status = 403;
+        return { error: "Forbidden" };
+      }
+      const text = readSystemClipboardText();
+      if (text === null) {
+        set.status = 503;
+        return { error: "Clipboard unavailable" };
+      }
+      return { text };
+    })
+    .post("/__paseo_ui/clipboard", async ({ request, set }) => {
+      if (!allowed(request) || request.headers.get("x-paseo-clipboard") !== "1") {
+        set.status = 403;
+        return { error: "Forbidden" };
+      }
+      let body;
+      try {
+        body = await request.json();
+      } catch {
+        set.status = 400;
+        return { error: "Invalid JSON" };
+      }
+      if (typeof body?.text !== "string") {
+        set.status = 400;
+        return { error: "text must be a string" };
+      }
+      if (!writeSystemClipboardText(body.text)) {
+        set.status = 503;
+        return { error: "Clipboard unavailable" };
+      }
+      return { ok: true };
+    })
     .get("/__paseo_ui/update", async ({ set }) => {
       if (!updater) return { available: false, currentVersion: null, version: null };
       try {
