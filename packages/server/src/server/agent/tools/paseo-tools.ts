@@ -1810,11 +1810,7 @@ function createToolCatalog(
         projectStored: (record) =>
           projectStoredAgentSnapshot({ agentManager, providerSnapshotManager }, record),
         isProviderVisible: () => true,
-        isStoredProviderAvailable: (record) =>
-          isStoredAgentProviderAvailable(
-            record,
-            new Set(providerSnapshotManager.listRegisteredProviderIds()),
-          ),
+        registeredProviders: () => providerSnapshotManager.listRegisteredProviderIds(),
       });
     }
     return cachedAgentDirectory;

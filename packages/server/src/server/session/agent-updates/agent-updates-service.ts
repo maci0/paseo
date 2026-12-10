@@ -15,7 +15,7 @@ import {
 import { resolveEffectiveThinkingOptionId, toAgentPayload } from "../../agent/agent-projections.js";
 
 type AgentUpdatePayload = Extract<SessionOutboundMessage, { type: "agent_update" }>["payload"];
-type AgentUpdatesFilter = NonNullable<
+export type AgentUpdatesFilter = NonNullable<
   Extract<SessionInboundMessage, { type: "fetch_agents_request" }>["filter"]
 >;
 
@@ -104,7 +104,16 @@ type AgentFilterFields = Pick<
   Partial<
     Pick<
       AgentSnapshotPayload,
-      "effectiveThinkingOptionId" | "runtimeInfo" | "thinkingOptionId" | "requiresAttention"
+      | "effectiveThinkingOptionId"
+      | "runtimeInfo"
+      | "thinkingOptionId"
+      | "requiresAttention"
+      | "workspaceId"
+      | "cwd"
+      | "id"
+      | "provider"
+      | "title"
+      | "model"
     >
   >;
 
@@ -155,17 +164,20 @@ function matchesAgentStructuralFilter(
 }
 
 function matchesAgentDiscoveryFilter(
-  agent: AgentSnapshotPayload,
+  agent: AgentFilterFields,
   project: ProjectPlacementPayload,
   filter: AgentUpdatesFilter,
 ): boolean {
   if (filter.workspaceId?.trim() && agent.workspaceId !== filter.workspaceId.trim()) {
     return false;
   }
-  if (filter.cwd?.trim() && !matchesAgentCwd(filter.cwd, agent.cwd)) {
+  if (filter.cwd?.trim() && (!agent.cwd || !matchesAgentCwd(filter.cwd, agent.cwd))) {
     return false;
   }
-  if (filter.query?.trim() && !agentQueryMatchClass(filter.query, agent, project)) {
+  if (
+    filter.query?.trim() &&
+    !agentQueryMatchClass(filter.query, agent as AgentSnapshotPayload, project)
+  ) {
     return false;
   }
   if (filter.labels) {
