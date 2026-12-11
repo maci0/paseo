@@ -1768,16 +1768,6 @@ export function ChangesSurface({
     ],
   );
 
-  const workingMode = useMemo(
-    () => ({
-      ...treeMode,
-      reviewActions,
-      focusPath: documentFocusRequest?.path,
-      focusRequestId: documentFocusRequest?.revision,
-    }),
-    [treeMode, reviewActions, documentFocusRequest?.path, documentFocusRequest?.revision],
-  );
-
   const { bottom: bottomInset } = useSafeAreaInsets();
   const hasChanges = files.length > 0;
   const jumpToFileInset = jumpToFileClearance({
@@ -1856,7 +1846,7 @@ export function ChangesSurface({
           )}
           collapseState={collapseState}
           displayPreferences={sharedDisplayPreferences}
-          mode={workingMode}
+          mode={treeMode}
         />
       </DiffBodyContent>
       <ReviewFeedbackAction
