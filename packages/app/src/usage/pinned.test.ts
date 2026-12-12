@@ -152,10 +152,12 @@ describe("resolvePinnedUsage", () => {
         windows: [{ id: "b/c", label: "Daily", usedPct: 42 }],
       }),
     ];
-    expect(windows(sources, preferences(null)).map((window) => window.percent)).toEqual([31, 42]);
+    expect(windows(sources, preferences(null)).map((window) => window.meter?.percent)).toEqual([
+      31, 42,
+    ]);
     expect(
       windows(sources, preferences([{ sourceId: "a", windowId: "b/c" }])).map(
-        (window) => window.percent,
+        (window) => window.meter?.percent,
       ),
     ).toEqual([42]);
   });

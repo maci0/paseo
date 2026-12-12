@@ -3258,7 +3258,8 @@ test("fetch_agent_history_request lists a workspace's archived agents and search
     title,
     archivedAt,
   });
-  session.listAgentPayloads = async () => [
+  session.agentDirectory.archivedCandidateBatches = async () => null;
+  session.agentDirectory.listCandidates = session.listAgentPayloads = async () => [
     agent("active", "ws-archived-only", null, "Fix relay reconnect"),
     // Written to after it was archived, so its update time is later than the newer archive.
     agent(
@@ -3281,6 +3282,7 @@ test("fetch_agent_history_request lists a workspace's archived agents and search
   });
 
   const response = filterByType(emitted, "fetch_agent_history_response")[0];
+  expect(response, JSON.stringify(filterByType(emitted, "rpc_error"))).toBeDefined();
   expect(response.payload.entries.map((entry) => entry.agent.id)).toEqual([
     "archived-newer",
     "archived-earlier",
@@ -3357,7 +3359,8 @@ test("fetch_agent_history_request pages a workspace's archived agents without th
     archivedAt,
   });
   // The parent archive cascades to its children at the same instant; a detached agent has no parent.
-  session.listAgentPayloads = async () => [
+  session.agentDirectory.archivedCandidateBatches = async () => null;
+  session.agentDirectory.listCandidates = session.listAgentPayloads = async () => [
     archived("standalone", "2026-03-02T12:00:00.000Z"),
     archived("detached", "2026-03-03T12:00:00.000Z"),
     archived("parent", "2026-03-04T12:00:00.000Z"),
@@ -3377,7 +3380,10 @@ test("fetch_agent_history_request pages a workspace's archived agents without th
     const response = filterByType(emitted, "fetch_agent_history_response").find(
       (message) => message.payload.requestId === requestId,
     );
-    if (!response) throw new Error(`No response to ${requestId}`);
+    if (!response)
+      throw new Error(
+        `No response to ${requestId}: ${JSON.stringify(filterByType(emitted, "rpc_error"))}`,
+      );
     return response.payload;
   };
 
@@ -3793,8 +3799,8 @@ test("fetch_recent_provider_sessions_request lists importable provider sessions 
       providerErrors: [],
     };
   };
-  session.agentStorage.visitActivePersistence = async (visit) => {
-    visit({
+  session.agentStorage.listAll = async () => [
+    {
       id: "stored-agent",
       provider: "codex",
       cwd: "/tmp/recent",
@@ -3808,8 +3814,8 @@ test("fetch_recent_provider_sessions_request lists importable provider sessions 
         sessionId: "stored-session",
         nativeHandle: "stored-handle",
       },
-    });
-  };
+    },
+  ];
   session.agentStorage.get = async () => null;
 
   await session.handleMessage({

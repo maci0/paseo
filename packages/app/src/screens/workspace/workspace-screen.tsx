@@ -3212,7 +3212,6 @@ function WorkspaceScreenContent({
         isWorkspaceFocused={isPaneRouteFocused}
         uiTabs={uiTabs}
         hoveredCloseTabKey={hoveredCloseTabKey}
-        setHoveredCloseTabKey={setHoveredCloseTabKey}
         closingTabIds={closingTabIds}
         onNavigateTab={navigateToTabId}
         onCloseTab={handleCloseTabById}
@@ -3318,7 +3317,6 @@ function WorkspaceScreenContent({
               tabs={desktopTabRowItems}
               normalizedServerId={normalizedServerId}
               normalizedWorkspaceId={normalizedWorkspaceId}
-              setHoveredCloseTabKey={setHoveredCloseTabKey}
               onNavigateTab={navigateToTabId}
               onCloseTab={handleCloseTabById}
               onCopyResumeCommand={handleCopyResumeCommand}
@@ -3405,8 +3403,6 @@ function WorkspaceScreenContent({
         isWorkspaceFocused={isPaneRouteFocused}
         paneFocusSuspended={effectivePaneFocusSuspended}
         closingTabIds={closingTabIds}
-        hoveredCloseTabKey={hoveredCloseTabKey}
-        setHoveredCloseTabKey={setHoveredCloseTabKey}
         onSelectTab={selectTabInPane}
         onCloseTab={handleCloseTabById}
         onCreateNewTab={handleCreateNewTab}
@@ -3439,7 +3435,6 @@ function WorkspaceScreenContent({
     isPaneRouteFocused,
     effectivePaneFocusSuspended,
     closingTabIds,
-    hoveredCloseTabKey,
     selectTabInPane,
     handleCloseTabById,
     handleCreateNewTab,

@@ -77,7 +77,11 @@ export async function collectAgentDirectorySearchPage<K extends string>({
   sort: readonly SortSpec<K>[];
   cursor?: DecodedCursor<K>;
 }): Promise<Entry[]> {
-  const matchesSearch = options.search ? prepareAgentHistoryQuery(options.search, { oneWorkspace: Boolean(options.filter?.workspaceId) }) : null;
+  const matchesSearch = options.search
+    ? prepareAgentHistoryQuery(options.search, {
+        oneWorkspace: Boolean(options.filter?.workspaceId),
+      })
+    : null;
   const prefix = await pager.preparePrefix(
     candidates,
     sort,
@@ -152,7 +156,11 @@ export async function collectAgentDirectoryBatches<K extends string>({
   let ranked: AgentDirectoryCandidate[] = [];
   let placements = new Map<AgentDirectoryCandidate, ProjectPlacementPayload>();
   const size = options.limit + 1;
-  const matchesSearch = options.search ? prepareAgentHistoryQuery(options.search, { oneWorkspace: Boolean(options.filter?.workspaceId) }) : null;
+  const matchesSearch = options.search
+    ? prepareAgentHistoryQuery(options.search, {
+        oneWorkspace: Boolean(options.filter?.workspaceId),
+      })
+    : null;
   options.signal?.throwIfAborted();
   for await (const candidates of batches) {
     const previousSize = ranked.length;
@@ -203,7 +211,9 @@ export async function collectAgentDirectoryPage({
   filter,
   search,
   signal,
-  matchesSearch = search ? prepareAgentHistoryQuery(search, { oneWorkspace: Boolean(filter?.workspaceId) }) : null,
+  matchesSearch = search
+    ? prepareAgentHistoryQuery(search, { oneWorkspace: Boolean(filter?.workspaceId) })
+    : null,
   acceptsCandidate,
   onMatch,
 }: CollectOptions): Promise<Entry[]> {
@@ -220,9 +230,23 @@ export async function collectAgentDirectoryPage({
   function append(candidate: AgentDirectoryCandidate, project: Placement): void {
     if (!project || (matchesSearch && !matchesSearch({ agent: rowFor(candidate), project })))
       return;
-    if (onMatch && "stored" in candidate && filter?.thinkingOptionId === undefined) {
-      const { archivedAt, internal, labels, lastStatus, requiresAttention } = candidate.stored;
-      const agent = { archivedAt, internal, labels, status: lastStatus, requiresAttention };
+    if (
+      onMatch &&
+      "stored" in candidate &&
+      filter?.thinkingOptionId === undefined &&
+      !filter?.query
+    ) {
+      const { archivedAt, cwd, internal, labels, lastStatus, requiresAttention, workspaceId } =
+        candidate.stored;
+      const agent = {
+        archivedAt,
+        cwd,
+        internal,
+        labels,
+        status: lastStatus,
+        requiresAttention,
+        workspaceId,
+      };
       if (matchesAgentUpdatesFilter({ agent, project, filter })) {
         complete = onMatch(candidate, project) === true;
       }

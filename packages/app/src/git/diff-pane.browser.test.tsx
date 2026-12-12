@@ -251,7 +251,11 @@ function TouchReviewOverlayHarness({
     log.overlayClicks += 1;
   }, [log]);
   const collapseState = React.useMemo(
-    () => ({ paths: collapsedPaths, onChange: setCollapsedPaths }),
+    () => ({
+      paths: collapsedPaths,
+      pathSet: new Set(collapsedPaths),
+      onChange: setCollapsedPaths,
+    }),
     [collapsedPaths],
   );
   const mode = React.useMemo(

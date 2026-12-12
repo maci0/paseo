@@ -118,11 +118,12 @@ class WorkspaceStatus {
           ? (requestedProjectId) =>
               this.workspaces
                 .filter((row) => row.projectId === requestedProjectId && !row.archivedAt)
-                .map(({ workspaceId, projectId, background, createdAt }) => ({
+                .map(({ workspaceId, projectId, background, createdAt, updatedAt }) => ({
                   workspaceId,
                   projectId,
                   background,
                   createdAt,
+                  updatedAt,
                 }))
           : undefined,
       },
@@ -151,7 +152,7 @@ class WorkspaceStatus {
       },
       buildWorkspaceDescriptor: async ({ workspace, includeScripts = true }) => {
         this.descriptorReads.push(workspace.workspaceId);
-        if (preview && includeScripts) this.scriptReads.push(workspace.workspaceId);
+        if (includeScripts) this.scriptReads.push(workspace.workspaceId);
         return {
           id: workspace.workspaceId,
           projectId: workspace.projectId,
@@ -391,7 +392,6 @@ test("only materializes selected previews for the activity cursor", async () => 
   for (const id of ["z", "a", "f", "c", "b"]) scenario.addNamedWorkspace(id, "duplicate");
   const first = await scenario.workspacePage(undefined, "activity_at");
   expect(first.entries.map(({ id }) => id)).toEqual(["a"]);
-  const transitionStartedAt = Date.now();
   scenario.hasStampedRootAgent({
     id: "off-page-agent",
     workspaceId: "b",
@@ -401,9 +401,7 @@ test("only materializes selected previews for the activity cursor", async () => 
   const second = await scenario.workspacePage(first.pageInfo.nextCursor!, "activity_at");
   expect(second.entries.map(({ id }) => id)).toEqual(["b"]);
   expect(second.entries[0]?.status).toBe("running");
-  expect(Date.parse(second.entries[0]?.statusEnteredAt ?? "")).toBeGreaterThanOrEqual(
-    transitionStartedAt,
-  );
+  expect(second.entries[0]?.statusEnteredAt).toBe("2026-03-01T12:00:00.000Z");
   expect(scenario.archiveReads).toEqual(["a", "b"]);
   expect(scenario.descriptorReads).toEqual(["a", "b"]);
 });

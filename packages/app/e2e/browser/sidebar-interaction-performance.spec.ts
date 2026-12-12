@@ -98,7 +98,7 @@ async function observeActions(cdp: CDPSession, testInfo: TestInfo) {
     if (
       gcCheckpoints &&
       results.length === 1 &&
-      /^(explorer-resize-drag|workspace-switch|history-scroll|settings-back)$/.test(action)
+      /^(explorer-resize-drag|workspace-switch|settings-back)$/.test(action)
     ) {
       await recordGcCheckpoint(action);
     }
@@ -125,72 +125,6 @@ async function point(page: Page, testId: string) {
   const bounds = await row.boundingBox();
   if (!bounds) throw new Error(`Cannot measure ${testId}`);
   return { x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2 };
-}
-
-interface HistoryOpenTiming {
-  cached: boolean;
-  searchFieldMs: number | null;
-  firstRowMs: number;
-}
-
-async function trackHistoryOpen(page: Page, rowId: string) {
-  await page.getByTestId("sidebar-sessions").evaluate((button, id) => {
-    Reflect.deleteProperty(window, "__paseoHistoryOpen");
-    button.addEventListener(
-      "click",
-      (event) => {
-        const start = event.timeStamp;
-        let searchFieldMs: number | null = null;
-        const observer = new MutationObserver(() => {
-          if (
-            searchFieldMs === null &&
-            document.querySelector('[data-testid="sessions-search-input"]')
-          ) {
-            searchFieldMs = performance.now() - start;
-          }
-          const row = document.querySelector(`[data-testid="${CSS.escape(id)}"]`);
-          if (!row) return;
-          observer.disconnect();
-          Reflect.set(window, "__paseoHistoryOpen", {
-            searchFieldMs,
-            firstRowMs: performance.now() - start,
-          });
-        });
-        observer.observe(document.body, { childList: true, subtree: true });
-      },
-      { capture: true, once: true },
-    );
-  }, rowId);
-}
-
-async function sampleHistoryNavigation(
-  page: Page,
-  agentId: string,
-  sample: (action: string, operation: () => Promise<void>) => Promise<void>,
-): Promise<HistoryOpenTiming[]> {
-  const historyButton = page.getByTestId("sidebar-sessions");
-  const rowId = `agent-row-${getServerId()}-${agentId}`;
-  const chatRow = page.getByTestId(rowId);
-  const outcomes: HistoryOpenTiming[] = [];
-  for (let index = 0; index < 4; index++) {
-    const target = await point(page, "sidebar-sessions");
-    await trackHistoryOpen(page, rowId);
-    const cached = index > 0;
-    await sample(cached ? "history-open-cached" : "history-open-first", async () => {
-      await page.mouse.click(target.x, target.y);
-      await expect(chatRow).toBeVisible();
-    });
-    const outcome = await page.evaluate(
-      () =>
-        Reflect.get(window, "__paseoHistoryOpen") as Omit<HistoryOpenTiming, "cached"> | undefined,
-    );
-    if (!outcome) throw Error("History opened without an observed row insertion");
-    outcomes.push({ cached, ...outcome });
-    await page.goBack({ waitUntil: "commit" });
-    await expect(historyButton).toBeVisible();
-    await expect(chatRow).toHaveCount(0);
-  }
-  return outcomes;
 }
 
 async function sampleSettingsNavigation(
@@ -228,7 +162,7 @@ async function sampleProjectWorkspace(
   );
   const action = page.getByTestId(actionTestId).filter({ visible: true }).first();
   const projectPoint = await point(page, projectTestId!);
-  const outside = await point(page, "sidebar-sessions");
+  const outside = await point(page, "sidebar-settings");
   for (let index = 0; index < 4; index++) {
     await page.mouse.move(outside.x, outside.y);
     await expect(action).toHaveCSS("opacity", "0");
@@ -658,7 +592,6 @@ test("profile populated sidebar interactions", async ({ page }, testInfo) => {
     }
 
     await sampleWorkspaceSwitcher(page, sample);
-    const historyOpenTimings = await sampleHistoryNavigation(page, sample);
     await sampleSettingsNavigation(page, sample);
     const globalNewWorkspaceVisibleMs = await sampleGlobalNewWorkspace(page, sample);
     await sampleProjectWorkspace(page, sample);
@@ -683,7 +616,6 @@ test("profile populated sidebar interactions", async ({ page }, testInfo) => {
         grouping: statusGrouping ? "status" : "project",
         visibleRows: targets.length,
         byAction,
-        historyOpenTimings,
         explorerResizeWidths,
         globalNewWorkspaceVisibleMs,
       },

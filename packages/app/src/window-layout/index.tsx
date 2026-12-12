@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
 import { ViewportProvider } from "@/shell-layout/viewport-provider";
 
-export { useWindowLayout, useDesktopDivisionLayout } from "./context";
+export { useWindowLayout } from "./context";
 export { WindowLayoutActions, WindowLayoutActionsHost } from "./actions";
 export { WindowLayoutSurface, WindowLayoutDivisionGap } from "./surface";
 export { useTopBand } from "./context";

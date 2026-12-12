@@ -75,7 +75,7 @@ import { useDismissKeyboardOnOpen } from "@/components/ui/keyboard-dismiss";
 import { useDismissibleOverlay } from "@/components/ui/overlay-dismissal";
 import { scrollActiveOptionIntoView } from "@/components/ui/scroll-active-option";
 import { getOverlayRoot, OverlayLayerProvider, useOverlayLayer } from "@/lib/overlay-root";
-import { density, densityIconBox } from "@/styles/density";
+import { density, densityIconBox, resolveDensity } from "@/styles/density";
 import { DensityIcon } from "@/components/ui/density-icon";
 import { buildDesktopFrameStyle } from "./combobox-frame-style";
 
@@ -609,6 +609,10 @@ function VirtualizedOptionsList({
     },
     [activeIndex],
   );
+  const rowHeight = resolveDensity(
+    { breakpoint: useIsCompactFormFactor() ? "xs" : "md" },
+    density.rowHeight,
+  );
   const virtualizer = useVirtualizer({
     count: options.length,
     getScrollElement,
@@ -617,7 +621,7 @@ function VirtualizedOptionsList({
     scrollToFn: (offset, { adjustments = 0 }, instance) => {
       if (instance.scrollElement) instance.scrollElement.scrollTop = offset + adjustments;
     },
-    estimateSize: () => density.rowHeight.md,
+    estimateSize: () => rowHeight,
     overscan: 4,
     rangeExtractor,
   });

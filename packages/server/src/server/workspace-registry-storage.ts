@@ -160,17 +160,25 @@ export class SqliteWorkspaceRegistryStorage<T> {
   readProjectActivity(projectId: string): Promise<WorkspaceActivityRecord[] | null> {
     let lastCreatedAt: string | undefined;
     return this.readActiveBatches<
-      { id: string; idMatches: number; createdAt: unknown; backgroundType: string | null },
+      {
+        id: string;
+        idMatches: number;
+        createdAt: unknown;
+        updatedAt: unknown;
+        backgroundType: string | null;
+      },
       WorkspaceActivityRecord
     >(
       `id, ${WORKSPACE_ID_MATCHES} AS idMatches,
        json_extract(record, '$.createdAt') AS createdAt,
+       json_extract(record, '$.updatedAt') AS updatedAt,
        json_type(record, '$.background') AS backgroundType`,
       projectId,
       (row) => {
         if (
           row.idMatches !== 1 ||
           typeof row.createdAt !== "string" ||
+          typeof row.updatedAt !== "string" ||
           !isWorkspaceBackgroundType(row.backgroundType)
         )
           return null;
@@ -179,6 +187,7 @@ export class SqliteWorkspaceRegistryStorage<T> {
           workspaceId: row.id,
           projectId,
           createdAt: lastCreatedAt,
+          updatedAt: row.updatedAt,
           background: row.backgroundType === "true",
         };
       },

@@ -93,6 +93,7 @@ export function candidateStatusPriority(candidate: AgentDirectoryCandidate): num
     attentionReason: agent.attentionReason,
     pendingPermissionCount: agent.pendingPermissions?.length ?? 0,
     backgroundWork: agent.backgroundWork,
+    waitingOn: agent.waitingOn,
   });
 }
 
@@ -791,9 +792,11 @@ export class AgentDirectory {
   ): Promise<AgentSnapshotPayload[]> {
     const workspaceIdFilter = input.workspaceId?.trim() || undefined;
     let candidates = await loadCandidates({
-      workspaceIds: workspaceIdFilter ? [workspaceIdFilter] : undefined,
+      workspaceIds: workspaceIdFilter
+        ? [workspaceIdFilter]
+        : input.activePlacementsByWorkspaceId?.keys(),
       labels: input.labels,
-      includeArchived: input.includeArchived,
+      includeArchived: input.activePlacementsByWorkspaceId ? false : input.includeArchived,
       includeBackground: input.includeBackground,
       includeUnavailablePersisted: input.includeUnavailablePersisted,
     });

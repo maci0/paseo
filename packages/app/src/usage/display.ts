@@ -68,7 +68,12 @@ export function useUsageDisplay(reports: readonly UsageReportEntry[]): UsagePref
     let pins: ReturnType<typeof indexUsagePins> | undefined;
     return (pin: UsagePin) => {
       pins ??= indexUsagePins(preferences, reports);
-      return pins.get(pin.sourceId)?.has(pin.windowId) ?? false;
+      const source = pins.get(pin.sourceId);
+      return (
+        ("windowId" in pin
+          ? source?.windows.has(pin.windowId)
+          : source?.balances.has(pin.balanceId)) ?? false
+      );
     };
   }, [preferences, reports]);
   const display = useMemo<UsageDisplay>(

@@ -6599,12 +6599,23 @@ export class Session {
     const cursor = cursorToken ? this.decodeAgentCursor(cursorToken, sort) : undefined;
     signal?.throwIfAborted();
     const options = { getPlacement, limit, filter, search, signal };
+    if (request.type === "fetch_agents_request") {
+      return this.listSortedFetchAgentsEntries({
+        ...options,
+        activeWorkspaces,
+        backgroundVisibility,
+        sort,
+        cursor,
+        cursorToken,
+      });
+    }
+
     const directoryFilter = {
       workspaceIds: activeWorkspaces?.keys(),
       labels: filter?.labels,
       includeArchived: activeWorkspaces ? false : filter?.includeArchived,
       includeBackground: backgroundVisibility,
-      includeUnavailablePersisted: request.type === "fetch_agent_history_request",
+      includeUnavailablePersisted: true,
     };
     const matchedEntries = await this.collectFetchAgentsEntries(
       { ...options, pager: this.agentsPager, sort, cursor },
@@ -6623,6 +6634,48 @@ export class Session {
             : null,
         prevCursor: cursorToken ?? null,
         hasMore,
+      },
+    };
+  }
+
+  private async listSortedFetchAgentsEntries(
+    input: Omit<Parameters<typeof collectAgentDirectoryPage>[0], "candidates"> & {
+      activeWorkspaces: Awaited<ReturnType<Session["listActiveProjectWorkspaces"]>> | null;
+      backgroundVisibility: BackgroundVisibility;
+      sort: SortSpec<FetchAgentsRequestSort["key"]>[];
+      cursor?: ReturnType<Session["decodeAgentCursor"]>;
+      cursorToken: string | undefined;
+    },
+  ): Promise<{ entries: FetchAgentsResponseEntry[]; pageInfo: FetchAgentsResponsePageInfo }> {
+    const { activeWorkspaces, backgroundVisibility, sort, cursor, cursorToken, ...options } = input;
+    const { filter, limit } = options;
+    const workspaceId = filter?.workspaceId?.trim();
+    const candidates = await this.listAgentPayloads({
+      workspaceIds: workspaceId ? [workspaceId] : activeWorkspaces?.keys(),
+      labels: filter?.labels,
+      includeArchived: activeWorkspaces ? false : filter?.includeArchived,
+      includeBackground: backgroundVisibility,
+    });
+    const matched = await collectAgentDirectoryPage({
+      ...options,
+      candidates: activeWorkspaces ? candidates.filter((agent) => !agent.archivedAt) : candidates,
+      limit: Infinity,
+    });
+    const afterCursor = cursor
+      ? matched.filter(({ agent }) => this.agentsPager.compareWithCursor(agent, cursor, sort) > 0)
+      : matched;
+    afterCursor.sort((left, right) => this.agentsPager.compare(left.agent, right.agent, sort));
+    const hasMore = afterCursor.length > limit;
+    const entries = afterCursor.slice(0, limit);
+    return {
+      entries,
+      pageInfo: {
+        nextCursor: hasMore
+          ? this.agentsPager.encode(entries[entries.length - 1]!.agent, sort)
+          : null,
+        prevCursor: cursorToken ?? null,
+        hasMore,
+        totalCount: matched.length,
       },
     };
   }
@@ -6772,6 +6825,8 @@ export class Session {
           return candidateUpdatedAtMs(candidate);
         case "title":
           return row.title?.toLocaleLowerCase() ?? "";
+        case "archived_at":
+          return row.archivedAt ? Date.parse(row.archivedAt) : 0;
       }
     },
   });
