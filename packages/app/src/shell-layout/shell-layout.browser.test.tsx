@@ -217,7 +217,6 @@ function SingleTabRail({ paneId, tabs }: { paneId: string; tabs: typeof TEST_TAB
         tabs={tabs}
         normalizedServerId="srv"
         normalizedWorkspaceId="ws"
-        setHoveredCloseTabKey={NOOP}
         onNavigateTab={NOOP}
         onCloseTab={NOOP}
         onCopyResumeCommand={NOOP}

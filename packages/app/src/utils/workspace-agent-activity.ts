@@ -31,6 +31,7 @@ function workspaceActivity(agent: Agent): WorkspaceAgentActivity {
     status: deriveSidebarStateBucket({
       status: workspaceAgentStatus(agent),
       backgroundWork: agent.backgroundWork,
+      waitingOn: agent.waitingOn,
       pendingPermissionCount: agent.pendingPermissions.length,
       requiresAttention: agent.requiresAttention,
       attentionReason: agent.attentionReason,

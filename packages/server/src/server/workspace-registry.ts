@@ -122,7 +122,7 @@ export type PersistedProjectRecord = z.infer<typeof PersistedProjectRecordSchema
 export type PersistedWorkspaceRecord = z.infer<typeof PersistedWorkspaceRecordSchema>;
 export type WorkspaceActivityRecord = Pick<
   PersistedWorkspaceRecord,
-  "workspaceId" | "projectId" | "createdAt" | "background"
+  "workspaceId" | "projectId" | "createdAt" | "updatedAt" | "background"
 >;
 
 export type WorkspaceObservationRecord = Pick<

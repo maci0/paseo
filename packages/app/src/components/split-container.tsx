@@ -11,9 +11,7 @@ import {
   useMemo,
   useRef,
   useState,
-  type Dispatch,
   type ReactNode,
-  type SetStateAction,
 } from "react";
 import { useStableEvent } from "@/hooks/use-stable-event";
 import { View, type LayoutChangeEvent } from "react-native";
@@ -83,7 +81,6 @@ interface SplitContainerProps {
   isWorkspaceFocused: boolean;
   uiTabs: WorkspaceTab[];
   hoveredCloseTabKey: string | null;
-  setHoveredCloseTabKey: Dispatch<SetStateAction<string | null>>;
   closingTabIds: ReadonlySet<string>;
   onNavigateTab: (tabId: string) => void;
   onCloseTab: (tabId: string) => Promise<void> | void;
@@ -175,7 +172,6 @@ export function SplitContainer({
   isWorkspaceFocused,
   uiTabs,
   hoveredCloseTabKey,
-  setHoveredCloseTabKey,
   closingTabIds,
   onNavigateTab,
   onCloseTab,
@@ -292,7 +288,6 @@ export function SplitContainer({
                 normalizedWorkspaceId={normalizedWorkspaceId}
                 isWorkspaceFocused={isWorkspaceFocused}
                 hoveredCloseTabKey={hoveredCloseTabKey}
-                setHoveredCloseTabKey={setHoveredCloseTabKey}
                 closingTabIds={closingTabIds}
                 onNavigateTab={onNavigateTab}
                 onCloseTab={onCloseTab}
@@ -432,7 +427,6 @@ function SplitNodeView({
   normalizedWorkspaceId,
   isWorkspaceFocused,
   hoveredCloseTabKey,
-  setHoveredCloseTabKey,
   closingTabIds,
   onNavigateTab,
   onCloseTab,
@@ -535,7 +529,6 @@ function SplitNodeView({
             normalizedWorkspaceId={normalizedWorkspaceId}
             isWorkspaceFocused={isWorkspaceFocused}
             hoveredCloseTabKey={hoveredCloseTabKey}
-            setHoveredCloseTabKey={setHoveredCloseTabKey}
             closingTabIds={closingTabIds}
             onNavigateTab={onNavigateTab}
             onCloseTab={onCloseTab}
@@ -604,7 +597,6 @@ function SplitNodeView({
                 normalizedWorkspaceId={normalizedWorkspaceId}
                 isWorkspaceFocused={isWorkspaceFocused}
                 hoveredCloseTabKey={hoveredCloseTabKey}
-                setHoveredCloseTabKey={setHoveredCloseTabKey}
                 closingTabIds={closingTabIds}
                 onNavigateTab={onNavigateTab}
                 onCloseTab={onCloseTab}
@@ -682,7 +674,6 @@ const SplitPaneView = memo(function SplitPaneView({
   normalizedWorkspaceId,
   isWorkspaceFocused,
   hoveredCloseTabKey,
-  setHoveredCloseTabKey,
   closingTabIds,
   onNavigateTab,
   onCloseTab,
@@ -884,7 +875,6 @@ const SplitPaneView = memo(function SplitPaneView({
                     tabs={desktopTabRowItems}
                     normalizedServerId={normalizedServerId}
                     normalizedWorkspaceId={normalizedWorkspaceId}
-                    setHoveredCloseTabKey={setHoveredCloseTabKey}
                     onNavigateTab={onNavigateTab}
                     onCloseTab={onCloseTab}
                     onCopyResumeCommand={onCopyResumeCommand}

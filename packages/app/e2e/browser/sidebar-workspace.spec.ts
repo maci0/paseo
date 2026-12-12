@@ -337,13 +337,13 @@ async function cacheSecondaryHostWorkspace(page: Page, serverId: string, workspa
 }
 
 test.describe("Sidebar workspace list", () => {
-  test("History clears only the selected workspace row and Back restores it", async ({ page }) => {
+  test("Settings clears only the selected workspace row and Back restores it", async ({ page }) => {
     const selected = await seedMockAgentWorkspace({
-      repoPrefix: "sidebar-selected-history-",
-      title: "Selected History workspace",
+      repoPrefix: "sidebar-selected-settings-",
+      title: "Selected Settings workspace",
     });
     try {
-      const other = await seedWorkspace({ repoPrefix: "sidebar-unselected-history-" });
+      const other = await seedWorkspace({ repoPrefix: "sidebar-unselected-settings-" });
       try {
         await page.setViewportSize({ width: 1440, height: 1000 });
         await openAgentRoute(page, selected);
@@ -352,8 +352,8 @@ test.describe("Sidebar workspace list", () => {
         await expect(row(selected.workspaceId)).toHaveAttribute("aria-selected", "true");
         await expect(row(other.workspaceId)).toHaveAttribute("aria-selected", "false");
 
-        await page.getByTestId("sidebar-sessions").click();
-        await expect(page.getByTestId("sessions-search-input")).toBeVisible();
+        await page.getByTestId("sidebar-settings").click();
+        await expect(page.getByText("Language", { exact: true }).first()).toBeVisible();
         await expect(row(selected.workspaceId)).toHaveAttribute("aria-selected", "false");
         await expect(row(other.workspaceId)).toHaveAttribute("aria-selected", "false");
 

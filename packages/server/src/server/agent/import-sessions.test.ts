@@ -148,15 +148,9 @@ function createImportWorkspace(
   };
 }
 
-function importListingStorage(
-  records: StoredAgentRecord[],
-): Pick<AgentStorage, "visitActivePersistence" | "get"> {
+function importListingStorage(records: StoredAgentRecord[]): Pick<AgentStorage, "listAll" | "get"> {
   return {
-    visitActivePersistence: async (visit) => {
-      for (const record of records) {
-        if (!record.archivedAt) visit(record);
-      }
-    },
+    listAll: async () => records,
     get: async (id) => records.find((record) => record.id === id) ?? null,
   };
 }
@@ -1593,7 +1587,6 @@ test("importProviderSession imports history once for an archived agent without s
     { type: "assistant_message", text: "Pre-existing reply", messageId: "disk-assistant-1" },
   ]);
 });
-
 
 function baselineSelectTopImportableSessions(
   sessions: readonly ManagedImportableProviderSession[],

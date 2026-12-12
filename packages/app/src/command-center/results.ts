@@ -531,8 +531,6 @@ export function buildContributionSections(
   const scoreByResult = new Map<CommandCenterContributionResult, CommandCenterScore>();
   const groupIndexById = new Map<string, number>();
   const sections: MutableContributionSection[] = [];
-  const lastScores: (CommandCenterScore | undefined)[] = [];
-  const sectionNeedsSort: boolean[] = [];
 
   for (let index = 0; index < contributions.length; index += 1) {
     const contribution = contributions[index];
@@ -568,13 +566,13 @@ export function buildContributionSections(
       }
       sectionIndex = sections.length;
       sections.push(section);
-      lastScores.push(score);
-      sectionNeedsSort.push(false);
       groupIndexById.set(contribution.group, sectionIndex);
     } else {
       section = sections[sectionIndex];
       if (score) {
-        updateSectionScore(section, sectionIndex, score, lastScores, sectionNeedsSort);
+        if (!section.score || compareCommandCenterScores(score, section.score) < 0) {
+          section.score = score;
+        }
       }
     }
 
@@ -588,17 +586,12 @@ export function buildContributionSections(
 
   // Results were pushed in registry order, so ES2019 stable sort preserves registry-index
   // tie-breaking without an auxiliary Map lookup per comparison.
-  for (let i = 0; i < sections.length; i += 1) {
-    if (sectionNeedsSort[i]) {
-      sections[i].results.sort((left, right) =>
-        compareCommandCenterScores(scoreByResult.get(left)!, scoreByResult.get(right)!),
-      );
-    }
+  for (const section of sections) {
+    section.results.sort((left, right) =>
+      compareCommandCenterScores(scoreByResult.get(left)!, scoreByResult.get(right)!),
+    );
   }
-  if (sections.length > 1) {
-    sections.sort(compareResultSections);
-  }
-  return sections;
+  return sections.sort(compareResultSections);
 }
 
 /**

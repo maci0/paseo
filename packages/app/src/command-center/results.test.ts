@@ -935,6 +935,9 @@ describe("Command Center section ordering, tie-breaking, and baseline equivalenc
         return (registryIndexById.get(left.id) ?? 0) - (registryIndexById.get(right.id) ?? 0);
       });
     }
+    for (const section of sections) {
+      for (const result of section.results) delete result.score;
+    }
     return sections.sort((left, right) => {
       if (left.band !== right.band) return left.band - right.band;
       if (left.score && right.score) {

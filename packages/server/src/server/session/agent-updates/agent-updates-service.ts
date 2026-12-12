@@ -195,7 +195,10 @@ function matchesAgentDiscoveryFilter(
 }
 
 /** `archivedOnly` implies `includeArchived`, for subscriptions as for listings. */
-function matchesArchiveState(agent: AgentSnapshotPayload, filter?: AgentUpdatesFilter): boolean {
+function matchesArchiveState(
+  agent: Pick<AgentFilterFields, "archivedAt">,
+  filter?: AgentUpdatesFilter,
+): boolean {
   if (filter?.archivedOnly) {
     return Boolean(agent.archivedAt);
   }

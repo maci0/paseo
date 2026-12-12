@@ -87,16 +87,7 @@ const workspaceResult: CommandCenterResult = {
 
 describe("CommandCenterResultRow", () => {
   it("requests the icon for a mounted workspace result", () => {
-    render(
-      <CommandCenterResultRow
-        result={workspaceResult}
-        height={48}
-        query=""
-        active={false}
-        pointerHoverEnabled={false}
-        onSelect={vi.fn()}
-      />,
-    );
+    render(<CommandCenterResultRow result={workspaceResult} height={48} onSelect={vi.fn()} />);
     expect(useProjectIcons).toHaveBeenCalledWith({ projects: [iconTarget] });
   });
 

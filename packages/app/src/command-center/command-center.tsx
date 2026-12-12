@@ -157,14 +157,6 @@ function createAgentResultAction(serverId: string) {
 
 const NO_WORKSPACE_AGENTS: readonly CommandCenterWorkspaceAgent[] = [];
 
-function createArchivedAgentAction(serverId: string, workspaceId: string) {
-  // Opening on an agent with the tab pinned is what offers Unarchive, as History does.
-  return (agentId: string) => {
-    clearCommandCenterFocusRestoreElement();
-    navigateToAgent({ serverId, agentId, workspaceId, pin: true });
-  };
-}
-
 function titledAgents(
   agents: readonly { id: string; title: string | null; provider: string }[],
 ): CommandCenterWorkspaceAgent[] {
@@ -196,23 +188,6 @@ function useWorkspaceRows(
   const hosts = useHosts();
   const workspacesArriving = useWorkspacesArriving(open, hosts);
   const showHost = hosts.length > 1;
-  const iconTargets = useMemo(
-    () =>
-      open
-        ? projects.flatMap((project) =>
-            project.hosts.flatMap((host) => {
-              const target = createProjectIconTarget({
-                projectViewKey: project.viewKey,
-                placement: { ...host, iconWorkingDir: host.repoRoot },
-              });
-              return target ? [target] : [];
-            }),
-          )
-        : [],
-    [open, projects],
-  );
-  const iconDataByProjectViewKey = useProjectIcons({ projects: iconTargets });
-
   const active = useMemo(() => {
     if (!open) {
       previousRows.current.clear();
@@ -234,12 +209,15 @@ function useWorkspaceRows(
     const agentsByWorkspace = groupWorkspaceAgents(agents);
     const rows: CommandCenterWorkspaceResult[] = [];
     for (const project of projects) {
-      const workspaceProject = {
-        viewKey: project.viewKey,
-        name: project.projectName,
-        iconDataUri: iconDataByProjectViewKey.get(project.viewKey) ?? null,
-      };
       for (const host of project.hosts) {
+        const workspaceProject = {
+          viewKey: project.viewKey,
+          name: project.projectName,
+          iconTarget: createProjectIconTarget({
+            projectViewKey: project.viewKey,
+            placement: { ...host, iconWorkingDir: host.repoRoot },
+          }),
+        };
         for (const workspace of host.workspaces) {
           if (workspace.archivingAt) continue;
           const key = `${host.serverId}:${workspace.id}`;
@@ -271,7 +249,7 @@ function useWorkspaceRows(
     }
     previousRows.current = nextRows;
     return rows;
-  }, [agents, iconDataByProjectViewKey, open, projects, showHost]);
+  }, [agents, open, projects, showHost]);
 
   const archived = useMemo(() => {
     const activeIds = new Set(active.map((row) => row.id));
@@ -284,6 +262,7 @@ function useWorkspaceRows(
         ? getProjectSummaryForHostProject(projects, workspace.serverId, workspace.projectKey)
         : undefined;
       const projectName = project?.projectName ?? workspace.projectName ?? workspace.name;
+      const projectHost = project?.hosts.find((host) => host.serverId === workspace.serverId);
       const openAgent = (agentId?: string) => {
         clearCommandCenterFocusRestoreElement();
         openArchivedWorkspace(workspace, agentId);
@@ -303,7 +282,13 @@ function useWorkspaceRows(
           project: {
             viewKey: project?.viewKey ?? `archived:${workspace.key}`,
             name: projectName,
-            iconDataUri: project ? (iconDataByProjectViewKey.get(project.viewKey) ?? null) : null,
+            iconTarget:
+              project && projectHost
+                ? createProjectIconTarget({
+                    projectViewKey: project.viewKey,
+                    placement: { ...projectHost, iconWorkingDir: projectHost.repoRoot },
+                  })
+                : null,
           },
           changeRequestNumber: null,
           activityAt: workspace.archivedAt,
@@ -316,7 +301,7 @@ function useWorkspaceRows(
         },
       ];
     });
-  }, [active, archivedWorkspaces, hosts, iconDataByProjectViewKey, projects, showHost]);
+  }, [active, archivedWorkspaces, hosts, projects, showHost]);
 
   // Opening a workspace route loads that workspace before the rest of the directory, so rows
   // are no sign that the list is complete.
@@ -916,11 +901,16 @@ function WorkspaceResultIcon({
  * Hidden from assistive tech so the fallback's initial does not prefix the row's name.
  */
 function DecorativeProjectIcon({ project }: { project: CommandCenterWorkspaceResult["project"] }) {
+  const iconTargets = useMemo(
+    () => (project.iconTarget ? [project.iconTarget] : []),
+    [project.iconTarget],
+  );
+  const iconData = useProjectIcons({ projects: iconTargets });
   const initial = projectIconPlaceholderLabelFromDisplayName(project.name).charAt(0).toUpperCase();
   return (
     <View accessibilityElementsHidden importantForAccessibility="no-hide-descendants" aria-hidden>
       <ProjectIconView
-        iconDataUri={project.iconDataUri}
+        iconDataUri={iconData.get(project.viewKey) ?? null}
         initial={initial}
         projectViewKey={project.viewKey}
         size={16}
