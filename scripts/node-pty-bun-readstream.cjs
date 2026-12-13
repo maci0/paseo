@@ -25,25 +25,117 @@ SOFTWARE.
 // Reused from maci0/dsh-bun scripts/node-pty-bun-readstream.cjs.
 const fs = require("node:fs");
 
+const DEFAULT_MIN_DELAY_MS = 1;
+const DEFAULT_MAX_DELAY_MS = 32;
+const DEFAULT_FAST_POLLS = 3;
+
 // Bun's tty stream closes the PTY on EAGAIN; retry reads without closing the master.
-exports.createReadStream = (masterFd) => {
+exports.createReadStream = (masterFd, options) => {
+  const fsImpl = options?.fs ?? fs;
+  const minDelayMs = options?.minDelayMs ?? DEFAULT_MIN_DELAY_MS;
+  const maxDelayMs = options?.maxDelayMs ?? DEFAULT_MAX_DELAY_MS;
+  const fastPolls = options?.fastPolls ?? DEFAULT_FAST_POLLS;
+  const schedule = options?.setTimeout ?? setTimeout;
+  const cancelSchedule = options?.clearTimeout ?? clearTimeout;
+
   let stream;
+  let closed = false;
+  let timer = null;
+  let pendingRead = null;
+  let pendingCallback = null;
+  let pendingBuffer = null;
+  let consecutiveEagain = 0;
+  let currentDelayMs = minDelayMs;
+
+  const resetBackoff = () => {
+    consecutiveEagain = 0;
+    currentDelayMs = minDelayMs;
+  };
+
+  const cancelPending = () => {
+    closed = true;
+    if (timer !== null) {
+      cancelSchedule(timer);
+      timer = null;
+    }
+    pendingRead = null;
+    if (pendingCallback !== null) {
+      const cb = pendingCallback;
+      const buf = pendingBuffer;
+      pendingCallback = null;
+      pendingBuffer = null;
+      cb(null, 0, buf);
+    }
+  };
+
   stream = fs.createReadStream(null, {
     fd: masterFd,
     autoClose: true,
     fs: {
-      close: fs.close,
+      close(fd, callback) {
+        cancelPending();
+        fsImpl.close(fd, callback);
+      },
       read(fd, buffer, offset, length, position, callback) {
+        pendingCallback = callback;
+        pendingBuffer = buffer;
+        const finish = (error, bytesRead, data) => {
+          if (pendingCallback === null) return;
+          const cb = pendingCallback;
+          pendingCallback = null;
+          pendingBuffer = null;
+          pendingRead = null;
+          cb(error, bytesRead, data);
+        };
         const read = () => {
-          if (stream.destroyed) return callback(null, 0, buffer);
-          fs.read(fd, buffer, offset, length, position, (error, bytesRead, data) => {
-            if (error?.code === "EAGAIN") return setTimeout(read, 10);
-            callback(error, bytesRead, data);
+          if (stream.destroyed || closed) {
+            finish(null, 0, buffer);
+            return;
+          }
+          fsImpl.read(fd, buffer, offset, length, position, (error, bytesRead, data) => {
+            if (stream.destroyed || closed) {
+              finish(null, 0, buffer);
+              return;
+            }
+            if (error?.code === "EAGAIN" || error?.code === "EWOULDBLOCK") {
+              consecutiveEagain += 1;
+              if (consecutiveEagain > fastPolls) {
+                currentDelayMs = Math.min(maxDelayMs, currentDelayMs * 2);
+              }
+              let fired = false;
+              pendingRead = read;
+              const handle = schedule(() => {
+                fired = true;
+                timer = null;
+                pendingRead = null;
+                read();
+              }, currentDelayMs);
+              if (!fired) timer = handle;
+              return;
+            }
+            if (!error && bytesRead > 0) {
+              resetBackoff();
+            }
+            finish(error, bytesRead, data);
           });
         };
         read();
       },
     },
   });
+
+  stream.once("close", cancelPending);
+  stream.wake = () => {
+    if (stream.destroyed || closed) return;
+    resetBackoff();
+    if (timer !== null) {
+      cancelSchedule(timer);
+      timer = null;
+      const read = pendingRead;
+      pendingRead = null;
+      if (read) read();
+    }
+  };
+
   return stream;
 };
