@@ -46,7 +46,11 @@ function isWhitespaceCharCode(code: number, text: string, index: number): boolea
   return WHITESPACE_RE.test(text[index]);
 }
 
-function scoreSubstringMatch(query: string, text: string): MatchScore | null {
+let matchedTier = 0;
+let matchedOffset = 0;
+let matchedSpread = -1;
+
+function matchSubstring(query: string, text: string): boolean {
   let bestTier = TIER_SUBSEQUENCE;
   let bestOffset = -1;
   let pos = 0;
@@ -60,7 +64,10 @@ function scoreSubstringMatch(query: string, text: string): MatchScore | null {
     const endPos = found + queryLen;
     if (startsAtBoundary && (endPos === textLen || !isWordCharCode(text.charCodeAt(endPos)))) {
       // Later occurrences cannot beat the first whole-word match.
-      return { tier: TIER_WHOLE_WORD, offset: found };
+      matchedTier = TIER_WHOLE_WORD;
+      matchedOffset = found;
+      matchedSpread = -1;
+      return true;
     }
     let tier = TIER_SUBSTRING;
     if (found === 0) tier = TIER_PREFIX;
@@ -71,7 +78,11 @@ function scoreSubstringMatch(query: string, text: string): MatchScore | null {
     }
     pos = found + 1;
   }
-  return bestOffset === -1 ? null : { tier: bestTier, offset: bestOffset };
+  if (bestOffset === -1) return false;
+  matchedTier = bestTier;
+  matchedOffset = bestOffset;
+  matchedSpread = -1;
+  return true;
 }
 
 /** 0 = word-boundary substring, 1 = inside-word substring, 3 = no substring match. */
@@ -90,15 +101,15 @@ function substringMatchRank(query: string, text: string): number {
   return 1;
 }
 
-function scoreSubsequenceMatch(query: string, text: string): MatchScore | null {
+function matchSubsequence(query: string, text: string): boolean {
   const queryLen = query.length;
   const first = query[0];
   let start = text.indexOf(first);
-  if (start === -1) return null;
+  if (start === -1) return false;
   const end = text.lastIndexOf(query[queryLen - 1]);
   // Even a contiguous match needs this many characters before the last possible end.
   const latestStart = end - queryLen + 1;
-  if (start > latestStart || isWhitespaceCharCode(query.charCodeAt(0), query, 0)) return null;
+  if (start > latestStart || isWhitespaceCharCode(query.charCodeAt(0), query, 0)) return false;
   while (start !== -1 && start <= latestStart) {
     let queryIndex = 1;
     let index = start + 1;
@@ -113,11 +124,14 @@ function scoreSubsequenceMatch(query: string, text: string): MatchScore | null {
       }
     }
     if (queryIndex === queryLen) {
-      return { tier: TIER_SUBSEQUENCE, offset: start, spread: index - start };
+      matchedTier = TIER_SUBSEQUENCE;
+      matchedOffset = start;
+      matchedSpread = index - start;
+      return true;
     }
     start = text.indexOf(first, index);
   }
-  return null;
+  return false;
 }
 
 function hasSubsequenceMatch(query: string, text: string): boolean {
@@ -147,72 +161,111 @@ function hasSubsequenceMatch(query: string, text: string): boolean {
   return false;
 }
 
+let editRowA = new Int32Array(64);
+let editRowB = new Int32Array(64);
+let editRowC = new Int32Array(64);
+
+function ensureEditRowCapacity(needed: number): void {
+  if (needed <= editRowA.length) return;
+  let nextSize = editRowA.length;
+  while (nextSize < needed) nextSize <<= 1;
+  editRowA = new Int32Array(nextSize);
+  editRowB = new Int32Array(nextSize);
+  editRowC = new Int32Array(nextSize);
+}
+
 /**
  * Damerau-Levenshtein distance, abandoned as soon as every cell in a row is
  * over budget. Bounding it is what keeps the fuzzy tier affordable to run
  * against every word of every candidate.
+ *
+ * When `prefixLen < wordLen`, returns the minimum distance at `wordLen` and
+ * `prefixLen` in a single DP pass (columns > `prefixLen` cannot affect
+ * `previousRow[prefixLen]`).
  */
-function boundedEditDistance(query: string, word: string, budget: number): number | null {
+function boundedEditDistance(
+  query: string,
+  haystack: string,
+  wordStart: number,
+  wordLen: number,
+  prefixLen: number,
+  budget: number,
+): number | null {
   const band = Math.floor(budget);
-  if (!(Math.abs(query.length - word.length) <= band)) return null;
+  const queryLen = query.length;
+  if (!(Math.abs(queryLen - wordLen) <= band)) return null;
 
+  ensureEditRowCapacity(wordLen + 2);
   const outside = band + 1;
-  let twoRowsBack: number[] = [];
-  let previousRow: number[] = [];
-  let currentRow: number[] = [];
-  const initialEnd = Math.min(band, word.length);
-  for (let index = 0; index <= initialEnd; index++) previousRow[index] = index;
+  let twoRowsBack = editRowA;
+  let previousRow = editRowB;
+  let currentRow = editRowC;
+  const initialEnd = Math.min(band, wordLen);
+  for (let index = 0; index <= initialEnd; index += 1) previousRow[index] = index;
   previousRow[initialEnd + 1] = outside;
 
-  for (let queryIndex = 1; queryIndex <= query.length; queryIndex++) {
+  const wordBase = wordStart - 1;
+  let prevQueryCode = -1;
+  for (let queryIndex = 1; queryIndex <= queryLen; queryIndex += 1) {
     const start = Math.max(1, queryIndex - band);
-    const end = Math.min(word.length, queryIndex + band);
+    const end = Math.min(wordLen, queryIndex + band);
     // Cells outside the band already need more insertions or deletions than allowed.
     currentRow[start - 1] = start === 1 ? queryIndex : outside;
     currentRow[end + 1] = outside;
     let rowBest = queryIndex;
-    const char = query[queryIndex - 1];
-    for (let wordIndex = start; wordIndex <= end; wordIndex++) {
-      const substitutionCost = char === word[wordIndex - 1] ? 0 : 1;
-      let cost = Math.min(
-        currentRow[wordIndex - 1] + 1,
-        previousRow[wordIndex] + 1,
-        previousRow[wordIndex - 1] + substitutionCost,
-      );
-      if (
-        queryIndex > 1 &&
-        wordIndex > 1 &&
-        char === word[wordIndex - 2] &&
-        query[queryIndex - 2] === word[wordIndex - 1]
-      ) {
-        cost = Math.min(cost, twoRowsBack[wordIndex - 2] + 1);
+    const queryCode = query.charCodeAt(queryIndex - 1);
+    let prevWordCode = start > 1 ? haystack.charCodeAt(wordBase + start - 1) : -1;
+    for (let wordIndex = start; wordIndex <= end; wordIndex += 1) {
+      const wordCode = haystack.charCodeAt(wordBase + wordIndex);
+      let cost = currentRow[wordIndex - 1] + 1;
+      const delCost = previousRow[wordIndex] + 1;
+      if (delCost < cost) cost = delCost;
+      const subCost = previousRow[wordIndex - 1] + (queryCode === wordCode ? 0 : 1);
+      if (subCost < cost) cost = subCost;
+      if (queryCode === prevWordCode && prevQueryCode === wordCode) {
+        const transCost = twoRowsBack[wordIndex - 2] + 1;
+        if (transCost < cost) cost = transCost;
       }
       currentRow[wordIndex] = cost;
-      rowBest = Math.min(rowBest, cost);
+      if (cost < rowBest) rowBest = cost;
+      prevWordCode = wordCode;
     }
     if (rowBest > band) return null;
+    prevQueryCode = queryCode;
     const reusable = twoRowsBack;
     twoRowsBack = previousRow;
     previousRow = currentRow;
     currentRow = reusable;
   }
 
-  const distance = previousRow[word.length];
+  const distance = Math.min(previousRow[wordLen], previousRow[prefixLen]);
   return distance <= band ? distance : null;
 }
 
-function transpositionDistance(query: string, word: string): number | null {
-  return isAdjacentTransposition(query, word) ? 1 : null;
-}
-
 /** True when the two differ only by one swap of neighbouring characters. */
-function isAdjacentTransposition(query: string, word: string): boolean {
-  if (query.length !== word.length) return false;
+function isAdjacentTransposition(
+  query: string,
+  haystack: string,
+  wordStart: number,
+  wordLen: number,
+): boolean {
+  const queryLen = query.length;
+  if (queryLen !== wordLen) return false;
   let index = 0;
-  while (index < query.length && query[index] === word[index]) index += 1;
-  if (index >= query.length - 1) return false;
-  if (query[index] !== word[index + 1] || query[index + 1] !== word[index]) return false;
-  return query.slice(index + 2) === word.slice(index + 2);
+  while (index < queryLen && query.charCodeAt(index) === haystack.charCodeAt(wordStart + index)) {
+    index += 1;
+  }
+  if (index >= queryLen - 1) return false;
+  if (
+    query.charCodeAt(index) !== haystack.charCodeAt(wordStart + index + 1) ||
+    query.charCodeAt(index + 1) !== haystack.charCodeAt(wordStart + index)
+  ) {
+    return false;
+  }
+  for (let rest = index + 2; rest < queryLen; rest += 1) {
+    if (query.charCodeAt(rest) !== haystack.charCodeAt(wordStart + rest)) return false;
+  }
+  return true;
 }
 
 /**
@@ -226,11 +279,15 @@ export interface FuzzyPolicy {
   transpositionsOnly: boolean;
 }
 
+const FUZZY_TRANSPOSITION_ONLY: FuzzyPolicy = { maxEdits: 1, transpositionsOnly: true };
+const FUZZY_ONE_EDIT: FuzzyPolicy = { maxEdits: 1, transpositionsOnly: false };
+const FUZZY_TWO_EDITS: FuzzyPolicy = { maxEdits: 2, transpositionsOnly: false };
+
 export function fuzzyPolicyForToken(token: string): FuzzyPolicy | null {
   if (token.length <= 3) return null;
-  if (token.length === 4) return { maxEdits: 1, transpositionsOnly: true };
-  if (token.length <= 7) return { maxEdits: 1, transpositionsOnly: false };
-  return { maxEdits: 2, transpositionsOnly: false };
+  if (token.length === 4) return FUZZY_TRANSPOSITION_ONLY;
+  if (token.length <= 7) return FUZZY_ONE_EDIT;
+  return FUZZY_TWO_EDITS;
 }
 
 /**
@@ -238,51 +295,111 @@ export function fuzzyPolicyForToken(token: string): FuzzyPolicy | null {
  * each word rather than against the whole string — otherwise a long title's
  * length difference alone would blow the budget.
  */
-function scoreFuzzyMatch(query: string, text: string, policy: FuzzyPolicy): MatchScore | null {
-  if (policy.maxEdits <= 0 || query.length <= policy.maxEdits) return null;
+function matchFuzzy(query: string, text: string, policy: FuzzyPolicy): boolean {
+  const maxEdits = policy.maxEdits;
+  const queryLen = query.length;
+  if (maxEdits <= 0 || queryLen <= maxEdits) return false;
 
-  const wordPattern = /[a-z0-9]+/g;
-  for (let match = wordPattern.exec(text); match; match = wordPattern.exec(text)) {
-    const word = match[0];
-    const prefix = word.slice(0, query.length);
-    if (policy.transpositionsOnly) {
-      const distance = transpositionDistance(query, prefix);
-      if (distance !== null) return { tier: TIER_FUZZY, offset: match.index, spread: distance };
+  const textLen = text.length;
+  const transpositionsOnly = policy.transpositionsOnly;
+  const band = Math.floor(maxEdits);
+  const minWordLen = transpositionsOnly ? queryLen : queryLen - band;
+  const maxPrefixLen = queryLen + band;
+  let pos = 0;
+
+  while (pos < textLen) {
+    while (pos < textLen && !isWordCharCode(text.charCodeAt(pos))) pos += 1;
+    if (pos >= textLen) break;
+    const wordStart = pos;
+    pos += 1;
+    while (pos < textLen && isWordCharCode(text.charCodeAt(pos))) pos += 1;
+    const wordLen = pos - wordStart;
+    if (wordLen < minWordLen) continue;
+
+    const prefixLen = wordLen < queryLen ? wordLen : queryLen;
+    if (transpositionsOnly) {
+      if (isAdjacentTransposition(query, text, wordStart, prefixLen)) {
+        matchedTier = TIER_FUZZY;
+        matchedOffset = wordStart;
+        matchedSpread = 1;
+        return true;
+      }
       continue;
     }
+
     // A longer word can only match through one of these prefixes.
-    const longest = word.slice(0, query.length + policy.maxEdits);
-    const distance = boundedEditDistance(query, longest, policy.maxEdits);
-    const prefixDistance =
-      prefix.length === longest.length ? null : boundedEditDistance(query, prefix, policy.maxEdits);
-    const best = Math.min(distance ?? Infinity, prefixDistance ?? Infinity);
+    const longestLen = wordLen < maxPrefixLen ? wordLen : maxPrefixLen;
+    const distance = boundedEditDistance(query, text, wordStart, longestLen, prefixLen, band);
     // Offset outranks edit distance, so later words cannot improve this score.
-    if (best !== Infinity) return { tier: TIER_FUZZY, offset: match.index, spread: best };
+    if (distance !== null) {
+      matchedTier = TIER_FUZZY;
+      matchedOffset = wordStart;
+      matchedSpread = distance;
+      return true;
+    }
   }
-  return null;
+  return false;
 }
 
-function scoreMatchLower(
+function hasFuzzyMatch(query: string, text: string, policy: FuzzyPolicy): boolean {
+  const maxEdits = policy.maxEdits;
+  const queryLen = query.length;
+  if (maxEdits <= 0 || queryLen <= maxEdits) return false;
+
+  const textLen = text.length;
+  const transpositionsOnly = policy.transpositionsOnly;
+  const band = Math.floor(maxEdits);
+  const minWordLen = transpositionsOnly ? queryLen : queryLen - band;
+  const maxPrefixLen = queryLen + band;
+  let pos = 0;
+
+  while (pos < textLen) {
+    while (pos < textLen && !isWordCharCode(text.charCodeAt(pos))) pos += 1;
+    if (pos >= textLen) break;
+    const wordStart = pos;
+    pos += 1;
+    while (pos < textLen && isWordCharCode(text.charCodeAt(pos))) pos += 1;
+    const wordLen = pos - wordStart;
+    if (wordLen < minWordLen) continue;
+
+    const prefixLen = wordLen < queryLen ? wordLen : queryLen;
+    if (transpositionsOnly) {
+      if (isAdjacentTransposition(query, text, wordStart, prefixLen)) return true;
+      continue;
+    }
+
+    const longestLen = wordLen < maxPrefixLen ? wordLen : maxPrefixLen;
+    if (boundedEditDistance(query, text, wordStart, longestLen, prefixLen, band) !== null) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function matchLower(
   q: string,
   t: string,
   fuzzy: FuzzyPolicy | null,
   allowSubsequence: boolean,
   maxTier: number = TIER_FUZZY,
-): MatchScore | null {
-  if (t === q) return { tier: TIER_EXACT, offset: 0 };
+): boolean {
+  if (t === q) {
+    matchedTier = TIER_EXACT;
+    matchedOffset = 0;
+    matchedSpread = -1;
+    return true;
+  }
 
-  const substring = scoreSubstringMatch(q, t);
-  if (substring) return substring;
+  if (matchSubstring(q, t)) return true;
 
   if (maxTier >= TIER_SUBSEQUENCE && allowSubsequence) {
-    const subsequence = scoreSubsequenceMatch(q, t);
-    if (subsequence) return subsequence;
+    if (matchSubsequence(q, t)) return true;
   }
 
   if (maxTier >= TIER_FUZZY && fuzzy) {
-    return scoreFuzzyMatch(q, t, fuzzy);
+    return matchFuzzy(q, t, fuzzy);
   }
-  return null;
+  return false;
 }
 
 export function scoreMatch(
@@ -291,12 +408,19 @@ export function scoreMatch(
   options: MatchOptions = {},
 ): MatchScore | null {
   if (!query) return { tier: TIER_EXACT, offset: 0 };
-  return scoreMatchLower(
-    query.toLowerCase(),
-    text.toLowerCase(),
-    options.fuzzy ?? null,
-    options.subsequence !== false,
-  );
+  if (
+    !matchLower(
+      query.toLowerCase(),
+      text.toLowerCase(),
+      options.fuzzy ?? null,
+      options.subsequence !== false,
+    )
+  ) {
+    return null;
+  }
+  return matchedSpread === -1
+    ? { tier: matchedTier, offset: matchedOffset }
+    : { tier: matchedTier, offset: matchedOffset, spread: matchedSpread };
 }
 
 interface CompactText {
@@ -308,8 +432,13 @@ function compactText(value: string): CompactText {
   let compact = "";
   const offsets: number[] = [];
   for (let index = 0; index < value.length; index += 1) {
-    if (!/[a-z0-9]/i.test(value[index])) continue;
-    compact += value[index].toLowerCase();
+    const code = value.charCodeAt(index);
+    if (
+      !((code >= 97 && code <= 122) || (code >= 48 && code <= 57) || (code >= 65 && code <= 90))
+    ) {
+      continue;
+    }
+    compact += code >= 65 && code <= 90 ? String.fromCharCode(code + 32) : value[index];
     offsets.push(index);
   }
   return { value: compact, offsets };
@@ -352,7 +481,7 @@ function mergeAdjacentRanges(indices: readonly number[]): MatchRange[] {
 
 function wordRangeAt(text: string, offset: number): MatchRange {
   let end = offset;
-  while (end < text.length && /[a-z0-9]/.test(text[end])) end += 1;
+  while (end < text.length && isWordCharCode(text.charCodeAt(end))) end += 1;
   return { start: offset, length: Math.max(end - offset, 1) };
 }
 
@@ -431,32 +560,50 @@ export interface TextFieldsOptions {
 
 const lowerFieldsScratch: string[] = [];
 
+function isBetterMatchedScore(bestTier: number, bestOffset: number, bestSpread: number): boolean {
+  if (bestTier === 7 || matchedTier < bestTier) return true;
+  if (matchedTier !== bestTier) return false;
+  if (matchedOffset !== bestOffset) return matchedOffset < bestOffset;
+  return (matchedSpread === -1 ? 0 : matchedSpread) < (bestSpread === -1 ? 0 : bestSpread);
+}
+
 function scoreSingleTokenFields(
   token: string,
   fuzzy: FuzzyPolicy | null,
   allowSubsequence: boolean,
   fields: string[],
 ): MatchScore | null {
-  let best: MatchScore | null = null;
+  let bestTier = 7;
+  let bestOffset = 0;
+  let bestSpread = -1;
   let maxTier = TIER_FUZZY;
   for (let j = 0; j < fields.length; j += 1) {
-    const score = scoreMatchLower(token, fields[j].toLowerCase(), fuzzy, allowSubsequence, maxTier);
-    if (!score) continue;
-    if (score.tier === TIER_EXACT) {
-      return { tier: TIER_EXACT, offset: score.offset, spread: score.spread ?? token.length };
+    if (!matchLower(token, fields[j].toLowerCase(), fuzzy, allowSubsequence, maxTier)) continue;
+    if (matchedTier === TIER_EXACT) {
+      return {
+        tier: TIER_EXACT,
+        offset: matchedOffset,
+        spread: matchedSpread === -1 ? token.length : matchedSpread,
+      };
     }
-    if (!best || compareMatchScores(score, best) < 0) {
-      best = score;
-      maxTier = score.tier;
+    if (isBetterMatchedScore(bestTier, bestOffset, bestSpread)) {
+      bestTier = matchedTier;
+      bestOffset = matchedOffset;
+      bestSpread = matchedSpread;
+      maxTier = matchedTier;
     }
   }
-  if (!best) return null;
-  return { tier: best.tier, offset: best.offset, spread: best.spread ?? token.length };
+  if (bestTier === 7) return null;
+  return {
+    tier: bestTier,
+    offset: bestOffset,
+    spread: bestSpread === -1 ? token.length : bestSpread,
+  };
 }
 
 function scoreTextFieldsForTokens(
   tokens: readonly string[],
-  fuzzyPolicies: readonly (FuzzyPolicy | null)[] | null,
+  typoTolerant: boolean,
   allowSubsequence: boolean,
   fields: string[],
 ): MatchScore | null {
@@ -466,9 +613,10 @@ function scoreTextFieldsForTokens(
   if (fieldCount === 0) return null;
 
   if (tokenCount === 1) {
+    const token = tokens[0];
     return scoreSingleTokenFields(
-      tokens[0],
-      fuzzyPolicies ? fuzzyPolicies[0] : null,
+      token,
+      typoTolerant ? fuzzyPolicyForToken(token) : null,
       allowSubsequence,
       fields,
     );
@@ -480,8 +628,10 @@ function scoreTextFieldsForTokens(
   let spread = 0;
   for (let i = 0; i < tokenCount; i += 1) {
     const token = tokens[i];
-    const fuzzy = fuzzyPolicies ? fuzzyPolicies[i] : null;
-    let best: MatchScore | null = null;
+    const fuzzy = typoTolerant ? fuzzyPolicyForToken(token) : null;
+    let bestTier = 7;
+    let bestOffset = 0;
+    let bestSpread = -1;
     let maxTier = TIER_FUZZY;
     for (let j = 0; j < fieldCount; j += 1) {
       let lowerField: string;
@@ -492,21 +642,24 @@ function scoreTextFieldsForTokens(
         lowerFieldsScratch[j] = lowerField;
         loweredCount = j + 1;
       }
-      const score = scoreMatchLower(token, lowerField, fuzzy, allowSubsequence, maxTier);
-      if (!score) continue;
-      if (score.tier === TIER_EXACT) {
-        best = score;
+      if (!matchLower(token, lowerField, fuzzy, allowSubsequence, maxTier)) continue;
+      if (matchedTier === TIER_EXACT) {
+        bestTier = TIER_EXACT;
+        bestOffset = matchedOffset;
+        bestSpread = matchedSpread;
         break;
       }
-      if (!best || compareMatchScores(score, best) < 0) {
-        best = score;
-        maxTier = score.tier;
+      if (isBetterMatchedScore(bestTier, bestOffset, bestSpread)) {
+        bestTier = matchedTier;
+        bestOffset = matchedOffset;
+        bestSpread = matchedSpread;
+        maxTier = matchedTier;
       }
     }
-    if (!best) return null;
-    tier += best.tier;
-    offset += best.offset;
-    spread += best.spread ?? token.length;
+    if (bestTier === 7) return null;
+    tier += bestTier;
+    offset += bestOffset;
+    spread += bestSpread === -1 ? token.length : bestSpread;
   }
   return { tier, offset, spread };
 }
@@ -519,8 +672,8 @@ export function scoreTextFields(
   const tokens = tokenizeQuery(query);
   if (tokens.length === 0) return { tier: TIER_EXACT, offset: 0, spread: 0 };
   const allowSubsequence = options.subsequence !== false;
-  const fuzzyPolicies = options.typoTolerant ? tokens.map(fuzzyPolicyForToken) : null;
-  return scoreTextFieldsForTokens(tokens, fuzzyPolicies, allowSubsequence, fields);
+  const typoTolerant = options.typoTolerant === true;
+  return scoreTextFieldsForTokens(tokens, typoTolerant, allowSubsequence, fields);
 }
 
 /** Prepare the tokens once when scoring many rows against a single query. */
@@ -531,8 +684,8 @@ export function prepareTextFieldsScorer(
   const tokens = tokenizeQuery(query);
   if (tokens.length === 0) return () => ({ tier: TIER_EXACT, offset: 0, spread: 0 });
   const allowSubsequence = options.subsequence !== false;
-  const fuzzyPolicies = options.typoTolerant ? tokens.map(fuzzyPolicyForToken) : null;
-  return (fields) => scoreTextFieldsForTokens(tokens, fuzzyPolicies, allowSubsequence, fields);
+  const typoTolerant = options.typoTolerant === true;
+  return (fields) => scoreTextFieldsForTokens(tokens, typoTolerant, allowSubsequence, fields);
 }
 
 /** Prepare once when filtering many rows without ranking them. */
@@ -578,14 +731,14 @@ function matchFieldRank(
 
   if (bestRank > 2) {
     if (allowSubsequence && hasSubsequenceMatch(lowerToken, lowerField)) return 2;
-    if (fuzzy && scoreFuzzyMatch(lowerToken, lowerField, fuzzy) !== null) return 2;
+    if (fuzzy && hasFuzzyMatch(lowerToken, lowerField, fuzzy)) return 2;
   }
   return 3;
 }
 
 function textFieldsMatchClassForTokens(
   tokens: readonly string[],
-  fuzzyPolicies: readonly (FuzzyPolicy | null)[] | null,
+  typoTolerant: boolean,
   allowSubsequence: boolean,
   fields: string[],
 ): MatchClass | null {
@@ -596,7 +749,7 @@ function textFieldsMatchClassForTokens(
 
   if (tokenCount === 1) {
     const token = tokens[0];
-    const fuzzy = fuzzyPolicies ? fuzzyPolicies[0] : null;
+    const fuzzy = typoTolerant ? fuzzyPolicyForToken(token) : null;
     let bestRank = 3;
     for (let j = 0; j < fieldCount; j += 1) {
       const rank = matchFieldRank(
@@ -618,7 +771,7 @@ function textFieldsMatchClassForTokens(
   let loosestRank = 0;
   for (let i = 0; i < tokenCount; i += 1) {
     const token = tokens[i];
-    const fuzzy = fuzzyPolicies ? fuzzyPolicies[i] : null;
+    const fuzzy = typoTolerant ? fuzzyPolicyForToken(token) : null;
     let bestRank = 3;
     for (let j = 0; j < fieldCount; j += 1) {
       let lowerField: string;
@@ -649,8 +802,8 @@ export function prepareTextFieldsMatchClass(
   const tokens = tokenizeQuery(query);
   if (tokens.length === 0) return () => "word";
   const allowSubsequence = options.subsequence !== false;
-  const fuzzyPolicies = options.typoTolerant ? tokens.map(fuzzyPolicyForToken) : null;
-  return (fields) => textFieldsMatchClassForTokens(tokens, fuzzyPolicies, allowSubsequence, fields);
+  const typoTolerant = options.typoTolerant === true;
+  return (fields) => textFieldsMatchClassForTokens(tokens, typoTolerant, allowSubsequence, fields);
 }
 
 /** The class of the query's loosest token, or null when some token matches no field. */
@@ -662,6 +815,6 @@ export function textFieldsMatchClass(
   const tokens = tokenizeQuery(query);
   if (tokens.length === 0) return "word";
   const allowSubsequence = options.subsequence !== false;
-  const fuzzyPolicies = options.typoTolerant ? tokens.map(fuzzyPolicyForToken) : null;
-  return textFieldsMatchClassForTokens(tokens, fuzzyPolicies, allowSubsequence, fields);
+  const typoTolerant = options.typoTolerant === true;
+  return textFieldsMatchClassForTokens(tokens, typoTolerant, allowSubsequence, fields);
 }

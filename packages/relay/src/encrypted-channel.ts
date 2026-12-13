@@ -563,8 +563,64 @@ export class EncryptedChannel {
   }
 }
 
+const UTF8_DECODER = new TextDecoder();
+const FATAL_UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
+
+interface NodeBufferLike {
+  byteLength(input: string, encoding: "utf8"): number;
+}
+
+function getNodeBuffer(): NodeBufferLike | undefined {
+  const candidate = (globalThis as { Buffer?: Partial<NodeBufferLike> }).Buffer;
+  return typeof candidate?.byteLength === "function" ? (candidate as NodeBufferLike) : undefined;
+}
+
+const BUFFER_COUNTS_LONE_SURROGATE_AS_3 = getNodeBuffer()?.byteLength("\uD800", "utf8") === 3;
+const STRING_IS_WELL_FORMED: ((this: string) => boolean) | undefined = (() => {
+  const fn = (String.prototype as { isWellFormed?: (this: string) => boolean }).isWellFormed;
+  return typeof fn === "function" ? fn : undefined;
+})();
+
+function measureUtf8ByteLengthFallback(value: string): number {
+  let bytes = 0;
+  for (let i = 0, len = value.length; i < len; i += 1) {
+    const unit = value.charCodeAt(i);
+    if (unit < 0x80) {
+      bytes += 1;
+    } else if (unit < 0x800) {
+      bytes += 2;
+    } else if (unit >= 0xd800 && unit <= 0xdbff && i + 1 < len) {
+      const next = value.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        i += 1;
+      } else {
+        bytes += 3;
+      }
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+function measureUtf8ByteLength(value: string): number {
+  const nodeBuffer = getNodeBuffer();
+  if (nodeBuffer !== undefined) {
+    const byteLength = nodeBuffer.byteLength(value, "utf8");
+    if (
+      BUFFER_COUNTS_LONE_SURROGATE_AS_3 ||
+      byteLength === value.length ||
+      (STRING_IS_WELL_FORMED !== undefined && STRING_IS_WELL_FORMED.call(value))
+    ) {
+      return byteLength;
+    }
+  }
+  return measureUtf8ByteLengthFallback(value);
+}
+
 function decodeTransportText(data: string | ArrayBuffer): string {
-  return typeof data === "string" ? data : new TextDecoder().decode(data);
+  return typeof data === "string" ? data : UTF8_DECODER.decode(data);
 }
 
 function requireArrayBuffer(data: string | ArrayBuffer): ArrayBuffer {
@@ -574,7 +630,7 @@ function requireArrayBuffer(data: string | ArrayBuffer): ArrayBuffer {
 
 function decodeLegacyPlaintext(data: ArrayBuffer): string | ArrayBuffer {
   try {
-    return new TextDecoder("utf-8", { fatal: true }).decode(data);
+    return FATAL_UTF8_DECODER.decode(data);
   } catch {
     return data;
   }
@@ -582,12 +638,12 @@ function decodeLegacyPlaintext(data: ArrayBuffer): string | ArrayBuffer {
 
 function decodePlaintext(data: ArrayBuffer, isBinary: boolean | null): string | ArrayBuffer {
   if (isBinary === true) return data;
-  if (isBinary === false) return new TextDecoder("utf-8", { fatal: true }).decode(data);
+  if (isBinary === false) return FATAL_UTF8_DECODER.decode(data);
   return decodeLegacyPlaintext(data);
 }
 
 function utf8ByteLength(data: string | ArrayBuffer): number {
-  return typeof data === "string" ? new TextEncoder().encode(data).byteLength : data.byteLength;
+  return typeof data === "string" ? measureUtf8ByteLength(data) : data.byteLength;
 }
 
 function keysEqual(a: Uint8Array, b: Uint8Array): boolean {
