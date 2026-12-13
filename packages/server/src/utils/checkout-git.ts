@@ -2786,13 +2786,16 @@ async function readUntrackedPrefix(absolutePath: string): Promise<Buffer> {
 }
 
 function isLikelyBinaryPrefix(prefix: Buffer): boolean {
+  const length = prefix.length;
+  if (length === 0) return false;
   let suspicious = 0;
-  for (const byte of prefix) {
+  for (let i = 0; i < length; i++) {
+    const byte = prefix[i]!;
     if (byte === 0) return true;
     // Treat control bytes as suspicious while allowing common whitespace.
     if (byte < 7 || (byte > 14 && byte < 32) || byte === 127) suspicious++;
   }
-  return suspicious > prefix.length * 0.3;
+  return suspicious > length * 0.3;
 }
 
 export async function inspectUntrackedFile(
@@ -3427,8 +3430,75 @@ const UNTRACKED_SHORTSTAT_MAX_FILES = 500;
 // 500 files run stat+sniff+read sequentially before; bound concurrency so a
 // large untracked tree cannot open hundreds of handles at once.
 const UNTRACKED_ADDITIONS_CONCURRENCY = 16;
+const UNTRACKED_LINE_COUNT_CHUNK_BYTES = 64 * 1024;
 
-async function countUntrackedAdditions(
+export async function countUntrackedFileLines(
+  absolutePath: string,
+  readBuffer?: Buffer,
+): Promise<number> {
+  let handle: Awaited<ReturnType<typeof openFile>> | undefined;
+  try {
+    handle = await openFile(absolutePath, "r");
+    const metadata = await handle.stat();
+    if (!metadata.isFile() || metadata.size === 0 || metadata.size > PER_FILE_DIFF_MAX_BYTES) {
+      return 0;
+    }
+
+    const buffer = readBuffer ?? Buffer.allocUnsafe(UNTRACKED_LINE_COUNT_CHUNK_BYTES);
+    const expectedSize = metadata.size;
+    let totalBytes = 0;
+    let newlines = 0;
+    let lastByte = 0;
+    let checkedPrefix = false;
+
+    while (totalBytes < expectedSize) {
+      const { bytesRead } = await handle.read(buffer, 0, buffer.length, null);
+      if (bytesRead === 0) {
+        break;
+      }
+
+      totalBytes += bytesRead;
+      if (totalBytes > PER_FILE_DIFF_MAX_BYTES) {
+        return 0;
+      }
+
+      if (!checkedPrefix) {
+        checkedPrefix = true;
+        const prefixLen =
+          bytesRead < UNTRACKED_BINARY_SNIFF_BYTES ? bytesRead : UNTRACKED_BINARY_SNIFF_BYTES;
+        if (isLikelyBinaryPrefix(buffer.subarray(0, prefixLen))) {
+          return 0;
+        }
+      }
+
+      const view = bytesRead === buffer.length ? buffer : buffer.subarray(0, bytesRead);
+      let pos = 0;
+      while (pos < bytesRead) {
+        const idx = view.indexOf(0x0a, pos);
+        if (idx === -1) {
+          break;
+        }
+        newlines++;
+        pos = idx + 1;
+      }
+      lastByte = buffer[bytesRead - 1]!;
+    }
+
+    if (totalBytes === 0) {
+      return 0;
+    }
+    return lastByte === 0x0a ? newlines : newlines + 1;
+  } catch {
+    // Skip unreadable files.
+    return 0;
+  } finally {
+    if (handle !== undefined) {
+      await handle.close().catch(() => {});
+    }
+  }
+}
+
+export async function countUntrackedAdditions(
   cwd: string,
   context?: CheckoutContext,
   throwOnGitError = false,
@@ -3442,30 +3512,23 @@ async function countUntrackedAdditions(
       },
     );
     const files = stdout.split("\0").filter(Boolean).slice(0, UNTRACKED_SHORTSTAT_MAX_FILES);
-
-    let additions = 0;
-    for (let start = 0; start < files.length; start += UNTRACKED_ADDITIONS_CONCURRENCY) {
-      const batch = files.slice(start, start + UNTRACKED_ADDITIONS_CONCURRENCY);
-      const counts = await Promise.all(
-        batch.map(async (file) => {
-          const absolutePath = resolve(cwd, file);
-          try {
-            const metadata = await statFile(absolutePath);
-            if (metadata.size > PER_FILE_DIFF_MAX_BYTES) return 0;
-            if (isLikelyBinaryPrefix(await readUntrackedPrefix(absolutePath))) return 0;
-            const content = await readFile(absolutePath, "utf-8");
-            if (content.length === 0) return 0;
-            const normalized = content.replace(/\r\n/g, "\n");
-            const lineCount = normalized.split("\n").length;
-            return normalized.endsWith("\n") ? lineCount - 1 : lineCount;
-          } catch {
-            // Skip unreadable files.
-            return 0;
-          }
-        }),
-      );
-      for (const count of counts) additions += count;
+    if (files.length === 0) {
+      return 0;
     }
+
+    const workerCount = Math.min(files.length, UNTRACKED_ADDITIONS_CONCURRENCY);
+    let nextIndex = 0;
+    let additions = 0;
+    await Promise.all(
+      Array.from({ length: workerCount }, async () => {
+        const readBuffer = Buffer.allocUnsafe(UNTRACKED_LINE_COUNT_CHUNK_BYTES);
+        while (nextIndex < files.length) {
+          const file = files[nextIndex++]!;
+          const count = await countUntrackedFileLines(resolve(cwd, file), readBuffer);
+          additions += count;
+        }
+      }),
+    );
     return additions;
   } catch (error) {
     if (throwOnGitError) {
