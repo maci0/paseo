@@ -5,8 +5,15 @@ import { describe, expect, it } from "vitest";
 import { setImmediate } from "node:timers/promises";
 import { measureMainThreadWork } from "../../test-utils/main-thread-work.js";
 import { SessionDelivery } from "../session/owned-subscriptions/index.js";
-import { highlightCode, highlightCodeWithBudget } from "@getpaseo/highlight";
 import {
+  highlightCode,
+  highlightCodeWithBudget,
+  HIGHLIGHT_MAX_SOURCE_BYTES,
+} from "@getpaseo/highlight";
+import {
+  buildFileContent,
+  exceedsSourceBudget,
+  hasOversizedLine,
   parseDiff,
   reconstructNewFile,
   reconstructOldFile,
@@ -1206,4 +1213,50 @@ it("highlights a one-line hunk from an over-budget JSON source without blocking 
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }
+});
+
+describe("diff-highlighter budget and reconstruction helpers", () => {
+  it("exceedsSourceBudget matches Buffer.byteLength across ASCII, multibyte, and surrogate boundaries", () => {
+    const exactAscii = "a".repeat(HIGHLIGHT_MAX_SOURCE_BYTES);
+    expect(exceedsSourceBudget(exactAscii)).toBe(false);
+    expect(exceedsSourceBudget(`${exactAscii}a`)).toBe(true);
+
+    // Within length * 3 <= budget fast path
+    const smallMultibyte = "é".repeat(Math.floor(HIGHLIGHT_MAX_SOURCE_BYTES / 3));
+    expect(exceedsSourceBudget(smallMultibyte)).toBe(false);
+
+    // Above length * 3 > budget: 3-byte UTF-8 chars right at and just over the byte budget
+    const maxThreeByteChars = Math.floor(HIGHLIGHT_MAX_SOURCE_BYTES / 3);
+    const threeByteAtLimit = "漢".repeat(maxThreeByteChars);
+    expect(exceedsSourceBudget(threeByteAtLimit)).toBe(
+      Buffer.byteLength(threeByteAtLimit, "utf8") > HIGHLIGHT_MAX_SOURCE_BYTES,
+    );
+    const threeByteOverLimit = "漢".repeat(maxThreeByteChars + 1);
+    expect(exceedsSourceBudget(threeByteOverLimit)).toBe(true);
+
+    // Surrogate pairs: 2 UTF-16 code units -> 4 UTF-8 bytes
+    const emojiOver = "😀".repeat(Math.floor(HIGHLIGHT_MAX_SOURCE_BYTES / 4) + 1);
+    expect(exceedsSourceBudget(emojiOver)).toBe(true);
+    const emojiUnder = "😀".repeat(Math.floor(HIGHLIGHT_MAX_SOURCE_BYTES / 4));
+    expect(exceedsSourceBudget(emojiUnder)).toBe(false);
+  });
+
+  it("hasOversizedLine detects lines strictly longer than 10,000 chars including last line and trailing newline", () => {
+    expect(hasOversizedLine("")).toBe(false);
+    expect(hasOversizedLine("a".repeat(10_000))).toBe(false);
+    expect(hasOversizedLine("a".repeat(10_001))).toBe(true);
+    expect(hasOversizedLine(`${"a".repeat(10_000)}\n${"b".repeat(10_000)}\n`)).toBe(false);
+    expect(hasOversizedLine(`${"a".repeat(10_000)}\n${"b".repeat(10_001)}`)).toBe(true);
+    expect(hasOversizedLine(`short\n${"x".repeat(10_001)}\nshort`)).toBe(true);
+  });
+
+  it("buildFileContent reconstructs unsorted and sparse line maps with blank gap lines", () => {
+    expect(buildFileContent(new Map())).toBe("");
+    const sparse = new Map<number, string>([
+      [10, "line10"],
+      [7, "line7"],
+      [9, "line9"],
+    ]);
+    expect(buildFileContent(sparse)).toBe("line7\n\nline9\nline10");
+  });
 });

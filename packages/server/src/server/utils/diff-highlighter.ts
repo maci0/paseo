@@ -524,12 +524,15 @@ export function reconstructOldFile(hunks: DiffHunk[]): Map<number, string> {
   return lines;
 }
 
-function buildFileContent(lineMap: Map<number, string>): string {
+export function buildFileContent(lineMap: Map<number, string>): string {
   if (lineMap.size === 0) return "";
 
-  const lineNumbers = Array.from(lineMap.keys()).sort((a, b) => a - b);
-  const minLine = lineNumbers[0];
-  const maxLine = lineNumbers[lineNumbers.length - 1];
+  let minLine = Infinity;
+  let maxLine = -Infinity;
+  for (const lineNumber of lineMap.keys()) {
+    if (lineNumber < minLine) minLine = lineNumber;
+    if (lineNumber > maxLine) maxLine = lineNumber;
+  }
 
   const lines: string[] = [];
   for (let i = minLine; i <= maxLine; i++) {
@@ -539,12 +542,16 @@ function buildFileContent(lineMap: Map<number, string>): string {
   return lines.join("\n");
 }
 
-function hasOversizedLine(content: string): boolean {
+export function hasOversizedLine(content: string): boolean {
+  const len = content.length;
+  if (len <= MAX_DIFF_HIGHLIGHT_LINE_CHARS) return false;
   let lineStart = 0;
-  for (let index = 0; index <= content.length; index++) {
-    if (index !== content.length && content.charCodeAt(index) !== 10) continue;
-    if (index - lineStart > MAX_DIFF_HIGHLIGHT_LINE_CHARS) return true;
-    lineStart = index + 1;
+  while (lineStart <= len) {
+    const newlineIndex = content.indexOf("\n", lineStart);
+    const lineEnd = newlineIndex === -1 ? len : newlineIndex;
+    if (lineEnd - lineStart > MAX_DIFF_HIGHLIGHT_LINE_CHARS) return true;
+    if (newlineIndex === -1) return false;
+    lineStart = newlineIndex + 1;
   }
   return false;
 }
@@ -575,7 +582,7 @@ async function readHighlightSource(path: string): Promise<string | null> {
     handle = await open(path, constants.O_RDONLY | constants.O_NONBLOCK);
     const stat = await handle.stat();
     if (!stat.isFile() || stat.size > HIGHLIGHT_MAX_SOURCE_BYTES) return null;
-    const buffer = Buffer.alloc(Math.min(stat.size, HIGHLIGHT_MAX_SOURCE_BYTES) + 1);
+    const buffer = Buffer.allocUnsafe(Math.min(stat.size, HIGHLIGHT_MAX_SOURCE_BYTES) + 1);
     let offset = 0;
     while (offset < buffer.length) {
       const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset, null);
@@ -591,11 +598,11 @@ async function readHighlightSource(path: string): Promise<string | null> {
   }
 }
 
-function exceedsSourceBudget(content: string): boolean {
-  return (
-    content.length > HIGHLIGHT_MAX_SOURCE_BYTES ||
-    Buffer.byteLength(content) > HIGHLIGHT_MAX_SOURCE_BYTES
-  );
+export function exceedsSourceBudget(content: string): boolean {
+  if (content.length > HIGHLIGHT_MAX_SOURCE_BYTES) return true;
+  // Each UTF-16 code unit encodes to at most 3 UTF-8 bytes (a surrogate pair is 2 code units -> 4 bytes).
+  if (content.length * 3 <= HIGHLIGHT_MAX_SOURCE_BYTES) return false;
+  return Buffer.byteLength(content, "utf8") > HIGHLIGHT_MAX_SOURCE_BYTES;
 }
 
 async function buildBudgetedReconstructedTokens(file: ParsedDiffFile, signal?: AbortSignal) {

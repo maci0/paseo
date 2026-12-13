@@ -17,6 +17,7 @@ import { foldSubagentObservations, type SubagentObservation } from "./observatio
 import {
   observeReplaySubagents,
   parseClaudeSubagentMeta,
+  readTotalTokens,
   type ClaudeReplayEntry,
   type ClaudeReplayParentFacts,
 } from "./replay-source.js";
@@ -1122,5 +1123,42 @@ describe("observeReplaySubagents indexed resolution equivalence", () => {
     const result = await expectMatchesBaseline({ subagents, parent: rootParent });
     const childC = result.observations.find((o) => o.kind === "declared" && o.id === "toolu_c");
     expect(childC).toMatchObject({ parentSubagentId: "toolu_d", title: "FreshC" });
+  });
+});
+
+describe("readTotalTokens", () => {
+  it("sums present finite counters and ignores wrong-typed or non-finite counters", () => {
+    expect(
+      readTotalTokens({
+        input_tokens: 100,
+        cache_creation_input_tokens: 250,
+        cache_read_input_tokens: 1_000,
+        output_tokens: 50,
+      }),
+    ).toBe(1_400);
+    expect(
+      readTotalTokens({
+        input_tokens: 10,
+        cache_creation_input_tokens: Number.NaN,
+        cache_read_input_tokens: Number.POSITIVE_INFINITY,
+        output_tokens: "5",
+      }),
+    ).toBe(10);
+    expect(readTotalTokens({ input_tokens: 0 })).toBe(0);
+  });
+
+  it("returns undefined for non-objects, arrays, or objects without any valid counter", () => {
+    expect(readTotalTokens(null)).toBeUndefined();
+    expect(readTotalTokens(undefined)).toBeUndefined();
+    expect(readTotalTokens([])).toBeUndefined();
+    expect(readTotalTokens({})).toBeUndefined();
+    expect(
+      readTotalTokens({
+        input_tokens: "100",
+        cache_creation_input_tokens: Number.NaN,
+        cache_read_input_tokens: Number.NEGATIVE_INFINITY,
+        output_tokens: null,
+      }),
+    ).toBeUndefined();
   });
 });
