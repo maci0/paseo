@@ -57,7 +57,7 @@ import type {
   PluginWorktreeManagerCapabilities,
 } from "./plugin-process-protocol.js";
 import {
-  PluginProcessMessageSchema,
+  parsePluginProcessMessage,
   TunnelProviderStatusSchema,
 } from "./plugin-process-protocol.js";
 import {
@@ -1353,7 +1353,7 @@ export class PluginRuntime {
             reject(error);
           };
           child.on("message", (rawMessage) => {
-            const parsed = PluginProcessMessageSchema.safeParse(rawMessage);
+            const parsed = parsePluginProcessMessage(rawMessage);
             if (!parsed.success) {
               const error = new Error(
                 `Plugin ${pluginId} sent an invalid message: ${parsed.error.message}`,
