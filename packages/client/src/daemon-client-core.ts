@@ -1489,7 +1489,66 @@ function normalizeClientId(value: unknown): string | null {
   return trimmed.length > 0 ? trimmed : null;
 }
 
-function decodeBase64ToBytes(base64: string): Uint8Array {
+interface NodeBufferLike {
+  from(input: string, encoding: "base64"): Uint8Array;
+  byteLength(input: string, encoding: "utf8"): number;
+}
+
+function getNodeBuffer(): NodeBufferLike | undefined {
+  const candidate = (globalThis as { Buffer?: Partial<NodeBufferLike> }).Buffer;
+  return typeof candidate?.from === "function" && typeof candidate?.byteLength === "function"
+    ? (candidate as NodeBufferLike)
+    : undefined;
+}
+
+const BUFFER_COUNTS_LONE_SURROGATE_AS_3 = getNodeBuffer()?.byteLength("\uD800", "utf8") === 3;
+const STRING_IS_WELL_FORMED: ((this: string) => boolean) | undefined = (() => {
+  const fn = (String.prototype as { isWellFormed?: (this: string) => boolean }).isWellFormed;
+  return typeof fn === "function" ? fn : undefined;
+})();
+const SHARED_TEXT_ENCODER = new TextEncoder();
+
+function toOwnedUint8Array(bytes: Uint8Array): Uint8Array {
+  if (
+    bytes.byteOffset === 0 &&
+    bytes.byteLength === bytes.buffer.byteLength &&
+    bytes.buffer instanceof ArrayBuffer
+  ) {
+    return new Uint8Array(bytes.buffer, 0, bytes.byteLength);
+  }
+  const out = new Uint8Array(bytes.byteLength);
+  out.set(bytes);
+  return out;
+}
+
+function measureUtf8ByteLengthFallback(value: string): number {
+  let bytes = 0;
+  for (let i = 0, len = value.length; i < len; i += 1) {
+    const unit = value.charCodeAt(i);
+    if (unit < 0x80) {
+      bytes += 1;
+    } else if (unit < 0x800) {
+      bytes += 2;
+    } else if (unit >= 0xd800 && unit <= 0xdbff && i + 1 < len) {
+      const next = value.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        i += 1;
+      } else {
+        bytes += 3;
+      }
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+export function decodeBase64ToBytes(base64: string): Uint8Array {
+  const nodeBuffer = getNodeBuffer();
+  if (nodeBuffer !== undefined) {
+    return toOwnedUint8Array(nodeBuffer.from(base64, "base64"));
+  }
   const binary = globalThis.atob(base64);
   const bytes = new Uint8Array(binary.length);
   for (let index = 0; index < binary.length; index += 1) {
@@ -1503,7 +1562,7 @@ function legacyExplorerFileToBytes(file: LegacyFileExplorerFilePayload): FileRea
   if (file.encoding === "base64" && file.content) {
     bytes = decodeBase64ToBytes(file.content);
   } else if (file.encoding === "utf-8" && file.content) {
-    bytes = new TextEncoder().encode(file.content);
+    bytes = SHARED_TEXT_ENCODER.encode(file.content);
   } else {
     bytes = new Uint8Array();
   }
@@ -1546,17 +1605,39 @@ function getTransportFrameSize(frame: string | Uint8Array | ArrayBuffer): number
   return frame.byteLength;
 }
 
-function assertTransportFrameFits(frame: string | Uint8Array | ArrayBuffer): void {
+export function assertTransportFrameFits(
+  frame: string | Uint8Array | ArrayBuffer,
+  maxBytes: number = MAX_WEBSOCKET_MESSAGE_BYTES,
+): void {
   if (typeof frame !== "string") {
-    if (frame.byteLength > MAX_WEBSOCKET_MESSAGE_BYTES)
-      throw messageTooLargeError(frame.byteLength, MAX_WEBSOCKET_MESSAGE_BYTES);
+    if (frame.byteLength > maxBytes) throw messageTooLargeError(frame.byteLength, maxBytes);
     return;
   }
   // UTF-8 needs at most three bytes per UTF-16 unit, so only a string near the limit is measured.
-  if (frame.length * 3 <= MAX_WEBSOCKET_MESSAGE_BYTES) return;
-  const size = new TextEncoder().encode(frame).byteLength;
-  if (size > MAX_WEBSOCKET_MESSAGE_BYTES)
-    throw messageTooLargeError(size, MAX_WEBSOCKET_MESSAGE_BYTES);
+  if (frame.length * 3 <= maxBytes) return;
+  const nodeBuffer = getNodeBuffer();
+  if (nodeBuffer !== undefined) {
+    const byteLength = nodeBuffer.byteLength(frame, "utf8");
+    if (byteLength > maxBytes) {
+      const exactSize =
+        BUFFER_COUNTS_LONE_SURROGATE_AS_3 ||
+        (STRING_IS_WELL_FORMED !== undefined && STRING_IS_WELL_FORMED.call(frame))
+          ? byteLength
+          : measureUtf8ByteLengthFallback(frame);
+      throw messageTooLargeError(exactSize, maxBytes);
+    }
+    if (BUFFER_COUNTS_LONE_SURROGATE_AS_3 || byteLength * 2 - frame.length <= maxBytes) {
+      return;
+    }
+    if (STRING_IS_WELL_FORMED !== undefined && STRING_IS_WELL_FORMED.call(frame)) {
+      return;
+    }
+    const exactSize = measureUtf8ByteLengthFallback(frame);
+    if (exactSize > maxBytes) throw messageTooLargeError(exactSize, maxBytes);
+    return;
+  }
+  const size = measureUtf8ByteLengthFallback(frame);
+  if (size > maxBytes) throw messageTooLargeError(size, maxBytes);
 }
 
 function describeInboundTransportFrame(frame: unknown): Record<string, string> {

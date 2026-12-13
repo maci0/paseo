@@ -590,4 +590,47 @@ describe("EncryptedChannel", () => {
     expect(base64EncryptedWireByteLength(bound)).toBeLessThanOrEqual(100);
     expect(base64EncryptedWireByteLength(bound + 1)).toBeGreaterThan(100);
   });
+
+  it("measures outboundWireByteLength identically to TextEncoder with and without Buffer", () => {
+    const daemonKeyPair = generateKeyPair();
+    const transport: Transport = {
+      send: vi.fn(),
+      close: vi.fn(),
+      onmessage: null,
+      onclose: null,
+      onerror: null,
+    };
+    const channel = new EncryptedChannel(transport, {
+      role: "daemon",
+      daemonKeyPair,
+    });
+    const encoder = new TextEncoder();
+    const samples = [
+      "",
+      "hello world",
+      "café naïve résumé — über",
+      "日本語テスト 中文测试 한국어",
+      "emoji 🚀🎉👨‍👩‍👧‍👦",
+      `lone surrogates \uD800 and \uDC00`,
+    ];
+
+    for (const sample of samples) {
+      const expectedBytes = encoder.encode(sample).byteLength;
+      expect(channel.outboundWireByteLength(sample)).toBe(
+        base64EncryptedWireByteLength(expectedBytes),
+      );
+    }
+
+    vi.stubGlobal("Buffer", undefined);
+    try {
+      for (const sample of samples) {
+        const expectedBytes = encoder.encode(sample).byteLength;
+        expect(channel.outboundWireByteLength(sample)).toBe(
+          base64EncryptedWireByteLength(expectedBytes),
+        );
+      }
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });
