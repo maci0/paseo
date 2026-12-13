@@ -349,6 +349,73 @@ describe("WebSocketRuntimeMetricsWindow", () => {
     const snapshot = metrics.snapshotAndReset();
     expect(snapshot.latency).toEqual(expected.slice(0, 15));
   });
+
+  it("matches exact sorted quantile and median across small, sorted, reverse, and duplicate-heavy inputs", () => {
+    const { metrics } = createMetricsWindow();
+
+    // Exact parity across all lengths 1..32 (odd, even, small, boundary)
+    let seed = 0x51a7f00d;
+    for (let len = 1; len <= 32; len += 1) {
+      const values: number[] = [];
+      for (let i = 0; i < len; i += 1) {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+        const v = (seed >>> 16) % 100;
+        values.push(v);
+        metrics.recordOutboundBinaryFrame(v);
+        metrics.recordRequestLatency("exact", v);
+      }
+      const sorted = [...values].sort((a, b) => a - b);
+      const snap = metrics.snapshotAndReset();
+      expect(snap.bufferedAmount.p95).toBe(sorted[Math.ceil(len * 0.95) - 1]);
+      expect(snap.bufferedAmount.max).toBe(sorted[len - 1]);
+      expect(snap.latency[0]?.p50Ms).toBe(sorted[Math.floor(len / 2)]);
+    }
+
+    // Pathological quickselect distributions at full reservoir capacity (4096):
+    // all-equal, ascending, descending, and 3-value duplicate-heavy
+    const patterns: number[][] = [
+      Array.from({ length: 4096 }, () => 42),
+      Array.from({ length: 4096 }, (_, i) => i),
+      Array.from({ length: 4096 }, (_, i) => 4095 - i),
+      Array.from({ length: 4096 }, (_, i) => (i % 3) * 100),
+    ];
+    for (const values of patterns) {
+      for (const v of values) {
+        metrics.recordOutboundBinaryFrame(v);
+        metrics.recordRequestLatency("pattern", v);
+      }
+      const sorted = [...values].sort((a, b) => a - b);
+      const snap = metrics.snapshotAndReset();
+      expect(snap.bufferedAmount.p95).toBe(sorted[Math.ceil(values.length * 0.95) - 1]);
+      expect(snap.latency[0]?.p50Ms).toBe(sorted[Math.floor(values.length / 2)]);
+    }
+  });
+
+  it("handles >256 distinct timeline item types accurately with bounded string caching", () => {
+    const { metrics } = createMetricsWindow();
+    for (let i = 0; i < 300; i += 1) {
+      const itemType = `custom_type_${i}`;
+      const repeats = i === 299 ? 5 : 1;
+      for (let r = 0; r < repeats; r += 1) {
+        metrics.recordOutboundMessage(
+          agentStreamMessage({
+            agentId: "agent-1",
+            event: {
+              type: "timeline",
+              provider: "codex",
+              item: { type: itemType, text: "x" } as never,
+            },
+          }),
+          0,
+        );
+      }
+    }
+
+    const snap = metrics.snapshotAndReset();
+    expect(snap.outboundAgentStreamTypesTop[0]).toEqual(["timeline:custom_type_299", 5]);
+    expect(snap.outboundAgentStreamTypesTop).toHaveLength(20);
+    expect(snap.outboundAgentStreamAgentsTop).toEqual([["agent-1", 304]]);
+  });
 });
 
 describe("getTopCounts", () => {

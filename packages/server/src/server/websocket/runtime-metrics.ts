@@ -145,10 +145,12 @@ class BoundedSampleReservoir {
     if (sampleCount === 0) {
       return 0;
     }
-    const filled = this.samples.subarray(0, sampleCount);
-    filled.sort();
     const index = Math.ceil(sampleCount * percentile) - 1;
-    return filled[index] ?? 0;
+    if (index < 0 || index >= sampleCount) {
+      return 0;
+    }
+    quickselect(this.samples, index, 0, sampleCount - 1);
+    return this.samples[index] ?? 0;
   }
 
   median(): number {
@@ -156,9 +158,9 @@ class BoundedSampleReservoir {
     if (sampleCount === 0) {
       return 0;
     }
-    const filled = this.samples.subarray(0, sampleCount);
-    filled.sort();
-    return filled[Math.floor(sampleCount / 2)] ?? 0;
+    const index = sampleCount >>> 1;
+    quickselect(this.samples, index, 0, sampleCount - 1);
+    return this.samples[index] ?? 0;
   }
 
   reset(): void {
@@ -208,18 +210,20 @@ class BoundedSampleReservoir {
 export class WebSocketRuntimeMetricsWindow {
   private windowStartedAt: number;
   private readonly counters: WebSocketRuntimeCounters = createRuntimeCounters();
-  private readonly inboundMessageCounts = new Map<string, number>();
-  private readonly inboundSessionRequestCounts = new Map<string, number>();
-  private readonly outboundMessageCounts = new Map<string, number>();
-  private readonly outboundSessionMessageCounts = new Map<string, number>();
-  private readonly outboundAgentStreamCounts = new Map<string, number>();
-  private readonly outboundAgentStreamByAgentCounts = new Map<string, number>();
+  private readonly inboundMessageCounts = new CounterMap();
+  private readonly inboundSessionRequestCounts = new CounterMap();
+  private readonly outboundMessageCounts = new CounterMap();
+  private readonly outboundSessionMessageCounts = new CounterMap();
+  private readonly outboundAgentStreamCounts = new CounterMap();
+  private readonly outboundAgentStreamByAgentCounts = new CounterMap();
   private outboundBinaryFrameCount = 0;
   private readonly bufferedAmountSamples = new BoundedSampleReservoir(
     INITIAL_BUFFERED_RESERVOIR_CAPACITY,
     MAX_SAMPLE_RESERVOIR_CAPACITY,
   );
   private readonly requestLatencies = new Map<string, BoundedSampleReservoir>();
+  private lastLatencyType = "";
+  private lastLatencyReservoir: BoundedSampleReservoir | undefined;
 
   constructor(private readonly clock: Clock = Date.now) {
     this.windowStartedAt = this.clock();
@@ -230,22 +234,22 @@ export class WebSocketRuntimeMetricsWindow {
   }
 
   recordInboundMessage(type: string): void {
-    incrementCount(this.inboundMessageCounts, type);
+    this.inboundMessageCounts.increment(type);
   }
 
   recordInboundSessionRequest(type: string): void {
-    incrementCount(this.inboundSessionRequestCounts, type);
+    this.inboundSessionRequestCounts.increment(type);
   }
 
   recordOutboundMessage(message: WSOutboundMessage, bufferedAmount?: number): void {
     if (message.type !== "session") {
-      incrementCount(this.outboundMessageCounts, message.type);
+      this.outboundMessageCounts.increment(message.type);
       this.recordBufferedAmount(bufferedAmount);
       return;
     }
 
-    incrementCount(this.outboundMessageCounts, "session_message");
-    incrementCount(this.outboundSessionMessageCounts, message.message.type);
+    this.outboundMessageCounts.increment("session_message");
+    this.outboundSessionMessageCounts.increment(message.message.type);
 
     if (message.message.type === "agent_stream") {
       this.recordOutboundAgentStreamMessage(message.message.payload);
@@ -260,13 +264,18 @@ export class WebSocketRuntimeMetricsWindow {
   }
 
   recordRequestLatency(type: string, durationMs: number): void {
-    let latencies = this.requestLatencies.get(type);
-    if (!latencies) {
-      latencies = new BoundedSampleReservoir(
-        INITIAL_LATENCY_RESERVOIR_CAPACITY,
-        MAX_SAMPLE_RESERVOIR_CAPACITY,
-      );
-      this.requestLatencies.set(type, latencies);
+    let latencies = this.lastLatencyReservoir;
+    if (latencies === undefined || type !== this.lastLatencyType) {
+      latencies = this.requestLatencies.get(type);
+      if (!latencies) {
+        latencies = new BoundedSampleReservoir(
+          INITIAL_LATENCY_RESERVOIR_CAPACITY,
+          MAX_SAMPLE_RESERVOIR_CAPACITY,
+        );
+        this.requestLatencies.set(type, latencies);
+      }
+      this.lastLatencyType = type;
+      this.lastLatencyReservoir = latencies;
     }
     latencies.record(durationMs);
   }
@@ -276,12 +285,12 @@ export class WebSocketRuntimeMetricsWindow {
     const snapshot: WebSocketRuntimeMetricsSnapshot = {
       windowMs: Math.max(0, now - this.windowStartedAt),
       counters: { ...this.counters },
-      inboundMessageTypesTop: getTopCounts(this.inboundMessageCounts, 12),
-      inboundSessionRequestTypesTop: getTopCounts(this.inboundSessionRequestCounts, 20),
-      outboundMessageTypesTop: getTopCounts(this.outboundMessageCounts, 12),
-      outboundSessionMessageTypesTop: getTopCounts(this.outboundSessionMessageCounts, 20),
-      outboundAgentStreamTypesTop: getTopCounts(this.outboundAgentStreamCounts, 20),
-      outboundAgentStreamAgentsTop: getTopCounts(this.outboundAgentStreamByAgentCounts, 20),
+      inboundMessageTypesTop: this.inboundMessageCounts.getTop(12),
+      inboundSessionRequestTypesTop: this.inboundSessionRequestCounts.getTop(20),
+      outboundMessageTypesTop: this.outboundMessageCounts.getTop(12),
+      outboundSessionMessageTypesTop: this.outboundSessionMessageCounts.getTop(20),
+      outboundAgentStreamTypesTop: this.outboundAgentStreamCounts.getTop(20),
+      outboundAgentStreamAgentsTop: this.outboundAgentStreamByAgentCounts.getTop(20),
       outboundBinaryFrameTypesTop:
         this.outboundBinaryFrameCount > 0 ? [["binary", this.outboundBinaryFrameCount]] : [],
       bufferedAmount: this.computeBufferedAmountStats(),
@@ -296,9 +305,10 @@ export class WebSocketRuntimeMetricsWindow {
     payload: Extract<SessionOutboundMessage, { type: "agent_stream" }>["payload"],
   ): void {
     const { agentId, event } = payload;
-    const eventType = event.type === "timeline" ? `timeline:${event.item.type}` : event.type;
-    incrementCount(this.outboundAgentStreamCounts, eventType);
-    incrementCount(this.outboundAgentStreamByAgentCounts, agentId);
+    const eventType =
+      event.type === "timeline" ? getTimelineEventType(event.item.type) : event.type;
+    this.outboundAgentStreamCounts.increment(eventType);
+    this.outboundAgentStreamByAgentCounts.increment(agentId);
   }
 
   private recordBufferedAmount(bufferedAmount: number | undefined): void {
@@ -355,9 +365,7 @@ export class WebSocketRuntimeMetricsWindow {
   }
 
   private reset(windowStartedAt: number): void {
-    for (const counter of Object.keys(this.counters) as Array<keyof WebSocketRuntimeCounters>) {
-      this.counters[counter] = 0;
-    }
+    resetRuntimeCounters(this.counters);
     this.inboundMessageCounts.clear();
     this.inboundSessionRequestCounts.clear();
     this.outboundMessageCounts.clear();
@@ -367,6 +375,8 @@ export class WebSocketRuntimeMetricsWindow {
     this.outboundBinaryFrameCount = 0;
     this.bufferedAmountSamples.reset();
     this.requestLatencies.clear();
+    this.lastLatencyType = "";
+    this.lastLatencyReservoir = undefined;
     this.windowStartedAt = windowStartedAt;
   }
 }
@@ -534,8 +544,170 @@ function createRuntimeCounters(): WebSocketRuntimeCounters {
   };
 }
 
-function incrementCount(map: Map<string, number>, key: string): void {
-  map.set(key, (map.get(key) ?? 0) + 1);
+function resetRuntimeCounters(counters: WebSocketRuntimeCounters): void {
+  counters.connectedAwaitingHello = 0;
+  counters.helloResumed = 0;
+  counters.helloNew = 0;
+  counters.pendingDisconnected = 0;
+  counters.sessionDisconnectedWaitingReconnect = 0;
+  counters.sessionSocketDisconnectedAttached = 0;
+  counters.sessionCleanup = 0;
+  counters.validationFailed = 0;
+  counters.binaryBeforeHelloRejected = 0;
+  counters.pendingMessageRejectedBeforeHello = 0;
+  counters.missingConnectionForMessage = 0;
+  counters.unexpectedHelloOnActiveConnection = 0;
+  counters.relayExternalSocketAttached = 0;
+  counters.originRejected = 0;
+  counters.hostRejected = 0;
+  counters.applicationJsonRejected = 0;
+  counters.applicationBinaryRejected = 0;
+}
+
+const TIMELINE_EVENT_TYPE_CACHE_MAX_SIZE = 256;
+const timelineEventTypeCache = new Map<string, string>();
+let lastTimelineItemType = "";
+let lastTimelineEventType = "";
+
+function getTimelineEventType(itemType: string): string {
+  if (itemType === lastTimelineItemType && lastTimelineEventType !== "") {
+    return lastTimelineEventType;
+  }
+  let cached = timelineEventTypeCache.get(itemType);
+  if (cached === undefined) {
+    cached = `timeline:${itemType}`;
+    if (timelineEventTypeCache.size < TIMELINE_EVENT_TYPE_CACHE_MAX_SIZE) {
+      timelineEventTypeCache.set(itemType, cached);
+    }
+  }
+  lastTimelineItemType = itemType;
+  lastTimelineEventType = cached;
+  return cached;
+}
+
+interface CounterCell {
+  value: number;
+}
+
+/**
+ * String-keyed counter map backed by mutable cells plus a 1-slot last-key cache.
+ *
+ * - Consecutive increments on the same key hit the 1-slot cache with zero Map lookups.
+ * - Steady-state increments on existing keys perform 1 Map.get and 0 Map.set calls.
+ */
+class CounterMap {
+  private readonly map = new Map<string, CounterCell>();
+  private lastKey = "";
+  private lastCell: CounterCell | undefined;
+
+  increment(key: string): void {
+    const lastCell = this.lastCell;
+    if (lastCell !== undefined && key === this.lastKey) {
+      lastCell.value += 1;
+      return;
+    }
+    let cell = this.map.get(key);
+    if (cell === undefined) {
+      cell = { value: 1 };
+      this.map.set(key, cell);
+    } else {
+      cell.value += 1;
+    }
+    this.lastKey = key;
+    this.lastCell = cell;
+  }
+
+  getTop(limit: number): Array<[string, number]> {
+    if (limit <= 0 || this.map.size === 0) {
+      return [];
+    }
+    if (this.map.size <= limit) {
+      const entries: Array<[string, number]> = [];
+      for (const [key, cell] of this.map) {
+        entries.push([key, cell.value]);
+      }
+      entries.sort((a, b) => b[1] - a[1]);
+      return entries;
+    }
+
+    const top = new TopKMinHeap<string>(limit);
+    let order = 0;
+    for (const [key, cell] of this.map) {
+      const count = cell.value;
+      if (top.shouldAccept(count)) {
+        top.offer(key, count, order);
+      }
+      order += 1;
+    }
+    return top.extractSorted((key, count) => [key, count]);
+  }
+
+  clear(): void {
+    this.map.clear();
+    this.lastKey = "";
+    this.lastCell = undefined;
+  }
+}
+
+/**
+ * In-place O(K) expected-time selection on `Float64Array[left..right]` using
+ * median-of-3 pivot selection and Hoare 2-way partitioning (which splits
+ * duplicate-heavy inputs evenly in O(K) instead of degrading to O(K^2)).
+ */
+function quickselect(arr: Float64Array, targetIndex: number, left: number, right: number): void {
+  let lo = left;
+  let hi = right;
+
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+
+    // Sort arr[lo], arr[mid], arr[hi] so arr[lo] <= pivot <= arr[hi].
+    if (arr[mid] < arr[lo]) {
+      const tmp = arr[lo];
+      arr[lo] = arr[mid];
+      arr[mid] = tmp;
+    }
+    if (arr[hi] < arr[lo]) {
+      const tmp = arr[lo];
+      arr[lo] = arr[hi];
+      arr[hi] = tmp;
+    }
+    if (arr[hi] < arr[mid]) {
+      const tmp = arr[mid];
+      arr[mid] = arr[hi];
+      arr[hi] = tmp;
+    }
+
+    // Ranges of length 2 or 3 are now completely sorted.
+    if (hi - lo <= 2) {
+      return;
+    }
+
+    const pivot = arr[mid];
+    let i = lo;
+    let j = hi;
+
+    while (true) {
+      do {
+        i += 1;
+      } while (arr[i] < pivot);
+      do {
+        j -= 1;
+      } while (arr[j] > pivot);
+      if (i >= j) {
+        break;
+      }
+      const tmp = arr[i];
+      arr[i] = arr[j];
+      arr[j] = tmp;
+    }
+
+    if (targetIndex <= j) {
+      hi = j;
+    } else {
+      lo = j + 1;
+    }
+  }
 }
 
 export function getTopCounts(map: Map<string, number>, limit: number): Array<[string, number]> {
@@ -551,7 +723,9 @@ export function getTopCounts(map: Map<string, number>, limit: number): Array<[st
   const top = new TopKMinHeap<string>(limit);
   let order = 0;
   for (const [key, count] of map) {
-    top.offer(key, count, order);
+    if (top.shouldAccept(count)) {
+      top.offer(key, count, order);
+    }
     order += 1;
   }
   return top.extractSorted((key, count) => [key, count]);
