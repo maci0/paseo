@@ -64,10 +64,11 @@ export class ProviderLineReader {
   write(chunk: Buffer | Uint8Array | string): void {
     if (this.stopped) return;
     const buffer = toBuffer(chunk);
+    const byteLength = buffer.byteLength;
     let start = 0;
-    while (start < buffer.byteLength && !this.stopped) {
+    while (start < byteLength && !this.stopped) {
       const newline = buffer.indexOf(10, start);
-      const end = newline === -1 ? buffer.byteLength : newline;
+      const end = newline === -1 ? byteLength : newline;
       if (this.skippingOversizedLine) {
         if (newline === -1) return;
         this.skippingOversizedLine = false;
@@ -77,10 +78,17 @@ export class ProviderLineReader {
       const length = end - start;
       if (length > this.limitBytes - this.bytes) {
         const head = readLineHead([...this.parts, buffer.subarray(start, end)]);
-        this.parts = [];
+        this.parts.length = 0;
         this.bytes = 0;
         this.skippingOversizedLine = true;
         this.onLimit(new ProviderStreamLimitError(this.limitBytes, head));
+        continue;
+      }
+      if (this.bytes === 0 && newline !== -1) {
+        const lineEnd = length > 0 && buffer[end - 1] === 13 ? end - 1 : end;
+        const line = lineEnd === start ? "" : buffer.toString("utf8", start, lineEnd);
+        start = newline + 1;
+        this.onLine(line);
         continue;
       }
       if (length) this.parts.push(buffer.subarray(start, end));
@@ -94,7 +102,7 @@ export class ProviderLineReader {
   flush(): void {
     if (this.stopped) return;
     if (this.skippingOversizedLine || this.bytes === 0) {
-      this.parts = [];
+      this.parts.length = 0;
       this.bytes = 0;
       this.skippingOversizedLine = false;
       return;
@@ -104,15 +112,23 @@ export class ProviderLineReader {
 
   close(): void {
     this.stopped = true;
-    this.parts = [];
+    this.parts.length = 0;
     this.bytes = 0;
   }
 
   private emitBufferedLine(): void {
-    const line = Buffer.concat(this.parts, this.bytes).toString("utf8");
-    this.parts = [];
+    const partCount = this.parts.length;
+    if (partCount === 0) {
+      this.bytes = 0;
+      this.onLine("");
+      return;
+    }
+    const buffer = partCount === 1 ? this.parts[0]! : Buffer.concat(this.parts, this.bytes);
+    this.parts.length = 0;
     this.bytes = 0;
-    this.onLine(line.endsWith("\r") ? line.slice(0, -1) : line);
+    const byteLength = buffer.byteLength;
+    const lineEnd = byteLength > 0 && buffer[byteLength - 1] === 13 ? byteLength - 1 : byteLength;
+    this.onLine(lineEnd === 0 ? "" : buffer.toString("utf8", 0, lineEnd));
   }
 }
 
@@ -147,7 +163,7 @@ export interface BoundedNdJsonStreamOptions<TMessage> {
   }) => TMessage | undefined | Promise<TMessage | undefined>;
 }
 
-type QueuedNdJsonEntry = { kind: "line"; line: string } | { kind: "synthetic"; message: unknown };
+type QueuedNdJsonEntry = string | { kind: "synthetic"; message: unknown };
 
 /**
  * Creates a byte-bounded newline-delimited JSON stream.
@@ -194,7 +210,8 @@ export function createBoundedNdJsonStream<TMessage>(
 
   const readable = new ReadableStream<TMessage>({
     async start(controller) {
-      const queued: QueuedNdJsonEntry[] = [];
+      const queued: (QueuedNdJsonEntry | undefined)[] = [];
+      let queueHead = 0;
       let streamLimitError: ProviderStreamLimitError | null = null;
 
       const reader = input.getReader() as unknown as ReadableStreamDefaultReader<Uint8Array>;
@@ -203,7 +220,7 @@ export function createBoundedNdJsonStream<TMessage>(
       const lines = new ProviderLineReader(
         limitBytes,
         (line) => {
-          queued.push({ kind: "line", line });
+          queued.push(line);
         },
         (error) => {
           const responseId = parseOversizedJsonRpcResponseId(error.lineHead);
@@ -232,33 +249,39 @@ export function createBoundedNdJsonStream<TMessage>(
       lineReader = lines;
       const isStopped = () => cancelled || errored;
 
-      const emitEntry = async (entry: QueuedNdJsonEntry): Promise<void> => {
-        if (isStopped()) return;
-        let parsed: unknown;
-        if (entry.kind === "synthetic") {
-          parsed = entry.message;
-        } else {
-          const trimmedLine = entry.line.trim();
-          if (!trimmedLine) return;
-          try {
-            parsed = JSON.parse(trimmedLine);
-          } catch (error) {
-            await options.onInvalidJson?.({ line: trimmedLine, error, write: writeJson });
-            return;
+      const drainQueue = async (): Promise<void> => {
+        while (queueHead < queued.length && !isStopped()) {
+          const entry = queued[queueHead]!;
+          queued[queueHead] = undefined;
+          queueHead += 1;
+          let parsed: unknown;
+          if (typeof entry === "string") {
+            const trimmedLine = entry.trim();
+            if (!trimmedLine) continue;
+            try {
+              parsed = JSON.parse(trimmedLine);
+            } catch (error) {
+              if (options.onInvalidJson) {
+                await options.onInvalidJson({ line: trimmedLine, error, write: writeJson });
+              }
+              continue;
+            }
+          } else {
+            parsed = entry.message;
+          }
+          const message = options.onParsedMessage
+            ? await options.onParsedMessage({ message: parsed, write: writeJson })
+            : (parsed as TMessage);
+          if (!isStopped() && message !== undefined) {
+            controller.enqueue(message);
           }
         }
-        const message = options.onParsedMessage
-          ? await options.onParsedMessage({ message: parsed, write: writeJson })
-          : (parsed as TMessage);
-        if (!isStopped() && message !== undefined) {
-          controller.enqueue(message);
-        }
-      };
-
-      const drainQueue = async (): Promise<void> => {
-        while (queued.length > 0 && !isStopped()) {
-          const entry = queued.shift()!;
-          await emitEntry(entry);
+        if (queueHead === queued.length || isStopped()) {
+          queued.length = 0;
+          queueHead = 0;
+        } else if (queueHead >= 1024 && queueHead * 2 >= queued.length) {
+          queued.splice(0, queueHead);
+          queueHead = 0;
         }
       };
 
