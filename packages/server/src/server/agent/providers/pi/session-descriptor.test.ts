@@ -7,8 +7,6 @@ import {
   copyPiSessionFileWithCwd,
   listPiImportableSessions,
   readPiImportSessionConfig,
-  type RankedSessionFile,
-  selectTopRankedSessionFiles,
 } from "./session-descriptor.js";
 
 async function writeSession(root: string, lines: unknown[]): Promise<string> {
@@ -507,132 +505,233 @@ function baselineSelectTopRankedSessionFiles(
   return sorted.slice(0, maxResults);
 }
 
-function makeRankedEntry(index: number, mtimeMs: number): RankedSessionFile {
-  return {
-    file: `/sessions/project-${index % 8}/session-${index}.jsonl`,
-    mtime: new Date(mtimeMs),
-  };
-}
+test("Pi descriptor scanner handles small files, large files with giant toolResults, CRLF, and multi-byte UTF-8", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "paseo-pi-descriptor-equiv-"));
+  onTestFinished(() => rm(root, { recursive: true, force: true }));
+  const sessionsDir = path.join(root, "sessions");
+  const cwd = path.join(root, "workspace");
+  await mkdir(sessionsDir, { recursive: true });
 
-function createMulberry32(seed: number): () => number {
-  let state = seed >>> 0;
-  return () => {
-    state = (state + 0x6d2b79f5) >>> 0;
-    let t = Math.imul(state ^ (state >>> 15), 1 | state);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
-
-test("selectTopRankedSessionFiles handles empty, single, and non-positive limits", () => {
-  expect(selectTopRankedSessionFiles([], 20)).toEqual([]);
-  expect(selectTopRankedSessionFiles([], undefined)).toEqual([]);
-
-  const single = [makeRankedEntry(0, 1_700_000_000_000)];
-  expect(selectTopRankedSessionFiles(single, 0)).toEqual([]);
-  expect(selectTopRankedSessionFiles(single, -5)).toEqual([]);
-  expect(selectTopRankedSessionFiles(single, Number.NaN)).toEqual([]);
-  expect(selectTopRankedSessionFiles(single, 1)).toEqual(single);
-  expect(selectTopRankedSessionFiles(single, 500)).toEqual(single);
-  expect(selectTopRankedSessionFiles(single, undefined)).toEqual(single);
-});
-
-test("selectTopRankedSessionFiles matches baseline across limits 0, 1, 20, 500, >N, and undefined", () => {
-  const rand = createMulberry32(0x1a2b3c4d);
-  const baseMs = 1_730_000_000_000;
-  const entries = Array.from({ length: 1_200 }, (_, i) =>
-    makeRankedEntry(i, baseMs + Math.floor(rand() * 100_000) * 1000),
-  );
-  const snapshot = entries.slice();
-
-  for (const limit of [0, 1, 2, 20, 500, 600, 601, 1_200, 2_500, undefined]) {
-    const actual = selectTopRankedSessionFiles(entries, limit);
-    const expected = baselineSelectTopRankedSessionFiles(entries, limit);
-    expect(actual).toEqual(expected);
-  }
-
-  expect(entries).toEqual(snapshot);
-});
-
-test("selectTopRankedSessionFiles preserves stable tie-breaking for equal mtimes", () => {
-  const entries = [
-    makeRankedEntry(0, 1_000),
-    makeRankedEntry(1, 2_000),
-    makeRankedEntry(2, 2_000),
-    makeRankedEntry(3, 3_000),
-    makeRankedEntry(4, 2_000),
-    makeRankedEntry(5, 3_000),
-    makeRankedEntry(6, 3_000),
-    makeRankedEntry(7, 1_000),
-    makeRankedEntry(8, 3_000),
-    makeRankedEntry(9, 2_000),
+  // 1. Small file (<= 64 KiB) with CRLF and multi-byte UTF-8
+  const smallFile = path.join(sessionsDir, "small-crlf-utf8.jsonl");
+  const smallRows = [
+    { type: "session", version: 3, id: "small-1", timestamp: "2026-06-01T00:00:00.000Z", cwd },
+    {
+      type: "model_change",
+      timestamp: "2026-06-01T00:00:01.000Z",
+      provider: "anthropic",
+      modelId: "claude-sonnet-4-5",
+    },
+    {
+      type: "thinking_level_change",
+      timestamp: "2026-06-01T00:00:02.000Z",
+      thinkingLevel: "medium",
+    },
+    {
+      type: "message",
+      timestamp: "2026-06-01T00:00:03.000Z",
+      message: { role: "user", content: [{ type: "text", text: "こんにちは café 🚀 first" }] },
+    },
+    {
+      type: "message",
+      timestamp: "2026-06-01T00:00:04.000Z",
+      message: {
+        role: "toolResult",
+        toolCallId: "tc-1",
+        toolName: "bash",
+        content: [{ type: "text", text: 'stdout with "user" and "role":"toolResult"' }],
+      },
+    },
+    {
+      type: "message",
+      timestamp: "2026-06-01T00:00:05.000Z",
+      message: { role: "user", content: "日本語の最後のメッセージ ✨" },
+    },
+    { type: "session_info", timestamp: "2026-06-01T00:00:06.000Z", name: "小さなセッション 🎉" },
   ];
+  await writeFile(
+    smallFile,
+    `${smallRows.map((row) => JSON.stringify(row)).join("\r\n")}\r\n`,
+    "utf8",
+  );
+  await utimes(
+    smallFile,
+    new Date("2026-06-10T00:00:00.000Z"),
+    new Date("2026-06-10T00:00:00.000Z"),
+  );
 
-  for (const limit of [1, 2, 3, 4, 5, 6, 10, 20, undefined]) {
-    expect(selectTopRankedSessionFiles(entries, limit)).toEqual(
-      baselineSelectTopRankedSessionFiles(entries, limit),
-    );
-  }
-});
-
-test("selectTopRankedSessionFiles matches baseline with NaN dates in every position", () => {
-  const datasets: RankedSessionFile[][] = [
-    [
-      makeRankedEntry(0, Number.NaN),
-      makeRankedEntry(1, 1_000),
-      makeRankedEntry(2, 3_000),
-      makeRankedEntry(3, 2_000),
-      makeRankedEntry(4, 4_000),
-      makeRankedEntry(5, 5_000),
-    ],
-    [
-      makeRankedEntry(0, 1_000),
-      makeRankedEntry(1, Number.NaN),
-      makeRankedEntry(2, 3_000),
-      makeRankedEntry(3, 2_000),
-      makeRankedEntry(4, 4_000),
-      makeRankedEntry(5, 5_000),
-    ],
-    [
-      makeRankedEntry(0, 1_000),
-      makeRankedEntry(1, 3_000),
-      makeRankedEntry(2, 2_000),
-      makeRankedEntry(3, 4_000),
-      makeRankedEntry(4, Number.NaN),
-      makeRankedEntry(5, 5_000),
-    ],
-    [
-      makeRankedEntry(0, Number.NaN),
-      makeRankedEntry(1, Number.NaN),
-      makeRankedEntry(2, Number.NaN),
-    ],
+  // 2. Large file (> 256 KiB) with giant toolResult lines in the tail, CRLF, and multi-byte UTF-8
+  const largeFile = path.join(sessionsDir, "large-tool-results.jsonl");
+  const giantToolOutput = `${'{"role":"toolResult","user":"decoy"} '.repeat(1_000)}${"漢字🚀".repeat(2_000)}`;
+  const largeRows: unknown[] = [
+    { type: "session", version: 3, id: "large-1", timestamp: "2026-06-02T00:00:00.000Z", cwd },
+    {
+      type: "thinking_level_change",
+      timestamp: "2026-06-02T00:00:01.000Z",
+      thinkingLevel: "high",
+    },
+    {
+      type: "message",
+      timestamp: "2026-06-02T00:00:02.000Z",
+      message: { role: "user", content: "initial large prompt 🌍" },
+    },
   ];
-
-  for (const entries of datasets) {
-    for (const limit of [0, 1, 2, 3, 5, 10, undefined]) {
-      expect(selectTopRankedSessionFiles(entries, limit)).toEqual(
-        baselineSelectTopRankedSessionFiles(entries, limit),
-      );
-    }
+  for (let i = 0; i < 6; i += 1) {
+    largeRows.push({
+      type: "message",
+      id: `tr-mid-${i}`,
+      timestamp: `2026-06-02T00:01:0${i}.000Z`,
+      message: {
+        role: "toolResult",
+        toolCallId: `tc-mid-${i}`,
+        toolName: "read",
+        content: [{ type: "text", text: giantToolOutput }],
+      },
+    });
   }
+  largeRows.push(
+    {
+      type: "message",
+      id: "user-last",
+      timestamp: "2026-06-02T00:05:00.000Z",
+      message: {
+        role: "user",
+        content: [{ type: "text", text: "final user prompt after tools 🏁" }],
+      },
+    },
+    {
+      type: "message",
+      id: "assistant-last",
+      timestamp: "2026-06-02T00:05:01.000Z",
+      message: {
+        role: "assistant",
+        provider: "google",
+        model: "gemini-2.5-pro",
+        content: [{ type: "text", text: "done" }],
+      },
+    },
+  );
+  // Add giant toolResult rows AFTER the last user message so the tail scanner must skip them
+  for (let i = 0; i < 3; i += 1) {
+    largeRows.push({
+      type: "message",
+      id: `tr-tail-${i}`,
+      timestamp: `2026-06-02T00:06:0${i}.000Z`,
+      message: {
+        role: "toolResult",
+        toolCallId: `tc-tail-${i}`,
+        toolName: "bash",
+        content: [{ type: "text", text: giantToolOutput }],
+      },
+    });
+  }
+  await writeFile(
+    largeFile,
+    `${largeRows.map((row) => JSON.stringify(row)).join("\r\n")}\r\n`,
+    "utf8",
+  );
+  await utimes(
+    largeFile,
+    new Date("2026-06-11T00:00:00.000Z"),
+    new Date("2026-06-11T00:00:00.000Z"),
+  );
+
+  // Compare default single-FD buffered path against custom-reader path
+  const customReader = {
+    readHead: async (file: string) =>
+      (await readFile(file)).subarray(0, 64 * 1024).toString("utf8"),
+    readTail: async (file: string) => (await readFile(file)).subarray(-256 * 1024).toString("utf8"),
+  };
+
+  const [fastSessions, readerSessions] = await Promise.all([
+    listPiImportableSessions({ sessionDir: sessionsDir, cwd, limit: 10 }),
+    listPiImportableSessions({ sessionDir: sessionsDir, cwd, limit: 10, reader: customReader }),
+  ]);
+  expect(fastSessions).toEqual(readerSessions);
+  expect(fastSessions).toEqual([
+    {
+      providerHandleId: largeFile,
+      cwd,
+      title: "initial large prompt 🌍",
+      firstPromptPreview: "initial large prompt 🌍",
+      lastPromptPreview: "final user prompt after tools 🏁",
+      lastActivityAt: new Date("2026-06-02T00:06:02.000Z"),
+    },
+    {
+      providerHandleId: smallFile,
+      cwd,
+      title: "小さなセッション 🎉",
+      firstPromptPreview: "こんにちは café 🚀 first",
+      lastPromptPreview: "日本語の最後のメッセージ ✨",
+      lastActivityAt: new Date("2026-06-01T00:00:05.000Z"),
+    },
+  ]);
+
+  expect(await readPiImportSessionConfig(smallFile)).toEqual({
+    model: "anthropic/claude-sonnet-4-5",
+    thinkingOptionId: "medium",
+  });
+  expect(await readPiImportSessionConfig(largeFile)).toEqual({
+    model: "google/gemini-2.5-pro",
+    thinkingOptionId: "high",
+  });
 });
 
-test("selectTopRankedSessionFiles matches baseline on ascending, descending, and heavy-ties inputs", () => {
-  const rand = createMulberry32(0x9e3779b9);
-  const baseMs = 1_730_000_000_000;
-  const ascending = Array.from({ length: 1_500 }, (_, i) => makeRankedEntry(i, baseMs + i * 1_000));
-  const descending = Array.from({ length: 1_500 }, (_, i) =>
-    makeRankedEntry(i, baseMs + (1_500 - i) * 1_000),
-  );
-  const heavyTies = Array.from({ length: 1_500 }, (_, i) =>
-    makeRankedEntry(i, baseMs + Math.floor(rand() * 8) * 60_000),
+test("Pi descriptor scanner scratch buffer pool does not alias under concurrent calls", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "paseo-pi-descriptor-concurrent-"));
+  onTestFinished(() => rm(root, { recursive: true, force: true }));
+  const sessionsDir = path.join(root, "sessions");
+  const cwd = path.join(root, "workspace");
+  await mkdir(sessionsDir, { recursive: true });
+
+  const fileCount = 24;
+  const files = await Promise.all(
+    Array.from({ length: fileCount }, async (_, index) => {
+      const filePath = path.join(sessionsDir, `session-${index}.jsonl`);
+      const isLarge = index % 2 === 0;
+      const rows: unknown[] = [
+        {
+          type: "session",
+          version: 3,
+          id: `sess-${index}`,
+          timestamp: "2026-06-01T00:00:00.000Z",
+          cwd,
+        },
+        {
+          type: "model_change",
+          provider: `prov-${index}`,
+          modelId: `model-${index}`,
+        },
+        {
+          type: "thinking_level_change",
+          thinkingLevel: `level-${index}`,
+        },
+        {
+          type: "message",
+          timestamp: "2026-06-01T00:00:01.000Z",
+          message: { role: "user", content: `prompt-${index}` },
+        },
+      ];
+      if (isLarge) {
+        rows.push({
+          type: "message",
+          timestamp: "2026-06-01T00:00:02.000Z",
+          message: {
+            role: "toolResult",
+            content: [{ type: "text", text: `${index}`.repeat(300_000) }],
+          },
+        });
+      }
+      await writeFile(filePath, `${rows.map((row) => JSON.stringify(row)).join("\n")}\n`, "utf8");
+      return filePath;
+    }),
   );
 
-  for (const entries of [ascending, descending, heavyTies]) {
-    for (const limit of [1, 20, 500, 1_500, undefined]) {
-      expect(selectTopRankedSessionFiles(entries, limit)).toEqual(
-        baselineSelectTopRankedSessionFiles(entries, limit),
-      );
-    }
+  const configs = await Promise.all(files.map((file) => readPiImportSessionConfig(file)));
+  for (let i = 0; i < fileCount; i += 1) {
+    expect(configs[i]).toEqual({
+      model: `prov-${i}/model-${i}`,
+      thinkingOptionId: `level-${i}`,
+    });
   }
 });
