@@ -419,6 +419,230 @@ ${SIMPLE_DIFF.replaceAll("example.ts", "other.ts")
     expect(parseDiff("")).toEqual([]);
     expect(parseDiff("   ")).toEqual([]);
   });
+
+  it("parses binary diffs for modified, new, and deleted files", () => {
+    const diff = [
+      "diff --git a/assets/logo.png b/assets/logo.png",
+      "index 1111111..2222222 100644",
+      "Binary files a/assets/logo.png and b/assets/logo.png differ",
+      "diff --git a/assets/added.png b/assets/added.png",
+      "new file mode 100644",
+      "index 0000000..3333333",
+      "Binary files /dev/null and b/assets/added.png differ",
+      "diff --git a/assets/removed.png b/assets/removed.png",
+      "deleted file mode 100644",
+      "index 4444444..0000000",
+      "Binary files a/assets/removed.png and /dev/null differ",
+      "",
+    ].join("\n");
+
+    expect(parseDiff(diff)).toEqual([
+      {
+        path: "assets/logo.png",
+        isNew: false,
+        isDeleted: false,
+        additions: 0,
+        deletions: 0,
+        hunks: [],
+      },
+      {
+        path: "assets/added.png",
+        isNew: true,
+        isDeleted: false,
+        additions: 0,
+        deletions: 0,
+        hunks: [],
+      },
+      {
+        path: "assets/removed.png",
+        isNew: false,
+        isDeleted: true,
+        additions: 0,
+        deletions: 0,
+        hunks: [],
+      },
+    ]);
+  });
+
+  it("parses renamed files both with and without hunk edits", () => {
+    const diff = [
+      "diff --git a/old-pure.ts b/new-pure.ts",
+      "similarity index 100%",
+      "rename from old-pure.ts",
+      "rename to new-pure.ts",
+      "diff --git a/old-edited.ts b/new-edited.ts",
+      "similarity index 80%",
+      "rename from old-edited.ts",
+      "rename to new-edited.ts",
+      "index 1234567..abcdefg 100644",
+      "--- a/old-edited.ts",
+      "+++ b/new-edited.ts",
+      "@@ -1,2 +1,2 @@ export function renamed() {",
+      "-const a = 1;",
+      "+const a = 2;",
+      " export { a };",
+      "",
+    ].join("\n");
+
+    expect(parseDiff(diff)).toEqual([
+      {
+        path: "new-pure.ts",
+        isNew: false,
+        isDeleted: false,
+        additions: 0,
+        deletions: 0,
+        hunks: [],
+      },
+      {
+        path: "new-edited.ts",
+        isNew: false,
+        isDeleted: false,
+        additions: 1,
+        deletions: 1,
+        hunks: [
+          {
+            oldStart: 1,
+            oldCount: 2,
+            newStart: 1,
+            newCount: 2,
+            lines: [
+              { type: "header", content: "@@ -1,2 +1,2 @@" },
+              { type: "remove", content: "const a = 1;" },
+              { type: "add", content: "const a = 2;" },
+              { type: "context", content: "export { a };" },
+            ],
+          },
+        ],
+      },
+    ]);
+  });
+
+  it("ignores no-newline-at-EOF markers and parses omitted hunk counts", () => {
+    const diff = [
+      "diff --git a/eof.ts b/eof.ts",
+      "index 1234567..abcdefg 100644",
+      "--- a/eof.ts",
+      "+++ b/eof.ts",
+      "@@ -1 +1,2 @@",
+      "-old",
+      "\\ No newline at end of file",
+      "+new",
+      "+second",
+      "\\ No newline at end of file",
+      "@@ -20,2 +21 @@ function tail() {",
+      "-x",
+      "-y",
+      "+z",
+      "",
+    ].join("\n");
+
+    expect(parseDiff(diff)).toEqual([
+      {
+        path: "eof.ts",
+        isNew: false,
+        isDeleted: false,
+        additions: 3,
+        deletions: 3,
+        hunks: [
+          {
+            oldStart: 1,
+            oldCount: 1,
+            newStart: 1,
+            newCount: 2,
+            lines: [
+              { type: "header", content: "@@ -1 +1,2 @@" },
+              { type: "remove", content: "old" },
+              { type: "add", content: "new" },
+              { type: "add", content: "second" },
+            ],
+          },
+          {
+            oldStart: 20,
+            oldCount: 2,
+            newStart: 21,
+            newCount: 1,
+            lines: [
+              { type: "header", content: "@@ -20,2 +21 @@" },
+              { type: "remove", content: "x" },
+              { type: "remove", content: "y" },
+              { type: "add", content: "z" },
+            ],
+          },
+        ],
+      },
+    ]);
+  });
+
+  it("keeps prefixed diff --git lines inside hunk bodies and does not trigger header flags from body text", () => {
+    const diff = [
+      "diff --git a/docs.md b/docs.md",
+      "index 1234567..abcdefg 100644",
+      "--- a/docs.md",
+      "+++ b/docs.md",
+      "@@ -1,4 +1,6 @@",
+      " diff --git a/example.ts b/example.ts",
+      "-diff --git a/old.ts b/old.ts",
+      "+diff --git a/new.ts b/new.ts",
+      "+new file mode 100644",
+      "+deleted file mode 100644",
+      "+--- /dev/null",
+      "++++ /dev/null",
+      " end",
+      "",
+    ].join("\n");
+
+    const files = parseDiff(diff);
+    expect(files).toHaveLength(1);
+    expect(files[0]).toEqual({
+      path: "docs.md",
+      isNew: false,
+      isDeleted: false,
+      additions: 5,
+      deletions: 1,
+      hunks: [
+        {
+          oldStart: 1,
+          oldCount: 4,
+          newStart: 1,
+          newCount: 6,
+          lines: [
+            { type: "header", content: "@@ -1,4 +1,6 @@" },
+            { type: "context", content: "diff --git a/example.ts b/example.ts" },
+            { type: "remove", content: "diff --git a/old.ts b/old.ts" },
+            { type: "add", content: "diff --git a/new.ts b/new.ts" },
+            { type: "add", content: "new file mode 100644" },
+            { type: "add", content: "deleted file mode 100644" },
+            { type: "add", content: "--- /dev/null" },
+            { type: "add", content: "+++ /dev/null" },
+            { type: "context", content: "end" },
+          ],
+        },
+      ],
+    });
+  });
+
+  it("splits on unprefixed column-0 diff --git lines matching original behavior", () => {
+    const diff = [
+      "diff --git a/first.ts b/first.ts",
+      "--- a/first.ts",
+      "+++ b/first.ts",
+      "@@ -1 +1 @@",
+      "-a",
+      "+b",
+      "diff --git a/second.ts b/second.ts",
+      "--- a/second.ts",
+      "+++ b/second.ts",
+      "@@ -1 +1 @@",
+      "-c",
+      "+d",
+      "",
+    ].join("\n");
+
+    const files = parseDiff(diff);
+    expect(files.map((file) => file.path)).toEqual(["first.ts", "second.ts"]);
+    expect(files[0].additions).toBe(1);
+    expect(files[1].additions).toBe(1);
+  });
 });
 
 describe("reconstructNewFile", () => {
