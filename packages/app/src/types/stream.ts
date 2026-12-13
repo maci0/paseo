@@ -572,106 +572,362 @@ function takeMatchingTailPrompt(
   return row;
 }
 
-function mergeRetainedLifecycleItem(tail: StreamItem[], retained: StreamItem): StreamItem[] | null {
-  if (retained.kind === "plugin") {
-    return replaceTimelineIdentityItem(tail, retained);
-  }
-  if (!retained.timelineCursor) {
-    return null;
-  }
-  if (isAgentToolCallItem(retained)) {
-    const tailIndex = findExistingAgentToolCallIndex(
-      tail,
-      retained.payload.data.callId,
-      retained.turnId,
-    );
-    const existing = tail[tailIndex];
-    if (tailIndex < 0 || !existing || !isAgentToolCallItem(existing)) {
-      return null;
+export interface CanonicalUserMessageIndex {
+  readonly removedCount: number;
+  take(
+    incoming: UserMessageItem,
+    presentation?: UserMessagePresentationPolicy,
+  ): { index: number; message: UserMessageItem } | null;
+  compact(items: StreamItem[]): StreamItem[];
+}
+
+export function createCanonicalUserMessageIndex(
+  items: readonly StreamItem[],
+): CanonicalUserMessageIndex {
+  let hasAny = false;
+  let hasEmptyClientIdLegacy = false;
+  let byClientId: Map<string, number[]> | undefined;
+  let byMessageId: Map<string, number[]> | undefined;
+  let noClientByMessageId: Map<string, number[]> | undefined;
+  let legacyByClientId: Map<string, number[]> | undefined;
+  let legacyByText: Map<string, number[]> | undefined;
+
+  // Index from right to left so the lowest unconsumed index is always at the end.
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    const item = items[i];
+    if (!item || item.kind !== "user_message") continue;
+    hasAny = true;
+    if (item.clientMessageId) {
+      byClientId ??= new Map();
+      indexTailPrompt(byClientId, item.clientMessageId, i);
     }
-    const next = [...tail];
-    next[tailIndex] = mergeAgentToolCallItem(
+    if (item.messageId) {
+      byMessageId ??= new Map();
+      indexTailPrompt(byMessageId, item.messageId, i);
+      if (!item.clientMessageId) {
+        noClientByMessageId ??= new Map();
+        indexTailPrompt(noClientByMessageId, item.messageId, i);
+      }
+    } else if (item.clientMessageId !== undefined && item.messageId === undefined) {
+      if (item.clientMessageId === "") {
+        hasEmptyClientIdLegacy = true;
+      }
+      legacyByClientId ??= new Map();
+      legacyByText ??= new Map();
+      indexTailPrompt(legacyByClientId, item.clientMessageId, i);
+      indexTailPrompt(legacyByText, item.text, i);
+    }
+  }
+
+  let removed: Uint8Array | null = null;
+  let removedCount = 0;
+
+  const firstAvailable = (positions: number[] | undefined): number => {
+    if (!positions) return Infinity;
+    for (let cursor = positions.length - 1; cursor >= 0; cursor -= 1) {
+      const position = positions[cursor]!;
+      if (!removed || removed[position] === 0) {
+        return position;
+      }
+      positions.pop();
+    }
+    return Infinity;
+  };
+
+  const scanFallbackPosition = (incoming: UserMessageItem): number => {
+    for (let i = 0; i < items.length; i += 1) {
+      if (removed && removed[i] === 1) continue;
+      const candidate = items[i];
+      if (
+        candidate &&
+        candidate.kind === "user_message" &&
+        matchesUserMessage(candidate, incoming, "canonical-incoming")
+      ) {
+        return i;
+      }
+    }
+    return Infinity;
+  };
+
+  const findMatchPosition = (incoming: UserMessageItem): number => {
+    if (incoming.clientMessageId) {
+      if (hasEmptyClientIdLegacy && incoming.messageId !== undefined) {
+        return scanFallbackPosition(incoming);
+      }
+      let position = firstAvailable(byClientId?.get(incoming.clientMessageId));
+      if (incoming.messageId) {
+        const candidate = firstAvailable(noClientByMessageId?.get(incoming.messageId));
+        if (candidate < position) position = candidate;
+      }
+      return position;
+    }
+
+    let position = incoming.messageId
+      ? firstAvailable(byMessageId?.get(incoming.messageId))
+      : Infinity;
+    if (incoming.messageId !== undefined) {
+      const legacyIdPos = firstAvailable(legacyByClientId?.get(incoming.messageId));
+      if (legacyIdPos < position) position = legacyIdPos;
+      const legacyTextPos = firstAvailable(legacyByText?.get(incoming.text));
+      if (legacyTextPos < position) position = legacyTextPos;
+    }
+    return position;
+  };
+
+  return {
+    get removedCount() {
+      return removedCount;
+    },
+    take(incoming, presentation = "existing") {
+      if (!hasAny) return null;
+      const position = findMatchPosition(incoming);
+      if (position === Infinity) return null;
+      const existing = items[position];
+      if (!existing || existing.kind !== "user_message") {
+        throw new Error("User message upsert matched a non-user row");
+      }
+      if (!removed) {
+        removed = new Uint8Array(items.length);
+      }
+      removed[position] = 1;
+      removedCount += 1;
+      return {
+        index: position,
+        message: mergeUserMessage(existing, incoming, presentation),
+      };
+    },
+    compact(currentItems) {
+      if (removedCount === 0 || !removed) {
+        return currentItems;
+      }
+      const next: StreamItem[] = [];
+      for (let i = 0; i < currentItems.length; i += 1) {
+        if (removed[i] === 0) {
+          next.push(currentItems[i]!);
+        }
+      }
+      return next;
+    },
+  };
+}
+
+function agentToolCallIndexKey(callId: string, turnId: string | undefined): string {
+  return turnId ? `1:${turnId.length}:${turnId}:${callId}` : `0:${callId}`;
+}
+
+function pluginItemIndexKey(pluginId: string, pluginItemId: string): string {
+  return `${pluginId.length}:${pluginId}:${pluginItemId}`;
+}
+
+interface ReplacementTailLifecycleIndex {
+  pluginIndex?: Map<string, number>;
+  toolCallIndex?: Map<string, number>;
+  loadingCompactionIndexes?: number[];
+  loadingCompactionCursor: number;
+}
+
+function scanRetainedHeadLifecycleNeeds(retainedHead: readonly StreamItem[]): {
+  plugin: boolean;
+  toolCall: boolean;
+  compaction: boolean;
+} {
+  let plugin = false;
+  let toolCall = false;
+  let compaction = false;
+  for (let i = 0; i < retainedHead.length; i += 1) {
+    const item = retainedHead[i]!;
+    if (item.kind === "plugin") {
+      plugin = true;
+    } else if (item.timelineCursor && isAgentToolCallItem(item)) {
+      toolCall = true;
+    } else if (item.timelineCursor && item.kind === "compaction" && item.status === "completed") {
+      compaction = true;
+    }
+  }
+  return { plugin, toolCall, compaction };
+}
+
+function buildReplacementTailLifecycleIndex(
+  tail: readonly StreamItem[],
+  retainedHead: readonly StreamItem[],
+): ReplacementTailLifecycleIndex {
+  const needs = scanRetainedHeadLifecycleNeeds(retainedHead);
+  const index: ReplacementTailLifecycleIndex = { loadingCompactionCursor: 0 };
+  if (!needs.plugin && !needs.toolCall && !needs.compaction) {
+    return index;
+  }
+  if (needs.plugin) index.pluginIndex = new Map();
+  if (needs.toolCall) index.toolCallIndex = new Map();
+  if (needs.compaction) index.loadingCompactionIndexes = [];
+
+  for (let i = 0; i < tail.length; i += 1) {
+    const entry = tail[i]!;
+    if (index.pluginIndex && entry.kind === "plugin") {
+      const key = pluginItemIndexKey(entry.pluginId, entry.pluginItemId);
+      if (!index.pluginIndex.has(key)) index.pluginIndex.set(key, i);
+    } else if (index.toolCallIndex && isAgentToolCallItem(entry)) {
+      const key = agentToolCallIndexKey(entry.payload.data.callId, entry.turnId);
+      if (!index.toolCallIndex.has(key)) index.toolCallIndex.set(key, i);
+    } else if (
+      index.loadingCompactionIndexes &&
+      entry.kind === "compaction" &&
+      entry.status === "loading"
+    ) {
+      index.loadingCompactionIndexes.push(i);
+    }
+  }
+  return index;
+}
+
+function mergeRetainedPluginIntoTail(
+  tail: StreamItem[],
+  pluginIndex: Map<string, number> | undefined,
+  retained: PluginTimelineStreamItem,
+  ensureMutableTail: () => StreamItem[],
+): boolean {
+  const tailIndex = pluginIndex?.get(pluginItemIndexKey(retained.pluginId, retained.pluginItemId));
+  const existing = tailIndex !== undefined ? tail[tailIndex] : undefined;
+  if (tailIndex === undefined || !existing || existing.kind !== "plugin") return false;
+  ensureMutableTail()[tailIndex] = {
+    ...retained,
+    ...advanceTimelinePosition(existing.timelineCursor, retained.timelineCursor),
+  };
+  return true;
+}
+
+function mergeRetainedCompactionIntoTail(
+  tail: StreamItem[],
+  index: ReplacementTailLifecycleIndex,
+  retained: CompactionItem,
+  ensureMutableTail: () => StreamItem[],
+): boolean {
+  const indexes = index.loadingCompactionIndexes;
+  if (!indexes || index.loadingCompactionCursor >= indexes.length) return false;
+  const tailIndex = indexes[index.loadingCompactionCursor]!;
+  const existing = tail[tailIndex];
+  if (!existing || existing.kind !== "compaction" || existing.status !== "loading") return false;
+  ensureMutableTail()[tailIndex] = {
+    ...existing,
+    ...advanceTimelinePosition(existing.timelineCursor, retained.timelineCursor),
+    status: "completed",
+    trigger: retained.trigger ?? existing.trigger,
+    preTokens: retained.preTokens ?? existing.preTokens,
+  };
+  index.loadingCompactionCursor += 1;
+  return true;
+}
+
+function tryMergeRetainedLifecycleItemIntoTail(
+  tail: StreamItem[],
+  index: ReplacementTailLifecycleIndex,
+  retained: StreamItem,
+  ensureMutableTail: () => StreamItem[],
+): boolean {
+  if (retained.kind === "plugin") {
+    return mergeRetainedPluginIntoTail(tail, index.pluginIndex, retained, ensureMutableTail);
+  }
+  if (!retained.timelineCursor) return false;
+
+  if (isAgentToolCallItem(retained)) {
+    const tailIndex = index.toolCallIndex?.get(
+      agentToolCallIndexKey(retained.payload.data.callId, retained.turnId),
+    );
+    const existing = tailIndex !== undefined ? tail[tailIndex] : undefined;
+    if (tailIndex === undefined || !existing || !isAgentToolCallItem(existing)) return false;
+    ensureMutableTail()[tailIndex] = mergeAgentToolCallItem(
       existing,
       retained.payload.data,
       retained.timestamp,
       retained.timelineCursor,
     );
-    return next;
+    return true;
   }
+
   if (retained.kind === "todo_list") {
     const tailIndex = tail.length - 1;
     const existing = tail[tailIndex];
     if (!existing || existing.kind !== "todo_list" || existing.provider !== retained.provider) {
-      return null;
+      return false;
     }
-    const next = [...tail];
-    next[tailIndex] = {
+    ensureMutableTail()[tailIndex] = {
       ...existing,
       ...advanceTimelinePosition(existing.timelineCursor, retained.timelineCursor),
       timestamp: retained.timestamp,
       items: retained.items,
     };
-    return next;
+    return true;
   }
+
   if (retained.kind === "compaction" && retained.status === "completed") {
-    const tailIndex = tail.findIndex(
-      (item) => item.kind === "compaction" && item.status === "loading",
-    );
-    const existing = tail[tailIndex];
-    if (tailIndex < 0 || !existing || existing.kind !== "compaction") {
-      return null;
-    }
-    const next = [...tail];
-    next[tailIndex] = {
-      ...existing,
-      ...advanceTimelinePosition(existing.timelineCursor, retained.timelineCursor),
-      status: "completed",
-      trigger: retained.trigger ?? existing.trigger,
-      preTokens: retained.preTokens ?? existing.preTokens,
-    };
-    return next;
+    return mergeRetainedCompactionIntoTail(tail, index, retained, ensureMutableTail);
   }
-  return null;
+
+  return false;
 }
 
-function replaceTimelineIdentityItem(
-  items: StreamItem[],
-  retained: PluginTimelineStreamItem,
-): StreamItem[] | null {
-  const index = findExistingPluginTimelineIndex(items, retained.pluginId, retained.pluginItemId);
-  const existing = items[index];
-  if (index < 0 || !existing || existing.kind !== "plugin") return null;
-  const next = [...items];
-  next[index] = {
-    ...retained,
-    ...advanceTimelinePosition(existing.timelineCursor, retained.timelineCursor),
-  };
-  return next;
-}
-
-function reconcileReplacementHeadAgainstTail(
+export function reconcileReplacementHeadAgainstTail(
   tail: StreamItem[],
   retainedHead: StreamItem[],
 ): { tail: StreamItem[]; head: StreamItem[] } {
-  let reconciledTail = tail;
-  const reconciledHeadIndexes = new Set<number>();
-  for (const [headIndex, item] of retainedHead.entries()) {
-    const nextTail = mergeRetainedLifecycleItem(reconciledTail, item);
-    if (!nextTail) {
-      continue;
-    }
-    reconciledTail = nextTail;
-    reconciledHeadIndexes.add(headIndex);
+  if (retainedHead.length === 0) {
+    return { tail, head: retainedHead };
   }
 
-  const tailIds = new Set(reconciledTail.map((item) => item.id));
+  const tailIndex = buildReplacementTailLifecycleIndex(tail, retainedHead);
+  let reconciledTail = tail;
+  let tailCloned = false;
+  const ensureMutableTail = (): StreamItem[] => {
+    if (!tailCloned) {
+      reconciledTail = tail.slice();
+      tailCloned = true;
+    }
+    return reconciledTail;
+  };
+
+  let reconciledHeadFlags: Uint8Array | undefined;
+  let reconciledHeadCount = 0;
+  for (let headIndex = 0; headIndex < retainedHead.length; headIndex += 1) {
+    if (
+      tryMergeRetainedLifecycleItemIntoTail(
+        reconciledTail,
+        tailIndex,
+        retainedHead[headIndex]!,
+        ensureMutableTail,
+      )
+    ) {
+      reconciledHeadFlags ??= new Uint8Array(retainedHead.length);
+      reconciledHeadFlags[headIndex] = 1;
+      reconciledHeadCount += 1;
+    }
+  }
+
+  if (reconciledHeadCount === retainedHead.length) {
+    return { tail: reconciledTail, head: [] };
+  }
+
+  let tailIds: Set<string> | undefined;
+  const remainingHead: StreamItem[] = [];
+  for (let i = 0; i < retainedHead.length; i += 1) {
+    if (reconciledHeadFlags?.[i] === 1) continue;
+    const item = retainedHead[i]!;
+    if (item.kind === "assistant_message") {
+      remainingHead.push(item);
+      continue;
+    }
+    if (!tailIds) {
+      tailIds = new Set<string>();
+      for (let t = 0; t < reconciledTail.length; t += 1) {
+        tailIds.add(reconciledTail[t]!.id);
+      }
+    }
+    if (!tailIds.has(item.id)) {
+      remainingHead.push(item);
+    }
+  }
+
   return {
     tail: reconciledTail,
-    head: retainedHead.filter(
-      (item, index) =>
-        !reconciledHeadIndexes.has(index) &&
-        (item.kind === "assistant_message" || !tailIds.has(item.id)),
-    ),
+    head: remainingHead,
   };
 }
 
@@ -776,7 +1032,18 @@ function collectPendingProviderSwitches(
   head: readonly StreamItem[],
 ): Map<string, ProviderSwitchItem> {
   const byClientId = new Map<string, ProviderSwitchItem>();
-  for (const item of [...tail, ...head]) {
+  for (let i = 0; i < tail.length; i += 1) {
+    const item = tail[i]!;
+    if (
+      item.kind === "provider_switch" &&
+      item.pendingClientMessageId !== undefined &&
+      item.timelineCursor === undefined
+    ) {
+      byClientId.set(item.pendingClientMessageId, item);
+    }
+  }
+  for (let i = 0; i < head.length; i += 1) {
+    const item = head[i]!;
     if (
       item.kind === "provider_switch" &&
       item.pendingClientMessageId !== undefined &&
@@ -807,18 +1074,9 @@ function appendPendingProviderSwitchIfUncommitted(
   }
 }
 
-export function replaceWithCanonicalStream(
-  input: CanonicalStreamReplacementInput,
-): CanonicalStreamReplacementResult {
-  const sendingClientMessageIds = new Set(input.sendingClientMessageIds);
-  const pendingSwitchesByClientId = collectPendingProviderSwitches(
-    input.previousTail,
-    input.previousHead,
-  );
-  const unmatchedTailMessages: Array<UserMessageItem | undefined> = input.previousTail.filter(
-    (item): item is UserMessageItem =>
-      item.kind === "user_message" && item.clientMessageId !== undefined,
-  );
+function buildTailPromptIndex(
+  unmatchedTailMessages: readonly (UserMessageItem | undefined)[],
+): Map<string, number[]> {
   const promptIndex = new Map<string, number[]>();
   // Index from right to left so the next unconsumed position is always last.
   for (let position = unmatchedTailMessages.length - 1; position >= 0; position--) {
@@ -832,7 +1090,23 @@ export function replaceWithCanonicalStream(
       indexTailPrompt(promptIndex, `t:${row.text}`, position);
     }
   }
-  let nextHead = input.previousHead;
+  return promptIndex;
+}
+
+export function replaceWithCanonicalStream(
+  input: CanonicalStreamReplacementInput,
+): CanonicalStreamReplacementResult {
+  const sendingClientMessageIds = new Set(input.sendingClientMessageIds);
+  const pendingSwitchesByClientId = collectPendingProviderSwitches(
+    input.previousTail,
+    input.previousHead,
+  );
+  const unmatchedTailMessages: Array<UserMessageItem | undefined> = input.previousTail.filter(
+    (item): item is UserMessageItem =>
+      item.kind === "user_message" && item.clientMessageId !== undefined,
+  );
+  const promptIndex = buildTailPromptIndex(unmatchedTailMessages);
+  const headUserIndex = createCanonicalUserMessageIndex(input.previousHead);
   const nextTail: StreamItem[] = [];
   const acknowledgedClientMessageIds = new Set<string>();
 
@@ -850,15 +1124,11 @@ export function replaceWithCanonicalStream(
       continue;
     }
 
-    const headResult = produceUserMessage(nextHead, item, null, "existing");
-    if (headResult.matched) {
-      nextHead = [
-        ...headResult.items.slice(0, headResult.index),
-        ...headResult.items.slice(headResult.index + 1),
-      ];
-      nextTail.push(headResult.message);
-      if (headResult.message.clientMessageId) {
-        acknowledgedClientMessageIds.add(headResult.message.clientMessageId);
+    const headMatch = headUserIndex.take(item, "existing");
+    if (headMatch) {
+      nextTail.push(headMatch.message);
+      if (headMatch.message.clientMessageId) {
+        acknowledgedClientMessageIds.add(headMatch.message.clientMessageId);
       }
       continue;
     }
@@ -866,6 +1136,7 @@ export function replaceWithCanonicalStream(
     nextTail.push(item);
   }
 
+  const compactedHead = headUserIndex.compact(input.previousHead);
   const retainedTailMessages: UserMessageItem[] = [];
   for (const local of unmatchedTailMessages) {
     if (!local) continue;
@@ -883,7 +1154,8 @@ export function replaceWithCanonicalStream(
       retainedTailMessages.push(local);
     }
   }
-  nextHead = [...retainedTailMessages, ...nextHead];
+  const nextHead =
+    retainedTailMessages.length > 0 ? [...retainedTailMessages, ...compactedHead] : compactedHead;
 
   const replacement = preserveReplacementHead(
     nextTail,

@@ -4,6 +4,10 @@ import type { AgentTimelineItem, ToolCallDetail } from "@getpaseo/protocol/agent
 import {
   createUserMessage,
   hydrateStreamState,
+  isAgentToolCallItem,
+  mergeAgentToolCallItem,
+  streamTimelineItemIdentity,
+  upsertUserMessageAcrossStream,
   type AgentToolCallItem,
   type StreamItem,
 } from "@/types/stream";
@@ -15,6 +19,7 @@ import {
   processTimelineResponse,
   processAgentStreamEvent,
   processAgentStreamEvents,
+  reconcilePromptWindowItems,
   type ProcessTimelineResponseInput,
   type ProcessAgentStreamEventInput,
   type AgentStreamReducerEvent,
@@ -5479,5 +5484,356 @@ describe("mergeTimelineItemsBySeq and collectStreamItemIds", () => {
       const expected = baselineMerge(tail, page);
       expect(actual).toEqual(expected);
     }
+  });
+});
+
+describe("reconcilePromptWindowItems equivalence", () => {
+  function baselineMatchesProjectedRow(existing: StreamItem, incoming: StreamItem): boolean {
+    const incomingIdentity = streamTimelineItemIdentity(incoming);
+    if (incomingIdentity !== null) {
+      return streamTimelineItemIdentity(existing) === incomingIdentity;
+    }
+    if (existing.kind === "assistant_message" && incoming.kind === "assistant_message") {
+      return (
+        existing.messageId === incoming.messageId &&
+        existing.text === incoming.text &&
+        existing.timestamp.getTime() === incoming.timestamp.getTime()
+      );
+    }
+    return (
+      existing.kind === "thought" &&
+      incoming.kind === "thought" &&
+      existing.text === incoming.text &&
+      existing.timestamp.getTime() === incoming.timestamp.getTime()
+    );
+  }
+
+  function baselineReconcilePromptWindowItems(input: {
+    hydrated: StreamItem[];
+    tail: StreamItem[];
+    head: StreamItem[];
+  }) {
+    let tail = input.tail;
+    let head = input.head;
+    const page: StreamItem[] = [];
+    const acknowledgedClientMessageIds: string[] = [];
+    for (const item of input.hydrated) {
+      if (item.kind !== "user_message") {
+        const tailIndex = tail.findIndex((candidate) =>
+          baselineMatchesProjectedRow(candidate, item),
+        );
+        const headIndex =
+          tailIndex < 0
+            ? head.findIndex((candidate) => baselineMatchesProjectedRow(candidate, item))
+            : -1;
+        const lane = tailIndex >= 0 ? tail : head;
+        const index = tailIndex >= 0 ? tailIndex : headIndex;
+        const existing = lane[index];
+        if (index >= 0 && existing) {
+          const next = [...lane];
+          next[index] =
+            isAgentToolCallItem(existing) && isAgentToolCallItem(item)
+              ? mergeAgentToolCallItem(
+                  existing,
+                  item.payload.data,
+                  item.timestamp,
+                  item.timelineCursor,
+                )
+              : { ...item, id: existing.id };
+          if (tailIndex >= 0) tail = next;
+          else head = next;
+          continue;
+        }
+        page.push(item);
+        continue;
+      }
+      const reconciled = upsertUserMessageAcrossStream({
+        tail,
+        head,
+        message: item,
+        insert: "none",
+        presentation: "existing",
+      });
+      const location = reconciled.location;
+      if (!location?.matched) {
+        page.push(item);
+        continue;
+      }
+      page.push(location.message);
+      if (item.clientMessageId !== undefined) {
+        acknowledgedClientMessageIds.push(item.clientMessageId);
+      }
+      tail = reconciled.tail;
+      head = reconciled.head;
+      if (location.lane === "tail") {
+        tail = [...tail.slice(0, location.index), ...tail.slice(location.index + 1)];
+      } else {
+        head = [...head.slice(0, location.index), ...head.slice(location.index + 1)];
+      }
+    }
+    return { page, tail, head, acknowledgedClientMessageIds };
+  }
+
+  const makeTool = (
+    id: string,
+    callId: string,
+    seq: number,
+    status: "running" | "completed" = "running",
+    turnId?: string,
+  ): AgentToolCallItem => ({
+    kind: "tool_call",
+    id,
+    ...(turnId ? { turnId } : {}),
+    timelineCursor: { epoch: "epoch-1", seq, anchorSeq: seq },
+    timestamp: new Date(1_700_000_000_000 + seq * 1000),
+    payload: {
+      source: "agent",
+      data: {
+        provider: "claude",
+        callId,
+        name: "read_file",
+        status,
+        error: null,
+        detail: { type: "unknown", input: { callId }, output: null },
+      },
+    },
+  });
+
+  it("preserves duplicate identity tie-breaking and tail-before-head precedence", () => {
+    const ts = new Date(1_700_000_001_000);
+    const tail: StreamItem[] = [
+      makeTool("tool-dup-1", "call-dup", 1, "running", "turn-1"),
+      makeTool("tool-dup-2", "call-dup", 2, "running", "turn-1"),
+      {
+        kind: "plugin",
+        id: "plug-1",
+        pluginId: "p",
+        pluginItemId: "item-1",
+        itemKind: "card",
+        version: 1,
+        data: { v: 1 },
+        timestamp: ts,
+      },
+      {
+        kind: "plugin",
+        id: "plug-2",
+        pluginId: "p",
+        pluginItemId: "item-1",
+        itemKind: "card",
+        version: 1,
+        data: { v: 2 },
+        timestamp: ts,
+      },
+      { kind: "assistant_message", id: "asst-1", messageId: "m1", text: "hi", timestamp: ts },
+      { kind: "assistant_message", id: "asst-2", messageId: "m1", text: "hi", timestamp: ts },
+      { kind: "thought", id: "th-1", text: "thinking", timestamp: ts, status: "ready" },
+      { kind: "thought", id: "th-2", text: "thinking", timestamp: ts, status: "ready" },
+    ];
+    const head: StreamItem[] = [
+      makeTool("head-tool-dup", "call-dup", 3, "running", "turn-1"),
+      makeTool("head-only-tool", "call-head", 4, "running"),
+    ];
+    const hydrated: StreamItem[] = [
+      makeTool("hyd-tool-1", "call-dup", 5, "completed", "turn-1"),
+      makeTool("hyd-tool-head", "call-head", 6, "completed"),
+      {
+        kind: "plugin",
+        id: "hyd-plug",
+        pluginId: "p",
+        pluginItemId: "item-1",
+        itemKind: "card",
+        version: 1,
+        data: { v: 3 },
+        timestamp: ts,
+      },
+      { kind: "assistant_message", id: "hyd-asst", messageId: "m1", text: "hi", timestamp: ts },
+      { kind: "thought", id: "hyd-th", text: "thinking", timestamp: ts, status: "ready" },
+      {
+        kind: "assistant_message",
+        id: "hyd-unmatched",
+        messageId: "m2",
+        text: "other",
+        timestamp: ts,
+      },
+    ];
+
+    const tailCopy = tail.slice();
+    const headCopy = head.slice();
+    const expected = baselineReconcilePromptWindowItems({ hydrated, tail, head });
+    const actual = reconcilePromptWindowItems({ hydrated, tail, head });
+
+    expect(actual).toEqual(expected);
+    expect(tail).toEqual(tailCopy);
+    expect(head).toEqual(headCopy);
+  });
+
+  it("matches user message upserts across tail and head including clientId, messageId, and legacy fallbacks", () => {
+    const ts = new Date(1_700_000_002_000);
+    const tail: StreamItem[] = [
+      createUserMessage({
+        id: "u-client-1",
+        clientMessageId: "c-1",
+        text: "first",
+        timestamp: ts,
+      }),
+      createUserMessage({
+        id: "u-legacy-text",
+        clientMessageId: "c-legacy",
+        text: "legacy prompt",
+        timestamp: ts,
+      }),
+      createUserMessage({
+        id: "u-msg-only",
+        messageId: "m-only",
+        text: "msg only",
+        timestamp: ts,
+      }),
+      makeTool("t-keep", "call-keep", 10, "running"),
+    ];
+    const head: StreamItem[] = [
+      createUserMessage({
+        id: "u-head-dup-1",
+        clientMessageId: "c-head",
+        text: "head prompt",
+        timestamp: ts,
+      }),
+      createUserMessage({
+        id: "u-head-dup-2",
+        clientMessageId: "c-head",
+        text: "head prompt dup",
+        timestamp: ts,
+      }),
+    ];
+    const hydrated: StreamItem[] = [
+      createUserMessage({
+        id: "hyd-c1",
+        clientMessageId: "c-1",
+        messageId: "srv-1",
+        text: "first",
+        timestamp: ts,
+      }),
+      createUserMessage({
+        id: "hyd-legacy",
+        messageId: "srv-legacy",
+        text: "legacy prompt",
+        timestamp: ts,
+      }),
+      createUserMessage({
+        id: "hyd-msg-only",
+        clientMessageId: "c-new",
+        messageId: "m-only",
+        text: "msg only",
+        timestamp: ts,
+      }),
+      createUserMessage({
+        id: "hyd-head-1",
+        clientMessageId: "c-head",
+        messageId: "srv-head-1",
+        text: "head prompt",
+        timestamp: ts,
+      }),
+      createUserMessage({
+        id: "hyd-head-2",
+        clientMessageId: "c-head",
+        messageId: "srv-head-2",
+        text: "head prompt dup",
+        timestamp: ts,
+      }),
+      createUserMessage({
+        id: "hyd-unmatched",
+        clientMessageId: "c-unmatched",
+        text: "brand new",
+        timestamp: ts,
+      }),
+    ];
+
+    const expected = baselineReconcilePromptWindowItems({ hydrated, tail, head });
+    const actual = reconcilePromptWindowItems({ hydrated, tail, head });
+    expect(actual).toEqual(expected);
+  });
+
+  it("returns original tail and head references when nothing matches", () => {
+    const ts = new Date(1_700_000_003_000);
+    const tail: StreamItem[] = [makeTool("t1", "c1", 1, "running")];
+    const head: StreamItem[] = [makeTool("h1", "c2", 2, "running")];
+    const hydrated: StreamItem[] = [
+      { kind: "assistant_message", id: "new-1", text: "hello", timestamp: ts },
+    ];
+
+    const actual = reconcilePromptWindowItems({ hydrated, tail, head });
+    expect(actual.tail).toBe(tail);
+    expect(actual.head).toBe(head);
+    expect(actual.page).toEqual(hydrated);
+  });
+
+  it("matches baseline identically on a large 1,000-item mixed merge", () => {
+    const tail: StreamItem[] = [];
+    const head: StreamItem[] = [];
+    const hydrated: StreamItem[] = [];
+    for (let i = 0; i < 1_000; i += 1) {
+      const ts = new Date(1_700_000_000_000 + i * 1000);
+      if (i % 4 === 0) {
+        tail.push(makeTool(`t-tool-${i}`, `call-${i}`, i + 1, "running", `turn-${i % 5}`));
+        hydrated.push(makeTool(`h-tool-${i}`, `call-${i}`, i + 1, "completed", `turn-${i % 5}`));
+      } else if (i % 4 === 1) {
+        tail.push(
+          createUserMessage({
+            id: `t-u-${i}`,
+            clientMessageId: `c-${i}`,
+            text: `msg-${i}`,
+            timestamp: ts,
+          }),
+        );
+        hydrated.push(
+          createUserMessage({
+            id: `h-u-${i}`,
+            clientMessageId: `c-${i}`,
+            messageId: `m-${i}`,
+            text: `msg-${i}`,
+            timestamp: ts,
+          }),
+        );
+      } else if (i % 4 === 2) {
+        head.push({
+          kind: "plugin",
+          id: `head-p-${i}`,
+          pluginId: "plug",
+          pluginItemId: `item-${i}`,
+          itemKind: "card",
+          version: 1,
+          data: { i },
+          timestamp: ts,
+        });
+        hydrated.push({
+          kind: "plugin",
+          id: `hyd-p-${i}`,
+          pluginId: "plug",
+          pluginItemId: `item-${i}`,
+          itemKind: "card",
+          version: 1,
+          data: { i, updated: true },
+          timestamp: ts,
+        });
+      } else {
+        tail.push({
+          kind: "thought",
+          id: `t-th-${i}`,
+          text: `th-${i}`,
+          timestamp: ts,
+          status: "ready",
+        });
+        hydrated.push({
+          kind: "thought",
+          id: `h-th-${i}`,
+          text: `th-${i}`,
+          timestamp: ts,
+          status: "ready",
+        });
+      }
+    }
+
+    const expected = baselineReconcilePromptWindowItems({ hydrated, tail, head });
+    const actual = reconcilePromptWindowItems({ hydrated, tail, head });
+    expect(actual).toEqual(expected);
   });
 });

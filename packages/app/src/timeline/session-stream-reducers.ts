@@ -12,6 +12,7 @@ import type { TurnLivenessTransition } from "@/timeline/turn-liveness";
 import { stampTimelineTurnMetrics } from "@/timeline/turn-metrics";
 import {
   applyStreamEvent,
+  createCanonicalUserMessageIndex,
   flushHeadToTail,
   hydrateStreamState,
   isAgentToolCallItem,
@@ -265,27 +266,116 @@ interface TimelinePathResult {
   acknowledgedClientMessageIds: string[];
 }
 
-function matchesProjectedRow(existing: StreamItem, incoming: StreamItem): boolean {
-  const incomingIdentity = streamTimelineItemIdentity(incoming);
-  if (incomingIdentity !== null) {
-    return streamTimelineItemIdentity(existing) === incomingIdentity;
-  }
-  if (existing.kind === "assistant_message" && incoming.kind === "assistant_message") {
-    return (
-      existing.messageId === incoming.messageId &&
-      existing.text === incoming.text &&
-      existing.timestamp.getTime() === incoming.timestamp.getTime()
-    );
-  }
-  return (
-    existing.kind === "thought" &&
-    incoming.kind === "thought" &&
-    existing.text === incoming.text &&
-    existing.timestamp.getTime() === incoming.timestamp.getTime()
-  );
+interface ProjectedRowLaneIndex {
+  identityIndex?: Map<string, number>;
+  assistantIndex?: Map<string, number>;
+  thoughtIndex?: Map<string, number>;
 }
 
-function reconcilePromptWindowItems(input: {
+function assistantProjectedRowKey(item: AssistantMessageItem): string | null {
+  const ts = item.timestamp.getTime();
+  if (Number.isNaN(ts)) return null;
+  const msgPart =
+    item.messageId !== undefined ? `1:${item.messageId.length}:${item.messageId}` : "0";
+  return `${ts}:${msgPart}:${item.text}`;
+}
+
+function thoughtProjectedRowKey(text: string, timestamp: Date): string | null {
+  const ts = timestamp.getTime();
+  if (Number.isNaN(ts)) return null;
+  return `${ts}:${text}`;
+}
+
+function buildProjectedRowLaneIndex(
+  lane: readonly StreamItem[],
+  needs: { identity: boolean; assistant: boolean; thought: boolean },
+): ProjectedRowLaneIndex {
+  const identityIndex = needs.identity ? new Map<string, number>() : undefined;
+  const assistantIndex = needs.assistant ? new Map<string, number>() : undefined;
+  const thoughtIndex = needs.thought ? new Map<string, number>() : undefined;
+  if (!identityIndex && !assistantIndex && !thoughtIndex) {
+    return {};
+  }
+  for (let i = 0; i < lane.length; i += 1) {
+    const candidate = lane[i]!;
+    if (identityIndex) {
+      const identity = streamTimelineItemIdentity(candidate);
+      if (identity !== null) {
+        if (!identityIndex.has(identity)) {
+          identityIndex.set(identity, i);
+        }
+        continue;
+      }
+    }
+    if (assistantIndex && candidate.kind === "assistant_message") {
+      const key = assistantProjectedRowKey(candidate);
+      if (key !== null && !assistantIndex.has(key)) {
+        assistantIndex.set(key, i);
+      }
+    } else if (thoughtIndex && candidate.kind === "thought") {
+      const key = thoughtProjectedRowKey(candidate.text, candidate.timestamp);
+      if (key !== null && !thoughtIndex.has(key)) {
+        thoughtIndex.set(key, i);
+      }
+    }
+  }
+  return { identityIndex, assistantIndex, thoughtIndex };
+}
+
+function lookupProjectedRowIndex(index: ProjectedRowLaneIndex, incoming: StreamItem): number {
+  const incomingIdentity = streamTimelineItemIdentity(incoming);
+  if (incomingIdentity !== null) {
+    return index.identityIndex?.get(incomingIdentity) ?? -1;
+  }
+  if (incoming.kind === "assistant_message") {
+    const key = assistantProjectedRowKey(incoming);
+    return key !== null ? (index.assistantIndex?.get(key) ?? -1) : -1;
+  }
+  if (incoming.kind === "thought") {
+    const key = thoughtProjectedRowKey(incoming.text, incoming.timestamp);
+    return key !== null ? (index.thoughtIndex?.get(key) ?? -1) : -1;
+  }
+  return -1;
+}
+
+function scanHydratedReconcileNeeds(hydrated: readonly StreamItem[]): {
+  hasUserMessages: boolean;
+  identity: boolean;
+  assistant: boolean;
+  thought: boolean;
+} {
+  let hasUserMessages = false;
+  let identity = false;
+  let assistant = false;
+  let thought = false;
+  for (let i = 0; i < hydrated.length; i += 1) {
+    const item = hydrated[i]!;
+    if (item.kind === "user_message") {
+      hasUserMessages = true;
+    } else if (item.kind === "plugin" || isAgentToolCallItem(item)) {
+      identity = true;
+    } else if (item.kind === "assistant_message") {
+      assistant = true;
+    } else if (item.kind === "thought") {
+      thought = true;
+    }
+  }
+  return { hasUserMessages, identity, assistant, thought };
+}
+
+function mergeProjectedRowItem(existing: StreamItem, incoming: StreamItem): StreamItem {
+  if (isAgentToolCallItem(existing) && isAgentToolCallItem(incoming)) {
+    return mergeAgentToolCallItem(
+      existing,
+      incoming.payload.data,
+      incoming.timestamp,
+      incoming.timelineCursor,
+    );
+  }
+  return { ...incoming, id: existing.id };
+}
+
+export function reconcilePromptWindowItems(input: {
   hydrated: StreamItem[];
   tail: StreamItem[];
   head: StreamItem[];
@@ -295,60 +385,82 @@ function reconcilePromptWindowItems(input: {
   head: StreamItem[];
   acknowledgedClientMessageIds: string[];
 } {
+  if (input.hydrated.length === 0) {
+    return {
+      page: [],
+      tail: input.tail,
+      head: input.head,
+      acknowledgedClientMessageIds: [],
+    };
+  }
+
+  const needs = scanHydratedReconcileNeeds(input.hydrated);
+  const tailProjected = buildProjectedRowLaneIndex(input.tail, needs);
+  const headProjected = buildProjectedRowLaneIndex(input.head, needs);
+  const tailUserIndex = needs.hasUserMessages
+    ? createCanonicalUserMessageIndex(input.tail)
+    : undefined;
+  const headUserIndex = needs.hasUserMessages
+    ? createCanonicalUserMessageIndex(input.head)
+    : undefined;
+
   let tail = input.tail;
   let head = input.head;
+  let tailCloned = false;
+  let headCloned = false;
+  const ensureMutableTail = (): StreamItem[] => {
+    if (!tailCloned) {
+      tail = input.tail.slice();
+      tailCloned = true;
+    }
+    return tail;
+  };
+  const ensureMutableHead = (): StreamItem[] => {
+    if (!headCloned) {
+      head = input.head.slice();
+      headCloned = true;
+    }
+    return head;
+  };
+
   const page: StreamItem[] = [];
   const acknowledgedClientMessageIds: string[] = [];
-  for (const item of input.hydrated) {
+
+  for (let i = 0; i < input.hydrated.length; i += 1) {
+    const item = input.hydrated[i]!;
     if (item.kind !== "user_message") {
-      const tailIndex = tail.findIndex((candidate) => matchesProjectedRow(candidate, item));
-      const headIndex =
-        tailIndex < 0 ? head.findIndex((candidate) => matchesProjectedRow(candidate, item)) : -1;
-      const lane = tailIndex >= 0 ? tail : head;
-      const index = tailIndex >= 0 ? tailIndex : headIndex;
-      const existing = lane[index];
-      if (index >= 0 && existing) {
-        const next = [...lane];
-        next[index] =
-          isAgentToolCallItem(existing) && isAgentToolCallItem(item)
-            ? mergeAgentToolCallItem(
-                existing,
-                item.payload.data,
-                item.timestamp,
-                item.timelineCursor,
-              )
-            : { ...item, id: existing.id };
-        if (tailIndex >= 0) tail = next;
-        else head = next;
+      const tailIndex = lookupProjectedRowIndex(tailProjected, item);
+      if (tailIndex >= 0 && tail[tailIndex]) {
+        ensureMutableTail()[tailIndex] = mergeProjectedRowItem(tail[tailIndex]!, item);
+        continue;
+      }
+      const headIndex = lookupProjectedRowIndex(headProjected, item);
+      if (headIndex >= 0 && head[headIndex]) {
+        ensureMutableHead()[headIndex] = mergeProjectedRowItem(head[headIndex]!, item);
         continue;
       }
       page.push(item);
       continue;
     }
-    const reconciled = upsertUserMessageAcrossStream({
-      tail,
-      head,
-      message: item,
-      insert: "none",
-      presentation: "existing",
-    });
-    const location = reconciled.location;
-    if (!location?.matched) {
+
+    const match = tailUserIndex?.take(item, "existing") ?? headUserIndex?.take(item, "existing");
+    if (!match) {
       page.push(item);
       continue;
     }
-    page.push(location.message);
+    page.push(match.message);
     if (item.clientMessageId !== undefined) {
       acknowledgedClientMessageIds.push(item.clientMessageId);
     }
-    tail = reconciled.tail;
-    head = reconciled.head;
-    if (location.lane === "tail") {
-      tail = [...tail.slice(0, location.index), ...tail.slice(location.index + 1)];
-    } else {
-      head = [...head.slice(0, location.index), ...head.slice(location.index + 1)];
-    }
   }
+
+  if (tailUserIndex && tailUserIndex.removedCount > 0) {
+    tail = tailUserIndex.compact(tail);
+  }
+  if (headUserIndex && headUserIndex.removedCount > 0) {
+    head = headUserIndex.compact(head);
+  }
+
   return { page, tail, head, acknowledgedClientMessageIds };
 }
 

@@ -3,13 +3,16 @@ import invariant from "tiny-invariant";
 import { describe, expect, it } from "vitest";
 
 import {
+  advanceTimelinePosition,
   applyStreamEvent,
   createUserMessage,
   flushHeadToTail,
   replaceWithCanonicalStream,
   handoffCreatedAgentUserMessageToStream,
   hydrateStreamState,
+  mergeAgentToolCallItem,
   mergeToolCallDetail,
+  reconcileReplacementHeadAgainstTail,
   reduceStreamUpdate,
   streamTimelineItemIdentity,
   type AgentToolCallItem,
@@ -3183,6 +3186,380 @@ describe("live stream reducer optimizations equivalence", () => {
       }
       // Verify input head items were not mutated (e.g. loading thought stayed loading)
       assert.deepStrictEqual(testCase.head, headSnapshot, `Head mutated for ${testCase.label}`);
+    }
+  });
+});
+
+describe("reconcileReplacementHeadAgainstTail & replaceWithCanonicalStream equivalence", () => {
+  function baselineReplacePlugin(
+    reconciledTail: StreamItem[],
+    retained: Extract<StreamItem, { kind: "plugin" }>,
+  ): StreamItem[] | null {
+    const index = reconciledTail.findIndex(
+      (entry) =>
+        entry.kind === "plugin" &&
+        entry.pluginId === retained.pluginId &&
+        entry.pluginItemId === retained.pluginItemId,
+    );
+    const existing = reconciledTail[index];
+    if (index < 0 || !existing || existing.kind !== "plugin") return null;
+    const nextTail = [...reconciledTail];
+    nextTail[index] = {
+      ...retained,
+      ...advanceTimelinePosition(existing.timelineCursor, retained.timelineCursor),
+    };
+    return nextTail;
+  }
+
+  function baselineMergeRetainedLifecycleItem(
+    reconciledTail: StreamItem[],
+    retained: StreamItem,
+  ): StreamItem[] | null {
+    if (retained.kind === "plugin") {
+      return baselineReplacePlugin(reconciledTail, retained);
+    }
+    if (!retained.timelineCursor) return null;
+    if (isAgentToolCallItem(retained)) {
+      const normalizedTurnId = retained.turnId || undefined;
+      const index = reconciledTail.findIndex(
+        (entry) =>
+          isAgentToolCallItem(entry) &&
+          entry.payload.data.callId === retained.payload.data.callId &&
+          (entry.turnId || undefined) === normalizedTurnId,
+      );
+      const existing = reconciledTail[index];
+      if (index < 0 || !existing || !isAgentToolCallItem(existing)) return null;
+      const nextTail = [...reconciledTail];
+      nextTail[index] = mergeAgentToolCallItem(
+        existing,
+        retained.payload.data,
+        retained.timestamp,
+        retained.timelineCursor,
+      );
+      return nextTail;
+    }
+    if (retained.kind === "todo_list") {
+      const index = reconciledTail.length - 1;
+      const existing = reconciledTail[index];
+      if (!existing || existing.kind !== "todo_list" || existing.provider !== retained.provider) {
+        return null;
+      }
+      const nextTail = [...reconciledTail];
+      nextTail[index] = {
+        ...existing,
+        ...advanceTimelinePosition(existing.timelineCursor, retained.timelineCursor),
+        timestamp: retained.timestamp,
+        items: retained.items,
+      };
+      return nextTail;
+    }
+    if (retained.kind === "compaction" && retained.status === "completed") {
+      const index = reconciledTail.findIndex(
+        (item) => item.kind === "compaction" && item.status === "loading",
+      );
+      const existing = reconciledTail[index];
+      if (index < 0 || !existing || existing.kind !== "compaction") return null;
+      const nextTail = [...reconciledTail];
+      nextTail[index] = {
+        ...existing,
+        ...advanceTimelinePosition(existing.timelineCursor, retained.timelineCursor),
+        status: "completed",
+        trigger: retained.trigger ?? existing.trigger,
+        preTokens: retained.preTokens ?? existing.preTokens,
+      };
+      return nextTail;
+    }
+    return null;
+  }
+
+  function baselineReconcileReplacementHeadAgainstTail(
+    tail: StreamItem[],
+    retainedHead: StreamItem[],
+  ): { tail: StreamItem[]; head: StreamItem[] } {
+    let reconciledTail = tail;
+    const reconciledHeadIndexes = new Set<number>();
+    for (const [headIndex, retained] of retainedHead.entries()) {
+      const nextTail = baselineMergeRetainedLifecycleItem(reconciledTail, retained);
+      if (!nextTail) continue;
+      reconciledTail = nextTail;
+      reconciledHeadIndexes.add(headIndex);
+    }
+
+    const tailIds = new Set(reconciledTail.map((item) => item.id));
+    return {
+      tail: reconciledTail,
+      head: retainedHead.filter(
+        (item, index) =>
+          !reconciledHeadIndexes.has(index) &&
+          (item.kind === "assistant_message" || !tailIds.has(item.id)),
+      ),
+    };
+  }
+
+  const makeTool = (
+    id: string,
+    callId: string,
+    seq: number,
+    status: "running" | "completed" = "running",
+    turnId?: string,
+  ): AgentToolCallItem => ({
+    kind: "tool_call",
+    id,
+    ...(turnId !== undefined ? { turnId } : {}),
+    timelineCursor: { epoch: "epoch-1", seq, anchorSeq: seq },
+    timestamp: new Date(1_700_000_000_000 + seq * 1000),
+    payload: {
+      source: "agent",
+      data: {
+        provider: "claude",
+        callId,
+        name: "read_file",
+        status,
+        error: null,
+        detail: { type: "unknown", input: { callId }, output: null },
+      },
+    },
+  });
+
+  it("matches baseline for duplicate identities and all retained lifecycle item kinds", () => {
+    const ts = new Date(1_700_000_010_000);
+    const tail: StreamItem[] = [
+      makeTool("t-tool-1", "call-dup", 1, "running", "turn-a"),
+      makeTool("t-tool-2", "call-dup", 2, "running", "turn-a"),
+      makeTool("t-tool-empty-turn", "call-nt", 3, "running", ""),
+      {
+        kind: "plugin",
+        id: "p-old-1",
+        pluginId: "plug:a",
+        pluginItemId: "item-1",
+        itemKind: "card",
+        version: 1,
+        data: { v: 1 },
+        timelineCursor: { epoch: "epoch-1", seq: 4, anchorSeq: 4 },
+        timestamp: ts,
+      },
+      {
+        kind: "plugin",
+        id: "p-old-2",
+        pluginId: "plug:a",
+        pluginItemId: "item-1",
+        itemKind: "card",
+        version: 1,
+        data: { v: 2 },
+        timelineCursor: { epoch: "epoch-1", seq: 5, anchorSeq: 5 },
+        timestamp: ts,
+      },
+      {
+        kind: "compaction",
+        id: "cmp-1",
+        status: "loading",
+        timelineCursor: { epoch: "epoch-1", seq: 6, anchorSeq: 6 },
+        timestamp: ts,
+      },
+      {
+        kind: "compaction",
+        id: "cmp-2",
+        status: "loading",
+        timelineCursor: { epoch: "epoch-1", seq: 7, anchorSeq: 7 },
+        timestamp: ts,
+      },
+      {
+        kind: "todo_list",
+        id: "todo-last",
+        provider: "claude",
+        timelineCursor: { epoch: "epoch-1", seq: 8, anchorSeq: 8 },
+        timestamp: ts,
+        items: [{ text: "step 1", completed: false }],
+        activity: { type: "created", count: 1 },
+      },
+    ];
+
+    const retainedHead: StreamItem[] = [
+      makeTool("h-tool-1", "call-dup", 10, "completed", "turn-a"),
+      makeTool("h-tool-nt", "call-nt", 11, "completed"),
+      {
+        kind: "plugin",
+        id: "p-new-1",
+        pluginId: "plug:a",
+        pluginItemId: "item-1",
+        itemKind: "card",
+        version: 1,
+        data: { v: 3 },
+        timestamp: ts,
+      },
+      {
+        kind: "compaction",
+        id: "cmp-done-1",
+        status: "completed",
+        trigger: "auto",
+        timelineCursor: { epoch: "epoch-1", seq: 12, anchorSeq: 12 },
+        timestamp: ts,
+      },
+      {
+        kind: "compaction",
+        id: "cmp-done-2",
+        status: "completed",
+        trigger: "manual",
+        timelineCursor: { epoch: "epoch-1", seq: 13, anchorSeq: 13 },
+        timestamp: ts,
+      },
+      {
+        kind: "compaction",
+        id: "cmp-done-3",
+        status: "completed",
+        timelineCursor: { epoch: "epoch-1", seq: 14, anchorSeq: 14 },
+        timestamp: ts,
+      },
+      {
+        kind: "todo_list",
+        id: "todo-upd-1",
+        provider: "claude",
+        timelineCursor: { epoch: "epoch-1", seq: 15, anchorSeq: 15 },
+        timestamp: ts,
+        items: [{ text: "step 2", completed: true }],
+        activity: { type: "completed", task: "step 2" },
+      },
+      // Duplicate id matching newly replaced plugin id in tail should be filtered out
+      {
+        kind: "thought",
+        id: "p-new-1",
+        text: "same id as replaced plugin",
+        status: "ready",
+        timestamp: ts,
+      },
+      // Assistant message with duplicate tail id must still be retained
+      {
+        kind: "assistant_message",
+        id: "t-tool-1",
+        text: "still kept",
+        timestamp: ts,
+      },
+    ];
+
+    const tailSnapshot = tail.slice();
+    const expected = baselineReconcileReplacementHeadAgainstTail(tail, retainedHead);
+    const actual = reconcileReplacementHeadAgainstTail(tail, retainedHead);
+
+    expect(actual).toEqual(expected);
+    expect(tail).toEqual(tailSnapshot);
+  });
+
+  it("returns original tail reference when no retained lifecycle item merges", () => {
+    const ts = new Date(1_700_000_020_000);
+    const tail: StreamItem[] = [makeTool("t1", "call-1", 1, "running")];
+    const retainedHead: StreamItem[] = [
+      { kind: "assistant_message", id: "asst-1", text: "live", timestamp: ts },
+    ];
+
+    const actual = reconcileReplacementHeadAgainstTail(tail, retainedHead);
+    expect(actual.tail).toBe(tail);
+    expect(actual.head).toEqual(retainedHead);
+  });
+
+  it("reconciles large-scale canonical stream replacements with head user upserts and lifecycle merges", () => {
+    const size = 1_000;
+    const canonicalEndSeq = size * 2;
+    const canonical: StreamItem[] = [];
+    const previousTail: StreamItem[] = [];
+    const previousHead: StreamItem[] = [];
+
+    for (let i = 0; i < size; i += 1) {
+      const seq = i + 1;
+      const ts = new Date(1_700_000_000_000 + seq * 1000);
+      if (i % 4 === 0) {
+        canonical.push(makeTool(`c-tool-${i}`, `call-${i}`, seq, "running", `turn-${i % 4}`));
+        previousHead.push(
+          makeTool(
+            `h-tool-${i}`,
+            `call-${i}`,
+            canonicalEndSeq + i + 1,
+            "completed",
+            `turn-${i % 4}`,
+          ),
+        );
+      } else if (i % 4 === 1) {
+        canonical.push(
+          createUserMessage({
+            id: `c-user-${i}`,
+            clientMessageId: `client-${i}`,
+            messageId: `srv-${i}`,
+            text: `prompt-${i}`,
+            timestamp: ts,
+            timelineCursor: { epoch: "epoch-1", seq, anchorSeq: seq },
+          }),
+        );
+        if (i % 8 === 1) {
+          previousHead.push(
+            createUserMessage({
+              id: `h-user-${i}`,
+              clientMessageId: `client-${i}`,
+              text: `prompt-${i}`,
+              timestamp: ts,
+            }),
+          );
+        } else {
+          previousTail.push(
+            createUserMessage({
+              id: `t-user-${i}`,
+              clientMessageId: `client-${i}`,
+              text: `prompt-${i}`,
+              timestamp: ts,
+            }),
+          );
+        }
+      } else if (i % 4 === 2) {
+        canonical.push({
+          kind: "plugin",
+          id: `c-plug-${i}`,
+          pluginId: "plug",
+          pluginItemId: `item-${i}`,
+          itemKind: "card",
+          version: 1,
+          data: { v: 1 },
+          timelineCursor: { epoch: "epoch-1", seq, anchorSeq: seq },
+          timestamp: ts,
+        });
+        previousHead.push({
+          kind: "plugin",
+          id: `h-plug-${i}`,
+          pluginId: "plug",
+          pluginItemId: `item-${i}`,
+          itemKind: "card",
+          version: 1,
+          data: { v: 2 },
+          timelineCursor: { epoch: "epoch-1", seq: canonicalEndSeq + i + 1, anchorSeq: seq },
+          timestamp: ts,
+        });
+      } else {
+        canonical.push({
+          kind: "assistant_message",
+          id: `c-asst-${i}`,
+          text: `reply-${i}`,
+          timelineCursor: { epoch: "epoch-1", seq, anchorSeq: seq },
+          timestamp: ts,
+        });
+      }
+    }
+
+    const result = replaceWithCanonicalStream({
+      canonical,
+      previousTail,
+      previousHead,
+      sendingClientMessageIds: [],
+      preserveContinuity: true,
+      canonicalCoverage: { epoch: "epoch-1", endSeq: canonicalEndSeq },
+    });
+
+    expect(result.tail).toHaveLength(size);
+    expect(result.head).toHaveLength(0);
+    expect(result.acknowledgedClientMessageIds).toHaveLength(size / 4);
+    for (let i = 0; i < size; i += 4) {
+      const tool = result.tail[i];
+      expect(tool && isAgentToolCallItem(tool) ? tool.payload.data.status : null).toBe("completed");
+    }
+    for (let i = 2; i < size; i += 4) {
+      const plug = result.tail[i];
+      expect(plug?.kind === "plugin" ? plug.data : null).toEqual({ v: 2 });
     }
   });
 });
