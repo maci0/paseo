@@ -1,5 +1,3 @@
-import { z } from "zod";
-
 type PathRecord = Record<string, string[]>;
 type Buckets = Map<number, PathRecord>;
 interface EncodedGroup {
@@ -20,8 +18,8 @@ function parseFragment(fragment: string): Record<string, unknown> | undefined {
 
 function isPathList(value: unknown): value is string[] {
   if (!Array.isArray(value)) return false;
-  for (const path of value) {
-    if (typeof path !== "string") return false;
+  for (let index = 0; index < value.length; index++) {
+    if (typeof value[index] !== "string") return false;
   }
   return true;
 }
@@ -299,9 +297,28 @@ export class PanelPathCatalog {
   private encoded?: string | null;
 }
 
-const pathBucketSchema = z.record(z.string(), z.array(z.string()));
-
-function encodeBucket(bucket: PathRecord): string | null {
-  const result = pathBucketSchema.safeParse(bucket);
-  return result.success ? JSON.stringify(result.data).slice(1, -1) : null;
+export function encodeBucket(bucket: PathRecord): string | null {
+  if (typeof bucket !== "object" || bucket === null || Array.isArray(bucket)) {
+    return null;
+  }
+  let hasProtoKey = false;
+  for (const key in bucket) {
+    if (!Object.hasOwn(bucket, key)) continue;
+    if (key === "__proto__") {
+      hasProtoKey = true;
+      continue;
+    }
+    if (!isPathList(bucket[key])) {
+      return null;
+    }
+  }
+  if (!hasProtoKey) {
+    return JSON.stringify(bucket).slice(1, -1);
+  }
+  const clean = Object.create(null) as PathRecord;
+  for (const key in bucket) {
+    if (!Object.hasOwn(bucket, key) || key === "__proto__") continue;
+    clean[key] = bucket[key];
+  }
+  return JSON.stringify(clean).slice(1, -1);
 }

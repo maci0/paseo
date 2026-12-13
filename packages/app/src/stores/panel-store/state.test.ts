@@ -1,6 +1,7 @@
 import { IDBFactory } from "fake-indexeddb";
+import { z } from "zod";
 import { createBrowserPanelBackingStorage } from "./browser-persistence";
-import { PanelPathCatalog } from "./path-catalog";
+import { encodeBucket, PanelPathCatalog } from "./path-catalog";
 import { subscribeMobilePanelSelection } from "@/mobile-panels/selection";
 import { beforeEach, describe, expect, it } from "vitest";
 import { usePanelStore } from ".";
@@ -425,5 +426,54 @@ describe("panel-store wide navigation overlay", () => {
       target: "agent",
       revision: opening.revision + 2,
     });
+  });
+});
+
+describe("encodeBucket parity with Zod pathBucketSchema", () => {
+  const pathBucketSchema = z.record(z.string(), z.array(z.string()));
+  const zodEncodeBucket = (bucket: unknown): string | null => {
+    const result = pathBucketSchema.safeParse(bucket);
+    return result.success ? JSON.stringify(result.data).slice(1, -1) : null;
+  };
+
+  it("matches Zod safeParse across valid, invalid, __proto__, and edge-case buckets", () => {
+    const nullProto = Object.create(null) as Record<string, string[]>;
+    nullProto.workspace = ["src/index.ts", "README.md"];
+    nullProto['quoted"key'] = ["a\\b", "c\nd"];
+
+    const withProto = JSON.parse('{"__proto__":["ignored"],"ws":["src"]}') as Record<
+      string,
+      string[]
+    >;
+    const withInvalidProto = JSON.parse('{"__proto__":[123],"ws":["src"]}') as Record<
+      string,
+      string[]
+    >;
+    const sparse: string[] = [];
+    sparse[0] = "src";
+    sparse.length = 2;
+
+    const cases: unknown[] = [
+      {},
+      { ws: [] },
+      { a: ["src", "lib"], b: ["docs"] },
+      nullProto,
+      withProto,
+      withInvalidProto,
+      { constructor: ["c"], toString: ["t"] },
+      { ws: [1] },
+      { ws: ["ok", null] },
+      { ws: "not-an-array" },
+      { ws: sparse },
+      null,
+      undefined,
+      [],
+      "string",
+      42,
+    ];
+
+    for (const input of cases) {
+      expect(encodeBucket(input as Record<string, string[]>)).toBe(zodEncodeBucket(input));
+    }
   });
 });
