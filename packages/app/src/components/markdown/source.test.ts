@@ -259,6 +259,80 @@ describe("prepareMarkdownSource", () => {
       httpsPlain,
     );
   });
+
+  it("handles links, entities, spoilers, tables, images, and fallback constructs identically", () => {
+    const source = [
+      "## See [k](/repo/src/k.ts) &amp; ||flag||",
+      "",
+      'Links: [a](/repo/src/a.ts), [b](/repo/src/b.ts "titled"), [c](/repo/src/c.ts ""), [d](</repo/src/my file.ts>), [e](/repo/src/a\\_1.ts), [f](/repo/src/a&amp;b.ts), [ext](https://example.com?a=1&amp;b=2 "x||y").',
+      "",
+      "Entities &amp; spoilers: &#65; &#x42; \\&amp; \\\\&amp; \\|\\| ||| `&amp; || [no](/repo/no.ts)` <https://example.com?x=1&amp;y=2>.",
+      "",
+      "Intro before table",
+      "| Col A | Col B |",
+      "| --- | --- |",
+      "| 1 || [cell](/repo/src/cell.ts) |",
+      "| `a || b` | AT&amp;T |",
+      "",
+      "foo",
+      "| --- |",
+      "| bar || baz |",
+      "",
+      "```ts",
+      'const ignored = "&amp; || [x](/repo/x.ts)";',
+      "```",
+      "",
+      '![Photo](shots/p.png "Caption")',
+      "",
+      "![Vector](shots/icon.svg)",
+    ].join("\n");
+
+    const prepared = prepareMarkdownSource(source, "/repo", { supportsSvg: false });
+    expect(prepared.images).toHaveLength(1);
+    expect(prepared.images[0]?.source).toBe("shots/p.png");
+    expect(prepared.images[0]?.title).toBe("Caption");
+
+    const rendered = prepared.render(new Map([["shots/p.png", "https://cdn.example/p.png"]]));
+    expect(rendered).toContain('## See [k](/repo/src/k.ts "src/k.ts") \\& \\|\\|flag\\|\\|');
+    expect(rendered).toContain('[a](/repo/src/a.ts "src/a.ts")');
+    expect(rendered).toContain('[b](/repo/src/b.ts "titled")');
+    expect(rendered).toContain('[c](/repo/src/c.ts "")');
+    expect(rendered).toContain('[d](</repo/src/my file.ts> "src/my file.ts")');
+    expect(rendered).toContain('[e](/repo/src/a\\_1.ts "src/a_1.ts")');
+    expect(rendered).toContain('[f](/repo/src/a&amp;b.ts "src/a&b.ts")');
+    expect(rendered).toContain('[ext](https://example.com?a=1&amp;b=2 "x||y")');
+    expect(rendered).toContain("A B \\&amp; \\\\&amp; \\|\\| \\|\\|| `&amp; || [no](/repo/no.ts)`");
+    expect(rendered).toContain("<https://example.com?x=1\\&y=2>");
+    expect(rendered).toContain("Intro before table\n\n| Col A | Col B |");
+    expect(rendered).toContain('| 1 | | [cell](/repo/src/cell.ts "src/cell.ts") |');
+    expect(rendered).toContain("| `a | | b` | AT\\&T |");
+    expect(rendered).toContain("| bar | | baz |");
+    expect(rendered).toContain('const ignored = "&amp; || [x](/repo/x.ts)";');
+    expect(rendered).toContain('![Photo](<https://cdn.example/p.png> "Caption")');
+    expect(rendered).toContain("\nVector");
+
+    // Fallback path: reference image definitions and blockquote nested in a list item.
+    const fallbackSource = [
+      "- > Notes",
+      "  > | Item |",
+      "  > | --- |",
+      "  > | A |",
+      "",
+      "![Ref][r1]",
+      "",
+      '[r1]: shots/ref.png "RefTitle"',
+    ].join("\n");
+    const fallbackPrepared = prepareMarkdownSource(fallbackSource, "/repo");
+    expect(fallbackPrepared.images).toHaveLength(1);
+    expect(fallbackPrepared.images[0]).toMatchObject({
+      source: "shots/ref.png",
+      alt: "Ref",
+      title: "RefTitle",
+    });
+    expect(
+      fallbackPrepared.render(new Map([["shots/ref.png", "https://cdn.example/ref.png"]])),
+    ).toContain("- > Notes\n  >\n  > | Item |");
+  });
 });
 
 describe("collectInlineCodePaths", () => {
