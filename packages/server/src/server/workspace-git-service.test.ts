@@ -18,6 +18,7 @@ import type {
 import {
   BACKGROUND_GIT_FETCH_INTERVAL_MS,
   BACKGROUND_GIT_FETCH_MAX_BACKOFF_MS,
+  PriorityConcurrencyLimit,
   WORKSPACE_GIT_OBSERVATION_REENSURE_INTERVAL_MS,
   WORKSPACE_GIT_OBSERVATION_SETUP_CONCURRENCY,
   WORKSPACE_GIT_REFRESH_CONCURRENCY,
@@ -4278,5 +4279,396 @@ describe("WorkspaceGitServiceImpl background fetch backoff", () => {
       await service.dispose();
       vi.useRealTimers();
     }
+  });
+});
+
+describe("PriorityConcurrencyLimit", () => {
+  class BaselinePriorityConcurrencyLimit<K> {
+    private readonly queues: Array<
+      Array<{ key: K; priority: number; run: () => void; reject: (error: Error) => void }>
+    > = [[], [], []];
+    private readonly queuedByKey = new Map<
+      K,
+      { key: K; priority: number; run: () => void; reject: (error: Error) => void }
+    >();
+    private active = 0;
+
+    constructor(private readonly concurrency: number) {}
+
+    get activeCount(): number {
+      return this.active;
+    }
+
+    get pendingCount(): number {
+      return this.queuedByKey.size;
+    }
+
+    run<T>(key: K, priority: number, fn: () => Promise<T> | T): Promise<T> {
+      return new Promise<T>((resolveTask, reject) => {
+        const execute = () => {
+          this.active += 1;
+          Promise.resolve()
+            .then(fn)
+            .then(resolveTask, reject)
+            .finally(() => {
+              this.active -= 1;
+              this.drain();
+            });
+        };
+
+        if (this.active < this.concurrency) {
+          execute();
+          return;
+        }
+
+        const task = { key, priority, run: execute, reject };
+        this.queues[priority]!.push(task);
+        this.queuedByKey.set(key, task);
+      });
+    }
+
+    promote(key: K, nextPriority: number): void {
+      const task = this.queuedByKey.get(key);
+      if (!task || task.priority <= nextPriority) {
+        return;
+      }
+      const previousQueue = this.queues[task.priority]!;
+      const index = previousQueue.indexOf(task);
+      if (index >= 0) {
+        previousQueue.splice(index, 1);
+      }
+      task.priority = nextPriority;
+      this.queues[nextPriority]!.push(task);
+    }
+
+    clearQueue(): void {
+      for (const queue of this.queues) {
+        while (queue.length > 0) {
+          const task = queue.shift()!;
+          this.queuedByKey.delete(task.key);
+          const error = new Error("The queue was cleared");
+          error.name = "AbortError";
+          task.reject(error);
+        }
+      }
+      this.queuedByKey.clear();
+    }
+
+    private drain(): void {
+      while (this.active < this.concurrency) {
+        const next = this.shiftHighestPriority();
+        if (!next) return;
+        this.queuedByKey.delete(next.key);
+        next.run();
+      }
+    }
+
+    private shiftHighestPriority() {
+      for (const queue of this.queues) {
+        if (queue.length > 0) {
+          return queue.shift();
+        }
+      }
+      return undefined;
+    }
+  }
+
+  test("drains queued tasks in priority order with FIFO order within each lane", async () => {
+    const limiter = new PriorityConcurrencyLimit<string>(2);
+    const gate0 = createDeferred<void>();
+    const gate1 = createDeferred<void>();
+    const order: string[] = [];
+
+    const active0 = limiter.run("active-0", 2, async () => {
+      order.push("active-0");
+      await gate0.promise;
+      return "active-0";
+    });
+    const active1 = limiter.run("active-1", 2, async () => {
+      order.push("active-1");
+      await gate1.promise;
+      return "active-1";
+    });
+
+    expect(limiter.activeCount).toBe(2);
+    expect(limiter.pendingCount).toBe(0);
+
+    const queued = [
+      limiter.run("obs-1", 2, () => {
+        order.push("obs-1");
+      }),
+      limiter.run("init-1", 1, () => {
+        order.push("init-1");
+      }),
+      limiter.run("obs-2", 2, () => {
+        order.push("obs-2");
+      }),
+      limiter.run("demand-1", 0, () => {
+        order.push("demand-1");
+      }),
+      limiter.run("init-2", 1, () => {
+        order.push("init-2");
+      }),
+      limiter.run("demand-2", 0, () => {
+        order.push("demand-2");
+      }),
+    ];
+
+    expect(limiter.activeCount).toBe(2);
+    expect(limiter.pendingCount).toBe(6);
+
+    gate0.resolve();
+    gate1.resolve();
+    await Promise.all([active0, active1, ...queued]);
+
+    expect(order).toEqual([
+      "active-0",
+      "active-1",
+      "demand-1",
+      "demand-2",
+      "init-1",
+      "init-2",
+      "obs-1",
+      "obs-2",
+    ]);
+    expect(limiter.activeCount).toBe(0);
+    expect(limiter.pendingCount).toBe(0);
+  });
+
+  test("promote moves queued tasks to higher priority lanes while preserving FIFO order and ignoring no-ops", async () => {
+    const limiter = new PriorityConcurrencyLimit<string>(1);
+    const gate = createDeferred<void>();
+    const order: string[] = [];
+
+    const active = limiter.run("active", 1, async () => {
+      order.push("active");
+      await gate.promise;
+    });
+
+    const pObs1 = limiter.run("obs-1", 2, () => {
+      order.push("obs-1");
+    });
+    const pObs2 = limiter.run("obs-2", 2, () => {
+      order.push("obs-2");
+    });
+    const pObs3 = limiter.run("obs-3", 2, () => {
+      order.push("obs-3");
+    });
+    const pInit1 = limiter.run("init-1", 1, () => {
+      order.push("init-1");
+    });
+    const pDemand1 = limiter.run("demand-1", 0, () => {
+      order.push("demand-1");
+    });
+
+    // Multi-step promotion: obs-2 moves 2 -> 1 (after init-1), then 1 -> 0 (after demand-1).
+    limiter.promote("obs-2", 1);
+    limiter.promote("obs-2", 0);
+    // Single-step promotion: obs-3 moves 2 -> 1 (after init-1).
+    limiter.promote("obs-3", 1);
+    // No-op promotions: missing key, already active, same priority, lower priority.
+    limiter.promote("missing", 0);
+    limiter.promote("active", 0);
+    limiter.promote("obs-2", 0);
+    limiter.promote("obs-2", 2);
+    limiter.promote("init-1", 2);
+
+    expect(limiter.pendingCount).toBe(5);
+
+    gate.resolve();
+    await Promise.all([active, pObs1, pObs2, pObs3, pInit1, pDemand1]);
+
+    expect(order).toEqual(["active", "demand-1", "obs-2", "init-1", "obs-3", "obs-1"]);
+    expect(limiter.activeCount).toBe(0);
+    expect(limiter.pendingCount).toBe(0);
+  });
+
+  test("clearQueue aborts only queued tasks, leaves active tasks running, and allows subsequent work", async () => {
+    const limiter = new PriorityConcurrencyLimit<string>(1);
+    const gate = createDeferred<string>();
+    const started: string[] = [];
+    const rejectedOrder: string[] = [];
+
+    const active = limiter.run("active", 0, async () => {
+      started.push("active");
+      return gate.promise;
+    });
+
+    const q1 = limiter
+      .run("obs-1", 2, () => {
+        started.push("obs-1");
+      })
+      .catch((error: Error) => {
+        rejectedOrder.push(`obs-1:${error.name}:${error.message}`);
+      });
+    const q2 = limiter
+      .run("demand-1", 0, () => {
+        started.push("demand-1");
+      })
+      .catch((error: Error) => {
+        rejectedOrder.push(`demand-1:${error.name}:${error.message}`);
+      });
+    const q3 = limiter
+      .run("init-1", 1, () => {
+        started.push("init-1");
+      })
+      .catch((error: Error) => {
+        rejectedOrder.push(`init-1:${error.name}:${error.message}`);
+      });
+
+    expect(limiter.activeCount).toBe(1);
+    expect(limiter.pendingCount).toBe(3);
+
+    limiter.clearQueue();
+    expect(limiter.activeCount).toBe(1);
+    expect(limiter.pendingCount).toBe(0);
+
+    await Promise.all([q1, q2, q3]);
+    expect(rejectedOrder).toEqual([
+      "demand-1:AbortError:The queue was cleared",
+      "init-1:AbortError:The queue was cleared",
+      "obs-1:AbortError:The queue was cleared",
+    ]);
+
+    const afterClear = limiter.run("after-clear", 1, () => {
+      started.push("after-clear");
+      return "ok";
+    });
+    expect(limiter.pendingCount).toBe(1);
+
+    gate.resolve("active-done");
+    await expect(active).resolves.toBe("active-done");
+    await expect(afterClear).resolves.toBe("ok");
+    expect(started).toEqual(["active", "after-clear"]);
+    expect(limiter.activeCount).toBe(0);
+    expect(limiter.pendingCount).toBe(0);
+  });
+
+  test("continues draining queued tasks when an active task throws", async () => {
+    const limiter = new PriorityConcurrencyLimit<string>(1);
+    const gate = createDeferred<void>();
+    const order: string[] = [];
+
+    const failing = limiter.run("fail", 0, async () => {
+      order.push("fail");
+      await gate.promise;
+      throw new Error("boom");
+    });
+    const next = limiter.run("next", 2, () => {
+      order.push("next");
+      return 42;
+    });
+
+    gate.resolve();
+    await expect(failing).rejects.toThrow("boom");
+    await expect(next).resolves.toBe(42);
+    expect(order).toEqual(["fail", "next"]);
+    expect(limiter.activeCount).toBe(0);
+    expect(limiter.pendingCount).toBe(0);
+  });
+
+  test("matches baseline array implementation across mixed enqueue, promote, drain, and clearQueue workload", async () => {
+    const runWorkload = async (
+      limiter: PriorityConcurrencyLimit<string> | BaselinePriorityConcurrencyLimit<string>,
+    ) => {
+      const gates = Array.from({ length: 4 }, () => createDeferred<void>());
+      const executed: string[] = [];
+      const aborted: string[] = [];
+
+      const activePromises: Array<Promise<void>> = [];
+      for (let i = 0; i < gates.length; i += 1) {
+        const gate = gates[i]!;
+        activePromises.push(
+          limiter.run(`gate-${i}`, 0, async () => {
+            executed.push(`gate-${i}`);
+            await gate.promise;
+          }),
+        );
+      }
+
+      // Enqueue 600 tasks across priorities 0, 1, 2
+      const queuedPromises: Array<Promise<void>> = [];
+      for (let i = 0; i < 600; i += 1) {
+        const key = `ws-${i}`;
+        const priority = i % 3;
+        queuedPromises.push(
+          limiter
+            .run(key, priority, () => {
+              executed.push(key);
+            })
+            .catch((error: Error) => {
+              aborted.push(`${key}:${error.name}`);
+            }),
+        );
+      }
+
+      // Promote a deterministic subset in multiple waves (2 -> 1, 2 -> 0, 1 -> 0, plus no-ops)
+      for (let i = 599; i >= 0; i -= 5) {
+        limiter.promote(`ws-${i}`, 1);
+      }
+      for (let i = 0; i < 600; i += 7) {
+        limiter.promote(`ws-${i}`, 0);
+      }
+      for (let i = 0; i < 600; i += 11) {
+        limiter.promote(`ws-${i}`, 2);
+      }
+
+      const pendingBeforeDrain = limiter.pendingCount;
+      for (const gate of gates) gate.resolve();
+      await Promise.all([...activePromises, ...queuedPromises]);
+
+      // Second phase: enqueue 150 tasks behind a gate, promote some, then clearQueue
+      const phase2Gate = createDeferred<void>();
+      const phase2Active = limiter.run("phase2-gate", 0, async () => {
+        executed.push("phase2-gate");
+        await phase2Gate.promise;
+      });
+      const phase2Extra: Array<Promise<void>> = [];
+      for (let i = 0; i < 3; i += 1) {
+        phase2Extra.push(
+          limiter.run(`phase2-gate-${i}`, 0, async () => {
+            executed.push(`phase2-gate-${i}`);
+            await phase2Gate.promise;
+          }),
+        );
+      }
+
+      const phase2Queued: Array<Promise<void>> = [];
+      for (let i = 0; i < 150; i += 1) {
+        const key = `p2-${i}`;
+        phase2Queued.push(
+          limiter
+            .run(key, i % 3, () => {
+              executed.push(key);
+            })
+            .catch((error: Error) => {
+              aborted.push(`${key}:${error.name}`);
+            }),
+        );
+      }
+      for (let i = 0; i < 150; i += 4) {
+        limiter.promote(`p2-${i}`, 0);
+      }
+      const pendingBeforeClear = limiter.pendingCount;
+      limiter.clearQueue();
+      const pendingAfterClear = limiter.pendingCount;
+
+      phase2Gate.resolve();
+      await Promise.all([phase2Active, ...phase2Extra, ...phase2Queued]);
+
+      return {
+        pendingBeforeDrain,
+        pendingBeforeClear,
+        pendingAfterClear,
+        activeAtEnd: limiter.activeCount,
+        pendingAtEnd: limiter.pendingCount,
+        executed,
+        aborted,
+      };
+    };
+
+    const baselineResult = await runWorkload(new BaselinePriorityConcurrencyLimit<string>(4));
+    const optimizedResult = await runWorkload(new PriorityConcurrencyLimit<string>(4));
+    expect(optimizedResult).toEqual(baselineResult);
   });
 });

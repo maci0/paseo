@@ -411,10 +411,21 @@ interface PriorityQueuedTask<K> {
   priority: number;
   run: () => void;
   reject: (error: Error) => void;
+  prev: PriorityQueuedTask<K> | null;
+  next: PriorityQueuedTask<K> | null;
 }
 
-class PriorityConcurrencyLimit<K> {
-  private readonly queues: Array<PriorityQueuedTask<K>[]> = [[], [], []];
+interface PriorityLane<K> {
+  head: PriorityQueuedTask<K> | null;
+  tail: PriorityQueuedTask<K> | null;
+}
+
+export class PriorityConcurrencyLimit<K> {
+  private readonly queues: Array<PriorityLane<K>> = [
+    { head: null, tail: null },
+    { head: null, tail: null },
+    { head: null, tail: null },
+  ];
   private readonly queuedByKey = new Map<K, PriorityQueuedTask<K>>();
   private active = 0;
 
@@ -451,8 +462,10 @@ class PriorityConcurrencyLimit<K> {
         priority,
         run: execute,
         reject,
+        prev: null,
+        next: null,
       };
-      this.queues[priority]!.push(task);
+      this.pushToLane(this.queues[priority]!, task);
       this.queuedByKey.set(key, task);
     });
   }
@@ -462,21 +475,24 @@ class PriorityConcurrencyLimit<K> {
     if (!task || task.priority <= nextPriority) {
       return;
     }
-    const previousQueue = this.queues[task.priority]!;
-    const index = previousQueue.indexOf(task);
-    if (index >= 0) {
-      previousQueue.splice(index, 1);
-    }
+    this.removeFromLane(this.queues[task.priority]!, task);
     task.priority = nextPriority;
-    this.queues[nextPriority]!.push(task);
+    this.pushToLane(this.queues[nextPriority]!, task);
   }
 
   clearQueue(): void {
+    let abortError: RefreshQueueAbortError | null = null;
     for (const queue of this.queues) {
-      while (queue.length > 0) {
-        const task = queue.shift()!;
-        this.queuedByKey.delete(task.key);
-        task.reject(new RefreshQueueAbortError());
+      let task = queue.head;
+      queue.head = null;
+      queue.tail = null;
+      while (task !== null) {
+        const next = task.next;
+        task.prev = null;
+        task.next = null;
+        abortError ??= new RefreshQueueAbortError();
+        task.reject(abortError);
+        task = next;
       }
     }
     this.queuedByKey.clear();
@@ -491,10 +507,46 @@ class PriorityConcurrencyLimit<K> {
     }
   }
 
+  private pushToLane(lane: PriorityLane<K>, task: PriorityQueuedTask<K>): void {
+    task.prev = lane.tail;
+    task.next = null;
+    if (lane.tail !== null) {
+      lane.tail.next = task;
+    } else {
+      lane.head = task;
+    }
+    lane.tail = task;
+  }
+
+  private removeFromLane(lane: PriorityLane<K>, task: PriorityQueuedTask<K>): void {
+    if (task.prev !== null) {
+      task.prev.next = task.next;
+    } else if (lane.head === task) {
+      lane.head = task.next;
+    }
+    if (task.next !== null) {
+      task.next.prev = task.prev;
+    } else if (lane.tail === task) {
+      lane.tail = task.prev;
+    }
+    task.prev = null;
+    task.next = null;
+  }
+
   private shiftHighestPriority(): PriorityQueuedTask<K> | undefined {
     for (const queue of this.queues) {
-      if (queue.length > 0) {
-        return queue.shift();
+      const head = queue.head;
+      if (head !== null) {
+        const next = head.next;
+        queue.head = next;
+        if (next !== null) {
+          next.prev = null;
+        } else {
+          queue.tail = null;
+        }
+        head.prev = null;
+        head.next = null;
+        return head;
       }
     }
     return undefined;
