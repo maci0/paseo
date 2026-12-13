@@ -237,6 +237,106 @@ describe("ProviderLineReader", () => {
     expect({ lines, limits }).toEqual(runBaselineLineReader(1024 * 1024, chunks));
     expect(lines).toHaveLength(5000);
   });
+
+  it("matches baseline on pure-ASCII chunks >= 512 bytes with LF, CRLF, empty lines, mid-line starts, and close()", () => {
+    const asciiLines: string[] = [];
+    for (let i = 0; i < 40; i += 1) {
+      if (i % 10 === 0) asciiLines.push("\r\n");
+      if (i % 10 === 5) asciiLines.push("\n");
+      const eol = i % 2 === 0 ? "\r\n" : "\n";
+      asciiLines.push(`{"jsonrpc":"2.0","id":${i},"ok":true,"pad":"${"a".repeat(24)}"}${eol}`);
+    }
+    const body = Buffer.from(asciiLines.join("") + "trailing-partial", "utf8");
+    const chunks = [
+      Buffer.from("prefix-part-", "utf8"),
+      Buffer.concat([Buffer.from("completed\r\n", "utf8"), body]),
+      Buffer.from("-done\n", "utf8"),
+    ];
+
+    const lines: string[] = [];
+    const limits: { limitBytes: number; lineHead: string }[] = [];
+    const reader = new ProviderLineReader(
+      1024 * 1024,
+      (line) => lines.push(line),
+      (err) => limits.push({ limitBytes: err.limitBytes, lineHead: err.lineHead }),
+    );
+    for (const chunk of chunks) reader.write(chunk);
+    reader.flush();
+    expect({ lines, limits }).toEqual(runBaselineLineReader(1024 * 1024, chunks));
+
+    // Also verify close() mid-batch stops immediately
+    const stoppedLines: string[] = [];
+    const stopper = new ProviderLineReader(
+      1024 * 1024,
+      (line) => {
+        stoppedLines.push(line);
+        if (stoppedLines.length === 5) stopper.close();
+      },
+      () => undefined,
+    );
+    stopper.write(body);
+    stopper.flush();
+    expect(stoppedLines).toHaveLength(5);
+
+    // Also verify oversized line inside a >= 512-byte pure-ASCII chunk
+    const smallLimitChunks = [
+      Buffer.from(
+        `${"a".repeat(30)}\n${"b".repeat(80)}\r\n${"c".repeat(600)}\n${"d".repeat(20)}\n`,
+      ),
+    ];
+    const limitLines: string[] = [];
+    const limitErrors: { limitBytes: number; lineHead: string }[] = [];
+    const limitReader = new ProviderLineReader(
+      64,
+      (line) => limitLines.push(line),
+      (err) => limitErrors.push({ limitBytes: err.limitBytes, lineHead: err.lineHead }),
+    );
+    for (const chunk of smallLimitChunks) limitReader.write(chunk);
+    limitReader.flush();
+    expect({ lines: limitLines, limits: limitErrors }).toEqual(
+      runBaselineLineReader(64, smallLimitChunks),
+    );
+  });
+
+  it("handles scratch buffer growth, >64 KiB split-line overflow, and oversized heads straddling scratch", () => {
+    // 1. Split line growing scratch (5 KiB) and spilling past 64 KiB cap with multi-byte UTF-8 at boundary
+    const medLine = `{"k":"${"x".repeat(5000)}é"}\r\n`;
+    const hugeLine = `{"k":"${"y".repeat(65530)}é🙂${"z".repeat(4000)}"}\r\n`;
+    const payload = Buffer.from(medLine + hugeLine + "after-huge\n", "utf8");
+    const chunks: Buffer[] = [];
+    for (let off = 0; off < payload.byteLength; off += 1024) {
+      chunks.push(payload.subarray(off, Math.min(payload.byteLength, off + 1024)));
+    }
+    const lines: string[] = [];
+    const limits: { limitBytes: number; lineHead: string }[] = [];
+    const reader = new ProviderLineReader(
+      256 * 1024,
+      (line) => lines.push(line),
+      (err) => limits.push({ limitBytes: err.limitBytes, lineHead: err.lineHead }),
+    );
+    for (const chunk of chunks) reader.write(chunk);
+    reader.flush();
+    expect({ lines, limits }).toEqual(runBaselineLineReader(256 * 1024, chunks));
+    expect(lines).toHaveLength(3);
+
+    // 2. Oversized line whose head straddles scratch (<256 bytes and >=256 bytes in scratch)
+    const straddleChunks = [
+      Buffer.from('{"id":1,"result":"' + "a".repeat(80), "utf8"),
+      Buffer.from("b".repeat(400) + "\nok1\n", "utf8"),
+      Buffer.from('{"id":2,"result":"' + "c".repeat(260), "utf8"),
+      Buffer.from("d".repeat(200) + "\nok2\n", "utf8"),
+    ];
+    const lines2: string[] = [];
+    const limits2: { limitBytes: number; lineHead: string }[] = [];
+    const reader2 = new ProviderLineReader(
+      300,
+      (line) => lines2.push(line),
+      (err) => limits2.push({ limitBytes: err.limitBytes, lineHead: err.lineHead }),
+    );
+    for (const chunk of straddleChunks) reader2.write(chunk);
+    reader2.flush();
+    expect({ lines: lines2, limits: limits2 }).toEqual(runBaselineLineReader(300, straddleChunks));
+  });
 });
 
 describe("createBoundedNdJsonStream", () => {
