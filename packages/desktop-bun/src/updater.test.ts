@@ -1,5 +1,13 @@
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
@@ -194,3 +202,86 @@ test.skipIf(process.platform !== "linux")(
     }
   },
 );
+
+test("streams multi-chunk archives into sha256 verification and cleans up temp files on mismatch or stream error", async () => {
+  const directory = temp();
+  const name = "paseo-bun-desktop-0.16.2-linux-x64-aot.tar.gz";
+  const chunks = [
+    Buffer.alloc(128 * 1024, 0x41),
+    Buffer.alloc(200 * 1024, 0x42),
+    Buffer.alloc(196 * 1024, 0x43),
+  ];
+  const expectedBytes = Buffer.concat(chunks);
+  const digest = createHash("sha256").update(expectedBytes).digest("hex");
+
+  const makeStreamResponse = (failMidStream = false) =>
+    new Response(
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          for (let i = 0; i < chunks.length; i += 1) {
+            if (failMidStream && i === 1) {
+              controller.error(new Error("simulated stream failure"));
+              return;
+            }
+            controller.enqueue(chunks[i]!);
+          }
+          controller.close();
+        },
+      }),
+    );
+
+  // Checksum mismatch removes temp file and does not create target archive.
+  await expect(
+    downloadVerifiedArchive(
+      {
+        name,
+        archiveUrl: "https://example.test/archive",
+        checksumUrl: "https://example.test/wrong",
+      },
+      {
+        directory,
+        fetchImpl: async (url: string) =>
+          url.endsWith("/archive")
+            ? makeStreamResponse(false)
+            : new Response(`${"0".repeat(64)}  ${name}\n`),
+      },
+    ),
+  ).rejects.toThrow("checksum");
+  expect(readdirSync(directory)).toEqual([]);
+
+  // Stream error mid-download removes temp file and does not create target archive.
+  await expect(
+    downloadVerifiedArchive(
+      {
+        name,
+        archiveUrl: "https://example.test/archive",
+        checksumUrl: "https://example.test/checksum",
+      },
+      {
+        directory,
+        fetchImpl: async (url: string) =>
+          url.endsWith("/archive")
+            ? makeStreamResponse(true)
+            : new Response(`${digest}  ${name}\n`),
+      },
+    ),
+  ).rejects.toThrow("simulated stream failure");
+  expect(readdirSync(directory)).toEqual([]);
+
+  // Matching streamed download writes exact bytes and leaves no temp files behind.
+  const archivePath = await downloadVerifiedArchive(
+    {
+      name,
+      archiveUrl: "https://example.test/archive",
+      checksumUrl: "https://example.test/checksum",
+    },
+    {
+      directory,
+      fetchImpl: async (url: string) =>
+        url.endsWith("/archive") ? makeStreamResponse(false) : new Response(`${digest}  ${name}\n`),
+    },
+  );
+  expect(archivePath).toBe(path.join(directory, name));
+  expect(readdirSync(directory)).toEqual([name]);
+  expect(Buffer.compare(readFileSync(archivePath), expectedBytes)).toBe(0);
+});
