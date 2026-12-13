@@ -726,16 +726,101 @@ export function measureFragments(input: {
   lineHeight: number;
   measureText: TextMeasurer;
 }): DiffFragment[] {
-  const graphemes = segmentGraphemes(input.text);
-  if (!input.wrapLines || input.text.length === 0) {
-    return [createFragment(graphemes, 0, graphemes.length, 0, input.lineHeight, input.measureText)];
+  if (input.text.length === 0) {
+    return [
+      {
+        start: 0,
+        end: 0,
+        text: "",
+        width: 0,
+        top: 0,
+        baseline: input.lineHeight * 0.78,
+        graphemes: [],
+      },
+    ];
   }
-  const fragments: DiffFragment[] = [];
-  const displayGraphemes = graphemes.map((grapheme) => grapheme.text);
-  const measureWidth =
-    input.measureText.measureWidth?.bind(input.measureText) ??
-    ((slice: readonly string[]) => advancesFor(input.measureText)(slice).at(-1) ?? 0);
+
   const shaped = requiresShaping(input.text);
+
+  if (!shaped && !input.measureText.measureAdvances && !input.measureText.measureWidth) {
+    return measureAsciiAdditiveFragments(input);
+  }
+
+  if (
+    input.wrapLines &&
+    !shaped &&
+    input.measureText.measureAdvances &&
+    input.measureText.measureWidth
+  ) {
+    return measureAsciiAdvancesWrappedFragments({
+      text: input.text,
+      availableWidth: input.availableWidth,
+      lineHeight: input.lineHeight,
+      measureAdvances: input.measureText.measureAdvances.bind(input.measureText),
+    });
+  }
+
+  const hasTab = input.text.includes("\t");
+  const graphemes = segmentGraphemes(input.text);
+  const displayGraphemes: string[] = [];
+  for (let i = 0; i < graphemes.length; i += 1) {
+    displayGraphemes.push(graphemes[i]!.text);
+  }
+
+  if (!input.wrapLines) {
+    return [
+      createFragment(
+        graphemes,
+        displayGraphemes,
+        0,
+        graphemes.length,
+        0,
+        input.lineHeight,
+        input.measureText,
+        input.text,
+        hasTab,
+      ),
+    ];
+  }
+
+  return measureWrappedFragments({
+    text: input.text,
+    graphemes,
+    displayGraphemes,
+    availableWidth: input.availableWidth,
+    lineHeight: input.lineHeight,
+    measureText: input.measureText,
+    shaped,
+    hasTab,
+  });
+}
+
+function sliceDisplayGraphemes(
+  displayGraphemes: readonly string[],
+  start: number,
+  end: number,
+): readonly string[] {
+  return start === 0 && end === displayGraphemes.length
+    ? displayGraphemes
+    : displayGraphemes.slice(start, end);
+}
+
+function measureWrappedFragments(input: {
+  text: string;
+  graphemes: Array<Omit<DiffGrapheme, "width">>;
+  displayGraphemes: readonly string[];
+  availableWidth: number;
+  lineHeight: number;
+  measureText: TextMeasurer;
+  shaped: boolean;
+  hasTab: boolean;
+}): DiffFragment[] {
+  const { graphemes, displayGraphemes, availableWidth, lineHeight, measureText, shaped, hasTab } =
+    input;
+  const fragments: DiffFragment[] = [];
+  const measureWidth =
+    measureText.measureWidth?.bind(measureText) ??
+    ((slice: readonly string[]) => advancesFor(measureText)(slice).at(-1) ?? 0);
   let graphemeIndex = 0;
   while (graphemeIndex < graphemes.length) {
     let low = graphemeIndex + 1;
@@ -745,7 +830,9 @@ export function measureFragments(input: {
     let high = Math.min(graphemes.length, graphemeIndex + 64);
     let fitting = low;
     if (!shaped || high < graphemes.length) {
-      while (measureWidth(displayGraphemes.slice(graphemeIndex, high)) <= input.availableWidth) {
+      while (
+        measureWidth(sliceDisplayGraphemes(displayGraphemes, graphemeIndex, high)) <= availableWidth
+      ) {
         fitting = high;
         low = high + 1;
         if (high === graphemes.length) break;
@@ -754,8 +841,8 @@ export function measureFragments(input: {
     }
     while (low <= high) {
       const middle = (low + high) >>> 1;
-      const width = measureWidth(displayGraphemes.slice(graphemeIndex, middle));
-      if (width <= input.availableWidth || middle === graphemeIndex + 1) {
+      const width = measureWidth(sliceDisplayGraphemes(displayGraphemes, graphemeIndex, middle));
+      if (width <= availableWidth || middle === graphemeIndex + 1) {
         fitting = middle;
         low = middle + 1;
       } else {
@@ -765,11 +852,14 @@ export function measureFragments(input: {
     fragments.push(
       createFragment(
         graphemes,
+        displayGraphemes,
         graphemeIndex,
         fitting,
         fragments.length,
-        input.lineHeight,
-        input.measureText,
+        lineHeight,
+        measureText,
+        input.text,
+        hasTab,
       ),
     );
     graphemeIndex = fitting;
@@ -777,23 +867,294 @@ export function measureFragments(input: {
   return fragments;
 }
 
+const TAB_SIZE = 4;
+const TAB_SPACES = ["", " ", "  ", "   ", "    "] as const;
+const ASCII_CHARS: readonly string[] = Array.from({ length: 128 }, (_, code) =>
+  String.fromCharCode(code),
+);
+
+interface AdditiveWidthCache {
+  ascii: Float64Array;
+  tabs: Float64Array;
+}
+
+const additiveWidthCaches = new WeakMap<TextMeasurer, AdditiveWidthCache>();
+
+function getAdditiveWidthCache(measureText: TextMeasurer): AdditiveWidthCache {
+  let cache = additiveWidthCaches.get(measureText);
+  if (!cache) {
+    const ascii = new Float64Array(128);
+    ascii.fill(Number.NaN);
+    const tabs = new Float64Array(TAB_SIZE + 1);
+    tabs.fill(Number.NaN);
+    cache = { ascii, tabs };
+    additiveWidthCaches.set(measureText, cache);
+  }
+  return cache;
+}
+
+function measureAsciiCharWidth(
+  cache: AdditiveWidthCache,
+  measureText: TextMeasurer,
+  code: number,
+): number {
+  let width = cache.ascii[code]!;
+  if (Number.isNaN(width)) {
+    width = measureText.measure(ASCII_CHARS[code]!);
+    cache.ascii[code] = width;
+  }
+  return width;
+}
+
+function measureTabWidth(
+  cache: AdditiveWidthCache,
+  measureText: TextMeasurer,
+  spaces: number,
+): number {
+  let width = cache.tabs[spaces]!;
+  if (Number.isNaN(width)) {
+    width = measureText.measure(TAB_SPACES[spaces]!);
+    cache.tabs[spaces] = width;
+  }
+  return width;
+}
+
+function measureAsciiAdditiveFragments(input: {
+  text: string;
+  availableWidth: number;
+  wrapLines: boolean;
+  lineHeight: number;
+  measureText: TextMeasurer;
+}): DiffFragment[] {
+  const { text, availableWidth, wrapLines, lineHeight, measureText } = input;
+  const len = text.length;
+  const cache = getAdditiveWidthCache(measureText);
+  const hasTab = text.includes("\t");
+
+  if (!wrapLines) {
+    const graphemes: DiffGrapheme[] = [];
+    let width = 0;
+    let column = 0;
+    let displayText = "";
+    for (let i = 0; i < len; i += 1) {
+      const code = text.charCodeAt(i);
+      let charText: string;
+      let charWidth: number;
+      if (code === 0x09) {
+        const spaces = TAB_SIZE - (column % TAB_SIZE);
+        charText = TAB_SPACES[spaces]!;
+        charWidth = measureTabWidth(cache, measureText, spaces);
+        column += spaces;
+      } else {
+        charText = ASCII_CHARS[code]!;
+        charWidth = measureAsciiCharWidth(cache, measureText, code);
+        column += 1;
+      }
+      const nextWidth = width + charWidth;
+      graphemes.push({
+        start: i,
+        end: i + 1,
+        text: charText,
+        width: nextWidth - width,
+      });
+      width = nextWidth;
+      if (hasTab) displayText += charText;
+    }
+    return [
+      {
+        start: 0,
+        end: len,
+        text: hasTab ? displayText : text,
+        width,
+        top: 0,
+        baseline: lineHeight * 0.78,
+        graphemes,
+      },
+    ];
+  }
+
+  const fragments: DiffFragment[] = [];
+  let currentGraphemes: DiffGrapheme[] = [];
+  let fragmentStart = 0;
+  let fragmentWidth = 0;
+  let fragmentText = "";
+  let column = 0;
+
+  for (let i = 0; i < len; i += 1) {
+    const code = text.charCodeAt(i);
+    let charText: string;
+    let charWidth: number;
+    if (code === 0x09) {
+      const spaces = TAB_SIZE - (column % TAB_SIZE);
+      charText = TAB_SPACES[spaces]!;
+      charWidth = measureTabWidth(cache, measureText, spaces);
+      column += spaces;
+    } else {
+      charText = ASCII_CHARS[code]!;
+      charWidth = measureAsciiCharWidth(cache, measureText, code);
+      column += 1;
+    }
+
+    if (currentGraphemes.length > 0 && fragmentWidth + charWidth > availableWidth) {
+      const top = fragments.length * lineHeight;
+      fragments.push({
+        start: fragmentStart,
+        end: i,
+        text: hasTab ? fragmentText : text.slice(fragmentStart, i),
+        width: fragmentWidth,
+        top,
+        baseline: top + lineHeight * 0.78,
+        graphemes: currentGraphemes,
+      });
+      currentGraphemes = [];
+      fragmentStart = i;
+      fragmentWidth = 0;
+      fragmentText = "";
+    }
+
+    const nextWidth = fragmentWidth + charWidth;
+    currentGraphemes.push({
+      start: i,
+      end: i + 1,
+      text: charText,
+      width: nextWidth - fragmentWidth,
+    });
+    fragmentWidth = nextWidth;
+    if (hasTab) fragmentText += charText;
+  }
+
+  if (currentGraphemes.length > 0) {
+    const top = fragments.length * lineHeight;
+    fragments.push({
+      start: fragmentStart,
+      end: len,
+      text: hasTab ? fragmentText : text.slice(fragmentStart, len),
+      width: fragmentWidth,
+      top,
+      baseline: top + lineHeight * 0.78,
+      graphemes: currentGraphemes,
+    });
+  }
+
+  return fragments;
+}
+
+function measureAsciiAdvancesWrappedFragments(input: {
+  text: string;
+  availableWidth: number;
+  lineHeight: number;
+  measureAdvances: (graphemes: readonly string[]) => number[];
+}): DiffFragment[] {
+  const { text, availableWidth, lineHeight, measureAdvances } = input;
+  const len = text.length;
+  const hasTab = text.includes("\t");
+  const displayGraphemes: string[] = [];
+  let column = 0;
+  for (let i = 0; i < len; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code === 0x09) {
+      const spaces = TAB_SIZE - (column % TAB_SIZE);
+      displayGraphemes.push(TAB_SPACES[spaces]!);
+      column += spaces;
+    } else {
+      displayGraphemes.push(ASCII_CHARS[code]!);
+      column += 1;
+    }
+  }
+
+  const advances = measureAdvances(displayGraphemes);
+  const fragments: DiffFragment[] = [];
+  let currentGraphemes: DiffGrapheme[] = [];
+  let fragmentStart = 0;
+  let fragmentWidth = 0;
+  let fragmentText = "";
+  let prevAdvance = 0;
+
+  for (let i = 0; i < len; i += 1) {
+    const advance = advances[i] ?? prevAdvance;
+    const charWidth = advance - prevAdvance;
+    prevAdvance = advance;
+    const charText = displayGraphemes[i]!;
+
+    if (currentGraphemes.length > 0 && fragmentWidth + charWidth > availableWidth) {
+      const top = fragments.length * lineHeight;
+      fragments.push({
+        start: fragmentStart,
+        end: i,
+        text: hasTab ? fragmentText : text.slice(fragmentStart, i),
+        width: fragmentWidth,
+        top,
+        baseline: top + lineHeight * 0.78,
+        graphemes: currentGraphemes,
+      });
+      currentGraphemes = [];
+      fragmentStart = i;
+      fragmentWidth = 0;
+      fragmentText = "";
+    }
+
+    const nextWidth = fragmentWidth + charWidth;
+    currentGraphemes.push({
+      start: i,
+      end: i + 1,
+      text: charText,
+      width: nextWidth - fragmentWidth,
+    });
+    fragmentWidth = nextWidth;
+    if (hasTab) fragmentText += charText;
+  }
+
+  if (currentGraphemes.length > 0) {
+    const top = fragments.length * lineHeight;
+    fragments.push({
+      start: fragmentStart,
+      end: len,
+      text: hasTab ? fragmentText : text.slice(fragmentStart, len),
+      width: fragmentWidth,
+      top,
+      baseline: top + lineHeight * 0.78,
+      graphemes: currentGraphemes,
+    });
+  }
+
+  return fragments;
+}
+
 function createFragment(
   graphemes: Array<Omit<DiffGrapheme, "width">>,
+  displayGraphemes: readonly string[],
   startIndex: number,
   endIndex: number,
   visualIndex: number,
   lineHeight: number,
   measureText: TextMeasurer,
+  sourceText: string,
+  hasTab: boolean,
 ): DiffFragment {
-  const measured = measureGraphemeSlice(graphemes, startIndex, endIndex, measureText);
+  const measured = measureGraphemeSlice(
+    graphemes,
+    displayGraphemes,
+    startIndex,
+    endIndex,
+    measureText,
+  );
   const fragmentGraphemes = measured.graphemes;
   const start = fragmentGraphemes[0]?.start ?? 0;
   const end = fragmentGraphemes.at(-1)?.end ?? start;
   const top = visualIndex * lineHeight;
+  let text: string;
+  if (!hasTab) {
+    text = sourceText.slice(start, end);
+  } else {
+    text = "";
+    for (let i = 0; i < fragmentGraphemes.length; i += 1) {
+      text += fragmentGraphemes[i]!.text;
+    }
+  }
   return {
     start,
     end,
-    text: fragmentGraphemes.map((grapheme) => grapheme.text).join(""),
+    text,
     width: measured.width,
     top,
     baseline: top + lineHeight * 0.78,
@@ -801,23 +1162,54 @@ function createFragment(
   };
 }
 
-const TAB_SIZE = 4;
-
 function segmentGraphemes(text: string): Array<Omit<DiffGrapheme, "width">> {
+  const len = text.length;
   const segments: Array<Omit<DiffGrapheme, "width">> = [];
   let column = 0;
-  for (let index = 0; index < text.length; ) {
+  for (let index = 0; index < len; ) {
+    const code = text.charCodeAt(index);
+    if (code === 0x09) {
+      const spaces = TAB_SIZE - (column % TAB_SIZE);
+      segments.push({
+        start: index,
+        end: index + 1,
+        text: TAB_SPACES[spaces]!,
+      });
+      column += spaces;
+      index += 1;
+      continue;
+    }
+    if (code >= 0x20 && code <= 0x7e) {
+      const nextIndex = index + 1;
+      if (nextIndex === len) {
+        segments.push({
+          start: index,
+          end: nextIndex,
+          text: ASCII_CHARS[code]!,
+        });
+        column += 1;
+        index = nextIndex;
+        continue;
+      }
+      const nextCode = text.charCodeAt(nextIndex);
+      if ((nextCode >= 0x20 && nextCode <= 0x7e) || nextCode === 0x09) {
+        segments.push({
+          start: index,
+          end: nextIndex,
+          text: ASCII_CHARS[code]!,
+        });
+        column += 1;
+        index = nextIndex;
+        continue;
+      }
+    }
     const end = findClusterBreak(text, index);
-    const segment = text.slice(index, end);
-    const isTab = segment === "\t";
-    const spaces = isTab ? TAB_SIZE - (column % TAB_SIZE) : 0;
-    const displayText = isTab ? " ".repeat(spaces) : segment;
     segments.push({
       start: index,
       end,
-      text: displayText,
+      text: text.slice(index, end),
     });
-    column += isTab ? spaces : 1;
+    column += 1;
     index = end;
   }
   return segments;
@@ -825,20 +1217,32 @@ function segmentGraphemes(text: string): Array<Omit<DiffGrapheme, "width">> {
 
 function measureGraphemeSlice(
   graphemes: Array<Omit<DiffGrapheme, "width">>,
+  displayGraphemes: readonly string[],
   startIndex: number,
   endIndex: number,
   measureText: TextMeasurer,
 ): { graphemes: DiffGrapheme[]; width: number } {
-  const segments = graphemes.slice(startIndex, endIndex);
-  const displayGraphemes = segments.map((segment) => segment.text);
-  const advances = advancesFor(measureText)(displayGraphemes);
-  return {
-    graphemes: segments.map((segment, index) => ({
+  const count = endIndex - startIndex;
+  const sliceDisplay =
+    startIndex === 0 && endIndex === displayGraphemes.length
+      ? displayGraphemes
+      : displayGraphemes.slice(startIndex, endIndex);
+  const advances = advancesFor(measureText)(sliceDisplay);
+  const measuredGraphemes: DiffGrapheme[] = [];
+  let prev = 0;
+  for (let i = 0; i < count; i += 1) {
+    const segment = graphemes[startIndex + i]!;
+    const advance = advances[i] ?? 0;
+    measuredGraphemes.push({
       start: segment.start,
       end: segment.end,
       text: segment.text,
-      width: (advances[index] ?? 0) - (advances[index - 1] ?? 0),
-    })),
+      width: advance - prev,
+    });
+    prev = advance;
+  }
+  return {
+    graphemes: measuredGraphemes,
     width: advances.at(-1) ?? 0,
   };
 }
