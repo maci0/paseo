@@ -208,7 +208,7 @@ function workspaceResult(row: PlacedRow<TestValue>): CommandCenterWorkspaceResul
     subtitle: "project",
     serverId: "host",
     workspaceId: row.key,
-    project: { viewKey: "project", name: "project", iconDataUri: null },
+    project: { viewKey: "project", name: "project", iconTarget: null },
     changeRequestNumber: null,
     activityAt: null,
     agents: [agent],

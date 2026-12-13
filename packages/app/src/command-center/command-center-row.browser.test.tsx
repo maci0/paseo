@@ -26,7 +26,7 @@ const ARCHIVED_WORKSPACE_RESULT: CommandCenterWorkspaceResult = {
   workspaceId: "ws-archived",
   title: "Billing cleanup",
   subtitle: "paseo · main",
-  project: { viewKey: "srv-1:prj-1", name: "paseo", iconDataUri: null },
+  project: { viewKey: "srv-1:prj-1", name: "paseo", iconTarget: null },
   changeRequestNumber: null,
   activityAt: new Date("2026-12-01T10:00:00.000Z"),
   agents: [],

@@ -206,7 +206,6 @@ function archivedWorkspaceResult(input: {
   hit: ArchivedWorkspaceHit;
   hostLabels: ReadonlyMap<string, string>;
   projects: ReturnType<typeof useProjects>["projects"];
-  iconDataByProjectViewKey: ReadonlyMap<string, string | null>;
   showHost: boolean;
 }): CommandCenterWorkspaceResult {
   const { workspace, matchedAgent } = input.hit;
@@ -214,6 +213,7 @@ function archivedWorkspaceResult(input: {
     ? getProjectSummaryForHostProject(input.projects, workspace.serverId, workspace.projectKey)
     : undefined;
   const projectName = project?.projectName ?? workspace.projectName ?? workspace.name;
+  const projectHost = project?.hosts.find((host) => host.serverId === workspace.serverId);
   const openAgent = (agentId?: string) => {
     clearCommandCenterFocusRestoreElement();
     openArchivedWorkspace(workspace, agentId);
@@ -233,7 +233,13 @@ function archivedWorkspaceResult(input: {
     project: {
       viewKey: project?.viewKey ?? `archived:${workspace.key}`,
       name: projectName,
-      iconDataUri: project ? (input.iconDataByProjectViewKey.get(project.viewKey) ?? null) : null,
+      iconTarget:
+        project && projectHost
+          ? createProjectIconTarget({
+              projectViewKey: project.viewKey,
+              placement: { ...projectHost, iconWorkingDir: projectHost.repoRoot },
+            })
+          : null,
     },
     changeRequestNumber: null,
     activityAt: workspace.archivedAt,
@@ -331,14 +337,13 @@ function useWorkspaceRows(open: boolean): WorkspaceRows {
           hit,
           hostLabels,
           projects,
-          iconDataByProjectViewKey,
           showHost,
         });
         rows.set(hit, row);
       }
       return row;
     };
-  }, [hosts, iconDataByProjectViewKey, projects, showHost]);
+  }, [hosts, projects, showHost]);
 
   // Opening a workspace route loads that workspace before the rest of the directory, so rows
   // are no sign that the list is complete.
