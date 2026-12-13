@@ -35,15 +35,19 @@ async function writeHandlePayload(
     await handle.writeFile(data, "utf8");
     return;
   }
-  if (!ArrayBuffer.isView(data)) {
-    for (const chunk of data) await handle.writeFile(chunk, "utf8");
+  if (ArrayBuffer.isView(data)) {
+    const bytes =
+      data instanceof Uint8Array
+        ? data
+        : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+    await handle.writeFile(bytes);
     return;
   }
-  const bytes =
-    data instanceof Uint8Array
-      ? data
-      : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-  await handle.writeFile(bytes);
+  for (const chunk of data) {
+    if (chunk.length > 0) {
+      await handle.writeFile(chunk, "utf8");
+    }
+  }
 }
 
 export async function writeFileAtomic(
