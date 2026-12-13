@@ -160,35 +160,430 @@ function linkMetadata(inlineCodePaths: ReadonlySet<string>, forgeReferencePatter
   };
 }
 
-function collectInlineCodePaths(
+const EMPTY_INLINE_CODE_PATHS: ReadonlySet<string> = new Set();
+const INLINE_CODE_LINE_ENDING_RE = /\r\n?|\n/g;
+const TABLE_HEADER_GAP_RE =
+  /^[\t >]*[^\t >\r\n][^\r\n]*(?:\r\n|\r|\n)[^\r\n]+(?:\r\n|\r|\n)(?=[\t >:|-]*\|)[\t >|]*:?-[-\t :|]*$/m;
+const HTTPS_UNSAFE_AUTOLINK_RE = /<[a-z]+:/i;
+
+interface BacktickFenceOpener {
+  afterOpenLine: number;
+  quoteDepth: number;
+  inList: boolean;
+}
+
+function findLineEndFast(
+  source: string,
+  from: number,
+  hasCR: boolean,
+): { contentEnd: number; nextLineStart: number } {
+  const lf = source.indexOf("\n", from);
+  if (!hasCR) {
+    return lf === -1
+      ? { contentEnd: source.length, nextLineStart: source.length }
+      : { contentEnd: lf, nextLineStart: lf + 1 };
+  }
+  const limit = lf === -1 ? source.length : lf;
+  const cr = source.indexOf("\r", from);
+  if (cr !== -1 && cr < limit) {
+    return {
+      contentEnd: cr,
+      nextLineStart: cr + 1 === lf ? lf + 1 : cr + 1,
+    };
+  }
+  return lf === -1
+    ? { contentEnd: source.length, nextLineStart: source.length }
+    : { contentEnd: lf, nextLineStart: lf + 1 };
+}
+
+function peelBlockquoteMarkers(
+  source: string,
+  from: number,
+  limit: number,
+  maxQuotes: number,
+): { cursor: number; quotes: number } {
+  let cursor = from;
+  let quotes = 0;
+  while (quotes < maxQuotes && cursor < limit) {
+    let spaces = 0;
+    let scan = cursor;
+    while (scan < limit && source.charCodeAt(scan) === 32 && spaces < 3) {
+      scan++;
+      spaces++;
+    }
+    if (scan >= limit || source.charCodeAt(scan) !== 62) break;
+    quotes++;
+    scan++;
+    if (scan < limit && (source.charCodeAt(scan) === 32 || source.charCodeAt(scan) === 9)) {
+      scan++;
+    }
+    cursor = scan;
+  }
+  return { cursor, quotes };
+}
+
+function matchOrderedListMarkerEnd(source: string, scan: number, limit: number): number {
+  let d = scan;
+  while (d < limit && d - scan < 9) {
+    const dc = source.charCodeAt(d);
+    if (dc < 48 || dc > 57) break;
+    d++;
+  }
+  if (d < limit && (source.charCodeAt(d) === 46 || source.charCodeAt(d) === 41)) {
+    return d + 1;
+  }
+  return -1;
+}
+
+function matchListMarkerEnd(source: string, from: number, limit: number): number {
+  let spaces = 0;
+  let scan = from;
+  while (scan < limit && source.charCodeAt(scan) === 32 && spaces < 3) {
+    scan++;
+    spaces++;
+  }
+  if (scan >= limit) return -1;
+  const ch = source.charCodeAt(scan);
+  let afterMarker = -1;
+  if (ch === 45 || ch === 42 || ch === 43) {
+    afterMarker = scan + 1;
+  } else if (ch >= 48 && ch <= 57) {
+    afterMarker = matchOrderedListMarkerEnd(source, scan, limit);
+  }
+  if (afterMarker === -1 || afterMarker >= limit) return -1;
+  const sep = source.charCodeAt(afterMarker);
+  if (sep !== 32 && sep !== 9) return -1;
+  let cursor = afterMarker + 1;
+  while (cursor < limit && (source.charCodeAt(cursor) === 32 || source.charCodeAt(cursor) === 9)) {
+    cursor++;
+  }
+  return cursor;
+}
+
+function parseBacktickFenceOpener(
+  source: string,
+  tickPos: number,
+  runEnd: number,
+  hasCR: boolean,
+): BacktickFenceOpener | null {
+  let quoteDepth = 0;
+  let inList = false;
+
+  if (tickPos > 0) {
+    const prev = source.charCodeAt(tickPos - 1);
+    if (prev !== 10 && prev !== 13) {
+      let lineStart = source.lastIndexOf("\n", tickPos - 1);
+      if (hasCR) {
+        const cr = source.lastIndexOf("\r", tickPos - 1);
+        if (cr > lineStart) lineStart = cr;
+      }
+      const bq = peelBlockquoteMarkers(source, lineStart + 1, tickPos, Number.MAX_SAFE_INTEGER);
+      quoteDepth = bq.quotes;
+
+      let cursor = bq.cursor;
+      let nextListCursor = matchListMarkerEnd(source, cursor, tickPos);
+      while (nextListCursor !== -1) {
+        inList = true;
+        cursor = nextListCursor;
+        nextListCursor = matchListMarkerEnd(source, cursor, tickPos);
+      }
+
+      if (tickPos - cursor > 3) return null;
+      while (cursor < tickPos) {
+        if (source.charCodeAt(cursor) !== 32) return null;
+        cursor++;
+      }
+    }
+  }
+
+  // CommonMark: backtick fence info strings cannot contain backticks.
+  const { contentEnd, nextLineStart } = findLineEndFast(source, runEnd, hasCR);
+  const infoTick = source.indexOf("`", runEnd);
+  if (infoTick !== -1 && infoTick < contentEnd) return null;
+
+  return { afterOpenLine: nextLineStart, quoteDepth, inList };
+}
+
+function isValidTopLevelFenceStart(source: string, hit: number): boolean {
+  if (hit === 0) return true;
+  const prev = source.charCodeAt(hit - 1);
+  if (prev === 10 || prev === 13) return true;
+  if (prev !== 32) return false;
+  let p = hit - 1;
+  let spaces = 0;
+  while (p >= 0 && source.charCodeAt(p) === 32 && spaces < 3) {
+    p--;
+    spaces++;
+  }
+  return p < 0 || source.charCodeAt(p) === 10 || source.charCodeAt(p) === 13;
+}
+
+function findClosingFenceLineEnd(source: string, closeEnd: number): number {
+  const len = source.length;
+  let tail = closeEnd;
+  while (tail < len) {
+    const c = source.charCodeAt(tail);
+    if (c === 32 || c === 9) {
+      tail++;
+      continue;
+    }
+    if (c === 10) return tail + 1;
+    if (c === 13) {
+      return tail + 1 < len && source.charCodeAt(tail + 1) === 10 ? tail + 2 : tail + 1;
+    }
+    return -1;
+  }
+  return len;
+}
+
+function skipTopLevelBacktickFence(
+  source: string,
+  afterOpenLine: number,
+  fenceLen: number,
+): number {
+  const len = source.length;
+  const needle = fenceLen === 3 ? "```" : "`".repeat(fenceLen);
+  let searchPos = afterOpenLine;
+  while (searchPos < len) {
+    const hit = source.indexOf(needle, searchPos);
+    if (hit === -1) return len;
+    let closeEnd = hit + fenceLen;
+    while (closeEnd < len && source.charCodeAt(closeEnd) === 96) {
+      closeEnd++;
+    }
+    if (isValidTopLevelFenceStart(source, hit)) {
+      const nextLineStart = findClosingFenceLineEnd(source, closeEnd);
+      if (nextLineStart !== -1) return nextLineStart;
+    }
+    searchPos = closeEnd;
+  }
+  return len;
+}
+
+function isClosingFenceContent(
+  source: string,
+  firstNonWs: number,
+  contentEnd: number,
+  fenceLen: number,
+): boolean {
+  if (firstNonWs >= contentEnd || source.charCodeAt(firstNonWs) !== 96) return false;
+  let ticksEnd = firstNonWs;
+  while (ticksEnd < contentEnd && source.charCodeAt(ticksEnd) === 96) {
+    ticksEnd++;
+  }
+  if (ticksEnd - firstNonWs < fenceLen) return false;
+  let tail = ticksEnd;
+  while (tail < contentEnd) {
+    const c = source.charCodeAt(tail);
+    if (c !== 32 && c !== 9) return false;
+    tail++;
+  }
+  return true;
+}
+
+function skipBacktickFence(
+  source: string,
+  afterOpenLine: number,
+  fenceLen: number,
+  quoteDepth: number,
+  inList: boolean,
+  hasCR: boolean,
+): number {
+  const len = source.length;
+  if (afterOpenLine >= len) return len;
+  if (quoteDepth === 0 && !inList) {
+    return skipTopLevelBacktickFence(source, afterOpenLine, fenceLen);
+  }
+
+  let lineStart = afterOpenLine;
+  while (lineStart < len) {
+    const { contentEnd, nextLineStart } = findLineEndFast(source, lineStart, hasCR);
+    const bq = peelBlockquoteMarkers(source, lineStart, contentEnd, quoteDepth);
+    if (bq.quotes < quoteDepth) return lineStart;
+
+    let firstNonWs = bq.cursor;
+    while (
+      firstNonWs < contentEnd &&
+      (source.charCodeAt(firstNonWs) === 32 || source.charCodeAt(firstNonWs) === 9)
+    ) {
+      firstNonWs++;
+    }
+    if (inList && firstNonWs < contentEnd && firstNonWs === bq.cursor) {
+      return lineStart;
+    }
+    if (isClosingFenceContent(source, firstNonWs, contentEnd, fenceLen)) {
+      return nextLineStart;
+    }
+    lineStart = nextLineStart;
+  }
+  return len;
+}
+
+function hasBlankLineBetween(source: string, from: number, to: number, hasCR: boolean): boolean {
+  let i = from;
+  while (i < to) {
+    const lf = source.indexOf("\n", i);
+    let nl: number;
+    if (!hasCR) {
+      if (lf === -1 || lf >= to) return false;
+      nl = lf;
+    } else {
+      const cr = source.indexOf("\r", i);
+      if (lf !== -1 && lf < to) {
+        nl = cr !== -1 && cr < lf ? cr : lf;
+      } else if (cr !== -1 && cr < to) {
+        nl = cr;
+      } else {
+        return false;
+      }
+    }
+    let next = nl + 1;
+    if (hasCR && source.charCodeAt(nl) === 13 && next < to && source.charCodeAt(next) === 10) {
+      next++;
+    }
+    while (next < to) {
+      const code = source.charCodeAt(next);
+      if (code === 32 || code === 9) {
+        next++;
+        continue;
+      }
+      if (code === 10 || code === 13) return true;
+      break;
+    }
+    i = next;
+  }
+  return false;
+}
+
+function isEscapedBacktick(source: string, pos: number): boolean {
+  if (pos === 0 || source.charCodeAt(pos - 1) !== 92) return false;
+  let backslashes = 1;
+  let p = pos - 2;
+  while (p >= 0 && source.charCodeAt(p) === 92) {
+    backslashes++;
+    p--;
+  }
+  return (backslashes & 1) === 1;
+}
+
+function findClosingBacktickRun(
+  source: string,
+  runEnd: number,
+  runLen: number,
+  hasCR: boolean,
+): number {
+  const len = source.length;
+  let searchPos = runEnd;
+  let lastChecked = runEnd;
+  while (searchPos < len) {
+    const candPos = source.indexOf("`", searchPos);
+    if (candPos === -1) return -1;
+    if (hasBlankLineBetween(source, lastChecked, candPos, hasCR)) return -1;
+    let candEnd = candPos + 1;
+    while (candEnd < len && source.charCodeAt(candEnd) === 96) {
+      candEnd++;
+    }
+    const candLen = candEnd - candPos;
+    if (candLen >= 3 && parseBacktickFenceOpener(source, candPos, candEnd, hasCR) !== null) {
+      return -1;
+    }
+    if (candLen === runLen) return candPos;
+    lastChecked = candEnd;
+    searchPos = candEnd;
+  }
+  return -1;
+}
+
+function normalizeInlineCodeValue(raw: string, hasCR: boolean): string {
+  let value = raw;
+  if (value.includes("\n") || (hasCR && value.includes("\r"))) {
+    value = value.replace(INLINE_CODE_LINE_ENDING_RE, " ");
+  }
+  // CommonMark code spans replace line endings and strip one surrounding space.
+  if (
+    value.length >= 3 &&
+    value.charCodeAt(0) === 32 &&
+    value.charCodeAt(value.length - 1) === 32
+  ) {
+    for (let i = 1, end = value.length - 1; i < end; i++) {
+      if (value.charCodeAt(i) !== 32) {
+        return value.slice(1, -1);
+      }
+    }
+  }
+  return value;
+}
+
+function isInlineCodePath(
+  value: string,
+  workspaceRoot?: string,
+  commandNames?: ReadonlySet<string>,
+): boolean {
+  const classification = classifyAssistantFileLink(value, { workspaceRoot });
+  return (
+    (classification !== null && classification.kind !== "external") ||
+    (value.charCodeAt(0) === 47 && Boolean(commandNames?.has(value.slice(1))))
+  );
+}
+
+export function collectInlineCodePaths(
   source: string,
   workspaceRoot?: string,
   commandNames?: ReadonlySet<string>,
 ): ReadonlySet<string> {
-  const paths = new Set<string>();
-  const previousEnds = new Map<number, number>();
-  // Collect candidates between consecutive runs of equal length. The engine owns
-  // Markdown context (escapes, fences, authored links); extra candidates are harmless
-  // because recognition only applies to complete Code nodes. This avoids an AST
-  // parse on every streaming reveal, including updates inside long code fences.
-  for (const match of source.matchAll(/`+/g)) {
-    const length = match[0].length;
-    const previousEnd = previousEnds.get(length);
-    previousEnds.set(length, match.index + length);
-    if (previousEnd === undefined) continue;
-    let value = source.slice(previousEnd, match.index).replace(/\r\n?|\n/g, " ");
-    // CommonMark code spans replace line endings and strip one surrounding space.
-    if (value.startsWith(" ") && value.endsWith(" ") && /[^ ]/.test(value)) {
-      value = value.slice(1, -1);
+  let pos = source.indexOf("`");
+  if (pos === -1) return EMPTY_INLINE_CODE_PATHS;
+
+  const len = source.length;
+  const hasCR = source.includes("\r");
+  let paths: Set<string> | null = null;
+
+  // Scan CommonMark inline code spans with an indexOf cursor while skipping fenced
+  // code blocks, avoiding an AST parse and avoiding slicing multi-KB code fences.
+  while (pos !== -1 && pos < len) {
+    let runEnd = pos + 1;
+    while (runEnd < len && source.charCodeAt(runEnd) === 96) {
+      runEnd++;
     }
-    const classification = classifyAssistantFileLink(value, { workspaceRoot });
-    if (
-      (classification && classification.kind !== "external") ||
-      (value.startsWith("/") && commandNames?.has(value.slice(1)))
-    )
-      paths.add(value);
+    const runLen = runEnd - pos;
+
+    if (runLen >= 3) {
+      const fence = parseBacktickFenceOpener(source, pos, runEnd, hasCR);
+      if (fence) {
+        const afterFence = skipBacktickFence(
+          source,
+          fence.afterOpenLine,
+          runLen,
+          fence.quoteDepth,
+          fence.inList,
+          hasCR,
+        );
+        pos = afterFence < len ? source.indexOf("`", afterFence) : -1;
+        continue;
+      }
+    }
+
+    if (isEscapedBacktick(source, pos)) {
+      pos = pos + 1 < len ? source.indexOf("`", pos + 1) : -1;
+      continue;
+    }
+
+    const closePos = findClosingBacktickRun(source, runEnd, runLen, hasCR);
+    if (closePos === -1) {
+      pos = runEnd < len ? source.indexOf("`", runEnd) : -1;
+      continue;
+    }
+
+    const value = normalizeInlineCodeValue(source.slice(runEnd, closePos), hasCR);
+    if (!paths?.has(value) && isInlineCodePath(value, workspaceRoot, commandNames)) {
+      (paths ??= new Set()).add(value);
+    }
+
+    const closeEnd = closePos + runLen;
+    pos = closeEnd < len ? source.indexOf("`", closeEnd) : -1;
   }
-  return paths;
+
+  return paths ?? EMPTY_INLINE_CODE_PATHS;
 }
 
 type LinkSourceType = "markdown" | "text" | "inline-code";
@@ -259,12 +654,6 @@ export function prepareMarkdownSource(
   const { source: adaptedSource, mathRanges } = adaptMarkdownMath(source);
   source = adaptedSource;
   const images: MarkdownImage[] = [];
-  let tree: Root | undefined;
-  const getTree = () =>
-    (tree ??= fromMarkdown(source, {
-      extensions: [gfmTable()],
-      mdastExtensions: [gfmTableFromMarkdown()],
-    }));
   const httpsOnly = options.destinations === "https";
   const metadata = httpsOnly
     ? {
@@ -278,20 +667,28 @@ export function prepareMarkdownSource(
         collectInlineCodePaths(source, workspaceRoot, options.commandNames),
         options.forgeReferencePattern,
       );
-  const edits: MarkdownSourceEdit[] = [];
   if (
     !source.includes("![") &&
     !source.includes("||") &&
     !source.includes("&") &&
     // Match content, header, and delimiter lines; quote-only lines count as blank.
-    !/^[\t >]*[^\t >\r\n][^\r\n]*(?:\r\n|\r|\n)[^\r\n]+(?:\r\n|\r|\n)(?=[\t >:|-]*\|)[\t >|]*:?-[-\t :|]*$/m.test(
-      source,
-    ) &&
+    !(source.includes("|") && source.includes("-") && TABLE_HEADER_GAP_RE.test(source)) &&
     !(!httpsOnly && mayLinkIntoWorkspace(source, workspaceRoot)) &&
-    !(httpsOnly && /\]|<[a-z]+:/i.test(source))
+    !(
+      httpsOnly &&
+      (source.includes("]") || (source.includes("<") && HTTPS_UNSAFE_AUTOLINK_RE.test(source)))
+    )
   ) {
     return { images, ...metadata, render: () => source };
   }
+
+  let tree: Root | undefined;
+  const getTree = () =>
+    (tree ??= fromMarkdown(source, {
+      extensions: [gfmTable()],
+      mdastExtensions: [gfmTableFromMarkdown()],
+    }));
+  const edits: MarkdownSourceEdit[] = [];
 
   let mathCursor = 0;
   function isInMath(offset: number): boolean {

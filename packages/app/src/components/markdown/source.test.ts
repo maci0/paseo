@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   applyMarkdownEdits,
+  collectInlineCodePaths,
   PENDING_MARKDOWN_IMAGE,
   prepareMarkdownSource,
   type MarkdownSourceEdit,
@@ -226,5 +227,124 @@ describe("prepareMarkdownSource", () => {
     const source = "hello &amp;\n![img](a.png)\nworld &amp;";
     const rendered = prepareMarkdownSource(source).render();
     expect(rendered).toBe("hello \\&\n\nimg\nworld \\&;");
+  });
+
+  it("handles table-free prose, non-table pipes, and paragraph-adjacent tables identically", () => {
+    const plainProse = [
+      "This is a multi-paragraph prose reply without any tables or special syntax.",
+      "",
+      "Check `src/index.ts` and `packages/app/README.md` for details.",
+      "",
+      "```ts",
+      "const msg = `hello ${world}`;",
+      "```",
+    ].join("\n");
+    const plainPrepared = prepareMarkdownSource(plainProse, "/repo");
+    expect(plainPrepared.render()).toBe(plainProse);
+    expect(plainPrepared.linkRecognition.inlineCode.test("src/index.ts")).toBe(true);
+    expect(plainPrepared.linkRecognition.inlineCode.test("packages/app/README.md")).toBe(true);
+
+    const pipeWithoutTable = "Use A | B for bitwise OR.\nSecond line.\nThird line without dashes.";
+    expect(prepareMarkdownSource(pipeWithoutTable, "/repo").render()).toBe(pipeWithoutTable);
+
+    const adjacentTable = ["Intro line", "| Col A | Col B |", "| --- | --- |", "| 1 | 2 |"].join(
+      "\n",
+    );
+    expect(prepareMarkdownSource(adjacentTable, "/repo").render()).toBe(
+      ["Intro line", "", "| Col A | Col B |", "| --- | --- |", "| 1 | 2 |"].join("\n"),
+    );
+
+    const httpsPlain = "Visit https://example.com/docs for details.";
+    expect(prepareMarkdownSource(httpsPlain, undefined, { destinations: "https" }).render()).toBe(
+      httpsPlain,
+    );
+  });
+});
+
+describe("collectInlineCodePaths", () => {
+  it("returns empty set when no backticks are present", () => {
+    expect([...collectInlineCodePaths("Plain prose mentioning src/index.ts", "/repo")]).toEqual([]);
+  });
+
+  it("skips fenced code blocks containing paths and template backticks", () => {
+    const source = [
+      "Before `src/before.ts`.",
+      "",
+      "```ts",
+      "const inside = `src/fenced-single.ts`;",
+      "const other = `packages/app/src/ignored.ts`;",
+      "```",
+      "",
+      "````markdown",
+      "```ts",
+      "const nested = `src/nested-fence.ts`;",
+      "```",
+      "````",
+      "",
+      "After `src/after.ts`.",
+    ].join("\n");
+
+    expect([...collectInlineCodePaths(source, "/repo")]).toEqual(["src/before.ts", "src/after.ts"]);
+  });
+
+  it("handles unclosed streaming fences, blockquote fences, list fences, and non-fence backticks", () => {
+    // Unclosed streaming fence should skip everything inside it.
+    const streaming = "Open `src/first.ts`.\n\n```ts\nconst x = `src/in-streaming-fence.ts`;\n";
+    expect([...collectInlineCodePaths(streaming, "/repo")]).toEqual(["src/first.ts"]);
+
+    // Blockquote fence exits when quote ends.
+    const quoted = [
+      "> ```ts",
+      "> const a = `src/in-quote-fence.ts`;",
+      "Outside quote `src/outside-quote.ts`.",
+    ].join("\n");
+    expect([...collectInlineCodePaths(quoted, "/repo")]).toEqual(["src/outside-quote.ts"]);
+
+    // List fence exits when unindented line starts.
+    const listed = [
+      "- ```ts",
+      "  const a = `src/in-list-fence.ts`;",
+      "Outside list `src/outside-list.ts`.",
+    ].join("\n");
+    expect([...collectInlineCodePaths(listed, "/repo")]).toEqual(["src/outside-list.ts"]);
+
+    // 4-space indented backticks and backticks in info string are NOT fence openers.
+    const nonFence = ["    ```", "", "```not`a-fence", "", "See `src/still-found.ts`."].join("\n");
+    expect([...collectInlineCodePaths(nonFence, "/repo")]).toEqual(["src/still-found.ts"]);
+  });
+
+  it("handles inline code paths with and without newlines, space stripping, escapes, and commands", () => {
+    const source = [
+      "Single line `src/plain.ts` and duplicate `src/plain.ts`.",
+      "With LF `\nsrc/lf.ts\n` and CRLF `\r\nsrc/crlf.ts\r\n` and CR `\rsrc/cr.ts\r`.",
+      "Double backticks `` src/app/[id].tsx `` and ``src/a`b.ts``.",
+      "Double spaces `  src/spaced.ts  ` and spaces-only `   `.",
+      "Escaped \\`src/escaped.ts`.",
+      "",
+      "Unescaped \\\\`src/unescaped.ts`.",
+      "Stray ` backtick before blank line.",
+      "",
+      "Next paragraph `src/after-blank.ts` and command `/review`.",
+      "Stray ` backtick before fence",
+      "```ts",
+      "const s = `src/inside-after-stray.ts`;",
+      "```",
+      "Final `src/final.ts`.",
+    ].join("\n");
+
+    const paths = collectInlineCodePaths(source, "/repo", new Set(["review"]));
+    expect([...paths]).toEqual([
+      "src/plain.ts",
+      "src/lf.ts",
+      "src/crlf.ts",
+      "src/cr.ts",
+      "src/app/[id].tsx",
+      "src/a`b.ts",
+      " src/spaced.ts ",
+      "src/unescaped.ts",
+      "src/after-blank.ts",
+      "/review",
+      "src/final.ts",
+    ]);
   });
 });
