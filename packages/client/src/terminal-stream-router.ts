@@ -5,6 +5,8 @@ import {
 } from "@getpaseo/protocol/binary-frames/terminal-wire";
 import { emitTerminalStage } from "./terminal-probe.js";
 
+const UTF8_DECODER = new TextDecoder();
+
 export type TerminalReplayEvent =
   | { type: "begin"; rows?: number; cols?: number; retainedHistoryLines?: number }
   | { type: "data"; data: Uint8Array }
@@ -78,7 +80,7 @@ export class TerminalStreamRouter {
       } else if (frame.opcode === TerminalStreamOpcode.ReplayBegin) {
         let raw: unknown;
         try {
-          raw = JSON.parse(new TextDecoder().decode(frame.payload));
+          raw = JSON.parse(UTF8_DECODER.decode(frame.payload));
         } catch {
           return;
         }
