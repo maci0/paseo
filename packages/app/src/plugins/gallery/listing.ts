@@ -186,7 +186,10 @@ function searchText(listing: PluginListing, language: string): string {
 
 const SORTS: Record<DirectorySort, (left: PluginListing, right: PluginListing) => number> = {
   popular: (left, right) => (right.installs ?? 0) - (left.installs ?? 0),
-  recent: (left, right) => right.updatedAt.localeCompare(left.updatedAt),
+  recent: (left, right) => {
+    if (left.updatedAt === right.updatedAt) return 0;
+    return left.updatedAt < right.updatedAt ? 1 : -1;
+  },
   name: (left, right) => left.name.localeCompare(right.name),
 };
 
