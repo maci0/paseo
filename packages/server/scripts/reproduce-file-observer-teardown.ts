@@ -155,7 +155,8 @@ async function readFileDescriptorCount(): Promise<number | null> {
 }
 
 function percentile(values: number[], quantile: number): number {
-  if (values.length === 0) return 0;
+  // No samples must not pass the teardown p99 budget as 0ms.
+  if (values.length === 0) return NaN;
   const sorted = [...values].sort((left, right) => left - right);
   return sorted[Math.min(sorted.length - 1, Math.ceil(sorted.length * quantile) - 1)] ?? 0;
 }

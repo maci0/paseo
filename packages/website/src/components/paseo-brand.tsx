@@ -20,8 +20,14 @@ interface ParsedLockup extends ParsedMark {
   wordmarkPath: string;
 }
 
+const ATTR_PATTERNS = new Map<string, RegExp>();
 function readAttr(tag: string, name: string, source: string): string {
-  const match = tag.match(new RegExp(`${name}="([^"]+)"`));
+  let pattern = ATTR_PATTERNS.get(name);
+  if (!pattern) {
+    pattern = new RegExp(`${name}="([^"]+)"`);
+    ATTR_PATTERNS.set(name, pattern);
+  }
+  const match = tag.match(pattern);
   if (!match) {
     throw new Error(`Missing ${name} attribute in canonical brand SVG (${source})`);
   }

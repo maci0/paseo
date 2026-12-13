@@ -179,6 +179,8 @@ import type { WorkspaceRecoveryModel } from "@/workspace-recovery/model";
 import {
   buildWorkspaceTabSnapshot,
   createWorkspaceAgentVisibilitySelector,
+  createWorkspacePendingDraftSelector,
+  hasForeignWorkspaceOwner,
   workspaceAgentVisibilityEqual,
 } from "@/workspace-tabs/agent-visibility";
 import { deriveWorkspacePaneState } from "@/screens/workspace/workspace-pane-state";
@@ -1264,13 +1266,20 @@ function WorkspaceScreenContent({
     }),
   });
 
+  const pinnedAgentIds = useWorkspaceLayoutStore((state) =>
+    persistenceKey
+      ? (state.pinnedAgentIdsByWorkspace[persistenceKey] ?? EMPTY_PINNED_AGENT_IDS)
+      : EMPTY_PINNED_AGENT_IDS,
+  );
+
   const selectWorkspaceAgentVisibility = useMemo(
     () =>
       createWorkspaceAgentVisibilitySelector({
         serverId: normalizedServerId,
         workspaceId: normalizedWorkspaceId,
+        foreignAgentCandidates: pinnedAgentIds,
       }),
-    [normalizedServerId, normalizedWorkspaceId],
+    [normalizedServerId, normalizedWorkspaceId, pinnedAgentIds],
   );
   const workspaceAgentVisibility = useStoreWithEqualityFn(
     useSessionStore,
@@ -1470,15 +1479,14 @@ function WorkspaceScreenContent({
   const paneFocusSuppressedRef = useRef(false);
   const resizeWorkspaceSplit = useWorkspaceLayoutStore((state) => state.resizeSplit);
   const reorderWorkspaceTabsInPane = useWorkspaceLayoutStore((state) => state.reorderTabsInPane);
-  const _pinnedAgentIds = useWorkspaceLayoutStore((state) =>
-    persistenceKey
-      ? (state.pinnedAgentIdsByWorkspace[persistenceKey] ?? EMPTY_PINNED_AGENT_IDS)
-      : EMPTY_PINNED_AGENT_IDS,
-  );
   const hiddenAgentIds = useWorkspaceLayoutStore((state) =>
     persistenceKey ? (state.hiddenAgentIdsByWorkspace[persistenceKey] ?? EMPTY_SET) : EMPTY_SET,
   );
-  const pendingByDraftId = useCreateFlowStore((state) => state.pendingByDraftId);
+  const selectPendingWorkspaceDraft = useMemo(
+    () => createWorkspacePendingDraftSelector(uiTabs, normalizedServerId),
+    [uiTabs, normalizedServerId],
+  );
+  const hasActivePendingDraftCreateInWorkspace = useCreateFlowStore(selectPendingWorkspaceDraft);
   const closingTabIds = useClosingWorkspaceTabIds(persistenceKey);
 
   const focusedPaneTabState = useMemo(
@@ -1631,17 +1639,9 @@ function WorkspaceScreenContent({
       return;
     }
 
-    const hasActivePendingDraftCreateInWorkspace = uiTabs.some((tab) => {
-      if (tab.target.kind !== "draft") {
-        return false;
-      }
-      const pending = pendingByDraftId[tab.target.draftId];
-      return pending?.serverId === normalizedServerId && pending.lifecycle === "active";
-    });
-
-    reconcileWorkspaceTabs(
-      persistenceKey,
-      buildWorkspaceTabSnapshot({
+    const session = useSessionStore.getState().sessions[normalizedServerId];
+    reconcileWorkspaceTabs(persistenceKey, {
+      ...buildWorkspaceTabSnapshot({
         agentVisibility: workspaceAgentVisibility,
         agentsHydrated: hasHydratedAgents && !isArchiveUndoRunning,
         terminalsHydrated: terminalsQuery.isSuccess,
@@ -1651,7 +1651,9 @@ function WorkspaceScreenContent({
           createTerminalMutation.isPending || pendingTerminalCreateInput !== null,
         hasActivePendingDraftCreate: hasActivePendingDraftCreateInWorkspace,
       }),
-    );
+      isForeignAgent: (agentId) =>
+        hasForeignWorkspaceOwner(session, normalizedWorkspaceId, agentId),
+    });
   }, [
     hasHydratedAgents,
     isArchiveUndoRunning,
@@ -1661,7 +1663,7 @@ function WorkspaceScreenContent({
     isRouteFocused,
     normalizedServerId,
     normalizedWorkspaceId,
-    pendingByDraftId,
+    hasActivePendingDraftCreateInWorkspace,
     persistenceKey,
     reconcileWorkspaceTabs,
     knownTerminalIds,
@@ -3018,7 +3020,7 @@ function WorkspaceScreenContent({
     () => createTerminalMutation.isPending || pendingTerminalCreateInput !== null,
     [createTerminalMutation.isPending, pendingTerminalCreateInput],
   );
-  const showCreateBrowserTab = getIsElectron();
+  const showCreateBrowserTab = isWeb;
   const newTabLauncher = useMemo<NewTabLauncher>(
     () => ({
       showChanges: isGitCheckout,
@@ -3265,7 +3267,6 @@ function WorkspaceScreenContent({
         isWorkspaceFocused={isPaneRouteFocused}
         uiTabs={uiTabs}
         hoveredCloseTabKey={hoveredCloseTabKey}
-        setHoveredCloseTabKey={setHoveredCloseTabKey}
         closingTabIds={closingTabIds}
         onNavigateTab={navigateToTabId}
         onCloseTab={handleCloseTabById}
@@ -3371,7 +3372,6 @@ function WorkspaceScreenContent({
               tabs={desktopTabRowItems}
               normalizedServerId={normalizedServerId}
               normalizedWorkspaceId={normalizedWorkspaceId}
-              setHoveredCloseTabKey={setHoveredCloseTabKey}
               onNavigateTab={navigateToTabId}
               onCloseTab={handleCloseTabById}
               onCopyResumeCommand={handleCopyResumeCommand}
@@ -3458,8 +3458,6 @@ function WorkspaceScreenContent({
         isWorkspaceFocused={isPaneRouteFocused}
         paneFocusSuspended={effectivePaneFocusSuspended}
         closingTabIds={closingTabIds}
-        hoveredCloseTabKey={hoveredCloseTabKey}
-        setHoveredCloseTabKey={setHoveredCloseTabKey}
         onSelectTab={selectTabInPane}
         onCloseTab={handleCloseTabById}
         onCreateNewTab={handleCreateNewTab}
@@ -3492,7 +3490,6 @@ function WorkspaceScreenContent({
     isPaneRouteFocused,
     effectivePaneFocusSuspended,
     closingTabIds,
-    hoveredCloseTabKey,
     selectTabInPane,
     handleCloseTabById,
     handleCreateNewTab,

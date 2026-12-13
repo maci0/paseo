@@ -11,10 +11,14 @@ import {
   ShutdownRequestedStatusPayloadSchema,
   parseServerInfoStatusPayload,
 } from "@getpaseo/protocol/messages";
-import { validateWSOutboundMessage } from "@getpaseo/protocol/validation/ws-outbound";
+import {
+  prepareOutboundValidator,
+  validateWSOutboundMessage,
+} from "./daemon-outbound-validator.js";
 import type { DaemonProtocolCodec } from "./daemon-protocol-codec.js";
 
 export const strictProtocolCodec: DaemonProtocolCodec = {
+  ...(prepareOutboundValidator ? { prepare: prepareOutboundValidator } : {}),
   validateOutbound(input) {
     return validateWSOutboundMessage(input);
   },

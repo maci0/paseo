@@ -1,5 +1,6 @@
 import { promises as fs, type Dirent } from "node:fs";
 import path from "node:path";
+import { setImmediate } from "node:timers/promises";
 import { z } from "zod";
 import type { Logger } from "pino";
 import type { JsonValue } from "@getpaseo/protocol/agent-types";
@@ -16,6 +17,7 @@ import type { ManagedAgent } from "./agent-manager.js";
 import type { AgentSessionConfig } from "./agent-sdk-types.js";
 import { AgentOwnerSchema, daemonExecutionKey, type DaemonAgentOwner } from "./agent-owner.js";
 import { controlsFromFeatures } from "@getpaseo/protocol/option-controls";
+import type { SqliteAgentCatalog } from "./agent-catalog-storage.js";
 import { foldFeatureValues } from "./option-controls.js";
 
 const SERIALIZABLE_CONFIG_SCHEMA = z
@@ -140,6 +142,11 @@ function foldLegacyRecordFields(record: RawStoredAgentRecord): StoredAgentRecord
 }
 
 const STORED_AGENT_SCHEMA = RAW_STORED_AGENT_SCHEMA.transform(foldLegacyRecordFields);
+const STORED_AGENT_PERSISTENCE_SCHEMA = RAW_STORED_AGENT_SCHEMA.pick({
+  provider: true,
+  persistence: true,
+  previousSessions: true,
+});
 
 export function parseStoredAgentRecord(value: unknown): StoredAgentRecord {
   return STORED_AGENT_SCHEMA.parse(value);
@@ -223,31 +230,93 @@ export interface AgentRecordChange {
 
 export type AgentRecordChangeListener = (change: AgentRecordChange) => void;
 
+function workspacePromptTime(record: StoredAgentRecord | undefined): string | undefined {
+  return record && !record.internal && !record.background
+    ? (record.lastUserMessageAt ?? undefined)
+    : undefined;
+}
+
+function* matchingWorkspaceIds(
+  requested: ReadonlySet<string>,
+  index: ReadonlyMap<string, unknown>,
+): Iterable<string> {
+  for (const id of index.keys()) {
+    if (requested.has(id)) yield id;
+  }
+}
+
+function workspaceIdsForSparseIndex(
+  requested: Iterable<string>,
+  index: ReadonlyMap<string, unknown>,
+  workspaceOrder?: "storage",
+): Iterable<string> {
+  if (!(requested instanceof Set) || requested.size <= index.size * 4) return requested;
+  if (workspaceOrder === "storage") return matchingWorkspaceIds(requested, index);
+  let match: string | undefined;
+  for (const id of index.keys()) {
+    if (!requested.has(id)) continue;
+    if (match !== undefined) return requested;
+    match = id;
+  }
+  return match === undefined ? [] : [match];
+}
+
+interface HistoryBatchBoundary {
+  updatedAt: number;
+  id?: string;
+}
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const historyCollation = new Intl.Collator().resolvedOptions();
+// Canonical UUIDs and decimal IDs have binary order in standard en-US collation.
+const historyIdOrderMatchesSql =
+  historyCollation.locale === "en-US" &&
+  historyCollation.collation === "default" &&
+  !historyCollation.numeric &&
+  !historyCollation.ignorePunctuation &&
+  "1-9".localeCompare("10") < 0;
+
+function isSqlOrderedHistoryId(id: string): boolean {
+  return (id.length === 36 && UUID.test(id)) || (id.length > 0 && !/[^0-9]/.test(id));
+}
+
 export class AgentStorage {
   private cache: Map<string, StoredAgentRecord> = new Map();
   private readonly recordChangeListeners = new Set<AgentRecordChangeListener>();
   private pathById: Map<string, string> = new Map();
-  private pathsById: Map<string, Set<string>> = new Map();
+  private duplicatePathsById: Map<string, Set<string>> = new Map();
   private pendingWrites: Map<string, Promise<void>> = new Map();
   private deleting: Set<string> = new Set();
   private daemonAgentIdsByExecution: Map<string, string> = new Map();
   private daemonExecutionKeysByAgentId: Map<string, string> = new Map();
   private readonly idsByWorkspace = new Map<string, Set<string>>();
-  private readonly workspaceById = new Map<string, string>();
+  private readonly activeIdsByWorkspace = new Map<string, Set<string>>();
   private readonly activeIds = new Set<string>();
-  private readonly promptTimeByAgent = new Map<string, string>();
-  private readonly promptTimes = new Map<string, string>();
+  private readonly unassignedIds = new Set<string>();
+  private readonly restartCandidateIds = new Set<string>();
+  private readonly promptTimes = new Map<string, { at: string; count: number }>();
   private loaded = false;
   private baseDir: string;
   private loadPromise: Promise<void> | null = null;
+  private catalogReady = false;
+  private incompleteScan = false;
   private logger: Logger;
 
-  constructor(baseDir: string, logger: Logger) {
+  constructor(
+    baseDir: string,
+    logger: Logger,
+    private readonly catalog?: SqliteAgentCatalog,
+  ) {
     this.baseDir = baseDir;
     this.logger = logger.child({ module: "agent", component: "agent-storage" });
   }
 
   async initialize(): Promise<void> {
+    if (this.loaded || this.catalogReady) return;
+    if (this.catalog?.exists()) {
+      this.catalogReady = true;
+      return;
+    }
     await this.load();
   }
 
@@ -274,12 +343,55 @@ export class AgentStorage {
     }
   }
 
+  private get unloadedCatalog(): SqliteAgentCatalog | undefined {
+    return this.catalogReady && !this.loaded ? this.catalog : undefined;
+  }
+
+  async count(): Promise<number> {
+    await this.initialize();
+    return this.unloadedCatalog?.count() ?? this.cache.size;
+  }
+
   async listAll(): Promise<StoredAgentRecord[]> {
     await this.load();
     return Array.from(this.cache.values());
   }
 
+  async listWithoutWorkspace(): Promise<StoredAgentRecord[]> {
+    await this.initialize();
+    const catalog = this.unloadedCatalog;
+    if (catalog) {
+      const records: StoredAgentRecord[] = [];
+      const collect = (value: unknown) => records.push(parseStoredAgentRecord(value));
+      catalog.readWorkspace(collect, "", true);
+      return records;
+    }
+    return Array.from(this.unassignedIds, (id) => this.cache.get(id)!);
+  }
+
+  async listRestartCandidates(): Promise<StoredAgentRecord[]> {
+    await this.initialize();
+    const catalog = this.unloadedCatalog;
+    if (catalog) {
+      const records: StoredAgentRecord[] = [];
+      const collect = (value: unknown) => records.push(parseStoredAgentRecord(value));
+      catalog.readRestartCandidates(collect);
+      return records;
+    }
+    return Array.from(this.restartCandidateIds, (id) => this.cache.get(id)!);
+  }
+
   async listActive(options?: { includeArchived?: boolean }): Promise<StoredAgentRecord[]> {
+    await this.initialize();
+    const catalog = this.unloadedCatalog;
+    if (catalog) {
+      const records: StoredAgentRecord[] = [];
+      const collect = (value: unknown) => records.push(parseStoredAgentRecord(value));
+      // An archived listing must not hydrate the daemon's mutable catalog indexes.
+      if (options?.includeArchived) catalog.read(collect);
+      else catalog.readActive(collect);
+      return records;
+    }
     await this.load();
     return Array.from(
       options?.includeArchived ? this.cache.keys() : this.activeIds,
@@ -287,108 +399,322 @@ export class AgentStorage {
     );
   }
 
+  async archivedListingBatches(
+    byUpdatedAt?: { through?: number; id?: string },
+    untitledMayMatch?: (workspaceId: string | undefined) => Promise<boolean>,
+    signal?: AbortSignal,
+  ): Promise<
+    (AsyncIterable<StoredAgentRecord[]> & { historyBoundary?: () => HistoryBatchBoundary }) | null
+  > {
+    await this.initialize();
+    signal?.throwIfAborted();
+    const catalog = this.catalogReady ? this.catalog : undefined;
+    if (!catalog) return null;
+    const batchSize = 2048;
+    const through = catalog.lastPosition();
+    const searchPlan = untitledMayMatch
+      ? await this.planSparseArchiveSearch(catalog, through, untitledMayMatch, signal)
+      : undefined;
+    let chronological = false;
+    let before = "9999-12-31T23:59:59.999Z";
+    if (!searchPlan && byUpdatedAt && !catalog.hasLegacyHistoryDates()) {
+      if (byUpdatedAt.through === undefined) chronological = true;
+      else {
+        const date = new Date(byUpdatedAt.through);
+        if (
+          Number.isFinite(date.getTime()) &&
+          date.getUTCFullYear() >= 0 &&
+          date.getUTCFullYear() < 10_000
+        ) {
+          before = date.toISOString();
+          chronological = true;
+        }
+      }
+    }
+    if (chronological) {
+      const sqlIdOrder = historyIdOrderMatchesSql && !catalog.hasUnorderedHistoryIds();
+      const cursorId = byUpdatedAt?.id;
+      let boundary: HistoryBatchBoundary = { updatedAt: Infinity };
+      const batches = (async function* () {
+        let afterId =
+          sqlIdOrder && cursorId && isSqlOrderedHistoryId(cursorId) ? cursorId : undefined;
+        let limit = 256;
+        for (;;) {
+          signal?.throwIfAborted();
+          const rows = catalog.readHistoryBatch(before, afterId, through, limit);
+          const last = rows.at(-1);
+          if (!last) return;
+          boundary = { updatedAt: Date.parse(last.updated), id: sqlIdOrder ? last.id : undefined };
+          yield rows.map((row) => parseStoredAgentRecord(JSON.parse(row.record)));
+          if (rows.length < limit) return;
+          limit = batchSize;
+          before = last.updated;
+          afterId = last.id;
+          await setImmediate();
+        }
+      })();
+      return Object.assign(batches, { historyBoundary: () => boundary });
+    }
+    return (async function* () {
+      let after = 0;
+      for (;;) {
+        signal?.throwIfAborted();
+        // A record may move to a matching workspace while the consumer handles a batch.
+        const usePlan = searchPlan && catalog.mutationVersion === searchPlan.version;
+        const rows = usePlan
+          ? catalog.readSparseSearchBatch(after, through, batchSize, searchPlan.placementMatches)
+          : catalog.readBatch(after, through, batchSize);
+        if (rows.length === 0) return;
+        yield rows.map((row) => parseStoredAgentRecord(JSON.parse(row.record)));
+        if (rows.length < batchSize && (!usePlan || catalog.mutationVersion === searchPlan.version))
+          return;
+        after = rows[rows.length - 1]!.position;
+        await setImmediate();
+      }
+    })();
+  }
+
+  private async planSparseArchiveSearch(
+    catalog: SqliteAgentCatalog,
+    through: number,
+    untitledMayMatch: (workspaceId: string | undefined) => Promise<boolean>,
+    signal?: AbortSignal,
+  ): Promise<{ version: number; placementMatches: number[] } | undefined> {
+    if (!catalog.canPruneUntitledSearch(through)) return undefined;
+    const version = catalog.mutationVersion;
+    const workspaceIds = catalog.searchWorkspaceIds(through, 64);
+    if (!workspaceIds) return undefined;
+    const placementMatches: number[] = [];
+    const maxPlacementMatches = 4096;
+    for (const workspaceId of workspaceIds) {
+      const matches = await untitledMayMatch(workspaceId || undefined);
+      signal?.throwIfAborted();
+      if (version !== catalog.mutationVersion) return undefined;
+      if (!matches) continue;
+      const remaining = maxPlacementMatches - placementMatches.length;
+      const positions = catalog.searchWorkspacePositions(workspaceId, through, remaining + 1);
+      if (positions.length > remaining) return undefined;
+      placementMatches.push(...positions);
+    }
+    return { version, placementMatches };
+  }
+
+  async visitActivePersistence(
+    visit: (record: z.infer<typeof STORED_AGENT_PERSISTENCE_SCHEMA>) => void,
+    providers?: ReadonlySet<string>,
+  ): Promise<void> {
+    if (providers?.size === 0) return;
+    await this.initialize();
+    const catalog = this.unloadedCatalog;
+    if (catalog) {
+      catalog.readActivePersistence(
+        (value) => visit(STORED_AGENT_PERSISTENCE_SCHEMA.parse(value)),
+        providers,
+      );
+      return;
+    }
+    await this.load();
+    for (const id of this.activeIds) {
+      const record = this.cache.get(id)!;
+      if (
+        !providers ||
+        providers.has(record.provider) ||
+        record.previousSessions?.some((session) => providers.has(session.provider))
+      ) {
+        visit(record);
+      }
+    }
+  }
+
   async listByWorkspaces(
     workspaceIds: Iterable<string>,
-    options?: { includeArchived?: boolean },
+    options?: { includeArchived?: boolean; workspaceOrder?: "storage" },
   ): Promise<StoredAgentRecord[]> {
-    await this.load();
+    await this.initialize();
+    const requested = workspaceIds instanceof Set ? workspaceIds : new Set(workspaceIds);
+    const catalog = this.unloadedCatalog;
+    if (catalog) {
+      if (
+        !options?.includeArchived &&
+        requested.size > 64 &&
+        catalog.hasAtMostActive(Math.min(4096, Math.floor(requested.size / 4)))
+      ) {
+        return this.readSparseWorkspaceAgents(catalog, requested, options?.workspaceOrder);
+      }
+      const records: StoredAgentRecord[] = [];
+      const collect = (value: unknown) => records.push(parseStoredAgentRecord(value));
+      for (const id of requested) {
+        if (id) catalog.readWorkspace(collect, id, options?.includeArchived === true);
+      }
+      return records;
+    }
     const records: StoredAgentRecord[] = [];
-    for (const workspaceId of new Set(workspaceIds)) {
-      for (const id of this.idsByWorkspace.get(workspaceId) ?? []) {
-        const record = this.cache.get(id)!;
-        if (options?.includeArchived || !record.archivedAt) records.push(record);
+    const index = options?.includeArchived ? this.idsByWorkspace : this.activeIdsByWorkspace;
+    const candidates = workspaceIdsForSparseIndex(requested, index, options?.workspaceOrder);
+    for (const workspaceId of candidates) {
+      const ids = index.get(workspaceId);
+      if (!ids) continue;
+      for (const id of ids) {
+        records.push(this.cache.get(id)!);
       }
     }
     return records;
   }
 
+  private readSparseWorkspaceAgents(
+    catalog: SqliteAgentCatalog,
+    requested: ReadonlySet<string>,
+    workspaceOrder?: "storage",
+  ): StoredAgentRecord[] {
+    if (workspaceOrder === "storage") {
+      const records: StoredAgentRecord[] = [];
+      catalog.readActive((value) => {
+        const record = parseStoredAgentRecord(value);
+        if (record.workspaceId && requested.has(record.workspaceId)) records.push(record);
+      });
+      return records;
+    }
+    const byWorkspace = new Map<string, StoredAgentRecord[]>();
+    catalog.readActive((value) => {
+      const record = parseStoredAgentRecord(value);
+      const id = record.workspaceId;
+      if (!id || !requested.has(id)) return;
+      const group = byWorkspace.get(id);
+      if (group) group.push(record);
+      else byWorkspace.set(id, [record]);
+    });
+    if (byWorkspace.size <= 1) return byWorkspace.values().next().value ?? [];
+    const result: StoredAgentRecord[] = [];
+    for (const id of requested) {
+      const group = byWorkspace.get(id);
+      if (!group) continue;
+      for (const record of group) result.push(record);
+      byWorkspace.delete(id);
+      if (byWorkspace.size === 0) break;
+    }
+    return result;
+  }
+
   async lastUserMessageAtByWorkspace(
     workspaceIds?: Iterable<string>,
-    options?: { excludeAgentIds?: Iterable<string> },
+    options?: { excludeAgentIds?: Iterable<string>; workspaceOrder?: "storage" },
   ): Promise<ReadonlyMap<string, string>> {
-    await this.load();
-    const times = new Map<string, string>();
     const excluded = new Set(options?.excludeAgentIds);
-    const affected = new Set(Array.from(excluded, (id) => this.workspaceById.get(id)));
-    for (const id of workspaceIds ?? this.promptTimes.keys()) {
-      let at = this.promptTimes.get(id);
-      if (affected.has(id)) {
-        at = undefined;
-        for (const agentId of this.idsByWorkspace.get(id) ?? []) {
-          const record = this.cache.get(agentId)!;
-          if (
-            !excluded.has(agentId) &&
-            !record.internal &&
-            !record.background &&
-            record.lastUserMessageAt &&
-            record.lastUserMessageAt > (at ?? "")
-          ) {
-            at = record.lastUserMessageAt;
-          }
-        }
+    await this.initialize();
+    const catalog = this.unloadedCatalog;
+    if (catalog) return catalog.latestPromptTimes(workspaceIds, excluded, options?.workspaceOrder);
+    const times = new Map<string, string>();
+    const excludedLatest = new Map<string, number>();
+    for (const id of excluded) {
+      const record = this.cache.get(id);
+      const workspaceId = record?.workspaceId;
+      const time = workspacePromptTime(record);
+      if (workspaceId && time && this.promptTimes.get(workspaceId)?.at === time) {
+        excludedLatest.set(workspaceId, (excludedLatest.get(workspaceId) ?? 0) + 1);
       }
+    }
+    const ids = workspaceIds
+      ? workspaceIdsForSparseIndex(workspaceIds, this.promptTimes, options?.workspaceOrder)
+      : this.promptTimes.keys();
+    for (const id of ids) {
+      const latest = this.promptTimes.get(id);
+      if (!latest) continue;
+      const at =
+        excludedLatest.get(id) === latest.count ? this.latestPromptExcept(id, excluded) : latest.at;
       if (at) times.set(id, at);
     }
     return times;
   }
 
-  private indexWorkspace(record: StoredAgentRecord): void {
-    const previous = this.workspaceById.get(record.id);
-    if (previous) this.idsByWorkspace.get(previous)?.delete(record.id);
-    this.workspaceById.delete(record.id);
+  private latestPromptExcept(
+    workspaceId: string,
+    excluded: ReadonlySet<string>,
+  ): string | undefined {
+    let at: string | undefined;
+    for (const id of this.idsByWorkspace.get(workspaceId) ?? []) {
+      if (excluded.has(id)) continue;
+      const time = workspacePromptTime(this.cache.get(id));
+      if (time && time > (at ?? "")) at = time;
+    }
+    return at;
+  }
+
+  private indexWorkspace(record: StoredAgentRecord, prior: StoredAgentRecord | undefined): void {
+    const previous = prior?.workspaceId;
+    if (previous) this.unindexWorkspaceAgent(previous, record.id);
     this.activeIds.delete(record.id);
     if (!record.archivedAt) this.activeIds.add(record.id);
     if (record.workspaceId) {
+      this.unassignedIds.delete(record.id);
       const ids = this.idsByWorkspace.get(record.workspaceId) ?? new Set<string>();
       ids.add(record.id);
       this.idsByWorkspace.set(record.workspaceId, ids);
-      this.workspaceById.set(record.id, record.workspaceId);
+      if (!record.archivedAt) {
+        const activeIds = this.activeIdsByWorkspace.get(record.workspaceId) ?? new Set<string>();
+        activeIds.add(record.id);
+        this.activeIdsByWorkspace.set(record.workspaceId, activeIds);
+      }
+    } else {
+      this.unassignedIds.add(record.id);
     }
-    this.indexPromptTime(record, previous);
+    this.indexPromptTime(record, prior);
   }
 
-  private indexPromptTime(record: StoredAgentRecord, previous: string | undefined): void {
-    const previousTime = this.promptTimeByAgent.get(record.id);
-    const nextTime =
-      !record.internal && !record.background ? (record.lastUserMessageAt ?? undefined) : undefined;
-    if (nextTime) this.promptTimeByAgent.set(record.id, nextTime);
-    else this.promptTimeByAgent.delete(record.id);
-    if (previous === record.workspaceId && previousTime === nextTime) return;
-    if (
-      previous &&
-      previousTime &&
-      this.promptTimes.get(previous) === previousTime &&
-      (previous !== record.workspaceId || !nextTime || nextTime < previousTime)
-    ) {
-      this.refreshPromptTime(previous);
+  private unindexWorkspaceAgent(workspaceId: string, agentId: string): void {
+    for (const index of [this.idsByWorkspace, this.activeIdsByWorkspace]) {
+      const ids = index.get(workspaceId);
+      if (ids?.delete(agentId) && ids.size === 0) index.delete(workspaceId);
     }
+  }
+
+  private indexPromptTime(record: StoredAgentRecord, prior: StoredAgentRecord | undefined): void {
+    const previous = prior?.workspaceId;
+    const previousTime = workspacePromptTime(prior);
+    const nextTime = workspacePromptTime(record);
+    if (previous === record.workspaceId && previousTime === nextTime) return;
     if (
       record.workspaceId &&
       nextTime &&
-      nextTime > (this.promptTimes.get(record.workspaceId) ?? "")
+      nextTime > (this.promptTimes.get(record.workspaceId)?.at ?? "")
     ) {
-      this.promptTimes.set(record.workspaceId, nextTime);
+      this.promptTimes.set(record.workspaceId, { at: nextTime, count: 1 });
+      if (previous === record.workspaceId) return;
+      if (previous && previousTime) this.removePromptTime(previous, previousTime);
+      return;
+    }
+    if (previous && previousTime) {
+      const refreshed = this.removePromptTime(previous, previousTime);
+      if (refreshed && previous === record.workspaceId) return;
+    }
+    if (record.workspaceId && nextTime) {
+      this.addPromptTime(record.workspaceId, nextTime);
     }
   }
 
-  private refreshPromptTime(workspaceId: string): void {
+  private addPromptTime(workspaceId: string, at: string): void {
+    const latest = this.promptTimes.get(workspaceId);
+    if (!latest || at > latest.at) this.promptTimes.set(workspaceId, { at, count: 1 });
+    else if (at === latest.at) latest.count++;
+  }
+
+  private removePromptTime(workspaceId: string, at: string): boolean {
+    const latest = this.promptTimes.get(workspaceId);
+    if (!latest || latest.at !== at || --latest.count > 0) return false;
     this.promptTimes.delete(workspaceId);
-    let latest = "";
     for (const id of this.idsByWorkspace.get(workspaceId) ?? []) {
-      const record = this.cache.get(id)!;
-      if (
-        !record.internal &&
-        !record.background &&
-        record.lastUserMessageAt &&
-        record.lastUserMessageAt > latest
-      )
-        latest = record.lastUserMessageAt;
+      const time = workspacePromptTime(this.cache.get(id));
+      if (time) this.addPromptTime(workspaceId, time);
     }
-    if (latest) this.promptTimes.set(workspaceId, latest);
+    return true;
   }
 
   async get(agentId: string): Promise<StoredAgentRecord | null> {
-    await this.load();
+    await this.initialize();
+    const catalog = this.unloadedCatalog;
+    if (catalog) {
+      const record = catalog.find(agentId);
+      return record === undefined ? null : parseStoredAgentRecord(JSON.parse(record));
+    }
     return this.cache.get(agentId) ?? null;
   }
 
@@ -397,8 +723,18 @@ export class AgentStorage {
     providerHandleId: string,
     options?: { includePreviousSessions?: boolean },
   ): Promise<StoredAgentRecord[]> {
-    await this.load();
+    await this.initialize();
     const includePrevious = options?.includePreviousSessions === true;
+    if (this.catalogReady && this.catalog) {
+      const records: StoredAgentRecord[] = [];
+      this.catalog.readProviderSession(
+        (value) => records.push(parseStoredAgentRecord(value)),
+        provider,
+        providerHandleId,
+        includePrevious,
+      );
+      return records;
+    }
     const matchesHandle = (handle: StoredPersistenceHandle | null | undefined) =>
       handle?.provider === provider &&
       (handle.sessionId === providerHandleId || handle.nativeHandle === providerHandleId);
@@ -414,23 +750,24 @@ export class AgentStorage {
   }
 
   async findByDaemonExecution(owner: DaemonAgentOwner): Promise<StoredAgentRecord | null> {
-    await this.load();
+    await this.initialize();
+    const catalog = this.unloadedCatalog;
+    if (catalog) {
+      const record = catalog.findDaemonExecution(owner.daemonId, owner.executionId);
+      return record === undefined ? null : parseStoredAgentRecord(JSON.parse(record));
+    }
     const agentId = this.daemonAgentIdsByExecution.get(daemonExecutionKey(owner));
     return agentId ? (this.cache.get(agentId) ?? null) : null;
   }
 
   async upsert(record: StoredAgentRecord): Promise<void> {
-    await this.load();
-    await this.queueRecordWrite(record);
-  }
-
-  private queueRecordWrite(record: StoredAgentRecord): Promise<void> {
-    return this.queueRecordMutation(record.id, () => record);
+    await this.initialize();
+    await this.queueRecordMutation(record.id, () => record);
   }
 
   private queueRecordMutation(
     agentId: string,
-    mutate: (existing: StoredAgentRecord | null) => StoredAgentRecord,
+    buildRecord: () => StoredAgentRecord | Promise<StoredAgentRecord>,
   ): Promise<void> {
     const prev = this.pendingWrites.get(agentId) ?? Promise.resolve();
     const next = prev.then(async () => {
@@ -438,7 +775,7 @@ export class AgentStorage {
         return undefined;
       }
 
-      const record = mutate(this.cache.get(agentId) ?? null);
+      const record = await buildRecord();
       await this.writeRecord(record);
       return undefined;
     });
@@ -454,12 +791,27 @@ export class AgentStorage {
   }
 
   private async writeRecord(record: StoredAgentRecord): Promise<void> {
+    if (this.catalogReady) {
+      let previousRecord: StoredAgentRecord | null = null;
+      if (this.recordChangeListeners.size > 0) {
+        if (this.loaded) {
+          previousRecord = this.cache.get(record.id) ?? null;
+        } else {
+          const raw = this.catalog!.get(record.id);
+          previousRecord = raw === undefined ? null : parseStoredAgentRecord(JSON.parse(raw));
+        }
+      }
+      this.catalog!.upsert(record);
+      if (this.loaded) this.cacheRecord(record);
+      this.emitRecordChange({ previous: previousRecord, next: record });
+      return;
+    }
     const agentId = record.id;
     const nextPath = this.buildRecordPath(record);
     const previousPath = this.pathById.get(agentId);
 
     await writeJsonFileAtomic(nextPath, record);
-    this.addIndexedPath(agentId, nextPath);
+    this.removeDuplicatePath(agentId, nextPath);
 
     if (previousPath && previousPath !== nextPath) {
       try {
@@ -475,12 +827,11 @@ export class AgentStorage {
       } catch {
         // ignore cleanup errors
       }
-      this.removeIndexedPath(agentId, previousPath);
+      this.removeDuplicatePath(agentId, previousPath);
     }
 
     const previousRecord = this.cache.get(agentId) ?? null;
-    this.cache.set(agentId, record);
-    this.indexOwner(record);
+    this.cacheRecord(record);
     this.pathById.set(agentId, nextPath);
     this.emitRecordChange({ previous: previousRecord, next: record });
   }
@@ -495,10 +846,41 @@ export class AgentStorage {
   }
 
   async remove(agentId: string): Promise<void> {
-    await this.load();
+    await this.initialize();
     this.beginDelete(agentId);
     await (this.pendingWrites.get(agentId) ?? Promise.resolve());
-    const paths = Array.from(this.pathsById.get(agentId) ?? []);
+    let removedRecord: StoredAgentRecord | null = this.cache.get(agentId) ?? null;
+    if (this.catalogReady) {
+      if (!this.loaded && this.recordChangeListeners.size > 0 && removedRecord === null) {
+        const raw = this.catalog!.get(agentId);
+        removedRecord = raw === undefined ? null : parseStoredAgentRecord(JSON.parse(raw));
+      }
+      this.catalog!.remove(agentId);
+    } else {
+      await this.removeRecordFiles(agentId);
+    }
+
+    const record = this.cache.get(agentId);
+    const workspaceId = record?.workspaceId;
+    this.activeIds.delete(agentId);
+    this.unassignedIds.delete(agentId);
+    this.restartCandidateIds.delete(agentId);
+    if (workspaceId) {
+      this.unindexWorkspaceAgent(workspaceId, agentId);
+      const time = workspacePromptTime(record);
+      if (time) this.removePromptTime(workspaceId, time);
+    }
+    this.cache.delete(agentId);
+    this.removeOwnerIndex(agentId);
+    this.pathById.delete(agentId);
+    this.duplicatePathsById.delete(agentId);
+    if (removedRecord) this.emitRecordChange({ previous: removedRecord, next: null });
+  }
+
+  private async removeRecordFiles(agentId: string): Promise<void> {
+    const paths = Array.from(this.duplicatePathsById.get(agentId) ?? []);
+    const primaryPath = this.pathById.get(agentId);
+    if (primaryPath) paths.push(primaryPath);
     await Promise.all(
       paths.map(async (filePath) => {
         try {
@@ -514,21 +896,6 @@ export class AgentStorage {
         }
       }),
     );
-
-    const workspaceId = this.workspaceById.get(agentId);
-    this.workspaceById.delete(agentId);
-    this.promptTimeByAgent.delete(agentId);
-    this.activeIds.delete(agentId);
-    if (workspaceId) {
-      this.idsByWorkspace.get(workspaceId)?.delete(agentId);
-      this.refreshPromptTime(workspaceId);
-    }
-    const removed = this.cache.get(agentId) ?? null;
-    this.cache.delete(agentId);
-    this.removeOwnerIndex(agentId);
-    this.pathById.delete(agentId);
-    this.pathsById.delete(agentId);
-    if (removed) this.emitRecordChange({ previous: removed, next: null });
   }
 
   async applySnapshot(
@@ -539,15 +906,15 @@ export class AgentStorage {
       previousSessions?: StoredPersistenceHandle[];
     },
   ): Promise<void> {
-    await this.load();
+    await this.initialize();
     const hasTitleOverride =
       options !== undefined && Object.prototype.hasOwnProperty.call(options, "title");
     const hasInternalOverride =
       options !== undefined && Object.prototype.hasOwnProperty.call(options, "internal");
     const hasPreviousSessionsOverride =
       options !== undefined && Object.prototype.hasOwnProperty.call(options, "previousSessions");
-    await this.queueRecordMutation(agent.id, (existing) =>
-      mergeStoredAgentSnapshot(agent, existing, {
+    await this.queueRecordMutation(agent.id, async () =>
+      mergeStoredAgentSnapshot(agent, await this.get(agent.id), {
         hasTitleOverride,
         hasInternalOverride,
         hasPreviousSessionsOverride,
@@ -557,17 +924,20 @@ export class AgentStorage {
   }
 
   async setTitle(agentId: string, title: string): Promise<void> {
-    await this.load();
-    await this.waitForPendingWrite(agentId);
-    const record = await this.get(agentId);
-    if (!record) {
-      throw new Error(`Agent ${agentId} not found`);
-    }
-    await this.upsert({ ...record, title });
+    await this.initialize();
+    // Queue through the same per-agent mutation chain as snapshots: a snapshot
+    // queued between read and write must not be overwritten by a stale record.
+    await this.queueRecordMutation(agentId, async () => {
+      const existing = await this.get(agentId);
+      if (!existing) {
+        throw new Error(`Agent ${agentId} not found`);
+      }
+      return { ...existing, title };
+    });
   }
 
   async flush(): Promise<void> {
-    await this.load().catch(() => undefined);
+    await this.initialize().catch(() => undefined);
     const writes = Array.from(this.pendingWrites.values());
     await Promise.allSettled(writes);
   }
@@ -585,23 +955,43 @@ export class AgentStorage {
   }
 
   private async doLoad(): Promise<void> {
-    this.cache.clear();
-    this.pathById.clear();
-    this.pathsById.clear();
-    this.daemonAgentIdsByExecution.clear();
-    this.daemonExecutionKeysByAgentId.clear();
-
+    if (this.catalog && (this.catalogReady || this.catalog.exists())) {
+      this.loadCatalog(this.catalog);
+      return;
+    }
     try {
       await this.scanDisk();
-      this.loaded = true;
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-        this.loaded = true;
+      this.incompleteScan = true;
+      this.logger.error({ err: error }, "Failed to load agents");
+    }
+    if (this.catalog && !this.incompleteScan) {
+      if (!this.catalog.importSnapshot(this.cache.values())) {
+        this.loadCatalog(this.catalog);
         return;
       }
-      this.logger.error({ err: error }, "Failed to load agents");
-      this.loaded = true;
+      this.catalogReady = true;
+      this.pathById.clear();
+      this.duplicatePathsById.clear();
     }
+    this.loaded = true;
+  }
+
+  private loadCatalog(catalog: SqliteAgentCatalog): void {
+    this.cache.clear();
+    this.pathById.clear();
+    this.duplicatePathsById.clear();
+    this.daemonAgentIdsByExecution.clear();
+    this.daemonExecutionKeysByAgentId.clear();
+    this.activeIds.clear();
+    this.unassignedIds.clear();
+    this.restartCandidateIds.clear();
+    this.idsByWorkspace.clear();
+    this.activeIdsByWorkspace.clear();
+    this.promptTimes.clear();
+    catalog.read((record) => this.cacheRecord(parseStoredAgentRecord(record)));
+    this.catalogReady = true;
+    this.loaded = true;
   }
 
   private async scanDisk(): Promise<void> {
@@ -615,42 +1005,38 @@ export class AgentStorage {
       throw error;
     }
 
-    const rootRecordPaths = entries
-      .filter((entry) => entry.isFile() && entry.name.endsWith(".json"))
-      .map((entry) => path.join(this.baseDir, entry.name));
+    await this.loadRecordFiles(this.baseDir, entries);
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const projectDir = path.join(this.baseDir, entry.name);
+      const files = await fs.readdir(projectDir, { withFileTypes: true }).catch(() => {
+        this.incompleteScan = true;
+        return [];
+      });
+      await this.loadRecordFiles(projectDir, files);
+    }
+  }
 
-    const projectDirs = entries
-      .filter((entry) => entry.isDirectory())
-      .map((entry) => path.join(this.baseDir, entry.name));
-
-    const projectFileLists = await Promise.all(
-      projectDirs.map(async (projectDir) => {
-        try {
-          const files = await fs.readdir(projectDir, { withFileTypes: true });
-          return files
-            .filter((file) => file.isFile() && file.name.endsWith(".json"))
-            .map((file) => path.join(projectDir, file.name));
-        } catch {
-          return [];
+  private async loadRecordFiles(directory: string, entries: readonly Dirent[]): Promise<void> {
+    // Apply each batch in directory order so duplicate records keep the same precedence.
+    for (let start = 0; start < entries.length; start += 64) {
+      const paths = entries
+        .slice(start, start + 64)
+        .filter((entry) => entry.isFile() && entry.name.endsWith(".json"))
+        .map((entry) => path.join(directory, entry.name));
+      const records = await Promise.all(paths.map((filePath) => this.readRecordFile(filePath)));
+      for (const [index, record] of records.entries()) {
+        if (!record) continue;
+        const filePath = paths[index]!;
+        this.cacheRecord(record);
+        const previousPath = this.pathById.get(record.id);
+        if (previousPath && previousPath !== filePath) {
+          const duplicates = this.duplicatePathsById.get(record.id) ?? new Set<string>();
+          duplicates.add(previousPath);
+          this.duplicatePathsById.set(record.id, duplicates);
         }
-      }),
-    );
-
-    const allFilePaths = [...rootRecordPaths, ...projectFileLists.flat()];
-    const loaded = await Promise.all(
-      allFilePaths.map(async (filePath) => {
-        const record = await this.readRecordFile(filePath);
-        return record ? { record, filePath } : null;
-      }),
-    );
-
-    for (const item of loaded) {
-      if (!item) continue;
-      const { record, filePath } = item;
-      this.cache.set(record.id, record);
-      this.indexOwner(record);
-      this.pathById.set(record.id, filePath);
-      this.addIndexedPath(record.id, filePath);
+        this.pathById.set(record.id, filePath);
+      }
     }
   }
 
@@ -660,6 +1046,7 @@ export class AgentStorage {
       const parsed = JSON.parse(content);
       return parseStoredAgentRecord(parsed);
     } catch (error) {
+      this.incompleteScan = true;
       this.logger.error({ err: error, filePath }, "Skipping invalid agent record");
       return null;
     }
@@ -670,25 +1057,30 @@ export class AgentStorage {
     return path.join(this.baseDir, projectDir, `${record.id}.json`);
   }
 
-  private addIndexedPath(agentId: string, filePath: string): void {
-    const paths = this.pathsById.get(agentId) ?? new Set<string>();
-    paths.add(filePath);
-    this.pathsById.set(agentId, paths);
-  }
-
-  private removeIndexedPath(agentId: string, filePath: string): void {
-    const paths = this.pathsById.get(agentId);
+  private removeDuplicatePath(agentId: string, filePath: string): void {
+    const paths = this.duplicatePathsById.get(agentId);
     if (!paths) {
       return;
     }
     paths.delete(filePath);
     if (paths.size === 0) {
-      this.pathsById.delete(agentId);
+      this.duplicatePathsById.delete(agentId);
     }
   }
 
-  private indexOwner(record: StoredAgentRecord): void {
-    this.indexWorkspace(record);
+  private cacheRecord(record: StoredAgentRecord): void {
+    const prior = this.cache.get(record.id);
+    this.cache.set(record.id, record);
+    if (
+      record.resumeOnStartup ||
+      record.lastStatus === "running" ||
+      record.lastStatus === "initializing"
+    ) {
+      this.restartCandidateIds.add(record.id);
+    } else {
+      this.restartCandidateIds.delete(record.id);
+    }
+    this.indexWorkspace(record, prior);
     this.removeOwnerIndex(record.id);
     if (record.owner?.kind === "daemon") {
       const key = daemonExecutionKey(record.owner);
@@ -708,10 +1100,6 @@ export class AgentStorage {
       this.daemonAgentIdsByExecution.delete(key);
     }
     this.daemonExecutionKeysByAgentId.delete(agentId);
-  }
-
-  private async waitForPendingWrite(agentId: string): Promise<void> {
-    await (this.pendingWrites.get(agentId) ?? Promise.resolve()).catch(() => undefined);
   }
 }
 

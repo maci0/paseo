@@ -2,6 +2,7 @@ import { useMemo } from "react";
 import { useViewportSnapshot } from "@/shell-layout/viewport-context";
 import {
   computeWorkspaceTabLayout,
+  resolveWorkspaceTabLayoutViewportWidth,
   type WorkspaceTabLayoutMetrics,
   type WorkspaceTabLayoutResult,
 } from "@/screens/workspace/workspace-tab-layout";
@@ -21,10 +22,13 @@ export function useWorkspaceTabLayout(
   input: UseWorkspaceTabLayoutInput,
 ): UseWorkspaceTabLayoutResult {
   const { width: viewportWidth } = useViewportSnapshot();
-  const resolvedViewportWidth =
-    typeof input.viewportWidthOverride === "number" && input.viewportWidthOverride > 0
-      ? input.viewportWidthOverride
-      : viewportWidth;
+  const override = input.viewportWidthOverride;
+  const resolvedViewportWidth = resolveWorkspaceTabLayoutViewportWidth(
+    typeof override === "number" && override > 0 ? override : viewportWidth,
+    input.tabLabelWidths.length,
+    input.metrics,
+    input.compact,
+  );
 
   const layout = useMemo(
     () =>

@@ -8,6 +8,7 @@ import {
   WorkspaceLabelSequence,
   type WorkspaceLabelChange,
   type WorkspaceLabelCursor,
+  type WorkspaceLabelSync,
 } from "./sequence.js";
 import type { PersistedWorkspaceRecord } from "../../workspace-registry.js";
 
@@ -45,6 +46,10 @@ export class WorkspaceLabelError extends Error {
 
 export class WorkspaceLabelService {
   private operations: Promise<void> = Promise.resolve();
+  private readonly catalogIndexes = new WeakMap<
+    readonly WorkspaceLabelDefinition[],
+    ReadonlyMap<string, WorkspaceLabelDefinition>
+  >();
 
   constructor(
     private readonly catalog: WorkspaceLabelCatalogStore,
@@ -55,17 +60,15 @@ export class WorkspaceLabelService {
     await this.catalog.initialize();
   }
 
-  async list(
-    cursor?: WorkspaceLabelCursor,
-  ): Promise<ReturnType<WorkspaceLabelSequence["synchronize"]>> {
-    return this.exclusive(async () => this.sequence.synchronize(await this.catalog.list(), cursor));
+  async list(cursor?: WorkspaceLabelCursor): Promise<WorkspaceLabelSync> {
+    return this.exclusive(() => this.sequence.synchronize(() => this.catalog.list(), cursor));
   }
 
   async subscribe(input: {
     cursor?: WorkspaceLabelCursor;
     onChange: (change: WorkspaceLabelChange & { generation: string; seq: number }) => void;
   }): Promise<{
-    snapshot: ReturnType<WorkspaceLabelSequence["synchronize"]>;
+    snapshot: WorkspaceLabelSync;
     unsubscribe: () => void;
   }> {
     return this.exclusive(async () => {
@@ -73,8 +76,8 @@ export class WorkspaceLabelService {
         input.onChange({ ...entry.change, generation: entry.generation, seq: entry.seq }),
       );
       try {
-        const labels = await this.catalog.list();
-        return { snapshot: this.sequence.synchronize(labels, input.cursor), unsubscribe };
+        const snapshot = await this.sequence.synchronize(() => this.catalog.list(), input.cursor);
+        return { snapshot, unsubscribe };
       } catch (error) {
         unsubscribe();
         throw error;
@@ -95,7 +98,7 @@ export class WorkspaceLabelService {
           throw new WorkspaceLabelError("workspace_not_found", "Workspace not found");
         }
         const key = workspaceLabelKey(name);
-        const existing = catalog.find((label) => workspaceLabelKey(label.name) === key);
+        const existing = this.findLabel(catalog, key);
         const definition = existing ?? { name, color: input.label.color };
         const current = workspace.labels ?? [];
         const workspaceLabels = updateAssignmentLabels(
@@ -107,7 +110,7 @@ export class WorkspaceLabelService {
         const workspaceChanged = workspaceLabels !== current;
         const catalogChanged = !existing && input.assigned;
         return {
-          labels: catalogChanged ? [...catalog, definition] : [...catalog],
+          labels: catalogChanged ? [...catalog, definition] : catalog,
           workspaceUpdates: workspaceChanged
             ? [
                 {
@@ -146,47 +149,50 @@ export class WorkspaceLabelService {
     return this.exclusive(async () => {
       const fromKey = workspaceLabelKey(requireName(input.name));
       const newName = input.newName === undefined ? null : requireName(input.newName);
-      const committed = await this.catalog.commit<UpdateCommit>((catalog, workspaces) => {
-        const existing = catalog.find((label) => workspaceLabelKey(label.name) === fromKey);
-        if (!existing) throw new WorkspaceLabelError("label_not_found", "Label not found");
-        // A label keeping its own key is not colliding with itself, so case-only edits pass.
-        if (newName !== null && workspaceLabelKey(newName) !== fromKey) {
-          const toKey = workspaceLabelKey(newName);
-          if (catalog.some((label) => workspaceLabelKey(label.name) === toKey)) {
-            throw new WorkspaceLabelError(
-              "label_name_taken",
-              "A label with that name already exists",
-            );
+      const committed = await this.catalog.commit<UpdateCommit>(
+        (catalog, workspaces) => {
+          const existing = this.findLabel(catalog, fromKey);
+          if (!existing) throw new WorkspaceLabelError("label_not_found", "Label not found");
+          // A label keeping its own key is not colliding with itself, so case-only edits pass.
+          if (newName !== null && workspaceLabelKey(newName) !== fromKey) {
+            const toKey = workspaceLabelKey(newName);
+            if (this.findLabel(catalog, toKey)) {
+              throw new WorkspaceLabelError(
+                "label_name_taken",
+                "A label with that name already exists",
+              );
+            }
           }
-        }
-        const nameChanged = newName !== null && newName !== existing.name;
-        const colorChanged = input.color !== undefined && input.color !== existing.color;
-        if (!nameChanged && !colorChanged) {
-          return {
-            labels: [...catalog],
-            workspaceUpdates: [],
-            result: { label: existing, affectedWorkspaceCount: 0, changed: false },
+          const nameChanged = newName !== null && newName !== existing.name;
+          const colorChanged = input.color !== undefined && input.color !== existing.color;
+          if (!nameChanged && !colorChanged) {
+            return {
+              labels: catalog,
+              workspaceUpdates: [],
+              result: { label: existing, affectedWorkspaceCount: 0, changed: false },
+            };
+          }
+          const label = {
+            name: nameChanged && newName !== null ? newName : existing.name,
+            color: input.color ?? existing.color,
           };
-        }
-        const label = {
-          name: nameChanged && newName !== null ? newName : existing.name,
-          color: input.color ?? existing.color,
-        };
-        // Workspaces store names, so only a rename rewrites assignments; a recolour is catalog-only.
-        const workspaceUpdates = nameChanged
-          ? rewriteAssignments(workspaces, fromKey, label.name)
-          : [];
-        return {
-          labels: catalog.map((candidate) => (candidate === existing ? label : candidate)),
-          workspaceUpdates,
-          result: {
-            label,
-            affectedWorkspaceCount: workspaceUpdates.length,
-            changed: true,
-            ...(nameChanged ? { previousName: existing.name } : {}),
-          },
-        };
-      });
+          // Workspaces store names, so only a rename rewrites assignments; a recolour is catalog-only.
+          const workspaceUpdates = nameChanged
+            ? rewriteAssignments(workspaces, fromKey, label.name)
+            : [];
+          return {
+            labels: catalog.map((candidate) => (candidate === existing ? label : candidate)),
+            workspaceUpdates,
+            result: {
+              label,
+              affectedWorkspaceCount: workspaceUpdates.length,
+              changed: true,
+              ...(nameChanged ? { previousName: existing.name } : {}),
+            },
+          };
+        },
+        newName === null ? undefined : fromKey,
+      );
       if (committed.changed) {
         this.sequence.publish({
           kind: "upsert",
@@ -205,10 +211,10 @@ export class WorkspaceLabelService {
     return this.exclusive(async () => {
       const key = workspaceLabelKey(requireName(nameInput));
       const committed = await this.catalog.commit<DeleteCommit>((catalog, workspaces) => {
-        const existing = catalog.find((label) => workspaceLabelKey(label.name) === key);
+        const existing = this.findLabel(catalog, key);
         if (!existing) {
           return {
-            labels: [...catalog],
+            labels: catalog,
             workspaceUpdates: [],
             result: { affectedWorkspaceCount: 0, deletedName: null },
           };
@@ -222,7 +228,7 @@ export class WorkspaceLabelService {
             deletedName: existing.name,
           },
         };
-      });
+      }, key);
       if (committed.deletedName) {
         this.sequence.publish({ kind: "remove", name: committed.deletedName });
       }
@@ -231,15 +237,23 @@ export class WorkspaceLabelService {
   }
 
   async countAffectedWorkspaces(nameInput: string): Promise<number> {
-    return this.exclusive(() => {
-      const key = workspaceLabelKey(requireName(nameInput));
-      return this.catalog.commit((catalog, workspaces) => ({
-        labels: [...catalog],
-        workspaceUpdates: [],
-        result: [...workspaces.values()].filter((workspace) => workspaceHasLabel(workspace, key))
-          .length,
-      }));
-    });
+    return this.exclusive(() =>
+      this.catalog.countAssignments(workspaceLabelKey(requireName(nameInput))),
+    );
+  }
+
+  private findLabel(catalog: readonly WorkspaceLabelDefinition[], key: string) {
+    let byKey = this.catalogIndexes.get(catalog);
+    if (!byKey) {
+      const index = new Map<string, WorkspaceLabelDefinition>();
+      for (const label of catalog) {
+        const name = workspaceLabelKey(label.name);
+        if (!index.has(name)) index.set(name, label);
+      }
+      this.catalogIndexes.set(catalog, index);
+      byKey = index;
+    }
+    return byKey.get(key);
   }
 
   private async exclusive<T>(operation: () => Promise<T>): Promise<T> {
@@ -268,31 +282,27 @@ function updateAssignmentLabels(
   return assignedIndex === -1 ? current : current.filter((_, index) => index !== assignedIndex);
 }
 
-function workspaceHasLabel(workspace: PersistedWorkspaceRecord, key: string): boolean {
-  return (workspace.labels ?? []).some((label) => workspaceLabelKey(label) === key);
-}
-
 function rewriteAssignments(
   workspaces: ReadonlyMap<string, PersistedWorkspaceRecord>,
   fromKey: string,
   to?: string,
 ): PersistedWorkspaceRecord[] {
   const now = new Date().toISOString();
-  return [...workspaces.values()].flatMap((workspace) => {
-    const labels = workspace.labels ?? [];
-    if (!labels.some((label) => workspaceLabelKey(label) === fromKey)) return [];
+  const updates: PersistedWorkspaceRecord[] = [];
+  for (const workspace of workspaces.values()) {
+    const labels = workspace.labels;
+    if (!labels?.some((label) => workspaceLabelKey(label) === fromKey)) continue;
     const next = labels.flatMap((label) => {
       if (workspaceLabelKey(label) !== fromKey) return [label];
       return to ? [to] : [];
     });
-    return [
-      {
-        ...workspace,
-        labels: next.length > 0 ? next : undefined,
-        updatedAt: now,
-      },
-    ];
-  });
+    updates.push({
+      ...workspace,
+      labels: next.length > 0 ? next : undefined,
+      updatedAt: now,
+    });
+  }
+  return updates;
 }
 
 function requireName(raw: string): string {

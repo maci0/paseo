@@ -185,4 +185,19 @@ describe("listProjectSuggestions", () => {
       providerErrors: [{ provider: "codex", message: "Timed out listing sessions" }],
     });
   });
+
+  test("skips reading the project registry when no session directory exists", async () => {
+    const result = await listProjectSuggestions({
+      request: {},
+      agentManager: agentHistory([session("codex", path.join(root, "gone"), daysAgo(1))]),
+      projectRegistry: {
+        list: async () => {
+          throw new Error("No roots to exclude");
+        },
+      },
+      workspaceGitService: gitService,
+      now: NOW,
+    });
+    expect(result.suggestions).toEqual([]);
+  });
 });

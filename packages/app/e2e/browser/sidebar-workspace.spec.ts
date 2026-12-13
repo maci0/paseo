@@ -26,7 +26,7 @@ import { getE2EDaemonPort } from "../support/helpers/daemon-port";
 import { projectEquivalenceViewKey } from "../support/helpers/project-view-key";
 import { escapeRegex } from "../support/helpers/regex";
 import { openFilesPanel } from "../support/helpers/workspace-tabs";
-import { seedMockAgentWorkspace } from "../support/helpers/mock-agent";
+import { openAgentRoute, seedMockAgentWorkspace } from "../support/helpers/mock-agent";
 import {
   readSharedStylesheetChanges,
   rememberSharedStylesheet,
@@ -337,6 +337,37 @@ async function cacheSecondaryHostWorkspace(page: Page, serverId: string, workspa
 }
 
 test.describe("Sidebar workspace list", () => {
+  test("Settings clears only the selected workspace row and Back restores it", async ({ page }) => {
+    const selected = await seedMockAgentWorkspace({
+      repoPrefix: "sidebar-selected-settings-",
+      title: "Selected Settings workspace",
+    });
+    try {
+      const other = await seedWorkspace({ repoPrefix: "sidebar-unselected-settings-" });
+      try {
+        await page.setViewportSize({ width: 1440, height: 1000 });
+        await openAgentRoute(page, selected);
+        const row = (workspaceId: string) =>
+          page.getByTestId(`sidebar-workspace-row-${getServerId()}:${workspaceId}`);
+        await expect(row(selected.workspaceId)).toHaveAttribute("aria-selected", "true");
+        await expect(row(other.workspaceId)).toHaveAttribute("aria-selected", "false");
+
+        await page.getByTestId("sidebar-settings").click();
+        await expect(page.getByText("Language", { exact: true }).first()).toBeVisible();
+        await expect(row(selected.workspaceId)).toHaveAttribute("aria-selected", "false");
+        await expect(row(other.workspaceId)).toHaveAttribute("aria-selected", "false");
+
+        await page.goBack({ waitUntil: "commit" });
+        await expect(row(selected.workspaceId)).toHaveAttribute("aria-selected", "true");
+        await expect(row(other.workspaceId)).toHaveAttribute("aria-selected", "false");
+      } finally {
+        await other.cleanup();
+      }
+    } finally {
+      await selected.cleanup();
+    }
+  });
+
   test("keeps time sorting when a host's cached workspaces load offline", async ({ page }) => {
     test.setTimeout(120_000);
     const laptop = await startIsolatedHostDaemon("sidebar-sort-laptop");
@@ -534,6 +565,23 @@ test.describe("Sidebar workspace list", () => {
       }
       const rowsTopToBottom = await sortWorkspacesBySidebarOrder(page, workspaces);
       const top = rowsTopToBottom[0]!;
+
+      await movePointerAwayFromWorkspaceHoverCard(page);
+      await expectWorkspaceHoverCardClosed(page);
+      const topRow = page.getByTestId(getWorkspaceRowTestId(top.workspaceId));
+      const idleBackground = await topRow.evaluate((row) => getComputedStyle(row).backgroundColor);
+      const now = Date.now();
+      await page.clock.install({ time: now });
+      await page.clock.pauseAt(now + 1_000);
+      await sweepPointerAcrossWorkspaceRows(
+        page,
+        rowsTopToBottom.map((workspace) => workspace.workspaceId).toReversed(),
+      );
+      await expect(topRow).not.toHaveCSS("background-color", idleBackground);
+      expect(await page.getByTestId("workspace-hover-card").count()).toBe(0);
+      await page.clock.runFor(160);
+      await expectOnlyWorkspaceHoverCardFor(page, top.workspaceName);
+      await page.clock.resume();
 
       for (let scan = 0; scan < 3; scan += 1) {
         await sweepPointerAcrossWorkspaceRows(

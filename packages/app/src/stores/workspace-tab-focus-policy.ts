@@ -23,7 +23,7 @@ export interface PaneFocusSnapshot {
 export interface TabDepartureContext {
   pane: PaneFocusSnapshot;
   departingTabId: string;
-  openTabIds: ReadonlySet<string>;
+  openTabIds?: Pick<ReadonlySet<string>, "has">;
   parentTabIdByTabId?: Record<string, string>;
   paneFocusHistory?: PaneTabFocusHistory;
 }
@@ -31,7 +31,9 @@ export interface TabDepartureContext {
 type TabSuccessorRule = (context: TabDepartureContext) => string | null;
 
 function isRemainingInSourcePane(context: TabDepartureContext, tabId: string | null): boolean {
-  return Boolean(tabId && tabId !== context.departingTabId && context.pane.tabIds.includes(tabId));
+  return Boolean(
+    tabId && tabId !== context.departingTabId && hasPaneTab(context.pane.tabIds, tabId),
+  );
 }
 
 const mostRecentlyFocusedInSourcePane: TabSuccessorRule = (context) => {
@@ -43,7 +45,7 @@ const openParentTabAnywhere: TabSuccessorRule = (context) => {
   const parentTabId = context.parentTabIdByTabId?.[context.departingTabId] ?? null;
   return parentTabId &&
     parentTabId !== context.departingTabId &&
-    context.openTabIds.has(parentTabId)
+    context.openTabIds?.has(parentTabId)
     ? parentTabId
     : null;
 };
@@ -54,7 +56,7 @@ const parentTabInSourcePane: TabSuccessorRule = (context) => {
 };
 
 const adjacentNeighborInSourcePane: TabSuccessorRule = (context) => {
-  const tabIndex = context.pane.tabIds.indexOf(context.departingTabId);
+  const tabIndex = findPaneTabIndex(context.pane.tabIds, context.departingTabId);
   if (tabIndex < 0) {
     return null;
   }
@@ -96,6 +98,68 @@ function mapRenamedTabId(
   return renamedTab && tabId === renamedTab.from ? renamedTab.to : tabId;
 }
 
+// Focus preserves the immutable tab ID array, so membership can be shared across clicks.
+const tabMembership = new WeakMap<readonly string[], ReadonlySet<string>>();
+const checkedTabMembership = new WeakMap<readonly string[], Map<string, boolean>>();
+const lastMissingPaneTab = new WeakMap<readonly string[], string>();
+const checkedTabPositions = new WeakMap<readonly string[], Map<string, number>>();
+const MAX_CHECKED_POSITIONS = 32;
+
+function rememberTabPosition(tabIds: readonly string[], tabId: string, index: number) {
+  if (index < 0 || tabIds.length <= 256) return;
+  let positions = checkedTabPositions.get(tabIds);
+  if (!positions) {
+    positions = new Map();
+    checkedTabPositions.set(tabIds, positions);
+  }
+  if (positions.size >= MAX_CHECKED_POSITIONS) {
+    const oldest = positions.keys().next().value;
+    if (oldest !== undefined) positions.delete(oldest);
+  }
+  positions.set(tabId, index);
+}
+
+export function findPaneTabIndex(tabIds: readonly string[], tabId: string): number {
+  const previous = checkedTabPositions.get(tabIds)?.get(tabId);
+  if (previous !== undefined) return previous;
+  const index = tabIds.indexOf(tabId);
+  rememberTabPosition(tabIds, tabId, index);
+  return index;
+}
+
+export function hasPaneTab(tabIds: readonly string[], tabId: string): boolean {
+  const complete = tabMembership.get(tabIds);
+  if (complete) return complete.has(tabId);
+  const checked = checkedTabMembership.get(tabIds);
+  const prior = checked?.get(tabId);
+  if (prior !== undefined) return prior;
+  if (lastMissingPaneTab.get(tabIds) === tabId) return false;
+  const open = findPaneTabIndex(tabIds, tabId) >= 0;
+  if (!open && tabIds.length > 256) lastMissingPaneTab.set(tabIds, tabId);
+  if (open && checked) checked.set(tabId, true);
+  else if (open && tabIds.length > 256) checkedTabMembership.set(tabIds, new Map([[tabId, true]]));
+  return open;
+}
+
+function findOpenHistoryTabs(tabIds: readonly string[], candidates: readonly string[]) {
+  const complete = tabMembership.get(tabIds);
+  if (complete) return (tabId: string) => complete.has(tabId);
+
+  const checked = checkedTabMembership.get(tabIds) ?? new Map<string, boolean>();
+  const missing = new Set(candidates.filter((tabId) => !checked.has(tabId)));
+  if (missing.size > 8) {
+    const membership = new Set(tabIds);
+    tabMembership.set(tabIds, membership);
+    checkedTabMembership.delete(tabIds);
+    return (tabId: string) => membership.has(tabId);
+  }
+
+  // Sparse first focus avoids allocating a membership index for the whole pane.
+  for (const tabId of missing) checked.set(tabId, findPaneTabIndex(tabIds, tabId) >= 0);
+  checkedTabMembership.set(tabIds, checked);
+  return (tabId: string) => checked.get(tabId) === true;
+}
+
 export function syncPaneTabFocusHistory(input: {
   previousHistory: PaneTabFocusHistory | undefined;
   previousPanes: readonly PaneFocusSnapshot[];
@@ -110,25 +174,18 @@ export function syncPaneTabFocusHistory(input: {
   let changed = Object.keys(previous).length !== input.nextPanes.length;
 
   for (const pane of input.nextPanes) {
-    const openInPane = new Set(pane.tabIds);
     const priorEntries = previous[pane.id] ?? [];
-    const updated: string[] = [];
-    const seen = new Set<string>();
-
-    const pushIfOpen = (tabId: string | null | undefined) => {
-      if (!tabId || seen.has(tabId) || !openInPane.has(tabId)) {
-        return;
-      }
-      seen.add(tabId);
-      updated.push(tabId);
-    };
-
-    pushIfOpen(pane.focusedTabId);
     // Seed from the pane's prior focused tab so the first switch after hydration remembers it.
-    pushIfOpen(mapRenamedTabId(previousFocusedByPaneId.get(pane.id), input.renamedTab));
-    for (const entry of priorEntries) {
-      pushIfOpen(mapRenamedTabId(entry, input.renamedTab));
-    }
+    const candidates = [
+      pane.focusedTabId,
+      mapRenamedTabId(previousFocusedByPaneId.get(pane.id), input.renamedTab),
+    ];
+    for (const entry of priorEntries) candidates.push(mapRenamedTabId(entry, input.renamedTab));
+    const uniqueTabIds = [
+      ...new Set(candidates.filter((tabId): tabId is string => Boolean(tabId))),
+    ];
+    const isOpen = findOpenHistoryTabs(pane.tabIds, uniqueTabIds);
+    const updated = uniqueTabIds.filter(isOpen);
 
     if (
       !changed &&

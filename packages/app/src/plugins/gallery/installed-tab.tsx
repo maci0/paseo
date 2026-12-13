@@ -1,6 +1,6 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { router } from "expo-router";
-import { useCallback, useMemo, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { Text, View } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
@@ -17,22 +17,24 @@ import { usePluginEvaluationError } from "@/plugins/registry";
 import { usePluginExecutionDecision } from "@/plugins/execution-approval";
 import { pluginDisplayName } from "@/plugins/plugin-list";
 import { usePluginActions } from "./actions";
-import { listingAuthor, listingAuthorAvatar, installedListingId } from "./listing";
+import {
+  createInstalledSearchPreparation,
+  filterInstalledPlugins,
+  installedListingId,
+  installedPluginIcon,
+  installedPluginsById,
+  listingAuthor,
+  listingAuthorAvatar,
+} from "./listing";
 import { updatePlugins, usePluginOperation } from "./operations";
 import { PluginRow } from "./plugin-row";
 import { usePluginUpdates, usePrefetchPluginListing } from "./queries";
 import { buildPluginPageRoute } from "./routes";
 
+export const INSTALLED_PAGE = 50;
+
 function shortRevision(revision: string | undefined): string | undefined {
   return revision && /^[0-9a-f]{40,64}$/.test(revision) ? revision.slice(0, 7) : revision;
-}
-
-function matchesQuery(plugin: PluginListItem, query: string): boolean {
-  if (!query) return true;
-  return [plugin.id, plugin.name ?? "", plugin.description ?? ""]
-    .join("\n")
-    .toLowerCase()
-    .includes(query);
 }
 
 /** "author · version" for a listed plugin; where it was installed from otherwise. */
@@ -62,7 +64,9 @@ function useUpdate(serverId: string) {
               ? t("settings.plugins.gallery.update.updated", {
                   name: pluginDisplayName(plugins[0]!),
                 })
-              : t("settings.plugins.gallery.update.updatedMany", { count: plugins.length }),
+              : t("settings.plugins.gallery.update.updatedMany", {
+                  count: plugins.length,
+                }),
             { variant: "success" },
           ),
       });
@@ -108,7 +112,7 @@ function UpdateRow({
   return (
     <PluginRow
       name={name}
-      icon={listing?.icon}
+      icon={installedPluginIcon(plugin) ?? listing?.icon}
       description={plugin.description ?? listing?.description}
       meta={current && target ? `${current} → ${target}` : target}
       error={operation?.status === "failed" ? operation.error : undefined}
@@ -190,7 +194,7 @@ function InstalledRow({
   return (
     <PluginRow
       name={name}
-      icon={listing?.icon}
+      icon={installedPluginIcon(plugin) ?? listing?.icon}
       badge={badge}
       description={plugin.description ?? listing?.description}
       meta={installedMeta(plugin, listing)}
@@ -210,6 +214,79 @@ function InstalledRow({
         )}`}
       />
     </PluginRow>
+  );
+}
+
+/**
+ * Installed plugins in pages: mounting hundreds of rows at once makes switching to Installed
+ * and typing in search lag. A new query starts again at the first page.
+ */
+function InstalledList({
+  serverId,
+  plugins,
+  listings,
+  pendingPluginId,
+  hasQuery,
+  onToggle,
+  onPrepareOpen,
+  onBrowse,
+}: {
+  serverId: string;
+  plugins: readonly PluginListItem[];
+  listings: ReadonlyMap<string, PluginListing>;
+  pendingPluginId: string | undefined;
+  hasQuery: boolean;
+  onToggle(plugin: PluginListItem, enabled: boolean): void;
+  onPrepareOpen(listingId: string | undefined): void;
+  onBrowse(): void;
+}) {
+  const { t } = useTranslation();
+  const [limit, setLimit] = useState(INSTALLED_PAGE);
+  const showMore = useCallback(() => setLimit((value) => value + INSTALLED_PAGE), []);
+  if (!plugins.length) {
+    return (
+      <SettingsCard testID="plugin-installed-list">
+        <View style={styles.empty}>
+          <Text style={styles.emptyText}>
+            {hasQuery
+              ? t("settings.plugins.gallery.empty.noMatches")
+              : t("settings.plugins.states.empty")}
+          </Text>
+          {hasQuery ? null : (
+            <Button variant="outline" onPress={onBrowse}>
+              {t("settings.plugins.gallery.actions.browse")}
+            </Button>
+          )}
+        </View>
+      </SettingsCard>
+    );
+  }
+  return (
+    <>
+      <SettingsCard testID="plugin-installed-list">
+        {plugins.slice(0, limit).map((plugin) => {
+          const listingId = installedListingId(plugin);
+          return (
+            <InstalledRow
+              key={plugin.id}
+              serverId={serverId}
+              plugin={plugin}
+              listing={listingId ? listings.get(listingId) : undefined}
+              pending={pendingPluginId === plugin.id}
+              onToggle={onToggle}
+              onPrepareOpen={onPrepareOpen}
+            />
+          );
+        })}
+      </SettingsCard>
+      {plugins.length > limit ? (
+        <View style={styles.more}>
+          <Button variant="outline" onPress={showMore} testID="plugin-installed-more">
+            {t("settings.plugins.gallery.actions.showMore")}
+          </Button>
+        </View>
+      ) : null}
+    </>
   );
 }
 
@@ -233,9 +310,27 @@ export function InstalledTab({
   const update = useUpdate(serverId);
   const prefetchListing = usePrefetchPluginListing(serverId);
   const normalizedQuery = query.trim().toLowerCase();
-  const shown = plugins.filter((plugin) => matchesQuery(plugin, normalizedQuery));
-  const byId = new Map(plugins.map((plugin) => [plugin.id, plugin]));
-  const pendingUpdates = (updates.data ?? []).filter((preview) => byId.has(preview.id));
+  const shown = useMemo(
+    () => filterInstalledPlugins(plugins, normalizedQuery),
+    [plugins, normalizedQuery],
+  );
+  useEffect(() => {
+    const prepare = createInstalledSearchPreparation(plugins);
+    if (!prepare) return;
+    let timer = setTimeout(function step() {
+      if (!prepare()) timer = setTimeout(step, 16);
+    }, 16);
+    return () => clearTimeout(timer);
+  }, [plugins]);
+  const showUpdates = !normalizedQuery && Boolean(updates.data?.length);
+  const byId = useMemo(
+    () => (showUpdates ? installedPluginsById(plugins) : undefined),
+    [plugins, showUpdates],
+  );
+  const pendingUpdates = useMemo(
+    () => (byId && updates.data ? updates.data.filter((preview) => byId.has(preview.id)) : []),
+    [byId, updates.data],
+  );
   const listingOf = (plugin: PluginListItem) => {
     const id = installedListingId(plugin);
     return id ? listings.get(id) : undefined;
@@ -258,7 +353,7 @@ export function InstalledTab({
 
   return (
     <>
-      {pendingUpdates.length > 0 && !normalizedQuery ? (
+      {byId && pendingUpdates.length > 0 ? (
         <SettingsSection
           title={t("settings.plugins.gallery.sections.updates")}
           trailing={updatesTrailing}
@@ -283,34 +378,17 @@ export function InstalledTab({
         </SettingsSection>
       ) : null}
       <SettingsSection title={t("settings.plugins.gallery.sections.installed")}>
-        <SettingsCard testID="plugin-installed-list">
-          {shown.length ? (
-            shown.map((plugin) => (
-              <InstalledRow
-                key={plugin.id}
-                serverId={serverId}
-                plugin={plugin}
-                listing={listingOf(plugin)}
-                pending={actions.pending?.pluginId === plugin.id}
-                onToggle={toggle}
-                onPrepareOpen={prefetchListing}
-              />
-            ))
-          ) : (
-            <View style={styles.empty}>
-              <Text style={styles.emptyText}>
-                {normalizedQuery
-                  ? t("settings.plugins.gallery.empty.noMatches")
-                  : t("settings.plugins.states.empty")}
-              </Text>
-              {normalizedQuery ? null : (
-                <Button variant="outline" onPress={onBrowse}>
-                  {t("settings.plugins.gallery.actions.browse")}
-                </Button>
-              )}
-            </View>
-          )}
-        </SettingsCard>
+        <InstalledList
+          key={normalizedQuery}
+          serverId={serverId}
+          plugins={shown}
+          listings={listings}
+          pendingPluginId={actions.pending?.pluginId}
+          hasQuery={Boolean(normalizedQuery)}
+          onToggle={toggle}
+          onPrepareOpen={prefetchListing}
+          onBrowse={onBrowse}
+        />
       </SettingsSection>
     </>
   );
@@ -319,4 +397,8 @@ export function InstalledTab({
 const styles = StyleSheet.create((theme) => ({
   empty: { padding: theme.spacing[6], alignItems: "center", gap: theme.spacing[3] },
   emptyText: { color: theme.colors.foregroundMuted, fontSize: theme.fontSize.sm },
+  more: {
+    alignItems: "center",
+    marginTop: theme.spacing[3],
+  },
 }));

@@ -472,6 +472,21 @@ describe("runGitCommand", () => {
     ).rejects.toThrow("Git command timed out after 100ms");
   });
 
+  it("delivers capped stdout to a consumer without buffering it", async () => {
+    const { runGitCommand } = await loadRunGitCommand(1);
+    enqueueSpawnBehaviors({ delayMs: 5_000, stdoutData: "abcdef" });
+    const onStdout = vi.fn();
+    const result = await runGitCommand(["worktree", "list"], {
+      cwd: process.cwd(),
+      maxOutputBytes: 4,
+      onStdout,
+    });
+
+    expect(onStdout).toHaveBeenCalledExactlyOnceWith(Buffer.from("abcd"));
+    expect(result).toMatchObject({ stdout: "", truncated: true });
+    expect(fakeSpawnController.processes[0]?.killSignals).toEqual(["SIGKILL"]);
+  });
+
   it("rejects process errors and frees the limiter for the next command", async () => {
     const { runGitCommand } = await loadRunGitCommand(1);
 

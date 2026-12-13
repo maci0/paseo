@@ -23,6 +23,7 @@ import { createViewedTimelineSync } from "@/timeline/viewed-timeline-sync";
 import { buildWorkspaceTabPersistenceKey, type WorkspaceTab } from "@/workspace-tabs/model";
 import { defaultChangesState, type ChangesState } from "@/panels/changes/state";
 import { defaultFileState, type FileState } from "@/panels/file/state";
+import { focusTabInLayout, selectTabInPaneInLayout } from "./workspace-layout-actions";
 import {
   canDismissPaneInLayout,
   collectAllPanes,
@@ -30,6 +31,7 @@ import {
   selectPaneFocusSuspended,
   createWorkspaceLayoutStore,
   observeOpenWorkspaceAgentIds,
+  selectWorkspaceTabSnapshot,
   createDefaultLayout,
   createWorkspaceLayoutWithExplorerSidebar,
   findPaneById,
@@ -46,6 +48,89 @@ import {
   type SplitNode,
   type SplitPane,
 } from "@/stores/workspace-layout-store";
+
+import {
+  createWorkspaceLayoutSerializer,
+  createWorkspaceLayoutWriteSchema,
+  WorkspaceLayoutPersistedStateSchema,
+} from "./workspace-layout-storage";
+
+it("preserves validated parent links across focus changes", () => {
+  const tabs = ["parent", "child"].map((tabId) => ({
+    tabId,
+    createdAt: 1,
+    target: { kind: "agent", agentId: tabId },
+  }));
+  const layout = normalizeLayout({
+    root: { kind: "pane", pane: { id: "main", tabs, focusedTabId: "parent" } },
+    focusedPaneId: "main",
+    parentTabIdByTabId: { child: "parent" },
+  });
+  const focused = focusTabInLayout({ layout, tabId: "child" })!;
+  expect(focused.parentTabIdByTabId).toBe(layout.parentTabIdByTabId);
+  const selected = selectTabInPaneInLayout({ layout: focused, paneId: "main", tabId: "parent" });
+  expect(selected?.parentTabIdByTabId).toBe(layout.parentTabIdByTabId);
+
+  const unchecked = { ...layout, parentTabIdByTabId: { child: "parent", missing: "parent" } };
+  expect(focusTabInLayout({ layout: unchecked, tabId: "child" })?.parentTabIdByTabId).toEqual({
+    child: "parent",
+  });
+});
+
+it("validates an updated workspace while reusing previously validated layouts", () => {
+  const schema = createWorkspaceLayoutWriteSchema();
+  const unchanged = createDefaultLayout();
+  const first = schema.parse({
+    layoutByWorkspace: { stable: unchanged, changed: createDefaultLayout() },
+  });
+  const updated = { ...createDefaultLayout(), focusedPaneId: null };
+  const next = schema.parse({ layoutByWorkspace: { stable: unchanged, changed: updated } });
+
+  expect(next.layoutByWorkspace.stable).toBe(first.layoutByWorkspace.stable);
+  expect(next.layoutByWorkspace.changed.focusedPaneId).toBeNull();
+  const invalid = {
+    layoutByWorkspace: { stable: unchanged, changed: { ...updated, focusedPaneId: 1 } },
+  };
+  expect(schema.safeParse(invalid).success).toBe(false);
+  expect(
+    WorkspaceLayoutPersistedStateSchema.safeParse(JSON.parse(JSON.stringify(invalid))).success,
+  ).toBe(false);
+});
+
+it("reuses validated layouts while checking changes to workspace metadata", () => {
+  const schema = createWorkspaceLayoutWriteSchema();
+  const layoutByWorkspace = { main: createDefaultLayout() };
+  const first = schema.parse({ layoutByWorkspace });
+  const metadata = { explorerSidebarWidthByWorkspace: { main: 220 } };
+  const resized = schema.parse({ layoutByWorkspace, ...metadata });
+  expect(resized.layoutByWorkspace).toBe(first.layoutByWorkspace);
+  expect(resized.explorerSidebarWidthByWorkspace).toEqual(metadata.explorerSidebarWidthByWorkspace);
+  expect(
+    schema.safeParse({
+      layoutByWorkspace,
+      explorerSidebarWidthByWorkspace: { main: "wide" },
+    }).success,
+  ).toBe(false);
+});
+
+it("serializes cached layouts in the original storage envelope", () => {
+  const serialize = createWorkspaceLayoutSerializer();
+  const layout = createDefaultLayout();
+  const state = {
+    layoutByWorkspace: { 'workspace"\n': layout },
+    explorerPaneIdByWorkspace: { a: null },
+  };
+  expect(JSON.parse(serialize({ state, version: 2 }))).toEqual(
+    JSON.parse(JSON.stringify({ state, version: 2 })),
+  );
+  const resized = { ...state, explorerSidebarWidthByWorkspace: { a: 240 } };
+  expect(JSON.parse(serialize({ state: resized, version: 3 }))).toEqual(
+    JSON.parse(JSON.stringify({ state: resized, version: 3 })),
+  );
+  expect(JSON.parse(serialize({ state: { layoutByWorkspace: { second: layout } } }))).toEqual(
+    JSON.parse(JSON.stringify({ state: { layoutByWorkspace: { second: layout } } })),
+  );
+});
 
 const SERVER_ID = "server-1";
 const WORKSPACE_ID = "ws-main";
@@ -144,6 +229,41 @@ it("observes open chats across unmounted workspaces until their tabs close", () 
     intent: "reveal",
   });
   expect(received).toEqual([[], ["agent-a"], ["agent-a", "agent-b"], ["agent-b"]]);
+});
+
+it("skips scanning other workspace layouts on focus while observing tab closures", () => {
+  const store = createWorkspaceLayoutStore(workspaceLayoutIds);
+  store.persist.setOptions({ storage: { getItem: () => null, setItem() {}, removeItem() {} } });
+  const workspaceKey = "server-1:workspace-a";
+  const open = (agentId: string) =>
+    store
+      .getState()
+      .openTab({ workspaceKey, target: { kind: "agent", agentId }, intent: "reveal" });
+  const first = open("agent-a")!;
+  open("agent-b");
+  const other = createDefaultLayout();
+  const readOtherRoot = vi.fn(() => other.root);
+  store.setState((state) => ({
+    layoutByWorkspace: {
+      ...state.layoutByWorkspace,
+      "server-1:workspace-b": {
+        ...other,
+        get root() {
+          return readOtherRoot();
+        },
+      },
+    },
+  }));
+
+  const listener = vi.fn();
+  const stop = observeOpenWorkspaceAgentIds("server-1", listener, store);
+  expect(listener).toHaveBeenCalledWith(["agent-a", "agent-b"]);
+  readOtherRoot.mockClear();
+  store.getState().focusTab(workspaceKey, first);
+  expect(readOtherRoot).not.toHaveBeenCalled();
+  store.getState().closeTab(workspaceKey, first);
+  expect(listener).toHaveBeenLastCalledWith(["agent-b"]);
+  stop();
 });
 
 it("feeds restored layout to timeline sync as a release signal, not a subscription source", async () => {
@@ -389,6 +509,31 @@ describe("workspace-layout-store helpers", () => {
 
     expect(getFocusedBrowserId({ root, focusedPaneId: "left" })).toBe("browser-a-id");
     expect(getFocusedBrowserId({ root, focusedPaneId: "right" })).toBe("browser-b-id");
+  });
+
+  it("does not read tabs in other panes when resolving browser focus", () => {
+    const other = createPane({ id: "other", tabIds: ["agent"] });
+    if (other.kind !== "pane") throw new Error("Expected a pane");
+    Object.defineProperty(other.pane, "tabs", {
+      get: () => {
+        throw new Error("Unfocused tab contents should not be read");
+      },
+    });
+    const focused = createPane({
+      id: "focused",
+      tabIds: ["browser"],
+      targetsByTabId: { browser: { kind: "browser", browserId: "window" } },
+    });
+    const root: SplitNode = {
+      kind: "group",
+      group: {
+        id: "group",
+        direction: "horizontal",
+        children: [other, focused],
+        sizes: [0.5, 0.5],
+      },
+    };
+    expect(getFocusedBrowserId({ root, focusedPaneId: "focused" })).toBe("window");
   });
 
   it("returns null when the focused pane active tab is not a browser", () => {
@@ -872,6 +1017,10 @@ describe("workspace-layout-store actions", () => {
       target: { kind: "working_diff" },
       intent: "new",
     });
+    const firstRow = collectAllTabs(
+      workspaceLayoutStore.getState().layoutByWorkspace[workspaceKey].root,
+    ).find((tab) => tab.tabId === first);
+    expect(firstRow).toBeDefined();
     const second = store.openTab({
       workspaceKey: workspaceKey,
       target: { kind: "working_diff" },
@@ -879,11 +1028,11 @@ describe("workspace-layout-store actions", () => {
     });
 
     expect(first).not.toBe(second);
-    expect(
-      collectAllTabs(workspaceLayoutStore.getState().layoutByWorkspace[workspaceKey].root).filter(
-        (tab) => tab.target.kind === "working_diff",
-      ),
-    ).toHaveLength(2);
+    const rows = collectAllTabs(
+      workspaceLayoutStore.getState().layoutByWorkspace[workspaceKey].root,
+    ).filter((tab) => tab.target.kind === "working_diff");
+    expect(rows).toHaveLength(2);
+    expect(rows.find((tab) => tab.tabId === first)).toBe(firstRow);
 
     expect(
       store.openTab({
@@ -4213,6 +4362,33 @@ describe("workspace-layout-store actions", () => {
     ).toEqual(["agent_archived-agent"]);
   });
 
+  it("prunes only pinned tabs whose ownership lookup places them in another workspace", () => {
+    const workspaceKey = createWorkspaceKey();
+    const store = workspaceLayoutStore.getState();
+    for (const agentId of ["foreign", "unknown"]) {
+      store.openTab({
+        workspaceKey,
+        target: { kind: "agent", agentId },
+        intent: "reveal",
+        pin: true,
+      });
+    }
+    store.reconcileTabs(workspaceKey, {
+      agentsHydrated: true,
+      terminalsHydrated: true,
+      activeAgentIds: [],
+      autoOpenAgentIds: [],
+      standaloneTerminalIds: [],
+      isForeignAgent: (agentId) => agentId === "foreign",
+    });
+    expect(
+      store
+        .getWorkspaceTabs(workspaceKey)
+        .filter((tab) => tab.target.kind === "agent")
+        .map((tab) => tab.tabId),
+    ).toEqual(["agent_unknown"]);
+  });
+
   it("restores the selected historical agent before any server data or cache is available", async () => {
     const workspaceKey = createWorkspaceKey();
     workspaceLayoutStore.getState().openTab({
@@ -5276,6 +5452,20 @@ describe("compact workspace sheet", () => {
       target: { kind: "agent", agentId: "child" },
       intent: "reveal",
     });
+    const active = new Set(["root", "child"]);
+    const iterate = vi.spyOn(active, Symbol.iterator);
+    store.getState().reconcileTabs(workspaceKey, {
+      agentsHydrated: true,
+      terminalsHydrated: false,
+      activeAgentIds: active,
+      canonicalActiveAgentIds: active,
+      autoOpenAgentIds: [],
+      standaloneTerminalIds: [],
+    });
+    expect(topSheet(store)).toBeDefined();
+    expect(iterate).not.toHaveBeenCalled();
+    iterate.mockRestore();
+
     const snapshot = {
       terminalsHydrated: false,
       activeAgentIds: ["root"],
@@ -5520,6 +5710,27 @@ describe("pending workspace opens", () => {
   });
 });
 
+it("walks the workspace catalog only when the persisted projection is consumed", () => {
+  const store = createWorkspaceLayoutStore(workspaceLayoutIds);
+  const enumerate = vi.fn(Reflect.ownKeys);
+  const catalog = new Proxy<Record<string, ReturnType<typeof createDefaultLayout>>>(
+    { "server:focus": createDefaultLayout() },
+    { ownKeys: enumerate },
+  );
+  const partialize = store.persist.getOptions().partialize!;
+  const state = { ...store.getState(), layoutByWorkspace: catalog };
+  const snapshot = partialize(state);
+  expect(enumerate).not.toHaveBeenCalled();
+
+  expect(snapshot.layoutByWorkspace["server:focus"].focusedPaneId).toBe("main");
+  const withNewWidth = partialize({
+    ...state,
+    explorerSidebarWidthByWorkspace: { "server:focus": 320 },
+  });
+  expect(withNewWidth.layoutByWorkspace).toBe(snapshot.layoutByWorkspace);
+  expect(enumerate).toHaveBeenCalledTimes(1);
+});
+
 it("records repeated deliberate focus even when the selected pane and tab do not change", () => {
   const store = createWorkspaceLayoutStore(workspaceLayoutIds);
   const workspaceKey = "server:focus";
@@ -5538,6 +5749,29 @@ it("records repeated deliberate focus even when the selected pane and tab do not
     expect(store.getState().focusRequest).toEqual({ workspaceKey, tabId });
     expect(store.getState().focusRequest).not.toBe(first);
   }
+});
+
+it("keeps the pane's tab collection when selecting an existing chat", () => {
+  const store = createWorkspaceLayoutStore(workspaceLayoutIds);
+  const workspaceKey = "server:focus-stable-tabs";
+  const open = (agentId: string) =>
+    store
+      .getState()
+      .openTab({ workspaceKey, target: { kind: "agent", agentId }, intent: "reveal" });
+  const first = open("first")!;
+  open("second");
+  const before = store.getState().layoutByWorkspace[workspaceKey]!;
+  const paneBefore = findPaneById(before.root, before.focusedPaneId)!;
+
+  store.getState().focusTab(workspaceKey, first);
+
+  const after = store.getState().layoutByWorkspace[workspaceKey]!;
+  const paneAfter = findPaneById(after.root, after.focusedPaneId)!;
+  expect(paneAfter.focusedTabId).toBe(first);
+  expect(paneAfter.tabIds).toBe(paneBefore.tabIds);
+  expect(selectWorkspaceTabSnapshot(after)).toBe(selectWorkspaceTabSnapshot(before));
+  const previousTabs = collectAllTabs(before.root);
+  collectAllTabs(after.root).forEach((tab, index) => expect(tab).toBe(previousTabs[index]));
 });
 
 it("reentering a workspace restores its suspended pane without choosing another tab", () => {

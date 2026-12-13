@@ -9,6 +9,7 @@ import { connectToDaemon } from "../../utils/client.js";
 import {
   awaitSubscriptionReadyOrStop,
   createStopWatcher,
+  writeFollowLine,
   rethrowCommandOrDisconnectError,
 } from "../../utils/wait-for-stop.js";
 import { fetchLiveTimelineHistory, LIVE_HISTORY_FETCH_TIMEOUT_MS } from "../../utils/timeline.js";
@@ -34,20 +35,20 @@ function printTimelineItem(item: AgentTimelineItem): void {
 
     case "reasoning":
       // Print reasoning in a muted color if available
-      console.log(`\n[Reasoning] ${item.text}`);
+      writeFollowLine(`\n[Reasoning] ${item.text}`);
       break;
 
     case "tool_call": {
       const toolName = item.name;
       const status = item.status ?? "started";
-      console.log(`\n[Tool: ${toolName}] ${status}`);
+      writeFollowLine(`\n[Tool: ${toolName}] ${status}`);
       break;
     }
 
     case "todo": {
       const completed = item.items.filter((i) => i.completed).length;
       const total = item.items.length;
-      console.log(`\n[Todo] ${completed}/${total} completed`);
+      writeFollowLine(`\n[Todo] ${completed}/${total} completed`);
       break;
     }
 
@@ -56,7 +57,7 @@ function printTimelineItem(item: AgentTimelineItem): void {
       break;
 
     case "user_message":
-      console.log(`\n[User] ${item.text}`);
+      writeFollowLine(`\n[User] ${item.text}`);
       break;
 
     default:
@@ -76,14 +77,14 @@ function printStreamEvent(event: AgentStreamEventPayload): void {
       break;
 
     case "permission_requested":
-      console.log(`\n[Permission Required] ${event.request.name}`);
+      writeFollowLine(`\n[Permission Required] ${event.request.name}`);
       if (event.request.description) {
-        console.log(`  ${event.request.description}`);
+        writeFollowLine(`  ${event.request.description}`);
       }
       break;
 
     case "permission_resolved":
-      console.log(`\n[Permission ${event.resolution.behavior}]`);
+      writeFollowLine(`\n[Permission ${event.resolution.behavior}]`);
       break;
 
     case "turn_failed":
@@ -91,7 +92,7 @@ function printStreamEvent(event: AgentStreamEventPayload): void {
       break;
 
     case "attention_required":
-      console.log(`\n[Attention Required: ${event.reason}]`);
+      writeFollowLine(`\n[Attention Required: ${event.reason}]`);
       break;
 
     default:
@@ -130,8 +131,8 @@ export async function runAttachSession({
     }
 
     // Print header
-    console.log(`Fetching history for agent ${agentId.substring(0, 7)}...`);
-    console.log(`(Press Ctrl+C to detach)\n`);
+    writeFollowLine(`Fetching history for agent ${agentId.substring(0, 7)}...`);
+    writeFollowLine(`(Press Ctrl+C to detach)\n`);
 
     // Print existing output from timeline fetch.
     const timelineItems = await fetchLiveTimelineHistory(
@@ -150,13 +151,13 @@ export async function runAttachSession({
     // Subscribe to new events
     const subscription = client.subscribeAgentTimeline(agentId, (message) => {
       if (message.type === "agent.timeline.replacement") {
-        console.log("\n[Timeline replaced; earlier output is no longer current]");
+        writeFollowLine("\n[Timeline replaced; earlier output is no longer current]");
       } else if (message.type === "agent.timeline.rewind") {
-        console.log(
+        writeFollowLine(
           "\n[Conversation rewound; output since the rewound message is no longer current]",
         );
       } else if (message.type === "agent.timeline.subscription_restored") {
-        console.log("\n[Reconnected; live output resumed. Events may have been missed.]");
+        writeFollowLine("\n[Reconnected; live output resumed. Events may have been missed.]");
       } else if (message.type === "agent.timeline.error") {
         console.error(`Timeline observation stopped: ${message.payload.error}`);
       } else {
@@ -167,10 +168,10 @@ export async function runAttachSession({
 
     const ready = await awaitSubscriptionReadyOrStop(subscription.ready, stopped);
     if (!ready) return;
-    console.log(`Attached to agent ${agentId.substring(0, 7)}.`);
+    writeFollowLine(`Attached to agent ${agentId.substring(0, 7)}.`);
 
     await stopped;
-    console.log("\n\nDetaching from agent...");
+    writeFollowLine("\n\nDetaching from agent...");
   } finally {
     stopWatcher.dispose();
     unsubscribe?.();

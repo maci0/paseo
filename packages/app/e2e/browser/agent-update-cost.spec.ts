@@ -31,11 +31,21 @@ import { decodeWsTextFrame } from "../support/helpers/ws-frames";
  */
 
 const RUN = process.env.PASEO_AGENT_UPDATE_PERF_E2E === "1";
-const WORKSPACES = Number(process.env.PASEO_AGENT_UPDATE_WORKSPACES ?? 20);
-const AGENTS_PER_WORKSPACE = Number(process.env.PASEO_AGENT_UPDATE_AGENTS ?? 20);
-const RUNNING = Number(process.env.PASEO_AGENT_UPDATE_RUNNING ?? 10);
-const WINDOW_MS = Number(process.env.PASEO_AGENT_UPDATE_WINDOW_MS ?? 20_000);
-const RUNS = Number(process.env.PASEO_AGENT_UPDATE_RUNS ?? 3);
+// Same refusal as diff-performance: a typo'd count must not silently sample
+// zero windows (loads.every vacuously true, median undefined) or divide by
+// a NaN window. Refuse at load instead of reporting a verdict for no work.
+function positiveIntegerEnv(name: string, fallback: number): number {
+  const value = Number(process.env[name] ?? fallback);
+  if (!Number.isInteger(value) || value <= 0) {
+    throw new Error(`${name} must be a positive integer, got ${process.env[name]}`);
+  }
+  return value;
+}
+const WORKSPACES = positiveIntegerEnv("PASEO_AGENT_UPDATE_WORKSPACES", 20);
+const AGENTS_PER_WORKSPACE = positiveIntegerEnv("PASEO_AGENT_UPDATE_AGENTS", 20);
+const RUNNING = positiveIntegerEnv("PASEO_AGENT_UPDATE_RUNNING", 10);
+const WINDOW_MS = positiveIntegerEnv("PASEO_AGENT_UPDATE_WINDOW_MS", 20_000);
+const RUNS = positiveIntegerEnv("PASEO_AGENT_UPDATE_RUNS", 3);
 const OUT = process.env.PASEO_AGENT_UPDATE_OUT;
 const CPU_PROFILE = process.env.PASEO_AGENT_UPDATE_CPU_PROFILE;
 // Emits a usage update about every 1.5 s, like a working Claude agent.
@@ -112,6 +122,14 @@ describe("Agent update cost", () => {
         await work.stop();
         await page.waitForTimeout(3_000);
       }
+      // Refuse before summarizing: a zero-update window's per-update cost is
+      // NaN, the median of NaNs is NaN, and JSON.stringify writes NaN as null
+      // — a null median reads as "no cost measured" instead of a broken run.
+      // The check after OUT below stays as a second guard, not the only one.
+      expect(
+        loads.every((load) => load.agentUpdates > 0),
+        "a load window received no agent updates; per-update cost is undefined, not 0",
+      ).toBe(true);
       const result = {
         config: {
           workspaces: WORKSPACES,
@@ -131,8 +149,10 @@ describe("Agent update cost", () => {
         },
       };
       console.log(`[agent-update-cost] ${JSON.stringify(result, null, 2)}`);
-      if (OUT) await writeFile(OUT, JSON.stringify(result, null, 2));
+      // Refuse before writing OUT: a load window with zero updates has no
+      // per-update cost, and its 0ms/update sample must not reach a reader.
       expect(loads.every((load) => load.agentUpdates > 0)).toBe(true);
+      if (OUT) await writeFile(OUT, JSON.stringify(result, null, 2));
     } finally {
       await meter.close();
     }
@@ -268,7 +288,7 @@ async function openMeter(page: Page, browser: Browser) {
       const reactCommits = await readReactCommits(page);
       const taskMs = (after.task - before.task) * 1000;
       const rendererCpuMs = (after.rendererCpu - before.rendererCpu) * 1000;
-      const perUpdate = (value: number) => (agentUpdates > 0 ? value / agentUpdates : 0);
+      const perUpdate = (value: number) => (agentUpdates > 0 ? value / agentUpdates : NaN);
       return {
         agentUpdates,
         rendererCpuMs: Math.round(rendererCpuMs),
@@ -293,7 +313,7 @@ async function openMeter(page: Page, browser: Browser) {
 
 function median(values: number[]): number {
   const sorted = [...values].sort((left, right) => left - right);
-  return sorted[Math.floor(sorted.length / 2)] ?? 0;
+  return sorted[Math.floor(sorted.length / 2)] ?? NaN;
 }
 
 function round(value: number): number {

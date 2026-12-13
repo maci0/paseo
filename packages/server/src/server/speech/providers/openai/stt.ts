@@ -33,13 +33,16 @@ function isLogprobToken(value: unknown): value is LogprobToken {
   if (typeof value.token !== "string") {
     return false;
   }
-  if (typeof value.logprob !== "number") {
+  if (typeof value.logprob !== "number" || !Number.isFinite(value.logprob)) {
     return false;
   }
   if (value.bytes === undefined) {
     return true;
   }
-  return Array.isArray(value.bytes) && value.bytes.every((entry) => typeof entry === "number");
+  return (
+    Array.isArray(value.bytes) &&
+    value.bytes.every((entry) => typeof entry === "number" && Number.isFinite(entry))
+  );
 }
 
 function isLogprobTokenArray(value: unknown): value is LogprobToken[] {

@@ -7,10 +7,22 @@ import type {
 } from "./agent-sdk-types.js";
 import { timelineItemIdentity } from "@getpaseo/protocol/timeline-identity";
 
-import type { AgentTimelineRow } from "./agent-timeline-store-types.js";
+import type { AgentTimelineRow, TimelinePromptWindow } from "./agent-timeline-store-types.js";
 import { continuesAssistantMessage, lastAssistantMessageText } from "./assistant-message.js";
 
 export type TimelineProjectionMode = "canonical" | "projected";
+
+export const SEARCH_SOURCE_PAGE_SIZE = 512;
+
+export interface TimelineSearchRow {
+  seqEnd: number;
+  item: { type: "user_message" | "assistant_message"; text: string };
+}
+
+export interface TimelineSearchPage {
+  rows: TimelineSearchRow[];
+  endSeq: number;
+}
 
 export interface TimelineSeqRange {
   startSeq: number;
@@ -66,23 +78,31 @@ export interface TimelineRetirement {
   retireFromSeq: number;
 }
 
-function appendSeqToRanges(ranges: TimelineSeqRange[], seq: number): TimelineSeqRange[] {
+function appendRangeToRanges(
+  ranges: TimelineSeqRange[],
+  startSeq: number,
+  endSeq: number,
+): TimelineSeqRange[] {
+  // An inverted range expands to no seqs, so it appends nothing.
+  if (startSeq > endSeq) {
+    return ranges;
+  }
   if (ranges.length === 0) {
-    return [{ startSeq: seq, endSeq: seq }];
+    return [{ startSeq, endSeq }];
   }
 
   const next = [...ranges];
   const last = next[next.length - 1];
   if (!last) {
-    return [{ startSeq: seq, endSeq: seq }];
+    return [{ startSeq, endSeq }];
   }
 
-  if (seq <= last.endSeq + 1) {
-    next[next.length - 1] = { ...last, endSeq: Math.max(last.endSeq, seq) };
+  if (startSeq <= last.endSeq + 1) {
+    next[next.length - 1] = { startSeq: last.startSeq, endSeq: Math.max(last.endSeq, endSeq) };
     return next;
   }
 
-  next.push({ startSeq: seq, endSeq: seq });
+  next.push({ startSeq, endSeq });
   return next;
 }
 
@@ -92,9 +112,7 @@ function mergeSeqRanges(
 ): TimelineSeqRange[] {
   let merged = [...existing];
   for (const range of incoming) {
-    for (let seq = range.startSeq; seq <= range.endSeq; seq += 1) {
-      merged = appendSeqToRanges(merged, seq);
-    }
+    merged = appendRangeToRanges(merged, range.startSeq, range.endSeq);
   }
   return merged;
 }
@@ -426,10 +444,24 @@ export class TimelineProjection {
 
   constructor(rows: readonly AgentTimelineRow[] = []) {
     for (const row of rows) this.appendProjected(row);
-    for (const [rowIndex, row] of this.rows.entries()) {
-      for (const range of row.sourceSeqRanges) this.sourceRanges.push({ ...range, rowIndex });
+    let prevStartSeq = Number.NEGATIVE_INFINITY;
+    let needsSort = false;
+    for (let rowIndex = 0; rowIndex < this.rows.length; rowIndex++) {
+      const ranges = this.rows[rowIndex].sourceSeqRanges;
+      for (let j = 0; j < ranges.length; j++) {
+        const range = ranges[j];
+        if (range.startSeq < prevStartSeq) needsSort = true;
+        prevStartSeq = range.startSeq;
+        this.sourceRanges.push({
+          startSeq: range.startSeq,
+          endSeq: range.endSeq,
+          rowIndex,
+        });
+      }
     }
-    this.sourceRanges.sort((a, b) => a.startSeq - b.startSeq);
+    if (needsSort) {
+      this.sourceRanges.sort((a, b) => a.startSeq - b.startSeq);
+    }
   }
 
   append(row: AgentTimelineRow): ProjectedTimelineRow {
@@ -508,6 +540,31 @@ export class TimelineProjection {
 
   getRows(): ProjectedTimelineRow[] {
     return this.rows.map((row) => ({ ...row }));
+  }
+
+  getPromptRows(window?: TimelinePromptWindow): ProjectedTimelineRow[] {
+    if (!window) return this.rows.filter((row) => row.item.type === "user_message");
+    const before = window.direction === "before";
+    const cursor = window.cursorSeq ?? (before ? Number.MAX_SAFE_INTEGER : 0);
+    const rows: ProjectedTimelineRow[] = [];
+    if (before) {
+      for (
+        let i = this.firstRowAnchoredAtOrAfter(cursor) - 1;
+        i >= 0 && rows.length < window.limit;
+        i--
+      ) {
+        if (this.rows[i].item.type === "user_message") rows.push(this.rows[i]);
+      }
+      return rows.toReversed();
+    }
+    for (
+      let i = this.firstRowAnchoredAtOrAfter(cursor + 1);
+      i < this.rows.length && rows.length < window.limit;
+      i++
+    ) {
+      if (this.rows[i].item.type === "user_message") rows.push(this.rows[i]);
+    }
+    return rows;
   }
 
   /**
@@ -699,11 +756,7 @@ export class TimelineProjection {
     }
   }
 
-  private selectAfter(input: ProjectedTimelinePageOptions): ProjectedTimelinePageSelection {
-    const startSeq = Math.max(
-      input.bounds.minSeq,
-      (input.cursorSeq ?? input.bounds.minSeq - 1) + 1,
-    );
+  private firstSourceRangeEndingAtOrAfter(startSeq: number): number {
     let low = 0;
     let high = this.sourceRanges.length;
     while (low < high) {
@@ -711,6 +764,34 @@ export class TimelineProjection {
       if (this.sourceRanges[middle].endSeq < startSeq) low = middle + 1;
       else high = middle;
     }
+    return low;
+  }
+
+  searchRows(afterSeq: number, throughSeq: number): TimelineSearchPage {
+    const start = this.firstSourceRangeEndingAtOrAfter(afterSeq + 1);
+    const rows: TimelineSearchRow[] = [];
+    let index = start;
+    for (; index < Math.min(start + SEARCH_SOURCE_PAGE_SIZE, this.sourceRanges.length); index++) {
+      const range = this.sourceRanges[index];
+      if (range.endSeq > throughSeq) break;
+      const row = this.rows[range.rowIndex];
+      if (
+        row?.seqEnd === range.endSeq &&
+        (row.item.type === "user_message" || row.item.type === "assistant_message")
+      )
+        rows.push({ seqEnd: row.seqEnd, item: { type: row.item.type, text: row.item.text } });
+    }
+    const endSeq =
+      index - start === SEARCH_SOURCE_PAGE_SIZE ? this.sourceRanges[index - 1].endSeq : throughSeq;
+    return { rows, endSeq };
+  }
+
+  private selectAfter(input: ProjectedTimelinePageOptions): ProjectedTimelinePageSelection {
+    const startSeq = Math.max(
+      input.bounds.minSeq,
+      (input.cursorSeq ?? input.bounds.minSeq - 1) + 1,
+    );
+    const low = this.firstSourceRangeEndingAtOrAfter(startSeq);
     const indexes = new Set<number>();
     const covered: TimelineSeqRange[] = [];
     const limit = Math.max(0, Math.floor(input.limit ?? 0));
@@ -732,7 +813,20 @@ export class TimelineProjection {
       // Each retirement counts toward the limit, so a page stays bounded however many it crosses.
       if (limit > 0 && indexes.size + retirements.length >= limit) break;
     }
-    const entries = [...indexes].sort((a, b) => a - b).map((index) => this.rows[index]);
+    const entries: ProjectedTimelineRow[] = [];
+    let prevRowIndex = -1;
+    let indexesNeedSort = false;
+    for (const index of indexes) {
+      if (index < prevRowIndex) indexesNeedSort = true;
+      prevRowIndex = index;
+      entries.push(this.rows[index]);
+    }
+    if (indexesNeedSort) {
+      const sortedIndexes = [...indexes].sort((a, b) => a - b);
+      for (let i = 0; i < sortedIndexes.length; i++) {
+        entries[i] = this.rows[sortedIndexes[i]];
+      }
+    }
     const selected = selectProjectedEntriesAfter({
       entries,
       covered,
@@ -985,17 +1079,199 @@ function firstSourceSeqInRange(
   startSeq: number,
   endSeq: number,
 ): number | null {
-  for (const range of entry.sourceSeqRanges) {
-    const firstSeq = Math.max(range.startSeq, startSeq);
-    if (firstSeq <= Math.min(range.endSeq, endSeq)) return firstSeq;
+  const ranges = entry.sourceSeqRanges;
+  for (let i = 0; i < ranges.length; i++) {
+    const range = ranges[i];
+    const firstSeq = range.startSeq > startSeq ? range.startSeq : startSeq;
+    const lastSeq = range.endSeq < endSeq ? range.endSeq : endSeq;
+    if (firstSeq <= lastSeq) return firstSeq;
   }
   return null;
 }
 
-interface ProjectedEntryCandidate {
-  entry: TimelineProjectionEntry;
-  index: number;
-  firstSourceSeq: number;
+function siftDownMaxHeap(
+  entries: TimelineProjectionEntry[],
+  indices: number[],
+  seqs: number[],
+  size: number,
+  start: number,
+): void {
+  let pos = start;
+  const entry = entries[pos];
+  const index = indices[pos];
+  const seq = seqs[pos];
+
+  for (;;) {
+    let child = (pos << 1) + 1;
+    if (child >= size) break;
+    const right = child + 1;
+    if (
+      right < size &&
+      (seqs[right] > seqs[child] ||
+        (seqs[right] === seqs[child] && indices[right] > indices[child]))
+    ) {
+      child = right;
+    }
+    const childSeq = seqs[child];
+    const childIdx = indices[child];
+    if (seq > childSeq || (seq === childSeq && index > childIdx)) {
+      break;
+    }
+    entries[pos] = entries[child];
+    indices[pos] = childIdx;
+    seqs[pos] = childSeq;
+    pos = child;
+  }
+
+  entries[pos] = entry;
+  indices[pos] = index;
+  seqs[pos] = seq;
+}
+
+function selectAllEligibleEntries(
+  entries: readonly TimelineProjectionEntry[],
+  startSeq: number,
+  maxSeq: number,
+): TimelineProjectionEntry[] {
+  const selectedEntries: TimelineProjectionEntry[] = [];
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    if (firstSourceSeqInRange(entry, startSeq, maxSeq) !== null) {
+      selectedEntries.push(entry);
+    }
+  }
+  return selectedEntries;
+}
+
+function selectTopKEligibleEntries(
+  entries: readonly TimelineProjectionEntry[],
+  startSeq: number,
+  maxSeq: number,
+  limit: number,
+): TimelineProjectionEntry[] {
+  const selectedEntries: TimelineProjectionEntry[] = [];
+  const selectedIndices: number[] = [];
+  const selectedSeqs: number[] = [];
+  let maxFirstSeq = Number.NEGATIVE_INFINITY;
+  let heapBuilt = false;
+
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    const firstSourceSeq = firstSourceSeqInRange(entry, startSeq, maxSeq);
+    if (firstSourceSeq === null) continue;
+
+    if (selectedEntries.length < limit) {
+      selectedEntries.push(entry);
+      selectedIndices.push(i);
+      selectedSeqs.push(firstSourceSeq);
+      if (firstSourceSeq > maxFirstSeq) maxFirstSeq = firstSourceSeq;
+      continue;
+    }
+
+    // Since entries are scanned in strictly increasing index order, any entry with
+    // firstSourceSeq >= maxFirstSeq cannot beat the current top-K (even on equal
+    // firstSourceSeq, every held entry has a strictly smaller index).
+    if (!heapBuilt) {
+      if (firstSourceSeq >= maxFirstSeq) continue;
+      for (let k = (limit >>> 1) - 1; k >= 0; k--) {
+        siftDownMaxHeap(selectedEntries, selectedIndices, selectedSeqs, limit, k);
+      }
+      heapBuilt = true;
+    } else if (firstSourceSeq >= selectedSeqs[0]) {
+      continue;
+    }
+
+    selectedEntries[0] = entry;
+    selectedIndices[0] = i;
+    selectedSeqs[0] = firstSourceSeq;
+    siftDownMaxHeap(selectedEntries, selectedIndices, selectedSeqs, limit, 0);
+  }
+
+  if (!heapBuilt) return selectedEntries;
+
+  const order: number[] = [];
+  for (let k = 0; k < limit; k++) order.push(k);
+  order.sort((a, b) => selectedIndices[a] - selectedIndices[b]);
+  const ordered: TimelineProjectionEntry[] = [];
+  for (let k = 0; k < limit; k++) ordered.push(selectedEntries[order[k]]);
+  return ordered;
+}
+
+function computeContiguousEndSeqUnsorted(
+  selectedEntries: readonly TimelineProjectionEntry[],
+  covered: readonly TimelineSeqRange[],
+  startSeq: number,
+  maxSeq: number,
+): number {
+  const selectedRanges: TimelineSeqRange[] = [];
+  for (let i = 0; i < selectedEntries.length; i++) {
+    const ranges = selectedEntries[i].sourceSeqRanges;
+    for (let j = 0; j < ranges.length; j++) {
+      selectedRanges.push(ranges[j]);
+    }
+  }
+  for (let i = 0; i < covered.length; i++) {
+    selectedRanges.push(covered[i]);
+  }
+  selectedRanges.sort(
+    (left, right) => left.startSeq - right.startSeq || left.endSeq - right.endSeq,
+  );
+
+  let endSeq = startSeq - 1;
+  for (let i = 0; i < selectedRanges.length; i++) {
+    const range = selectedRanges[i];
+    if (range.endSeq <= endSeq) continue;
+    if (range.startSeq > endSeq + 1) break;
+    endSeq = range.endSeq < maxSeq ? range.endSeq : maxSeq;
+    if (endSeq === maxSeq) break;
+  }
+  return endSeq;
+}
+
+function computeContiguousEndSeq(
+  selectedEntries: readonly TimelineProjectionEntry[],
+  covered: readonly TimelineSeqRange[],
+  startSeq: number,
+  maxSeq: number,
+): number {
+  let endSeq = startSeq - 1;
+  let prevRangeStart = Number.NEGATIVE_INFINITY;
+  let gapFound = false;
+
+  for (let i = 0; i < selectedEntries.length; i++) {
+    const ranges = selectedEntries[i].sourceSeqRanges;
+    for (let j = 0; j < ranges.length; j++) {
+      const range = ranges[j];
+      if (range.startSeq < prevRangeStart) {
+        return computeContiguousEndSeqUnsorted(selectedEntries, covered, startSeq, maxSeq);
+      }
+      prevRangeStart = range.startSeq;
+      if (gapFound || range.endSeq <= endSeq) continue;
+      if (range.startSeq > endSeq + 1) {
+        gapFound = true;
+        continue;
+      }
+      endSeq = range.endSeq < maxSeq ? range.endSeq : maxSeq;
+      if (endSeq === maxSeq) return maxSeq;
+    }
+  }
+
+  for (let i = 0; i < covered.length; i++) {
+    const range = covered[i];
+    if (range.startSeq < prevRangeStart) {
+      return computeContiguousEndSeqUnsorted(selectedEntries, covered, startSeq, maxSeq);
+    }
+    prevRangeStart = range.startSeq;
+    if (gapFound || range.endSeq <= endSeq) continue;
+    if (range.startSeq > endSeq + 1) {
+      gapFound = true;
+      continue;
+    }
+    endSeq = range.endSeq < maxSeq ? range.endSeq : maxSeq;
+    if (endSeq === maxSeq) return maxSeq;
+  }
+
+  return endSeq;
 }
 
 export function selectProjectedEntriesAfter(input: {
@@ -1006,37 +1282,24 @@ export function selectProjectedEntriesAfter(input: {
   maxSeq: number;
   limit: number;
 }): { entries: TimelineProjectionEntry[]; endSeq: number | null } {
-  const eligible = input.entries
-    .map((entry, index) => ({
-      entry,
-      index,
-      firstSourceSeq: firstSourceSeqInRange(entry, input.startSeq, input.maxSeq),
-    }))
-    .filter((candidate): candidate is ProjectedEntryCandidate => candidate.firstSourceSeq !== null)
-    .sort((left, right) => left.firstSourceSeq - right.firstSourceSeq || left.index - right.index);
-  const selected = input.limit === 0 ? eligible : eligible.slice(0, input.limit);
-  const selectedEntries = selected
-    .sort((left, right) => left.index - right.index)
-    .map((candidate) => candidate.entry);
+  const { entries, startSeq, maxSeq } = input;
+  if (startSeq > maxSeq) return { entries: [], endSeq: null };
+
+  const limit = input.limit > 0 ? Math.floor(input.limit) : 0;
+  const selectedEntries =
+    limit === 0
+      ? selectAllEligibleEntries(entries, startSeq, maxSeq)
+      : selectTopKEligibleEntries(entries, startSeq, maxSeq, limit);
+
   const covered = input.covered ?? [];
   if (selectedEntries.length === 0 && covered.length === 0) return { entries: [], endSeq: null };
 
-  const selectedRanges = [
-    ...selectedEntries.flatMap((entry) => entry.sourceSeqRanges),
-    ...covered,
-  ].sort((left, right) => left.startSeq - right.startSeq || left.endSeq - right.endSeq);
   // Wide projected entries can include future, discontiguous source ranges. The
   // page cursor advances only through source rows covered without a gap.
-  let endSeq = input.startSeq - 1;
-  for (const range of selectedRanges) {
-    if (range.endSeq <= endSeq) continue;
-    if (range.startSeq > endSeq + 1) break;
-    endSeq = Math.min(range.endSeq, input.maxSeq);
-  }
-
+  const endSeq = computeContiguousEndSeq(selectedEntries, covered, startSeq, maxSeq);
   return {
     entries: selectedEntries,
-    endSeq: endSeq >= input.startSeq ? endSeq : null,
+    endSeq: endSeq >= startSeq ? endSeq : null,
   };
 }
 

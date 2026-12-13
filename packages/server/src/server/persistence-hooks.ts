@@ -115,21 +115,15 @@ export function isStoredAgentProviderAvailable(
  * field alone hands consumers a time older than one they have already seen, and
  * `acceptAgentDirectoryUpdate` drops every state update that goes backwards.
  */
-export function resolveStoredAgentUpdatedAt(record: StoredAgentRecord): string {
-  const timestamps = [record.updatedAt, record.lastActivityAt]
-    .filter((value): value is string => typeof value === "string" && value.length > 0)
-    .map((value) => ({
-      raw: value,
-      parsed: Date.parse(value),
-    }))
-    .filter((value) => !Number.isNaN(value.parsed));
-
-  if (timestamps.length === 0) {
-    return record.updatedAt;
-  }
-
-  timestamps.sort((a, b) => b.parsed - a.parsed);
-  return timestamps[0].raw;
+export function resolveStoredAgentUpdatedAtMs(
+  record: Pick<StoredAgentRecord, "updatedAt" | "lastActivityAt">,
+): number {
+  const updatedMs = Date.parse(record.updatedAt);
+  const activity = record.lastActivityAt;
+  if (!activity || activity === record.updatedAt) return updatedMs;
+  const activityMs = Date.parse(activity);
+  if (Number.isNaN(activityMs)) return updatedMs;
+  return Number.isNaN(updatedMs) || activityMs > updatedMs ? activityMs : updatedMs;
 }
 
 export function extractTimestamps(record: StoredAgentRecord): {
@@ -145,7 +139,7 @@ export function extractTimestamps(record: StoredAgentRecord): {
 } {
   return {
     createdAt: new Date(record.createdAt),
-    updatedAt: new Date(resolveStoredAgentUpdatedAt(record)),
+    updatedAt: new Date(resolveStoredAgentUpdatedAtMs(record)),
     lastUserMessageAt: record.lastUserMessageAt ? new Date(record.lastUserMessageAt) : null,
     labels: record.labels,
     metadata: record.metadata,

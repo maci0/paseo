@@ -1,6 +1,8 @@
 import { performance } from "node:perf_hooks";
 import type { Page, TestInfo } from "@playwright/test";
 import { test, expect } from "../support/fixtures";
+import { runWorkspaceActionFromCommandCenter } from "../support/helpers/command-center-workspace-actions";
+import { openAgentRoute } from "../support/helpers/mock-agent";
 import { TerminalE2EHarness, type TerminalInstance } from "../support/helpers/terminal-dsl";
 import {
   installTerminalKeystrokeStressProbe,
@@ -9,9 +11,12 @@ import {
   type LatencyStats,
 } from "../support/helpers/terminal-probes";
 import { waitForTerminalContent } from "../support/helpers/terminal-perf";
+import { observeTimelineSubscriptions } from "../support/helpers/timeline-delivery";
 
 const INPUT_TEXT = buildStressText(600);
-const BIG_DIFF_BYTES = 256_000;
+const LARGE_PAYLOAD_BYTES = 256_000;
+// The daemon budgets the full timeline item before it reaches the browser.
+const LARGE_PAYLOAD_WIRE_MIN_BYTES = 240_000;
 const SMALL_AGENT_STREAM_UPDATES = 1000;
 const STRESS_TIMEOUT_MS = 15_000;
 const RUN_MANUAL_TERMINAL_PERF = process.env.PASEO_TERMINAL_PERF_E2E === "1";
@@ -101,22 +106,22 @@ terminalPerfDescribe("Terminal keystroke stress", () => {
       SMALL_AGENT_STREAM_UPDATES,
     );
 
-    const appBigDiffReport = await measureAppBurstEcho({
+    const appLargePayloadReport = await measureAppBurstEcho({
       page,
       harness,
-      terminalName: "app-keystroke-stress-big-diff",
-      bigDiffBytes: BIG_DIFF_BYTES,
+      terminalName: "app-keystroke-stress-large-payload",
+      largePayloadBytes: LARGE_PAYLOAD_BYTES,
     });
-    await attachJson(testInfo, "app-keystroke-stress-big-diff", appBigDiffReport);
-    console.log("[terminal-stress-app-big-diff]", JSON.stringify(appBigDiffReport));
+    await attachJson(testInfo, "app-keystroke-stress-large-payload", appLargePayloadReport);
+    console.log("[terminal-stress-app-large-payload]", JSON.stringify(appLargePayloadReport));
 
-    expect(appBigDiffReport.keydownCount).toBeGreaterThanOrEqual(INPUT_TEXT.length);
-    expect(appBigDiffReport.inputFramePayloadBytes).toBeGreaterThanOrEqual(INPUT_TEXT.length);
-    expect(appBigDiffReport.outputFramePayloadBytes).toBeGreaterThanOrEqual(INPUT_TEXT.length);
-    expect(appBigDiffReport.keydownToXtermCommitMs?.count ?? 0).toBeGreaterThan(0);
-    expect(appBigDiffReport.largeAgentStreamTextMessageCount).toBeGreaterThanOrEqual(1);
-    expect(appBigDiffReport.largestAgentStreamTextMessageBytes).toBeGreaterThanOrEqual(
-      BIG_DIFF_BYTES,
+    expect(appLargePayloadReport.keydownCount).toBeGreaterThanOrEqual(INPUT_TEXT.length);
+    expect(appLargePayloadReport.inputFramePayloadBytes).toBeGreaterThanOrEqual(INPUT_TEXT.length);
+    expect(appLargePayloadReport.outputFramePayloadBytes).toBeGreaterThanOrEqual(INPUT_TEXT.length);
+    expect(appLargePayloadReport.keydownToXtermCommitMs?.count ?? 0).toBeGreaterThan(0);
+    expect(appLargePayloadReport.largeAgentStreamTextMessageCount).toBeGreaterThanOrEqual(1);
+    expect(appLargePayloadReport.largestAgentStreamTextMessageBytes).toBeGreaterThanOrEqual(
+      LARGE_PAYLOAD_WIRE_MIN_BYTES,
     );
   });
 });
@@ -125,16 +130,15 @@ async function measureAppBurstEcho(input: {
   page: Page;
   harness: TerminalE2EHarness;
   terminalName: string;
-  bigDiffBytes?: number;
+  largePayloadBytes?: number;
   agentStreamUpdateCount?: number;
 }) {
   const appTerminal = await input.harness.createTerminal({ name: input.terminalName });
   try {
     await input.harness.openTerminal(input.page, { terminalId: appTerminal.id });
-    await input.harness.setupPrompt(input.page);
 
     const agent =
-      input.bigDiffBytes === undefined && input.agentStreamUpdateCount === undefined
+      input.largePayloadBytes === undefined && input.agentStreamUpdateCount === undefined
         ? null
         : await input.harness.client.createAgent({
             provider: "mock",
@@ -144,16 +148,31 @@ async function measureAppBurstEcho(input: {
             modeId: "load-test",
           });
 
-    const bigDiffBytes = input.bigDiffBytes;
+    if (agent) {
+      const { page, harness } = input;
+      const subscriptions = observeTimelineSubscriptions(page);
+      await page.setViewportSize({ width: 1600, height: 900 });
+      await openAgentRoute(page, { workspaceId: harness.workspaceId, agentId: agent.id });
+      const agentTab = page.getByTestId(`workspace-tab-agent_${agent.id}`);
+      await expect(agentTab).toBeVisible();
+      await runWorkspaceActionFromCommandCenter(page, "Split pane right");
+      await agentTab.click();
+      await runWorkspaceActionFromCommandCenter(page, "Move tab right");
+      await page.getByTestId(`workspace-tab-terminal_${appTerminal.id}`).click();
+      await subscriptions.waitForSubscribedAgents([agent.id], { match: "includes" });
+    }
+    await input.harness.setupPrompt(input.page);
+
+    const largePayloadBytes = input.largePayloadBytes;
     const agentStreamUpdateCount = input.agentStreamUpdateCount;
     const startAgentLoad =
       agent === null
         ? null
         : () => {
-            if (bigDiffBytes !== undefined) {
-              return emitLargeDiffAgentPayload(input.harness, {
+            if (largePayloadBytes !== undefined) {
+              return emitLargeImageAgentPayload(input.harness, {
                 agentId: agent.id,
-                bytes: bigDiffBytes,
+                bytes: largePayloadBytes,
               });
             }
             if (agentStreamUpdateCount !== undefined) {
@@ -175,8 +194,8 @@ async function measureAppBurstEcho(input: {
     await terminal.pressSequentially(INPUT_TEXT, { delay: 0 });
     await waitForAppStressEcho(input.page, INPUT_TEXT);
     await waitForAppProbePayload(input.page, INPUT_TEXT.length);
-    if (input.bigDiffBytes !== undefined) {
-      await waitForLargeAgentStreamMessage(input.page, input.bigDiffBytes);
+    if (input.largePayloadBytes !== undefined) {
+      await waitForLargeAgentStreamMessage(input.page, LARGE_PAYLOAD_WIRE_MIN_BYTES);
     }
     if (input.agentStreamUpdateCount !== undefined) {
       await waitForAgentStreamMessages(input.page, input.agentStreamUpdateCount);
@@ -224,13 +243,13 @@ async function emitRapidAgentStreamUpdates(
   await harness.client.sendAgentMessage(input.agentId, `emit ${input.count} agent stream updates`);
 }
 
-async function emitLargeDiffAgentPayload(
+async function emitLargeImageAgentPayload(
   harness: TerminalE2EHarness,
   input: { agentId: string; bytes: number },
 ): Promise<void> {
   await harness.client.sendAgentMessage(
     input.agentId,
-    `emit ${input.bytes} byte large diff agent stream update`,
+    `emit ${input.bytes} byte large image agent stream update`,
   );
 }
 
@@ -279,15 +298,20 @@ async function measureDaemonBurstEcho(
       timeoutMs: STRESS_TIMEOUT_MS,
     });
 
-    const latencies = sendTimes.map((sentAt, index) => outputTimesByByte[index] - sentAt);
+    // A byte the echo never reached stays undefined here; subtracting it
+    // yields NaN, which summarizeLatency refuses instead of averaging to 0ms.
+    const latencies: number[] = sendTimes.map((sentAt, index) => {
+      const echoedAt = outputTimesByByte[index] as number | undefined;
+      return (echoedAt as number) - sentAt;
+    });
     return {
       inputTextLength: inputText.length,
       inputFrameCount: sendTimes.length,
       outputEventCount,
       echoedBytes,
       sendToOutputMs: summarizeLatency(latencies),
-      firstSendAt: sendTimes[0] ?? 0,
-      lastOutputAt: outputTimesByByte[inputText.length - 1] ?? 0,
+      firstSendAt: sendTimes[0] as number,
+      lastOutputAt: outputTimesByByte[inputText.length - 1] as number,
     };
   } finally {
     unsubscribe();
@@ -313,7 +337,12 @@ async function waitForDaemonEchoBytes(input: {
 
 async function waitForAppStressEcho(page: Page, text: string): Promise<void> {
   const tail = text.slice(-80);
-  await waitForTerminalContent(page, (content) => content.includes(tail), STRESS_TIMEOUT_MS);
+  // The alphanumeric fixture can span multiple visual rows beside the agent pane.
+  await waitForTerminalContent(
+    page,
+    (content) => content.replaceAll("\n", "").includes(tail),
+    STRESS_TIMEOUT_MS,
+  );
 }
 
 async function waitForAppProbePayload(page: Page, expectedBytes: number): Promise<void> {
@@ -325,6 +354,12 @@ async function waitForAppProbePayload(page: Page, expectedBytes: number): Promis
     }
     await page.waitForTimeout(25);
   }
+  // Falling through used to let later expects read a partial report as a
+  // verdict on work that never arrived; refuse instead, like the waits below.
+  const report = await readTerminalKeystrokeStressReport(page, INPUT_TEXT);
+  throw new Error(
+    `Timed out waiting for probe output payload: ${report.outputFramePayloadBytes}/${expectedBytes} bytes`,
+  );
 }
 
 async function waitForLargeAgentStreamMessage(page: Page, expectedBytes: number): Promise<void> {
@@ -374,18 +409,32 @@ function buildStressText(length: number): string {
 }
 
 function summarizeLatency(values: number[]): LatencyStats {
+  // NaN members are censored samples (sent, never echoed): averaging or
+  // ranking them in would report them as 0ms, the fastest latency recorded.
+  // Refuse the report instead; the probe's LatencyStats | null already
+  // models "no samples", so keep every field NaN with count 0 here.
+  if (values.length === 0 || values.some((value) => !Number.isFinite(value))) {
+    return {
+      count: 0,
+      minMs: NaN,
+      p50Ms: NaN,
+      p95Ms: NaN,
+      maxMs: NaN,
+      avgMs: NaN,
+    };
+  }
   const sorted = [...values].sort((a, b) => a - b);
   const percentile = (p: number) => {
     const index = Math.ceil((p / 100) * sorted.length) - 1;
-    return sorted[Math.max(0, Math.min(sorted.length - 1, index))] ?? 0;
+    return sorted[Math.max(0, Math.min(sorted.length - 1, index))] as number;
   };
   const total = values.reduce((sum, value) => sum + value, 0);
   return {
     count: values.length,
-    minMs: round2(sorted[0] ?? 0),
+    minMs: round2(sorted[0] as number),
     p50Ms: round2(percentile(50)),
     p95Ms: round2(percentile(95)),
-    maxMs: round2(sorted[sorted.length - 1] ?? 0),
+    maxMs: round2(sorted[sorted.length - 1] as number),
     avgMs: round2(total / values.length),
   };
 }

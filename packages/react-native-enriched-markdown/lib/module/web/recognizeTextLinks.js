@@ -13,13 +13,23 @@ function flagsOf(regex, extra) {
   if (regex.dotAll) flags += 's';
   return flags;
 }
+const COMPILE_CACHE_MAX = 128;
+const compileCache = new Map();
 function compile(regex, wholeSpan) {
   if (!regex || regex.source.length === 0) return null;
-  try {
-    return wholeSpan ? new RegExp(`^(?:${regex.source})$`, flagsOf(regex, '')) : new RegExp(regex.source, flagsOf(regex, 'g'));
-  } catch {
-    return null;
+  const flags = wholeSpan ? flagsOf(regex, '') : flagsOf(regex, 'g');
+  const key = `${wholeSpan ? 'w' : 'g'}:${flags}:${regex.source}`;
+  let compiled = compileCache.get(key);
+  if (compiled === undefined) {
+    try {
+      compiled = new RegExp(wholeSpan ? `^(?:${regex.source})$` : regex.source, flags);
+    } catch {
+      compiled = null;
+    }
+    if (compileCache.size >= COMPILE_CACHE_MAX) compileCache.clear();
+    compileCache.set(key, compiled);
   }
+  return compiled;
 }
 function recognizedLink(child, url) {
   return {

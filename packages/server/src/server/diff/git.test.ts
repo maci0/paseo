@@ -3,7 +3,14 @@ import { mkdtemp, writeFile, rm, readFile, lstat, utimes } from "node:fs/promise
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { expect, test } from "vitest";
-import { listComparison, type Comparison } from "./git.js";
+import {
+  listCommitPathComparison,
+  listComparison,
+  partitionWorktreeInputs,
+  sortComparisonFiles,
+  type Comparison,
+  type WorktreeInput,
+} from "./git.js";
 
 test("working tree comparisons preserve staged deletions whose file remains on disk", async () => {
   const cwd = await mkdtemp(join(tmpdir(), "diff-comparison-"));
@@ -371,6 +378,8 @@ test.each(["worktree", "index", "rev"] as const)(
       await writeFile(join(cwd, "z.txt"), "original line\n".repeat(16) + "renamed line\n");
       await mkdir(join(cwd, "a.txt"));
       await writeFile(join(cwd, "a.txt", "child.txt"), "replacement line\n");
+      const binaryPath = ":binary\tfile\n.bin";
+      await writeFile(join(cwd, binaryPath), Buffer.from([0, 42]));
       git("add", ".");
       if (headKind === "rev") git("-c", "commit.gpgsign=false", "commit", "-m", "rename");
       const head = headKind === "rev" ? { kind: "rev" as const, rev: "HEAD" } : { kind: headKind };
@@ -383,6 +392,15 @@ test.each(["worktree", "index", "rev"] as const)(
       try {
         const file = comparison.files.find((candidate) => candidate.entry.path === "z.txt");
         if (!file) throw new Error("Missing rename");
+        expect(
+          comparison.files.find(({ entry }) => entry.path === binaryPath)?.entry,
+        ).toMatchObject({
+          content: "binary",
+          additions: 0,
+          deletions: 0,
+          body: false,
+        });
+        expect(file.entry.additions).toBe(1);
         expect(file.entry.oldPath).toBe("a.txt");
         const record = await comparison.read(file);
         if (record.kind !== "ready") throw new Error("Expected readable rename");
@@ -435,6 +453,48 @@ test.skipIf(process.platform === "win32")(
     }
   },
 );
+
+test("lists full line counts for short and long untracked text and omits binary bodies", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "diff-untracked-text-"));
+  const git = (...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" });
+  try {
+    git("init", "-b", "main");
+    git(
+      "-c",
+      "user.name=Test",
+      "-c",
+      "user.email=test@example.com",
+      "-c",
+      "commit.gpgsign=false",
+      "commit",
+      "--allow-empty",
+      "-m",
+      "base",
+    );
+    await writeFile(join(cwd, "short.txt"), "é\nlast");
+    await writeFile(join(cwd, "long.txt"), "line\n".repeat(5000));
+    await writeFile(join(cwd, "binary.bin"), Buffer.from([12, 0, 42]));
+    const comparison = await listComparison({
+      cwd,
+      base: { kind: "rev", rev: "HEAD" },
+      head: { kind: "worktree" },
+      highlight: false,
+    });
+    try {
+      expect(
+        comparison.files.map(({ entry }) => [entry.path, entry.additions, entry.body]),
+      ).toEqual([
+        ["binary.bin", 0, false],
+        ["long.txt", 5000, true],
+        ["short.txt", 2, true],
+      ]);
+    } finally {
+      await comparison.close();
+    }
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
 
 test("untracked nested repositories do not hide tracked edits", async () => {
   const cwd = await mkdtemp(join(tmpdir(), "diff-nested-repository-"));
@@ -814,4 +874,276 @@ test("an uninitialized submodule below a bare repository layout does not fail th
   } finally {
     await rm(cwd, { recursive: true, force: true });
   }
+});
+
+test("scopes modified commit files while preserving cross-directory renames", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "diff-commit-path-"));
+  const git = (...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+  const { mkdir } = await import("node:fs/promises");
+  try {
+    git("init", "-b", "main");
+    git("config", "user.email", "test@example.com");
+    git("config", "user.name", "Test");
+    await writeFile(join(cwd, "edited.txt"), "before\n");
+    await writeFile(join(cwd, "original.txt"), "renamed contents\n");
+    await writeFile(join(cwd, "unrelated.txt"), "old\n");
+    git("add", ".");
+    git("-c", "commit.gpgsign=false", "commit", "-m", "base");
+    const base = git("rev-parse", "HEAD");
+    await writeFile(join(cwd, "edited.txt"), "after\n");
+    await writeFile(join(cwd, "unrelated.txt"), "new\n");
+    await mkdir(join(cwd, "moved"));
+    git("mv", "original.txt", "moved/renamed.txt");
+    git("add", ".");
+    git("-c", "commit.gpgsign=false", "commit", "-m", "edit and rename");
+    const head = git("rev-parse", "HEAD");
+    const edited = await listCommitPathComparison(cwd, head, base, "edited.txt");
+    expect(edited.files.map((file) => file.entry.path)).toEqual(["edited.txt"]);
+    expect((await readBody(edited)).body.hunks[0].lines).toContainEqual({
+      type: "add",
+      content: "after",
+    });
+    await edited.close();
+    const wrongHint = await listCommitPathComparison(cwd, head, base, "edited.txt", true);
+    expect((await readBody(wrongHint)).body.hunks[0].lines).toContainEqual({
+      type: "add",
+      content: "after",
+    });
+    await wrongHint.close();
+    const renamed = await listCommitPathComparison(cwd, head, base, "moved/renamed.txt", true);
+    expect(
+      renamed.files.find((file) => file.entry.path === "moved/renamed.txt")?.entry,
+    ).toMatchObject({
+      change: "renamed",
+      oldPath: "original.txt",
+    });
+    expect(renamed.files).toHaveLength(1);
+    expect(await renamed.read(renamed.files[0]!, { maxPatchBytes: 1 })).toEqual({
+      kind: "too_large",
+    });
+    expect(await renamed.read(renamed.files[0]!)).toMatchObject({
+      kind: "ready",
+      body: { path: "moved/renamed.txt", hunks: [] },
+    });
+    await renamed.close();
+    const oldName = await listCommitPathComparison(cwd, head, base, "original.txt");
+    expect(oldName.files).toEqual([]);
+    await oldName.close();
+
+    // Two destination paths make the single-pair shortcut unsafe. Preserve
+    // Git's global match and report the other file as an ordinary addition.
+    await writeFile(join(cwd, "moved", "extra.txt"), "unrelated addition\n");
+    git("add", ".");
+    git("-c", "commit.gpgsign=false", "commit", "-m", "also add a file");
+    const ambiguous = await listCommitPathComparison(
+      cwd,
+      git("rev-parse", "HEAD"),
+      base,
+      "moved/renamed.txt",
+    );
+    expect(ambiguous.files.map((file) => [file.entry.path, file.entry.oldPath])).toEqual([
+      ["moved/renamed.txt", "original.txt"],
+    ]);
+    await ambiguous.close();
+
+    // Add another identical source and destination across different directories.
+    // Git's association for identical blobs is compared with the full diff.
+    git("checkout", "--detach", base);
+    await writeFile(join(cwd, "second-source.txt"), "renamed contents\n");
+    git("add", ".");
+    git("-c", "commit.gpgsign=false", "commit", "-m", "two identical sources");
+    const twoSources = git("rev-parse", "HEAD");
+    await mkdir(join(cwd, "moved"));
+    git("mv", "original.txt", "moved/renamed.txt");
+    git("mv", "second-source.txt", "moved/second-target.txt");
+    git("-c", "commit.gpgsign=false", "commit", "-m", "two identical renames");
+    const twoDestinations = git("rev-parse", "HEAD");
+    const full = await listComparison({
+      cwd,
+      base: { kind: "rev", rev: twoSources },
+      head: { kind: "rev", rev: twoDestinations },
+    });
+    await Promise.all(
+      full.files.map(async (file) => {
+        const one = await listCommitPathComparison(
+          cwd,
+          twoDestinations,
+          twoSources,
+          file.entry.path,
+        );
+        expect(one.files.map((candidate) => candidate.entry)).toEqual([file.entry]);
+        await one.close();
+      }),
+    );
+    await full.close();
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("retains counts for oversized root and modified commit patches", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "diff-large-root-patch-"));
+  const git = (...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+  try {
+    git("init", "-b", "main");
+    git("config", "user.email", "test@example.com");
+    git("config", "user.name", "Test");
+    const line = "x".repeat(1000) + "\n";
+    const lines = 22_000;
+    await writeFile(join(cwd, "oversized.txt"), line.repeat(lines));
+    await writeFile(join(cwd, "small.txt"), "first line\n");
+    git("add", ".");
+    git("-c", "commit.gpgsign=false", "commit", "-m", "root");
+    const head = git("rev-parse", "HEAD");
+    const oversized = await listCommitPathComparison(cwd, head, undefined, "oversized.txt");
+    expect(oversized.files[0]?.entry).toMatchObject({ change: "added", additions: lines });
+    expect(await oversized.read(oversized.files[0]!)).toEqual({ kind: "too_large" });
+    await oversized.close();
+    const small = await listCommitPathComparison(cwd, head, undefined, "small.txt");
+    expect((await readBody(small)).body.hunks[0].lines).toContainEqual({
+      type: "add",
+      content: "first line",
+    });
+    await small.close();
+    const absent = await listCommitPathComparison(cwd, head, undefined, "missing.txt");
+    expect(absent.files).toEqual([]);
+    await absent.close();
+    await writeFile(join(cwd, "oversized.txt"), line.repeat(lines * 2));
+    git("add", "oversized.txt");
+    git("-c", "commit.gpgsign=false", "commit", "-m", "append large patch");
+    const modified = await listCommitPathComparison(
+      cwd,
+      git("rev-parse", "HEAD"),
+      head,
+      "oversized.txt",
+    );
+    expect(modified.files[0]?.entry).toMatchObject({ change: "modified", additions: lines });
+    expect(await modified.read(modified.files[0]!)).toEqual({ kind: "too_large" });
+    await modified.close();
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("sortComparisonFiles handles empty, single-element, ASCII, Unicode, and ties identically to localeCompare", () => {
+  expect(sortComparisonFiles([])).toEqual([]);
+
+  const single = [{ entry: { path: "only.ts" }, id: 1 }];
+  expect(sortComparisonFiles(single)).toBe(single);
+  expect(single).toEqual([{ entry: { path: "only.ts" }, id: 1 }]);
+
+  const paths = [
+    "src/z.ts",
+    "src/a.ts",
+    "src/A.ts",
+    "src/ä.ts",
+    "src/café.ts",
+    "src/cafe.ts",
+    "src/b-file.ts",
+    "src/b_file.ts",
+    "src/file10.ts",
+    "src/file2.ts",
+    "src/日本語/index.ts",
+    "src/中文/index.ts",
+    "src/a.ts",
+    "",
+    "README.md",
+  ];
+  const baseline = paths.map((path, index) => ({ entry: { path }, index }));
+  const optimized = paths.map((path, index) => ({ entry: { path }, index }));
+
+  baseline.sort((a, b) => a.entry.path.localeCompare(b.entry.path));
+  const returned = sortComparisonFiles(optimized);
+
+  expect(returned).toBe(optimized);
+  expect(optimized).toEqual(baseline);
+
+  const simpleUnsorted = [
+    "src/z-1.ts",
+    "src/a.ts",
+    "src/a-0.ts",
+    "src/a/0.ts",
+    "src/a.0.ts",
+    "src/a.ts",
+    "packages/server/index.ts",
+  ];
+  const simpleBaseline = simpleUnsorted.map((path, index) => ({ entry: { path }, index }));
+  const simpleOptimized = simpleUnsorted.map((path, index) => ({ entry: { path }, index }));
+  simpleBaseline.sort((a, b) => a.entry.path.localeCompare(b.entry.path));
+  expect(sortComparisonFiles(simpleOptimized)).toBe(simpleOptimized);
+  expect(simpleOptimized).toEqual(simpleBaseline);
+
+  // Already-sorted simple ASCII fast path preserves exact order without mutating order
+  const alreadySorted = simpleOptimized.slice();
+  expect(sortComparisonFiles(alreadySorted)).toBe(alreadySorted);
+  expect(alreadySorted).toEqual(simpleBaseline);
+});
+
+test("partitionWorktreeInputs partitions hashed, literal, and empty entries identically to baseline", () => {
+  const emptyResult = partitionWorktreeInputs(new Set(), new Map());
+  expect(emptyResult.paths).toEqual([]);
+  expect(emptyResult.hashedPaths).toEqual(new Set());
+  expect(emptyResult.literalContent).toEqual(new Map());
+
+  const singleResult = partitionWorktreeInputs(
+    new Set(["a.ts"]),
+    new Map<string, WorktreeInput>([
+      ["a.ts", { oldMode: "100644", oldBlob: "abc", hashed: true, literal: null }],
+    ]),
+  );
+  expect(singleResult.paths).toEqual(["a.ts"]);
+  expect(singleResult.hashedPaths).toEqual(new Set(["a.ts"]));
+  expect(singleResult.literalContent).toEqual(new Map());
+
+  const worktreeInputs = new Map<string, WorktreeInput>([
+    ["src/a.ts", { oldMode: "100644", oldBlob: "111", hashed: true, literal: null }],
+    ["src/deleted.ts", { oldMode: "100644", oldBlob: "222", hashed: false, literal: null }],
+    ["src/link", { oldMode: null, oldBlob: null, hashed: false, literal: "symlink:target.ts" }],
+    ["sub/mod", { oldMode: "160000", oldBlob: "333", hashed: false, literal: "submodule:clean" }],
+    ["src/empty-literal", { oldMode: null, oldBlob: null, hashed: false, literal: "" }],
+    ["src/both", { oldMode: null, oldBlob: null, hashed: true, literal: "literal-and-hashed" }],
+  ]);
+
+  const sortedPaths = new Set([
+    "",
+    "src/a.ts",
+    "src/both",
+    "src/deleted.ts",
+    "src/empty-literal",
+    "src/link",
+    "sub/mod",
+  ]);
+  const unsortedPaths = new Set([
+    "sub/mod",
+    "src/link",
+    "src/a.ts",
+    "",
+    "src/deleted.ts",
+    "src/both",
+    "src/empty-literal",
+  ]);
+
+  const baselineFor = (interpretationPaths: ReadonlySet<string>) => ({
+    paths: [...interpretationPaths].sort(),
+    hashedPaths: new Set(
+      [...worktreeInputs].filter(([, input]) => input.hashed).map(([path]) => path),
+    ),
+    literalContent: new Map(
+      [...worktreeInputs].flatMap(([path, input]) =>
+        input.literal === null ? [] : [[path, input.literal] as const],
+      ),
+    ),
+  });
+
+  const sortedActual = partitionWorktreeInputs(sortedPaths, worktreeInputs);
+  const sortedExpected = baselineFor(sortedPaths);
+  expect(sortedActual.paths).toEqual(sortedExpected.paths);
+  expect([...sortedActual.hashedPaths]).toEqual([...sortedExpected.hashedPaths]);
+  expect([...sortedActual.literalContent]).toEqual([...sortedExpected.literalContent]);
+
+  const unsortedActual = partitionWorktreeInputs(unsortedPaths, worktreeInputs);
+  const unsortedExpected = baselineFor(unsortedPaths);
+  expect(unsortedActual.paths).toEqual(unsortedExpected.paths);
+  expect([...unsortedActual.hashedPaths]).toEqual([...unsortedExpected.hashedPaths]);
+  expect([...unsortedActual.literalContent]).toEqual([...unsortedExpected.literalContent]);
 });

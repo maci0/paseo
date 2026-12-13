@@ -1,3 +1,7 @@
+import { setImmediate } from "node:timers/promises";
+import { SharedTimelineSearches } from "./chat-search/shared-searches.js";
+import { compileSearchPageFilter } from "./chat-search/page-filter.js";
+import { readSearchBatches, searchTimeline } from "./chat-search/index.js";
 import type {
   AttachedAgentTool,
   PluginSessionsRuntime,
@@ -111,6 +115,7 @@ import type {
   AgentTimelineFetchOptions,
   AgentTimelineFetchResult,
   AgentTimelineRow,
+  TimelinePromptWindow,
 } from "./agent-timeline-store-types.js";
 import {
   AgentTimeline,
@@ -1294,6 +1299,9 @@ const PROVIDER_AVAILABILITY_TTL_MS = 60_000;
 const PROVIDER_AVAILABILITY_ERROR_TTL_MS = 10_000;
 
 export class AgentManager {
+  private readonly searches = new SharedTimelineSearches<
+    Awaited<ReturnType<typeof searchTimeline>> & { epoch: string; retirementCount: number }
+  >();
   private readonly pluginLifecycle: PluginLifecycle | undefined;
   private readonly retiredInternalAgents = new Map<
     string,
@@ -1988,14 +1996,21 @@ export class AgentManager {
         }
       }),
     );
-    const sessions = providerResults.flatMap((result) => result.sessions);
-
     const limit = options?.limit ?? 20;
+    const providerSessionLists: ManagedImportableProviderSession[][] = [];
+    const providerErrors: ImportableSessionProviderError[] = [];
+    for (const result of providerResults) {
+      if (result.sessions.length > 0) {
+        providerSessionLists.push(result.sessions);
+      }
+      if (result.error) {
+        providerErrors.push(result.error);
+      }
+    }
+
     return {
-      sessions: sessions
-        .sort((a, b) => b.lastActivityAt.getTime() - a.lastActivityAt.getTime())
-        .slice(0, limit),
-      providerErrors: providerResults.flatMap((result) => (result.error ? [result.error] : [])),
+      sessions: mergeTopImportableProviderSessions(providerSessionLists, limit),
+      providerErrors,
     };
   }
 
@@ -2234,15 +2249,54 @@ export class AgentManager {
     return rows.map((row) => row.item);
   }
 
+  async searchAgentTimeline(
+    id: string,
+    query: string,
+    cursor?: number,
+    signal?: AbortSignal,
+    pageSize?: number,
+  ) {
+    signal?.throwIfAborted();
+    await this.requireHistory(id);
+    const scope = { agentId: id };
+    const before = await this.timeline.describe(scope);
+    if (!before) throw new Error("History changed; search again");
+    const key = JSON.stringify([
+      id,
+      before.epoch,
+      before.seq,
+      before.retirementCount,
+      query,
+      cursor,
+      pageSize,
+    ]);
+    return this.searches.run(key, signal, async (sharedSignal) => {
+      const filter = compileSearchPageFilter(query);
+      const batches = readSearchBatches(
+        (afterSeq, throughSeq) => this.timeline.searchRows(scope, afterSeq, throughSeq, filter),
+        before.seq,
+        cursor,
+        sharedSignal,
+      );
+      const result = await searchTimeline({ batches, query, pageSize });
+      sharedSignal.throwIfAborted();
+      const after = await this.timeline.describe(scope);
+      if (after?.epoch !== before.epoch || after.retirementCount !== before.retirementCount) {
+        throw new Error("History changed; search again");
+      }
+      return { ...result, epoch: before.epoch, retirementCount: before.retirementCount };
+    });
+  }
+
   async getTimelineRows(id: string): Promise<AgentTimelineRow[]> {
     await this.requireHistory(id);
     return await this.timeline.readRows({ agentId: id });
   }
 
   /** The agent's active prompt rows and timeline head, without its replies or tool output. */
-  async getTimelinePrompts(id: string): Promise<TimelinePrompts> {
+  async getTimelinePrompts(id: string, window?: TimelinePromptWindow): Promise<TimelinePrompts> {
     await this.requireHistory(id);
-    return await this.timeline.readPrompts({ agentId: id });
+    return await this.timeline.readPrompts({ agentId: id }, window);
   }
 
   /** The timeline head of a loaded agent, or null when this agent is not loaded. Never loads. */
@@ -2338,16 +2392,47 @@ export class AgentManager {
   }
 
   /** The children each loaded public agent's current runtime reports running. */
-  async listProviderSubagentActivity(): Promise<ProviderSubagentDescriptor[]> {
-    const publicParents = Array.from(this.agents.values()).filter((agent) => !agent.internal);
-    const children = await Promise.all(
-      publicParents.map(async (agent) => {
-        const listed = await this.providerSubagents.list(agent.id);
-        const running = this.runningProviderSubagents.get(agent.id);
-        return listed.filter((child) => running?.has(child.id));
-      }),
-    );
-    return children.flat();
+  async listProviderSubagentActivity(
+    parentIds?: Iterable<string>,
+  ): Promise<ProviderSubagentDescriptor[]> {
+    if (this.runningProviderSubagents.size === 0) return [];
+    const batch: Promise<ProviderSubagentDescriptor[]>[] = [];
+    const result: ProviderSubagentDescriptor[] = [];
+    const flush = async () => {
+      for (const children of await Promise.all(batch)) {
+        for (const child of children) result.push(child);
+      }
+      batch.length = 0;
+    };
+    const batchSize = 128;
+    const runningParents = this.runningProviderSubagents;
+    const parents =
+      parentIds ??
+      (runningParents.size >= batchSize ? [...runningParents.keys()] : runningParents.keys());
+    let scanned = 0;
+    for (const parentId of parents) {
+      if (++scanned % 8_192 === 0) {
+        if (batch.length > 0) await flush();
+        await setImmediate();
+      }
+      const running = this.runningProviderSubagents.get(parentId);
+      if (!running?.size) continue;
+      const parent = this.agents.get(parentId);
+      if (!parent || parent.internal) continue;
+      batch.push(
+        this.providerSubagents
+          .list(parentId, running)
+          .then((listed) =>
+            listed.filter((child) => this.runningProviderSubagents.get(parentId)?.has(child.id)),
+          ),
+      );
+      if (batch.length === batchSize) {
+        await flush();
+        await setImmediate();
+      }
+    }
+    if (batch.length > 0) await flush();
+    return result;
   }
 
   async getProviderSubagent(
@@ -3824,8 +3909,8 @@ export class AgentManager {
   private async cancelRunningProviderSubagents(parentAgentId: string): Promise<void> {
     const running = this.runningProviderSubagents.get(parentAgentId);
     this.runningProviderSubagents.delete(parentAgentId);
-    for (const subagent of await this.providerSubagents.list(parentAgentId)) {
-      if (!running?.has(subagent.id)) continue;
+    if (!running?.size) return;
+    for (const subagent of await this.providerSubagents.list(parentAgentId, running)) {
       const event = await this.providerSubagents.apply(parentAgentId, subagent.provider, {
         type: "upsert",
         id: subagent.id,
@@ -9364,6 +9449,264 @@ function matchesImportableSessionQuery(
   return [session.title, session.firstPromptPreview, session.lastPromptPreview, cwdBasename].some(
     (value) => value?.toLowerCase().includes(query),
   );
+}
+
+const IMPORTABLE_SESSION_TOP_K_HEAP_THRESHOLD = 1024;
+
+function isWorseImportableSessionCandidate(
+  timeA: number,
+  indexA: number,
+  timeB: number,
+  indexB: number,
+): boolean {
+  if (timeA !== timeB) {
+    if (timeA !== timeA) {
+      // NaN timestamps are ordered after all valid timestamps, preserving input order on ties.
+      return timeB === timeB || indexA > indexB;
+    }
+    if (timeB !== timeB) {
+      return false;
+    }
+    return timeA < timeB;
+  }
+  return indexA > indexB;
+}
+
+function siftDownImportableSessionMinHeap(
+  sessions: ManagedImportableProviderSession[],
+  times: Float64Array,
+  indices: Int32Array,
+  startIndex: number,
+  size: number,
+): void {
+  const session = sessions[startIndex]!;
+  const time = times[startIndex]!;
+  const index = indices[startIndex]!;
+  let pos = startIndex;
+  const half = size >>> 1;
+
+  while (pos < half) {
+    let worstChild = (pos << 1) + 1;
+    const rightChild = worstChild + 1;
+    if (
+      rightChild < size &&
+      isWorseImportableSessionCandidate(
+        times[rightChild]!,
+        indices[rightChild]!,
+        times[worstChild]!,
+        indices[worstChild]!,
+      )
+    ) {
+      worstChild = rightChild;
+    }
+
+    if (!isWorseImportableSessionCandidate(times[worstChild]!, indices[worstChild]!, time, index)) {
+      break;
+    }
+
+    sessions[pos] = sessions[worstChild]!;
+    times[pos] = times[worstChild]!;
+    indices[pos] = indices[worstChild]!;
+    pos = worstChild;
+  }
+
+  sessions[pos] = session;
+  times[pos] = time;
+  indices[pos] = index;
+}
+
+function buildImportableSessionMinHeap(
+  sessions: ManagedImportableProviderSession[],
+  times: Float64Array,
+  indices: Int32Array,
+  size: number,
+): void {
+  for (let i = (size >>> 1) - 1; i >= 0; i -= 1) {
+    siftDownImportableSessionMinHeap(sessions, times, indices, i, size);
+  }
+}
+
+function extractImportableSessionHeapDescending(
+  sessions: ManagedImportableProviderSession[],
+  times: Float64Array,
+  indices: Int32Array,
+  size: number,
+): ManagedImportableProviderSession[] {
+  const result: ManagedImportableProviderSession[] = [];
+  result.length = size;
+  let remaining = size;
+  for (let outIndex = size - 1; outIndex >= 0; outIndex -= 1) {
+    result[outIndex] = sessions[0]!;
+    remaining -= 1;
+    if (remaining > 0) {
+      sessions[0] = sessions[remaining]!;
+      times[0] = times[remaining]!;
+      indices[0] = indices[remaining]!;
+      siftDownImportableSessionMinHeap(sessions, times, indices, 0, remaining);
+    }
+  }
+  return result;
+}
+
+function comparePreExtractedImportableSessions(
+  a: { time: number; index: number },
+  b: { time: number; index: number },
+): number {
+  const timeA = a.time;
+  const timeB = b.time;
+  if (timeA !== timeB) {
+    if (timeA !== timeA) {
+      return timeB === timeB ? 1 : a.index - b.index;
+    }
+    if (timeB !== timeB) {
+      return -1;
+    }
+    return timeB - timeA;
+  }
+  return a.index - b.index;
+}
+
+function selectSingleBestImportableProviderSession(
+  providerResults: readonly (readonly ManagedImportableProviderSession[])[],
+): ManagedImportableProviderSession[] {
+  let bestSession: ManagedImportableProviderSession | undefined;
+  let bestTime = Number.NaN;
+  for (let p = 0; p < providerResults.length; p += 1) {
+    const list = providerResults[p]!;
+    for (let i = 0; i < list.length; i += 1) {
+      const session = list[i]!;
+      const time = session.lastActivityAt.getTime();
+      if (
+        bestSession === undefined ||
+        time > bestTime ||
+        (bestTime !== bestTime && time === time)
+      ) {
+        bestSession = session;
+        bestTime = time;
+      }
+    }
+  }
+  return bestSession === undefined ? [] : [bestSession];
+}
+
+function selectTopKImportableProviderSessionsWithHeap(
+  providerResults: readonly (readonly ManagedImportableProviderSession[])[],
+  maxItems: number,
+): ManagedImportableProviderSession[] {
+  const heapSessions: ManagedImportableProviderSession[] = [];
+  heapSessions.length = maxItems;
+  const heapTimes = new Float64Array(maxItems);
+  const heapIndices = new Int32Array(maxItems);
+  let seen = 0;
+  let worstTime = Number.NaN;
+
+  for (let p = 0; p < providerResults.length; p += 1) {
+    const list = providerResults[p]!;
+    for (let i = 0; i < list.length; i += 1) {
+      const session = list[i]!;
+      const time = session.lastActivityAt.getTime();
+      if (seen < maxItems) {
+        heapSessions[seen] = session;
+        heapTimes[seen] = time;
+        heapIndices[seen] = seen;
+        seen += 1;
+        if (seen === maxItems) {
+          buildImportableSessionMinHeap(heapSessions, heapTimes, heapIndices, maxItems);
+          worstTime = heapTimes[0]!;
+        }
+        continue;
+      }
+      if (time > worstTime || (worstTime !== worstTime && time === time)) {
+        heapSessions[0] = session;
+        heapTimes[0] = time;
+        heapIndices[0] = seen;
+        siftDownImportableSessionMinHeap(heapSessions, heapTimes, heapIndices, 0, maxItems);
+        worstTime = heapTimes[0]!;
+      }
+      seen += 1;
+    }
+  }
+
+  return extractImportableSessionHeapDescending(heapSessions, heapTimes, heapIndices, maxItems);
+}
+
+function sortAllImportableProviderSessions(
+  providerResults: readonly (readonly ManagedImportableProviderSession[])[],
+  totalCount: number,
+  maxItems: number,
+): ManagedImportableProviderSession[] {
+  const collected: Array<{
+    session: ManagedImportableProviderSession;
+    time: number;
+    index: number;
+  }> = [];
+  collected.length = totalCount;
+  let index = 0;
+  for (let p = 0; p < providerResults.length; p += 1) {
+    const list = providerResults[p]!;
+    for (let i = 0; i < list.length; i += 1) {
+      const session = list[i]!;
+      collected[index] = {
+        session,
+        time: session.lastActivityAt.getTime(),
+        index,
+      };
+      index += 1;
+    }
+  }
+  collected.sort(comparePreExtractedImportableSessions);
+
+  const result: ManagedImportableProviderSession[] = [];
+  result.length = maxItems;
+  for (let i = 0; i < maxItems; i += 1) {
+    result[i] = collected[i]!.session;
+  }
+  return result;
+}
+
+/**
+ * Merges importable sessions across provider result arrays and returns the top `limit`
+ * ordered by descending `lastActivityAt` (with stable input-order tie-breaking and
+ * invalid/`NaN` dates deterministically placed after valid dates).
+ *
+ * Uses O(K) bounded min-heap selection when `1 < limit < totalCount` and `limit <= 1024`,
+ * avoiding `flatMap` array materialization and O(N log N) full sorting.
+ */
+export function mergeTopImportableProviderSessions(
+  providerResults: readonly (readonly ManagedImportableProviderSession[])[],
+  limit: number,
+): ManagedImportableProviderSession[] {
+  if (Number.isNaN(limit) || limit <= 0) {
+    return [];
+  }
+
+  let totalCount = 0;
+  for (let p = 0; p < providerResults.length; p += 1) {
+    totalCount += providerResults[p]!.length;
+  }
+  if (totalCount === 0) {
+    return [];
+  }
+
+  let maxItems: number;
+  if (!Number.isFinite(limit) || limit >= totalCount) {
+    maxItems = totalCount;
+  } else {
+    maxItems = Math.trunc(limit);
+    if (maxItems <= 0) {
+      return [];
+    }
+  }
+
+  if (maxItems === 1) {
+    return selectSingleBestImportableProviderSession(providerResults);
+  }
+
+  if (maxItems < totalCount && maxItems <= IMPORTABLE_SESSION_TOP_K_HEAP_THRESHOLD) {
+    return selectTopKImportableProviderSessionsWithHeap(providerResults, maxItems);
+  }
+
+  return sortAllImportableProviderSessions(providerResults, totalCount, maxItems);
 }
 
 export function commandMayHaveChangedExternalState(command: string): boolean {

@@ -1,6 +1,19 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
+
+// Temp-file + rename: a crash or concurrent reader mid-write must never see a
+// half-written installed skill file or manifest.
+async function writeFileAtomicLocal(dstPath: string, data: Buffer | string): Promise<void> {
+  const tempPath = `${dstPath}.${process.pid}.${randomUUID()}.tmp`;
+  try {
+    await fs.writeFile(tempPath, data);
+    await fs.rename(tempPath, dstPath);
+  } catch (error) {
+    await fs.rm(tempPath, { force: true }).catch(() => undefined);
+    throw error;
+  }
+}
 
 export interface SkillSyncOptions {
   sourceDir: string;
@@ -27,7 +40,7 @@ async function writeFileIfChanged(srcPath: string, dstPath: string): Promise<boo
   const dst = await fs.readFile(dstPath).catch(() => null);
   if (dst && src.equals(dst)) return false;
   await fs.mkdir(path.dirname(dstPath), { recursive: true });
-  await fs.writeFile(dstPath, src);
+  await writeFileAtomicLocal(dstPath, src);
   return true;
 }
 
@@ -87,7 +100,7 @@ async function writeManifestIfChanged(
   const current = await fs.readFile(manifestPath, "utf-8").catch(() => null);
   if (current === next) return false;
   await fs.mkdir(dstDir, { recursive: true });
-  await fs.writeFile(manifestPath, next);
+  await writeFileAtomicLocal(manifestPath, next);
   return true;
 }
 

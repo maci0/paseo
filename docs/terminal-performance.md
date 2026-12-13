@@ -36,7 +36,7 @@ Terminal frames share the daemon main event loop with all agent traffic. The `ev
 
 ## Measuring
 
-- **Node-only benchmark (fast iteration, server pipeline):** `npx tsx scripts/benchmark-terminal-latency.ts`. Boots an isolated daemon (fresh `PASEO_HOME`, random port — never 6767), measures echo latency percentiles, burst jitter, and snapshot counts under ramped mock-agent load. Writes JSON to `/tmp/paseo-terminal-bench/`. Healthy numbers (2026-06): echo p50 ~2.3ms, p95 ~3.3ms, a 2MB burst fully streamed with `snap=0`.
+- **Node-only benchmark (fast iteration, server pipeline):** `npx tsx scripts/benchmark-terminal-latency.ts`. Boots an isolated daemon (fresh `PASEO_HOME`, random port — never 6767), measures echo latency percentiles, burst jitter, and replay counts under ramped mock-agent load. Writes JSON to `/tmp/paseo-terminal-bench/`. A level with zero echo hits, or a burst that never prints its `BURST_DONE` marker, exits non-zero instead of printing percentiles. Healthy numbers (2026-06): echo p50 ~2.3ms, p95 ~3.3ms. The earlier "`snap=0` on a fully streamed 2MB burst" reading was an artifact: the harness counted `snapshot`/`restore` event types the client no longer emits, so the count was 0 whether or not a burst arrived. Burst completion is now proven by the marker, not by that count.
 - **Browser perf specs (user-perceived path):** gated behind `PASEO_TERMINAL_PERF_E2E=1` —
   `packages/app/e2e/browser/terminal-performance.spec.ts` and `packages/app/e2e/browser/terminal-keystroke-stress.spec.ts` (per-stage keydown→xterm-commit breakdown under mock-agent load). Healthy: keydown→commit p50 ~18ms under 600-key burst.
 - **Production:** grep `daemon.log` for `ws_runtime_metrics` and read `eventLoopDelay` + `bufferedAmount`.

@@ -14,9 +14,8 @@ import {
   createSidebarWorkspacePlacementSelector,
   computeSidebarOrderUpdates,
   createSidebarWorkspaceEntry,
-  deriveProjectStatusBucket,
+  createSidebarProjectStatusSelector,
   deriveSidebarLoadingState,
-  type ProjectStatusSession,
   type SidebarProjectEntry,
   type SidebarWorkspaceEntry,
   type SidebarWorkspacePlacement,
@@ -66,15 +65,9 @@ export function useSidebarProjectStatusBucket(input: {
     workspaceEqualityFns.deep,
   );
 
-  const selector = useCallback(
-    (state: { sessions: Record<string, ProjectStatusSession | undefined> }) => {
-      if (!enabled) return null;
-      return deriveProjectStatusBucket({
-        workspaces,
-        sessions: state.sessions,
-        pendingCreateAttempts,
-      });
-    },
+  const selector = useMemo(
+    () =>
+      enabled ? createSidebarProjectStatusSelector(workspaces, pendingCreateAttempts) : () => null,
     [enabled, pendingCreateAttempts, workspaces],
   );
 

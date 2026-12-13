@@ -3,6 +3,7 @@ import {
   parseTerminalReplayMetadata,
   type TerminalStreamFrame,
 } from "@getpaseo/protocol/binary-frames/terminal-wire";
+import { emitTerminalStage } from "./terminal-probe.js";
 
 export type TerminalReplayEvent =
   | { type: "begin"; rows?: number; cols?: number; retainedHistoryLines?: number }
@@ -94,6 +95,22 @@ export class TerminalStreamRouter {
   }
 
   private deliver(receive: (event: TerminalStreamEvent) => void, event: TerminalStreamEvent): void {
+    if (event.type === "output") {
+      emitTerminalStage("daemon-client-terminal-emit");
+      try {
+        receive(event);
+      } finally {
+        emitTerminalStage("daemon-client-terminal-emitted");
+      }
+      for (const listener of this.listeners) {
+        try {
+          listener(event);
+        } catch {
+          /* Passive diagnostics cannot interrupt delivery. */
+        }
+      }
+      return;
+    }
     receive(event);
     for (const listener of this.listeners) {
       try {

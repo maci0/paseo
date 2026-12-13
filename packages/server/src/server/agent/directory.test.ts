@@ -2,12 +2,17 @@ import { resolveWorkspaceRootAgent } from "../workspace-directory.js";
 import { mkdtemp, rm } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, expect, test } from "vitest";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 import { createTestLogger } from "../../test-utils/test-logger.js";
 import { buildStoredAgentPayload } from "./agent-projections.js";
 import { AgentStorage } from "./agent-storage.js";
-import { AgentDirectory, type BackgroundVisibility } from "./directory.js";
+import {
+  AgentDirectory,
+  candidateSnapshot,
+  candidateStatusPriority,
+  type BackgroundVisibility,
+} from "./directory.js";
 import type { PersistedWorkspaceRecord } from "../workspace-registry.js";
 
 const NOW = "2026-03-01T12:00:00.000Z";
@@ -15,6 +20,9 @@ const NOW = "2026-03-01T12:00:00.000Z";
 let home: string;
 let storage: AgentStorage;
 let directory: AgentDirectory;
+let registeredProviders: string[];
+let projected: string[];
+const readWorkspace = vi.fn<(id: string) => Promise<PersistedWorkspaceRecord | null>>();
 
 function workspace(workspaceId: string, background: boolean): PersistedWorkspaceRecord {
   return {
@@ -46,19 +54,24 @@ beforeEach(async () => {
   await storage.upsert({ ...base, id: "in-background-workspace", workspaceId: "hidden" });
   await storage.upsert({ ...base, id: "internal", workspaceId: "open", internal: true });
   const workspaces = [workspace("open", false), workspace("hidden", true)];
+  readWorkspace
+    .mockReset()
+    .mockImplementation(async (id) => workspaces.find((entry) => entry.workspaceId === id) ?? null);
+  registeredProviders = ["codex"];
+  projected = [];
   directory = new AgentDirectory({
     storage,
     manager: { listAgents: () => [] },
-    workspaces: {
-      get: async (id) => workspaces.find((entry) => entry.workspaceId === id) ?? null,
-    },
+    workspaces: { get: readWorkspace },
     projectLive: () => {
       throw new Error("No live agents in this suite");
     },
-    projectStored: (record) =>
-      buildStoredAgentPayload(record, ["codex"], (_provider, own) => own ?? {}),
+    projectStored: (record, providers) => {
+      projected.push(record.id);
+      return buildStoredAgentPayload(record, providers, (_provider, own) => own ?? {});
+    },
     isProviderVisible: () => true,
-    isStoredProviderAvailable: () => true,
+    registeredProviders: () => registeredProviders,
   });
 });
 
@@ -70,8 +83,53 @@ async function listedIds(includeBackground: BackgroundVisibility): Promise<strin
   return (await directory.list({ includeBackground })).map((agent) => agent.id).toSorted();
 }
 
+test("paging candidates only project the selected stored row, once per request", async () => {
+  const rows = await directory.listCandidates({ includeBackground: true });
+  expect(projected).toEqual([]);
+  const row = rows.find((candidate) => "stored" in candidate && candidate.stored.id === "visible")!;
+  expect(candidateSnapshot(row)).toBe(candidateSnapshot(row));
+  expect(projected).toEqual(["visible"]);
+});
+
+test("archived status priorities match projected rows without projecting the archive", async () => {
+  const record = (await storage.get("visible"))!;
+  for (const [lastStatus, attentionReason] of [
+    ["idle", "permission"],
+    ["error", "error"],
+    ["running", null],
+    ["initializing", null],
+    ["closed", null],
+  ] as const) {
+    const stored = {
+      ...record,
+      archivedAt: NOW,
+      lastStatus,
+      attentionReason,
+      requiresAttention: attentionReason !== null,
+    };
+    const full = buildStoredAgentPayload(stored, ["codex"], (_, own) => own ?? {});
+    expect(
+      candidateStatusPriority({
+        stored,
+        snapshot() {
+          throw Error("unexpected snapshot");
+        },
+      }),
+    ).toBe(candidateStatusPriority(full));
+  }
+});
+
 test("default lists hide agents that are background or live in a background workspace", async () => {
   expect(await listedIds(false)).toEqual(["visible"]);
+});
+
+test("each list uses the current provider registry, including history of unavailable providers", async () => {
+  expect(await listedIds(false)).toEqual(["visible"]);
+  registeredProviders = [];
+  expect(await listedIds(false)).toEqual([]);
+  expect(
+    (await directory.list({ includeUnavailablePersisted: true })).map((agent) => agent.id),
+  ).toEqual(["visible"]);
 });
 
 test("inclusive lists show every background agent", async () => {
@@ -80,6 +138,7 @@ test("inclusive lists show every background agent", async () => {
 
 test("workspace-only visibility hides agent-level background agents from older clients", async () => {
   expect(await listedIds("workspaces")).toEqual(["in-background-workspace", "visible"]);
+  expect(readWorkspace).not.toHaveBeenCalled();
 });
 
 test("includes applies the same visibility to a single agent", async () => {
@@ -478,4 +537,33 @@ test("queryAgents defaults to updated_at desc with cursor pagination without que
   } finally {
     await rm(sortHome, { recursive: true, force: true });
   }
+});
+
+test("memoized workspace ancestry keeps cycles unresolved", () => {
+  const first = {
+    id: "first",
+    workspaceId: "workspace",
+    labels: { "paseo.parent-agent-id": "second" },
+  } as Parameters<typeof resolveWorkspaceRootAgent>[0];
+  const second = { ...first, id: "second", labels: { "paseo.parent-agent-id": "first" } };
+  const descendant = { ...first, id: "descendant" };
+  const agents = new Map([first, second, descendant].map((agent) => [agent.id, agent]));
+  const roots = new Map();
+  expect(resolveWorkspaceRootAgent(first, agents, roots)).toBeNull();
+  expect(resolveWorkspaceRootAgent(second, agents, roots)).toBeNull();
+  expect(resolveWorkspaceRootAgent(descendant, agents, roots)).toBeNull();
+});
+
+test("reuses workspace ID sets for scoped agents and prompt recency", async () => {
+  const scope = new Set(["open"]);
+  const list = vi.spyOn(storage, "listByWorkspaces");
+  const prompts = vi.spyOn(storage, "lastUserMessageAtByWorkspace");
+
+  expect((await directory.list({ workspaceIds: scope })).map((agent) => agent.id)).toEqual([
+    "visible",
+  ]);
+  expect(list.mock.calls[0]?.[0]).toBe(scope);
+
+  await directory.workspaceLastUserMessageTimes(scope);
+  expect(prompts.mock.calls[0]?.[0]).toBe(scope);
 });
