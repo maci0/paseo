@@ -50,9 +50,10 @@ import { AcpFormElicitation } from "./elicitation.js";
 import { standardToolCallDetail } from "./tool-call-detail.js";
 import {
   PROVIDER_PROTOCOL_VERSION,
-  ProviderEventSchema,
+  isJsonValue,
   negotiateProviderCapabilities,
   parseProviderInput,
+  parseStrictProviderEvent,
   requireProviderCapabilities,
   type ProviderCatalog,
   type ProviderCapability,
@@ -189,7 +190,7 @@ export async function createAcpProviderConnection(
 
   const emit = (event: ProviderEvent) => {
     if (closed) return;
-    const parsed = ProviderEventSchema.parse(event);
+    const parsed = parseStrictProviderEvent(event);
     for (const listener of listeners) listener(parsed);
   };
   const state: AcpConnectionState = {
@@ -1442,7 +1443,11 @@ class AcpRuntime {
       // Let the ACP SDK flush the cancel response on the wire before closing the session/stream.
       await new Promise<void>((resolve) => setImmediate(resolve));
     }
-    if (this.nativeSessionId && !this.closing && this.agentCapabilities.sessionCapabilities?.close) {
+    if (
+      this.nativeSessionId &&
+      !this.closing &&
+      this.agentCapabilities.sessionCapabilities?.close
+    ) {
       await withTimeout(
         this.call(this.connection.closeSession({ sessionId: this.nativeSessionId })),
         1_000,
@@ -3073,11 +3078,14 @@ function terminalToolItem(
   return { ...item, status: state, error: null };
 }
 
-function jsonValue(value: unknown) {
-  return z.json().parse(value);
+const JSON_VALUE_SCHEMA = z.json();
+
+export function jsonValue(value: unknown): JsonValue {
+  if (isJsonValue(value)) return value;
+  return JSON_VALUE_SCHEMA.parse(value);
 }
 
-function jsonRecord(value: unknown): Record<string, ReturnType<typeof jsonValue>> {
+export function jsonRecord(value: unknown): Record<string, JsonValue> {
   if (value === undefined) return {};
   const parsed = jsonValue(value);
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return {};
