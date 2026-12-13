@@ -136,7 +136,9 @@ export async function sampleStreamFrames(
 
 export function computePercentile(samples: readonly number[], percentile: number): number {
   if (samples.length === 0) {
-    return 0;
+    // No growth samples is a broken run, not a 0ms gap: 0 passed the p95
+    // budget for a stream that never updated.
+    return NaN;
   }
   const sorted = [...samples].sort((a, b) => a - b);
   return sorted[Math.max(0, Math.ceil((percentile / 100) * sorted.length) - 1)];
@@ -151,7 +153,9 @@ function round2(value: number): number {
  * dropped: leading idle is time-to-first-token, and trailing idle means the turn
  * ended mid-sample. First-paint frames are structural handovers. Existing blocks
  * may also snap complete on those frames, so their growth is reported separately
- * from the paced-growth CV.
+ * from the paced-growth CV. A handover still updates the screen, so the stall
+ * clock restarts on it and the gap into it is recorded; excluding it let a
+ * stream that stalled through a handover read as never stalling.
  */
 export function summarizeStreamSmoothness(
   samples: readonly StreamFrameSample[],
@@ -170,6 +174,11 @@ export function summarizeStreamSmoothness(
     const growth = isHandover ? 0 : sample.growthChars;
     if (isHandover && sample.growthChars > 0) {
       handoverGrowths.push(sample.growthChars);
+    }
+    if (isHandover && lastUpdateAtMs !== null) {
+      gapsMs.push(sample.timestampMs - lastUpdateAtMs);
+    }
+    if (isHandover) {
       lastUpdateAtMs = sample.timestampMs;
     }
     deltas.push(growth);
@@ -201,7 +210,10 @@ export function summarizeStreamSmoothness(
     charsPainted,
     meanCharsPerFrame: round2(mean),
     maxCharsInOneFrame: active.length > 0 ? Math.max(...active) : 0,
-    charsPerFrameCv: mean === 0 ? Number.POSITIVE_INFINITY : round2(Math.sqrt(variance) / mean),
+    // One active frame has no spread to measure: CV 0 read as perfectly
+    // steady for a stream that painted once. NaN fails the CV budget.
+    charsPerFrameCv:
+      active.length < 2 || mean === 0 ? Number.NaN : round2(Math.sqrt(variance) / mean),
     firstPaintFrames: firstPaints.length,
     firstPaintChars: firstPaints.reduce((sum, chars) => sum + chars, 0),
     maxFirstPaintCharsInOneFrame: firstPaints.length > 0 ? Math.max(...firstPaints) : 0,
@@ -210,6 +222,6 @@ export function summarizeStreamSmoothness(
     maxHandoverGrowthCharsInOneFrame: handoverGrowths.length > 0 ? Math.max(...handoverGrowths) : 0,
     updateGapP50Ms: round2(computePercentile(gapsMs, 50)),
     updateGapP95Ms: round2(computePercentile(gapsMs, 95)),
-    updateGapMaxMs: gapsMs.length > 0 ? round2(Math.max(...gapsMs)) : 0,
+    updateGapMaxMs: gapsMs.length > 0 ? round2(Math.max(...gapsMs)) : NaN,
   };
 }

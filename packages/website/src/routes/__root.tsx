@@ -71,6 +71,10 @@ export const Route = createRootRoute({
       { rel: "icon", href: "/favicon.ico", sizes: "48x48" },
       { rel: "icon", href: "/favicon.svg", type: "image/svg+xml" },
       { rel: "apple-touch-icon", href: "/favicon.svg" },
+      // Plausible is loaded `async` from its own origin in <head> below;
+      // warm that connection in parallel with the document so the script
+      // is not queued behind a fresh TLS handshake.
+      { rel: "preconnect", href: "https://plausible.io" },
     ],
   }),
   component: RootComponent,

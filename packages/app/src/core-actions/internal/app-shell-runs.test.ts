@@ -224,10 +224,13 @@ describe("workspace.next and workspace.previous", () => {
 });
 
 describe("settings.toggle", () => {
-  it("pushes to the settings root when not currently in settings", () => {
-    const { actions, did } = createShell({ pathname: "/h/srv/workspace/ws-2" });
+  it.each([
+    { isMobile: false, destination: "/settings/general" },
+    { isMobile: true, destination: "/settings" },
+  ])("opens $destination directly from a workspace", ({ isMobile, destination }) => {
+    const { actions, did } = createShell({ pathname: "/h/srv/workspace/ws-2", isMobile });
     actions.dispatch("paseo/settings.toggle");
-    expect(did).toEqual([["router-push", "/settings"]]);
+    expect(did).toEqual([["router-push", destination]]);
   });
 
   it("navigates to the last workspace when leaving settings on desktop", () => {

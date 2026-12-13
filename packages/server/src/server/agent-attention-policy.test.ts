@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   computeNotificationPlan,
+  groupClearableAgentIds,
   isPushEligibleAttentionReason,
   type ClientPresenceState,
   PRESENCE_THRESHOLD_MS,
@@ -231,4 +232,21 @@ describe("isPushEligibleAttentionReason", () => {
     expect(isPushEligibleAttentionReason("permission")).toBe(true);
     expect(isPushEligibleAttentionReason("error")).toBe(true);
   });
+});
+
+it("groups clearable attention by owner in catalog order", () => {
+  const agent = { id: "first", workspaceId: "left", requiresAttention: true };
+  expect([
+    ...groupClearableAgentIds([
+      agent,
+      { ...agent, id: "sibling", workspaceId: "right" },
+      { ...agent, id: "permission", attentionReason: "permission" },
+      { ...agent, id: "archived", archivedAt: "2026-01-01T00:00:00Z" },
+      { ...agent, id: "read", requiresAttention: false },
+      { ...agent, id: "second" },
+    ]),
+  ]).toEqual([
+    ["left", ["first", "second"]],
+    ["right", ["sibling"]],
+  ]);
 });

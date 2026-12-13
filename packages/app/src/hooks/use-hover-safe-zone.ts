@@ -33,24 +33,42 @@ export function useHoverSafeZone({
       onLeaveSafeZone,
     });
 
+    let frame: number | undefined;
+    let x = 0;
+    let y = 0;
+    function cancelPointerFrame() {
+      if (frame === undefined) return;
+      cancelAnimationFrame(frame);
+      frame = undefined;
+    }
+
     function handlePointerMove(event: PointerEvent) {
-      tracker.pointerMoved(event.clientX, event.clientY);
+      x = event.clientX;
+      y = event.clientY;
+      if (frame !== undefined) return;
+      frame = requestAnimationFrame(() => {
+        frame = undefined;
+        tracker.pointerMoved(x, y);
+      });
     }
 
     function handlePointerOut(event: PointerEvent) {
       if (event.relatedTarget === null) {
+        cancelPointerFrame();
         tracker.pointerLeftWindow();
       }
     }
 
     function handleBlur() {
+      cancelPointerFrame();
       tracker.windowBlurred();
     }
 
-    document.addEventListener("pointermove", handlePointerMove);
+    document.addEventListener("pointermove", handlePointerMove, { passive: true });
     window.addEventListener("pointerout", handlePointerOut);
     window.addEventListener("blur", handleBlur);
     return () => {
+      cancelPointerFrame();
       document.removeEventListener("pointermove", handlePointerMove);
       window.removeEventListener("pointerout", handlePointerOut);
       window.removeEventListener("blur", handleBlur);

@@ -1,11 +1,19 @@
 import os from "node:os";
 import path from "node:path";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync, readFileSync } from "node:fs";
 
-import { beforeEach, afterEach, describe, expect, test } from "vitest";
+import { beforeEach, afterEach, describe, expect, test, vi } from "vitest";
 
 import { createTestLogger } from "../test-utils/test-logger.js";
 import { writeJsonFileAtomic } from "./atomic-file.js";
+import { openDaemonDatabase, DatabaseSchemaTooNewError } from "./database/index.js";
+import { timelineSchema } from "./agent/timeline/index.js";
+import {
+  SqliteWorkspaceRegistryStorage,
+  workspaceRegistrySchema,
+  WORKSPACE_REGISTRY_READER_VERSION,
+} from "./workspace-registry-storage.js";
+import { readJsonRecordArray } from "./json-record-array.js";
 import {
   createPersistedProjectRecord,
   createPersistedWorkspaceRecord,
@@ -58,6 +66,293 @@ describe("resolveWorkspaceName", () => {
     expect(resolveWorkspaceDisplayName(record)).toBe("Renamed");
     expect(resolveWorkspaceDisplayName({ ...record, title: null })).toBe("main");
   });
+});
+
+test("round-trips a large workspace record and rejects malformed snapshots", async () => {
+  const directory = mkdtempSync(path.join(os.tmpdir(), "workspace-stream-"));
+  const file = path.join(directory, "workspaces.json");
+  try {
+    const record = createPersistedWorkspaceRecord({
+      workspaceId: "large",
+      projectId: "project",
+      cwd: "/workspace",
+      kind: "directory",
+      displayName: "Workspace",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    });
+    const title = '新"}],' + "a".repeat(100_000);
+    const registry = new FileBackedWorkspaceRegistry(file, createTestLogger());
+    await registry.upsert({ ...record, title });
+    const reopened = new FileBackedWorkspaceRegistry(file, createTestLogger());
+    expect(await reopened.get("large")).toMatchObject({ title });
+
+    writeFileSync(file, `[${JSON.stringify(record)},]`);
+    const corrupt = new FileBackedWorkspaceRegistry(file, createTestLogger());
+    expect(await corrupt.listAll()).toEqual([]);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("chooses the cached scan for a dense project and keeps indexed order", async () => {
+  const directory = mkdtempSync(path.join(os.tmpdir(), "workspace-dense-project-"));
+  const file = path.join(directory, "workspaces.json");
+  const logger = createTestLogger();
+  const database = openDaemonDatabase({
+    path: path.join(directory, "paseo.db"),
+    modules: [workspaceRegistrySchema],
+    logger,
+  });
+  const indexReads = vi.spyOn(SqliteWorkspaceRegistryStorage.prototype, "readActiveProjectIds");
+  const timestamp = "2026-01-01T00:00:00.000Z";
+  try {
+    const records = Array.from({ length: 8200 }, (_, index) =>
+      createPersistedWorkspaceRecord({
+        workspaceId: `workspace-${index}`,
+        projectId: index === 8199 ? "sparse" : "dense",
+        cwd: `/workspace/${index}`,
+        kind: "directory",
+        displayName: `Workspace ${index}`,
+        createdAt: timestamp,
+        updatedAt: timestamp,
+        archivedAt: index === 0 ? timestamp : null,
+      }),
+    );
+    writeFileSync(file, JSON.stringify(records));
+    const registry = new FileBackedWorkspaceRegistry(file, logger, { database });
+    await registry.listAll();
+    const cold = new FileBackedWorkspaceRegistry(file, logger, { database });
+    const visibleLookupPlan = database.read((sql) =>
+      sql.all<{ detail: string }>(
+        `EXPLAIN QUERY PLAN SELECT id FROM workspace_registry_records
+         WHERE coalesce(json_extract(record, '$.archivedAt'), '') = ''
+           AND json_extract(record, '$.projectId') = ?
+           AND coalesce(json_extract(record, '$.background'), 0) = 0`,
+        "sparse",
+      ),
+    );
+    expect(
+      visibleLookupPlan.some(({ detail }) => detail.includes("workspace_registry_visible_project")),
+    ).toBe(true);
+    expect(await cold.hasVisibleWorkspaceForProject("missing")).toBe(false);
+    const observation = await cold.listColdObservationRecords();
+    expect(observation).toHaveLength(records.length - 1);
+    expect(observation?.[0]).toMatchObject({
+      workspaceId: "workspace-1",
+      cwd: "/workspace/1",
+      kind: "directory",
+      projectId: "dense",
+      observationActivityMs: Date.parse(timestamp),
+      pinned: false,
+    });
+    expect(observation?.at(-1)?.workspaceId).toBe("workspace-8199");
+    const abort = new AbortController();
+    abort.abort();
+    await expect(cold.listColdObservationRecords(abort.signal)).rejects.toMatchObject({
+      name: "AbortError",
+    });
+    expect(await cold.hasVisibleWorkspaceForProject("sparse")).toBe(true);
+    await registry.update("workspace-8199", (record) => ({ ...record, background: true }));
+    expect(await cold.hasVisibleWorkspaceForProject("sparse")).toBe(false);
+    await registry.update("workspace-8199", (record) => ({ ...record, background: false }));
+    expect(await cold.listColdProjectActivity("dense", 200)).toEqual(
+      records.slice(1, -1).map(({ workspaceId, projectId, createdAt, updatedAt, background }) => ({
+        workspaceId,
+        projectId,
+        createdAt,
+        updatedAt,
+        background,
+      })),
+    );
+    expect(await cold.listColdProjectActivity("sparse", 200)).toBeNull();
+    await registry.update("workspace-0", (record) => ({ ...record, archivedAt: null }));
+    expect((await registry.listActiveForProject("dense")).map((row) => row.workspaceId)).toEqual(
+      records.slice(0, -1).map((row) => row.workspaceId),
+    );
+    expect(indexReads).not.toHaveBeenCalled();
+    expect((await registry.listActiveForProject("sparse")).map((row) => row.workspaceId)).toEqual([
+      "workspace-8199",
+    ]);
+    expect(indexReads).toHaveBeenCalledOnce();
+    database.write((sql) =>
+      sql.run(
+        "UPDATE workspace_registry_records SET id = ?, record = json_set(record, '$.workspaceId', ?) WHERE id = ?",
+        "123",
+        123,
+        "workspace-8198",
+      ),
+    );
+    expect(await cold.listColdProjectActivity("dense", 200)).toBeNull();
+  } finally {
+    indexReads.mockRestore();
+    database.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("decodes workspace JSON records across chunk and escaped string boundaries", async () => {
+  async function* shards(output: string) {
+    for (const piece of output) yield piece;
+  }
+  const records = [{ title: '新"}],', nested: [{ path: "repo\\folder" }] }, {}];
+  const restored: unknown[] = [];
+  await readJsonRecordArray(shards(JSON.stringify(records)), (record) => restored.push(record));
+  expect(restored).toEqual(records);
+  await expect(readJsonRecordArray(shards("[{},]"), () => undefined)).rejects.toThrow(SyntaxError);
+});
+
+test("migrates a legacy workspace snapshot and persists only changed SQLite rows", async () => {
+  const directory = mkdtempSync(path.join(os.tmpdir(), "workspace-sqlite-"));
+  const file = path.join(directory, "workspaces.json");
+  const databasePath = path.join(directory, "paseo.db");
+  const logger = createTestLogger();
+  const modules = [timelineSchema, workspaceRegistrySchema];
+  const beforeProjectIndex = {
+    ...workspaceRegistrySchema,
+    migrations: workspaceRegistrySchema.migrations.slice(0, 2),
+  };
+  const first = createPersistedWorkspaceRecord({
+    workspaceId: "first",
+    projectId: "project",
+    cwd: "/workspace",
+    kind: "directory",
+    displayName: "First",
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const snapshot = JSON.stringify([first, { ...first, workspaceId: "second" }]);
+  try {
+    writeFileSync(file, snapshot);
+    const database = openDaemonDatabase({
+      path: databasePath,
+      modules: [timelineSchema, beforeProjectIndex],
+      logger,
+    });
+    try {
+      const registry = new FileBackedWorkspaceRegistry(file, logger, { database });
+      expect(await registry.get("first")).toEqual(first);
+      expect((await registry.listActive()).map(({ workspaceId }) => workspaceId)).toEqual([
+        "first",
+        "second",
+      ]);
+      await registry.update("second", (record) => ({ ...record, title: "Updated" }));
+      expect(
+        (await registry.listAtPath("/workspace/./")).map(({ workspaceId }) => workspaceId),
+      ).toEqual(["first", "second"]);
+      expect(await registry.archive("second", first.updatedAt)).toBe(true);
+      await registry.update("second", (record) => ({ ...record, cwd: "/moved" }));
+      await registry.remove("first");
+      await registry.upsert({ ...first, workspaceId: "active", cwd: "/active", archivedAt: "" });
+      await registry.upsert({
+        ...first,
+        workspaceId: "other",
+        projectId: "other-project",
+        cwd: "/other",
+      });
+      expect(readFileSync(file, "utf8")).toBe(snapshot);
+    } finally {
+      database.close();
+    }
+
+    const reopened = openDaemonDatabase({ path: databasePath, modules, logger });
+    const scan = vi.spyOn(SqliteWorkspaceRegistryStorage.prototype, "readRecords");
+    try {
+      const registry = new FileBackedWorkspaceRegistry(file, logger, { database: reopened });
+      await registry.initialize();
+      expect(await registry.get("first")).toBeNull();
+      expect(await registry.get("second")).toMatchObject({
+        title: "Updated",
+        archivedAt: first.updatedAt,
+      });
+      expect(await registry.listAtPath("/workspace")).toEqual([]);
+      expect((await registry.listAtPath("/moved/."))[0]?.workspaceId).toBe("second");
+      const requested = [
+        "other",
+        ...Array.from({ length: 512 }, (_, i) => `missing-${i}`),
+        "active",
+        "other",
+      ];
+      expect((await registry.getMany(requested)).map(({ workspaceId }) => workspaceId)).toEqual([
+        "other",
+        "active",
+      ]);
+      expect(
+        (await registry.listActiveForProject("project")).map(({ workspaceId }) => workspaceId),
+      ).toEqual(["active"]);
+      await Promise.all([
+        registry.update("second", (record) => ({ ...record, title: "Updated twice" })),
+        registry.update("second", (record) => ({ ...record, displayName: "Renamed" })),
+      ]);
+      expect(scan).not.toHaveBeenCalled();
+      expect((await registry.listActive()).map(({ workspaceId }) => workspaceId)).toEqual([
+        "active",
+        "other",
+      ]);
+      expect(scan).toHaveBeenLastCalledWith(expect.any(Function), true);
+      expect(await registry.listAll()).toMatchObject([
+        {
+          workspaceId: "second",
+          title: "Updated twice",
+          displayName: "Renamed",
+          archivedAt: first.updatedAt,
+          cwd: "/moved",
+        },
+        { workspaceId: "active", archivedAt: "", cwd: "/active" },
+        { workspaceId: "other", projectId: "other-project", cwd: "/other" },
+      ]);
+      expect(await registry.listAtPath("/workspace")).toEqual([]);
+      expect((await registry.listAtPath("/moved"))[0]?.workspaceId).toBe("second");
+      expect(scan).toHaveBeenCalledTimes(2);
+      expect(scan).toHaveBeenLastCalledWith(expect.any(Function));
+      expect((await registry.getMany(requested)).map(({ workspaceId }) => workspaceId)).toEqual([
+        "other",
+        "active",
+      ]);
+      await registry.update("active", (record) => ({ ...record, projectId: "other-project" }));
+      expect(await registry.listActiveForProject("project")).toEqual([]);
+      expect(
+        (await registry.listActiveForProject("other-project")).map(
+          ({ workspaceId }) => workspaceId,
+        ),
+      ).toEqual(["active", "other"]);
+    } finally {
+      scan.mockRestore();
+      reopened.close();
+    }
+
+    // An additive lookup index does not strand a registry on downgrade.
+    const previousRegistry = {
+      ...workspaceRegistrySchema,
+      migrations: workspaceRegistrySchema.migrations.slice(0, 3),
+    };
+    const compatibleReader = openDaemonDatabase({
+      path: databasePath,
+      modules: [timelineSchema, previousRegistry],
+      logger,
+    });
+    try {
+      const registry = new FileBackedWorkspaceRegistry(file, logger, {
+        database: compatibleReader,
+      });
+      expect(await registry.hasVisibleWorkspaceForProject("other-project")).toBe(true);
+    } finally {
+      compatibleReader.close();
+    }
+
+    expect(timelineSchema.migrations.length).toBeGreaterThanOrEqual(
+      WORKSPACE_REGISTRY_READER_VERSION,
+    );
+    const previousTimeline = {
+      ...timelineSchema,
+      migrations: timelineSchema.migrations.slice(0, WORKSPACE_REGISTRY_READER_VERSION - 1),
+    };
+    expect(() =>
+      openDaemonDatabase({ path: databasePath, modules: [previousTimeline], logger }),
+    ).toThrow(DatabaseSchemaTooNewError);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
 });
 
 describe("workspace registries", () => {
@@ -811,5 +1106,27 @@ describe("workspace registries", () => {
     expect(settlingWaiterWaited).toBe(true);
     expect(await workspaceRegistry.waitForDeferredPublication(record.workspaceId)).toBe(false);
     expect(events).toEqual(["mutation-start:upsert", "mutation-end:upsert", "waiter-resolved"]);
+  });
+
+  test("concurrent first loads share one load and keep a committed upsert", async () => {
+    // A second concurrent load must not clear the cache after upsert commits.
+    const record = createPersistedWorkspaceRecord({
+      workspaceId: "ws-concurrent-load",
+      projectId: "proj-1",
+      cwd: "/tmp/repo-concurrent-load",
+      kind: "local_checkout",
+      displayName: "main",
+      createdAt: "2026-03-01T00:00:00.000Z",
+      updatedAt: "2026-03-01T00:00:00.000Z",
+    });
+    await Promise.all([
+      workspaceRegistry.upsert(record),
+      workspaceRegistry.listAll(),
+      workspaceRegistry.initialize(),
+    ]);
+    expect(await workspaceRegistry.get(record.workspaceId)).toMatchObject({
+      workspaceId: record.workspaceId,
+    });
+    expect(await workspaceRegistry.listAll()).toHaveLength(1);
   });
 });

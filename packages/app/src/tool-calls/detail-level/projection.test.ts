@@ -381,6 +381,7 @@ describe("tool call detail-level projection", () => {
     expect(second.groupsByHostId.get("1")).toBe(prepared.grouped.groupsByHostId.get("1"));
     expect(first.historyGroupUpdatesByHostId.size).toBe(0);
     expect(second.historyGroupUpdatesByHostId).toBe(first.historyGroupUpdatesByHostId);
+    expect(second.groupsByHostId.size).toBe(2);
     expect(second.groupsByHostId.get("5")?.run.calls).toHaveLength(2);
   });
 
@@ -443,6 +444,7 @@ describe("tool call detail-level projection", () => {
       latest: head[1],
       isSealed: false,
     });
+    expect(result.groupsByHostId.size).toBe(1);
     expect(result.historyGroupUpdatesByHostId.get("1")).toBe(result.groupsByHostId.get("1"));
   });
 

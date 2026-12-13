@@ -1,9 +1,13 @@
+import { PanelPathCatalog } from "./path-catalog";
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
+import { shallow } from "zustand/shallow";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import {
   clampTreeRailWidth,
   clampSidebarWidth,
+  createBucketedPanelPersistenceSchemas,
+  createPanelSerializer,
   DEFAULT_TREE_RAIL_WIDTH,
   dropOverlayAgentList,
   DEFAULT_SIDEBAR_WIDTH,
@@ -12,8 +16,9 @@ import {
   MIN_TREE_RAIL_WIDTH,
   MIN_SIDEBAR_WIDTH,
   migratePanelState,
-  PanelPersistedStateSchema,
   reconcileOverlayTarget,
+  PANEL_STATE_VERSION,
+  type WritablePanelState,
   selectIsAgentListOpen,
   selectIsCompactFileExplorerOpen,
   setMobilePanelTarget,
@@ -25,6 +30,8 @@ import {
 } from "./state";
 import { isWeb } from "@/constants/platform";
 import { createValidatedPersistStorage } from "@/storage/validated-persist-storage";
+import { createBrowserPanelBackingStorage } from "./browser-persistence";
+import { deferWebPersistWrites } from "@/storage/deferred-web-persist-storage";
 export type {
   DesktopSidebarState,
   LeftSidebarPresentation,
@@ -55,13 +62,13 @@ export interface PanelState {
   desktop: DesktopSidebarState;
 
   // File explorer settings (shared between mobile/desktop)
-  expandedPathsByWorkspace: Record<string, string[]>;
+  expandedPathsByWorkspace: PanelPathCatalog;
   // Changes-view folder tree. Inverted semantics vs the fields above:
   // this stores COLLAPSED directory paths (empty = all folders expanded), keyed
   // by full uncompressed dir path, so folders default to expanded and new
   // folders stay expanded as the diff changes.
-  diffCollapsedFoldersByWorkspace: Record<string, string[]>;
-  collapsedFilePathsByWorkspace: Record<string, string[]>;
+  diffCollapsedFoldersByWorkspace: PanelPathCatalog;
+  collapsedFilePathsByWorkspace: PanelPathCatalog;
   sidebarWidth: number;
   explorerSortOption: SortOption;
   explorerShowHiddenFiles: boolean;
@@ -119,9 +126,70 @@ function dockAgentListPatch(state: PanelState): Pick<PanelState, "desktop" | "mo
   };
 }
 
+const projectPanelState = (() => {
+  function persistedFields(state: PanelState) {
+    return {
+      desktop: state.desktop,
+      expandedPathsByWorkspace: state.expandedPathsByWorkspace,
+      diffCollapsedFoldersByWorkspace: state.diffCollapsedFoldersByWorkspace,
+      collapsedFilePathsByWorkspace: state.collapsedFilePathsByWorkspace,
+      sidebarWidth: state.sidebarWidth,
+      explorerSortOption: state.explorerSortOption,
+      explorerShowHiddenFiles: state.explorerShowHiddenFiles,
+      treeRailWidth: state.treeRailWidth,
+      fileTreeVisible: state.fileTreeVisible,
+    };
+  }
+  let previous: ReturnType<typeof persistedFields> | undefined;
+  return (state: PanelState) => {
+    const next = persistedFields(state);
+    if (previous && shallow(previous, next)) return previous;
+    previous = next;
+    return next;
+  };
+})();
+
+const browser = isWeb && typeof window !== "undefined";
+const browserBackingStorage =
+  browser && typeof indexedDB !== "undefined"
+    ? createBrowserPanelBackingStorage(() => window.localStorage, indexedDB)
+    : undefined;
+const { readSchema, writeSchema } = createBucketedPanelPersistenceSchemas();
+const validatedPanelStorage = createValidatedPersistStorage(
+  browserBackingStorage ?? AsyncStorage,
+  readSchema,
+  {
+    skipUnchanged: true,
+    writeSchema,
+    serialize: createPanelSerializer(),
+    write: browserBackingStorage?.write,
+    read: browserBackingStorage?.read,
+  },
+);
+const panelStorage = browser
+  ? deferWebPersistWrites(validatedPanelStorage, window)
+  : validatedPanelStorage;
+
+function panelCatalogFromStorage(
+  catalog: Record<string, string[]> | PanelPathCatalog | undefined,
+  current: PanelPathCatalog,
+): PanelPathCatalog {
+  if (catalog instanceof PanelPathCatalog) return catalog;
+  return catalog ? PanelPathCatalog.fromRecord(catalog) : current;
+}
+
+function afterPathGroupLoad(catalog: PanelPathCatalog, key: string, update: () => void): boolean {
+  const loading = catalog.load(key);
+  if (!loading) return false;
+  void loading
+    .then(update)
+    .catch((error: unknown) => console.warn("Failed to read saved panel paths", error));
+  return true;
+}
+
 export const usePanelStore = create<PanelState>()(
   persist(
-    (set) => ({
+    (set, get) => ({
       // Mobile always starts at agent view
       mobilePanel: { target: "agent", revision: 0 },
 
@@ -132,9 +200,9 @@ export const usePanelStore = create<PanelState>()(
       },
 
       // File explorer defaults
-      expandedPathsByWorkspace: {},
-      diffCollapsedFoldersByWorkspace: {},
-      collapsedFilePathsByWorkspace: {},
+      expandedPathsByWorkspace: PanelPathCatalog.fromRecord(),
+      diffCollapsedFoldersByWorkspace: PanelPathCatalog.fromRecord(),
+      collapsedFilePathsByWorkspace: PanelPathCatalog.fromRecord(),
       sidebarWidth: DEFAULT_SIDEBAR_WIDTH,
       explorerSortOption: "name",
       explorerShowHiddenFiles: true,
@@ -224,31 +292,41 @@ export const usePanelStore = create<PanelState>()(
           return next === state.mobilePanel ? state : { mobilePanel: next };
         }),
 
-      setExpandedPathsForWorkspace: (workspaceKey, paths) =>
-        set((state) => {
-          const currentPaths = state.expandedPathsByWorkspace[workspaceKey] ?? ["."];
-          const nextPaths = typeof paths === "function" ? paths(currentPaths) : paths;
-          return {
-            expandedPathsByWorkspace: {
-              ...state.expandedPathsByWorkspace,
-              [workspaceKey]: nextPaths,
-            },
-          };
-        }),
-      setDiffCollapsedFoldersForWorkspace: (workspaceKey, dirPaths) =>
-        set((state) => ({
-          diffCollapsedFoldersByWorkspace: {
-            ...state.diffCollapsedFoldersByWorkspace,
-            [workspaceKey]: dirPaths,
-          },
-        })),
-      setCollapsedFilePathsForWorkspace: (workspaceKey, paths) =>
-        set((state) => ({
-          collapsedFilePathsByWorkspace: {
-            ...state.collapsedFilePathsByWorkspace,
-            [workspaceKey]: paths,
-          },
-        })),
+      setExpandedPathsForWorkspace: (workspaceKey, paths) => {
+        const catalog = get().expandedPathsByWorkspace;
+        if (
+          afterPathGroupLoad(catalog, workspaceKey, () =>
+            get().setExpandedPathsForWorkspace(workspaceKey, paths),
+          )
+        )
+          return;
+        const nextPaths =
+          typeof paths === "function" ? paths(catalog.get(workspaceKey) ?? ["."]) : paths;
+        const expandedPathsByWorkspace = catalog.set(workspaceKey, nextPaths);
+        if (expandedPathsByWorkspace !== catalog) set({ expandedPathsByWorkspace });
+      },
+      setDiffCollapsedFoldersForWorkspace: (workspaceKey, dirPaths) => {
+        const catalog = get().diffCollapsedFoldersByWorkspace;
+        if (
+          afterPathGroupLoad(catalog, workspaceKey, () =>
+            get().setDiffCollapsedFoldersForWorkspace(workspaceKey, dirPaths),
+          )
+        )
+          return;
+        const diffCollapsedFoldersByWorkspace = catalog.set(workspaceKey, dirPaths);
+        if (diffCollapsedFoldersByWorkspace !== catalog) set({ diffCollapsedFoldersByWorkspace });
+      },
+      setCollapsedFilePathsForWorkspace: (workspaceKey, paths) => {
+        const catalog = get().collapsedFilePathsByWorkspace;
+        if (
+          afterPathGroupLoad(catalog, workspaceKey, () =>
+            get().setCollapsedFilePathsForWorkspace(workspaceKey, paths),
+          )
+        )
+          return;
+        const collapsedFilePathsByWorkspace = catalog.set(workspaceKey, paths);
+        if (collapsedFilePathsByWorkspace !== catalog) set({ collapsedFilePathsByWorkspace });
+      },
       setSidebarWidth: (width) => set({ sidebarWidth: clampSidebarWidth(width) }),
       setExplorerSortOption: (option) => set({ explorerSortOption: option }),
       toggleExplorerShowHiddenFiles: () =>
@@ -258,20 +336,34 @@ export const usePanelStore = create<PanelState>()(
     }),
     {
       name: "panel-state",
-      version: 17,
-      storage: createValidatedPersistStorage(AsyncStorage, PanelPersistedStateSchema),
+      version: PANEL_STATE_VERSION,
+      storage: panelStorage,
       migrate: (persistedState, version) => migratePanelState(persistedState, version),
-      partialize: (state) => ({
-        desktop: state.desktop,
-        expandedPathsByWorkspace: state.expandedPathsByWorkspace,
-        diffCollapsedFoldersByWorkspace: state.diffCollapsedFoldersByWorkspace,
-        collapsedFilePathsByWorkspace: state.collapsedFilePathsByWorkspace,
-        sidebarWidth: state.sidebarWidth,
-        explorerSortOption: state.explorerSortOption,
-        explorerShowHiddenFiles: state.explorerShowHiddenFiles,
-        treeRailWidth: state.treeRailWidth,
-        fileTreeVisible: state.fileTreeVisible,
-      }),
+      partialize: projectPanelState,
+      merge: (persisted, current) => {
+        if (!persisted) return current;
+        const disk = persisted as WritablePanelState;
+        return {
+          ...current,
+          ...disk,
+          desktop: {
+            agentListOpen: disk.desktop?.agentListOpen ?? current.desktop.agentListOpen,
+            focusModeEnabled: disk.desktop?.focusModeEnabled ?? current.desktop.focusModeEnabled,
+          },
+          expandedPathsByWorkspace: panelCatalogFromStorage(
+            disk.expandedPathsByWorkspace,
+            current.expandedPathsByWorkspace,
+          ),
+          diffCollapsedFoldersByWorkspace: panelCatalogFromStorage(
+            disk.diffCollapsedFoldersByWorkspace,
+            current.diffCollapsedFoldersByWorkspace,
+          ),
+          collapsedFilePathsByWorkspace: panelCatalogFromStorage(
+            disk.collapsedFilePathsByWorkspace,
+            current.collapsedFilePathsByWorkspace,
+          ),
+        };
+      },
     },
   ),
 );

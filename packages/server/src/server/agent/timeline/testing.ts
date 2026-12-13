@@ -8,8 +8,9 @@ import type {
   AgentTimelineFetchOptions,
   AgentTimelineFetchResult,
   AgentTimelineRow,
+  TimelinePromptWindow,
 } from "../agent-timeline-store-types.js";
-import type { ProjectedTimelineRow } from "../timeline-projection.js";
+import type { ProjectedTimelineRow, TimelineSearchPage } from "../timeline-projection.js";
 import type { ProviderSubagentDescriptor } from "../provider-subagents/store.js";
 import type {
   AgentTimelineBackend,
@@ -110,8 +111,18 @@ export class DeferredTimelineBackend implements AgentTimelineBackend {
   isRetired(scope: TimelineScope, entry: TimelineEntry): Promise<boolean> {
     return this.defer(() => this.inner.isRetired(scope, entry));
   }
-  promptRows(scope: TimelineScope): Promise<ProjectedTimelineRow[]> {
-    return this.defer(() => this.inner.promptRows(scope));
+  promptRows(scope: TimelineScope, window?: TimelinePromptWindow): Promise<ProjectedTimelineRow[]> {
+    return this.defer(() => this.inner.promptRows(scope, window));
+  }
+  findPromptSeq(scope: TimelineScope, messageId: string): Promise<number | undefined> {
+    return this.defer(() => this.inner.findPromptSeq(scope, messageId));
+  }
+  findRetainedPromptSeq(
+    scope: TimelineScope,
+    retainedId: string,
+    segmentStartSeq: number,
+  ): Promise<number | undefined> {
+    return this.defer(() => this.inner.findRetainedPromptSeq(scope, retainedId, segmentStartSeq));
   }
   setRewind(scope: TimelineScope, rewind: TimelineRewindIntent | null): Promise<TimelineHead> {
     return this.defer(() => this.inner.setRewind(scope, rewind));
@@ -131,8 +142,8 @@ export class DeferredTimelineBackend implements AgentTimelineBackend {
   ): Promise<TimelineBackendCommitProviderSwitchResult> {
     return this.defer(() => this.inner.commitProviderSwitch(scope, input));
   }
-  children(agentId: string): Promise<TimelineChild[]> {
-    return this.defer(() => this.inner.children(agentId));
+  children(agentId: string, ids?: ReadonlySet<string>): Promise<TimelineChild[]> {
+    return this.defer(() => this.inner.children(agentId, ids));
   }
   child(scope: TimelineScope): Promise<TimelineChild | null> {
     return this.defer(() => this.inner.child(scope));
@@ -190,6 +201,13 @@ export class DeferredTimelineBackend implements AgentTimelineBackend {
     options: AgentTimelineFetchOptions,
   ): Promise<AgentTimelineFetchResult> {
     return this.defer(() => this.inner.fetch(scope, options));
+  }
+  searchRows(
+    scope: TimelineScope,
+    afterSeq: number,
+    throughSeq: number,
+  ): Promise<TimelineSearchPage> {
+    return this.defer(() => this.inner.searchRows(scope, afterSeq, throughSeq));
   }
   readRows(scope: TimelineScope): Promise<ProjectedTimelineRow[]> {
     this.readRowsCalls += 1;

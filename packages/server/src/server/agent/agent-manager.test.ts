@@ -24,6 +24,7 @@ import {
 import { AgentStorage, parseStoredAgentRecord } from "./agent-storage.js";
 import { AgentMcpTokenRegistry } from "./mcp-token-registry.js";
 import { AgentTimeline, createStoredAgentTimeline } from "./timeline/index.js";
+import { ProviderSubagentStore } from "./provider-subagents/store.js";
 import { DeferredTimelineBackend, openTestTimelineDatabase } from "./timeline/testing.js";
 import { AgentTurnStartCanceledError } from "./agent-sdk-types.js";
 import { ForegroundPromptStart } from "./agent-run-state.js";
@@ -14463,7 +14464,10 @@ test("explicit close cancels running provider subagents before resume", async ()
         status: "completed",
       },
     });
+    const list = vi.spyOn(ProviderSubagentStore.prototype, "list");
+    onTestFinished(() => list.mockRestore());
     await manager.closeAgent(parent.id);
+    expect(list).toHaveBeenCalledExactlyOnceWith(parent.id, new Set(["provider-child-running"]));
     await ensureAgentLoaded(parent.id, {
       agentManager: manager,
       agentStorage: storage,
@@ -14536,10 +14540,21 @@ test("a child an earlier runtime reported running is live activity only once the
     expect((await next.getProviderSubagent(parent.id, "provider-child"))?.status).toBe("running");
     expect(await next.listProviderSubagentActivity()).toEqual([]);
     expect(runtimeIsCollectable(next, parent.id)).toBe(true);
+    const unusedScope = {
+      [Symbol.iterator](): never {
+        throw new Error("Read parent scope with no running provider subagents");
+      },
+    };
+    expect(await next.listProviderSubagentActivity(unusedScope)).toEqual([]);
 
     nextClient.sessions[0]!.pushEvent(childReport("running"));
     await next.flush();
     expect(await next.listProviderSubagentActivity()).toEqual([
+      expect.objectContaining({ id: "provider-child", parentAgentId: parent.id }),
+    ]);
+    expect(await next.listProviderSubagentActivity([])).toEqual([]);
+    expect(await next.listProviderSubagentActivity(["unrelated"])).toEqual([]);
+    expect(await next.listProviderSubagentActivity([parent.id])).toEqual([
       expect.objectContaining({ id: "provider-child", parentAgentId: parent.id }),
     ]);
     expect(runtimeIsCollectable(next, parent.id)).toBe(false);

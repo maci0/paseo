@@ -1,4 +1,7 @@
+import type { StorageValue } from "zustand/middleware";
 import { z } from "zod";
+import { PanelPathCatalog } from "./path-catalog";
+import { cacheWriteValidation } from "../../storage/cache-write-validation";
 
 export type MobilePanelView = "agent" | "agent-list" | "file-explorer";
 
@@ -16,6 +19,7 @@ export interface DesktopSidebarState {
 
 export type SortOption = "name" | "modified" | "size";
 
+export const PANEL_STATE_VERSION = 17;
 export const DEFAULT_SIDEBAR_WIDTH = 320;
 export const MIN_SIDEBAR_WIDTH = 200;
 export const MAX_SIDEBAR_WIDTH = 600;
@@ -156,6 +160,92 @@ export const PanelPersistedStateSchema = z.strictObject({
   treeRailWidth: z.number().optional(),
   fileTreeVisible: z.boolean().optional(),
 });
+
+export function createPanelWriteSchema(accepted?: WeakMap<object, Record<string, string[]>>) {
+  const paths = cacheWriteValidation(z.array(z.string()));
+  const pathsByWorkspace = cacheWriteValidation(z.record(z.string(), paths), accepted).optional();
+  return PanelPersistedStateSchema.extend({
+    expandedPathsByWorkspace: pathsByWorkspace,
+    diffCollapsedFoldersByWorkspace: pathsByWorkspace,
+    collapsedFilePathsByWorkspace: pathsByWorkspace,
+  });
+}
+
+export function createPanelPersistenceSchemas() {
+  const accepted = new WeakMap<object, Record<string, string[]>>();
+  const readSchema = PanelPersistedStateSchema.transform((state) => {
+    if (state.expandedPathsByWorkspace)
+      accepted.set(state.expandedPathsByWorkspace, state.expandedPathsByWorkspace);
+    if (state.diffCollapsedFoldersByWorkspace)
+      accepted.set(state.diffCollapsedFoldersByWorkspace, state.diffCollapsedFoldersByWorkspace);
+    if (state.collapsedFilePathsByWorkspace)
+      accepted.set(state.collapsedFilePathsByWorkspace, state.collapsedFilePathsByWorkspace);
+    return state;
+  });
+  return { readSchema, writeSchema: createPanelWriteSchema(accepted) };
+}
+
+export function createBucketedPanelPersistenceSchemas() {
+  const { readSchema, writeSchema } = createPanelPersistenceSchemas();
+  const catalog = z.custom<PanelPathCatalog>(
+    (paths) => paths instanceof PanelPathCatalog && paths.fragments() !== null,
+  );
+  const paths = z.union([catalog, writeSchema.shape.expandedPathsByWorkspace]);
+  const restoredCatalog = z
+    .custom<PanelPathCatalog>((value) => value instanceof PanelPathCatalog)
+    .optional();
+  const restored = PanelPersistedStateSchema.extend({
+    expandedPathsByWorkspace: restoredCatalog,
+    diffCollapsedFoldersByWorkspace: restoredCatalog,
+    collapsedFilePathsByWorkspace: restoredCatalog,
+  });
+  return {
+    readSchema: z.union([readSchema, restored]),
+    writeSchema: writeSchema.extend({
+      expandedPathsByWorkspace: paths,
+      diffCollapsedFoldersByWorkspace: paths,
+      collapsedFilePathsByWorkspace: paths,
+    }),
+  };
+}
+
+export type WritablePanelState = z.infer<
+  ReturnType<typeof createBucketedPanelPersistenceSchemas>["writeSchema"]
+>;
+
+export function createPanelSerializer() {
+  const encoded = new WeakMap<Record<string, string[]>, string>();
+
+  function encodePaths(
+    key: string,
+    paths: Record<string, string[]> | PanelPathCatalog | undefined,
+  ) {
+    if (paths === undefined) return "";
+    if (paths instanceof PanelPathCatalog) return `,"${key}":${paths.encode()}`;
+    let json = encoded.get(paths);
+    if (json === undefined) {
+      json = JSON.stringify(paths);
+      encoded.set(paths, json);
+    }
+    return `,"${key}":${json}`;
+  }
+
+  return ({ state, version }: StorageValue<WritablePanelState>) => {
+    const {
+      expandedPathsByWorkspace,
+      diffCollapsedFoldersByWorkspace,
+      collapsedFilePathsByWorkspace,
+      ...metadata
+    } = state;
+    const rest = JSON.stringify(metadata).slice(1, -1);
+    const paths =
+      encodePaths("expandedPathsByWorkspace", expandedPathsByWorkspace) +
+      encodePaths("diffCollapsedFoldersByWorkspace", diffCollapsedFoldersByWorkspace) +
+      encodePaths("collapsedFilePathsByWorkspace", collapsedFilePathsByWorkspace);
+    const versionField = version === undefined ? "" : `,"version":${version}`;
+    return `{"state":{${rest}${rest ? paths : paths.slice(1)}}${versionField}}`;
+  };
+}
 
 type MigratablePanelState = z.infer<typeof PanelPersistedStateSchema>;
 

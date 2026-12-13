@@ -56,5 +56,9 @@ export function usePressFill({
     },
     [onHighlightChange, onPressOut],
   );
-  return { style: fillStyle, onPressIn: handlePressIn, onPressOut: handlePressOut };
+  return {
+    style: typeof style === "function" ? fillStyle : [style, pressFill],
+    onPressIn: handlePressIn,
+    onPressOut: handlePressOut,
+  };
 }

@@ -84,6 +84,24 @@ describe("findHighlightRanges", () => {
   it("marks typos only when the list was matched typo-tolerantly", () => {
     expect(findHighlightRanges("bulling", "billing")).toEqual([]);
   });
+  it("prepares the same query again when its matching policy changes", () => {
+    expect(
+      marked("billing", findHighlightRanges("bulling", "billing", { typoTolerant: true })),
+    ).toBe("[billing]");
+    expect(findHighlightRanges("bulling", "billing")).toEqual([]);
+    expect(findHighlightRanges("confg", "configuration", { subsequence: false })).toEqual([]);
+    expect(marked("configuration", findHighlightRanges("confg", "configuration"))).toBe(
+      "[conf]i[g]uration",
+    );
+  });
+  it("keeps disjoint marks after compacting overlapping ranges", () => {
+    expect(findHighlightRanges("retry bill billing deploy", "billing / deploy / retry")).toEqual([
+      { start: 0, length: 7 },
+      { start: 10, length: 6 },
+      { start: 19, length: 5 },
+    ]);
+  });
+
   it("merges overlapping tokens and ignores empty or unmatched queries", () => {
     expect(marked("billing", findHighlightRanges("bill billing", "billing"))).toBe("[billing]");
     expect(findHighlightRanges("", "billing")).toEqual([]);

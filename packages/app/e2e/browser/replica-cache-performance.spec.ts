@@ -15,6 +15,10 @@ import {
 const RUN_REPLICA_CACHE_PERF = process.env.PASEO_REPLICA_CACHE_PERF_E2E === "1";
 const MAX_STREAM_WRITES = 12;
 const MAX_SERIALIZED_CHARS = 45_000;
+// The ten-second-stream mock runs ~10s (mock-load-test-agent.ts). A report
+// stamped far below that measured an idle agent: every budget below passes
+// trivially on zeros, so the gate certified a stream that never ran.
+const MIN_STREAM_ELAPSED_MS = 5_000;
 
 const test = base.extend<{ replicaCacheAgent: MockAgentWorkspace }>({
   replicaCacheAgent: async ({ page: _page }, provide) => {
@@ -55,6 +59,10 @@ replicaCachePerfDescribe("Replica cache performance", () => {
     });
     console.log(`[perf] Replica cache: ${JSON.stringify(report)}`);
 
+    expect(
+      report.elapsedMs,
+      "stream ended before the mock stream ran; budgets below would pass on an idle agent",
+    ).toBeGreaterThanOrEqual(MIN_STREAM_ELAPSED_MS);
     expect(
       report.writes,
       "streaming should not continuously persist transient state",

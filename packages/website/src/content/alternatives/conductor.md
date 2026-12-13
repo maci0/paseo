@@ -11,7 +11,7 @@ Conductor is a proprietary macOS app for running Claude Code, Codex, Cursor, and
 
 Paseo is an open source agentic development environment. Run parallel agents in separate worktrees, edit files, review diffs and pull requests, and test your app with terminals and a built-in desktop browser. Available on desktop, mobile, web, and CLI under Apache-2.0.
 
-![Paseo desktop and mobile app](/hero-mockup.png)
+![Paseo desktop and mobile app](/hero-mockup.webp)
 
 ## The main difference
 

@@ -1,4 +1,6 @@
+import type { StorageValue } from "zustand/middleware";
 import { z } from "zod";
+import { cacheWriteValidation } from "../storage/cache-write-validation";
 import type { SplitNode, WorkspaceLayout } from "./workspace-layout-actions";
 
 // COMPAT(providerOptionControls): added in v0.15.0, remove after 2027-05-01. Layouts saved before
@@ -129,3 +131,42 @@ export const WorkspaceLayoutPersistedStateSchema = z.strictObject({
   // and ignored so upgrading does not discard the layout. Remove after 2027-08-20.
   acknowledgedPullRequestByWorkspace: z.record(z.string(), z.string()).optional(),
 });
+
+// The persist projection reuses normalized layout objects only for unchanged workspaces.
+// Cache write validation by projection identity. Disk reads always use the strict schema above.
+export function createWorkspaceLayoutWriteSchema() {
+  const layout = cacheWriteValidation(WorkspaceLayoutStorageSchema);
+  return WorkspaceLayoutPersistedStateSchema.extend({
+    layoutByWorkspace: cacheWriteValidation(z.record(z.string(), layout)),
+  });
+}
+
+// Keep the existing JSON envelope while encoding each validated layout only once.
+export function createWorkspaceLayoutSerializer() {
+  const serialized = new WeakMap<WorkspaceLayout, string>();
+  // Retain only the latest encoded catalog for metadata-only writes.
+  let lastCatalog: Record<string, WorkspaceLayout> | undefined;
+  let catalogJson = "";
+  return ({
+    state,
+    version,
+  }: StorageValue<z.infer<typeof WorkspaceLayoutPersistedStateSchema>>) => {
+    const { layoutByWorkspace, ...metadata } = state;
+    if (layoutByWorkspace !== lastCatalog) {
+      const entries = [];
+      for (const [key, layout] of Object.entries(layoutByWorkspace)) {
+        let json = serialized.get(layout);
+        if (json === undefined) {
+          json = JSON.stringify(layout);
+          serialized.set(layout, json);
+        }
+        entries.push(`${JSON.stringify(key)}:${json}`);
+      }
+      catalogJson = entries.join(",");
+      lastCatalog = layoutByWorkspace;
+    }
+    const rest = JSON.stringify(metadata).slice(1, -1);
+    const versionField = version === undefined ? "" : `,"version":${version}`;
+    return `{"state":{"layoutByWorkspace":{${catalogJson}}${rest ? `,${rest}` : ""}}${versionField}}`;
+  };
+}

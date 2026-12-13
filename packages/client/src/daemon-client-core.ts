@@ -30,7 +30,12 @@ import {
   type TimelineSubscription,
 } from "./connection/index.js";
 import { CreationClient } from "./creation/index.js";
-import type { CreationSnapshot, QueuedAgentMessagePayload } from "@getpaseo/protocol/messages";
+import type {
+  CreationSnapshot,
+  FileExplorerDirectoryPageRequest,
+  FileExplorerSort,
+  QueuedAgentMessagePayload,
+} from "@getpaseo/protocol/messages";
 import { AgentQueueCollection } from "@getpaseo/protocol/sync/resources";
 import {
   type CollectionState,
@@ -189,6 +194,7 @@ import type {
   MutableDaemonConfigPatch,
 } from "@getpaseo/protocol/messages";
 import { isRelayClientWebSocketUrl } from "@getpaseo/protocol/daemon-endpoints";
+import { emitTerminalStage } from "./terminal-probe.js";
 import {
   asUint8Array,
   decodeTerminalStreamFrame,
@@ -1041,6 +1047,7 @@ export interface AgentTimelineSearchOptions {
   agentId: string;
   query: string;
   cursor?: number;
+  pageSize?: number;
 }
 
 export type AgentTimelineSearchPayload = Extract<
@@ -1145,6 +1152,7 @@ type FetchAgentHistoryRequest = Extract<
 >;
 export type FetchAgentHistoryOptions = Omit<FetchAgentHistoryRequest, "type" | "requestId"> & {
   requestId?: string;
+  signal?: AbortSignal;
 };
 export type FetchAgentHistoryEntry = FetchAgentHistoryPayload["entries"][number];
 export type FetchAgentHistoryPageInfo = FetchAgentHistoryPayload["pageInfo"];
@@ -1815,7 +1823,7 @@ export class DaemonClientCore {
     modern: (compare) =>
       this.observe(
         "diff.subscribe.response",
-        { type: "diff.subscribe.request", ...compare },
+        { type: "diff.subscribe.request", ...compare, chunkedManifest: true },
         {
           validateSnapshot: (payload) => {
             if (payload.error) throw new DiffSubscriptionError(payload.error);
@@ -1995,7 +2003,13 @@ export class DaemonClientCore {
         skipLocalCredential: this.localCredentialFallbackUsed,
         rejectedLocalCredentials: this.rejectedLocalCredentials,
       });
-      const selected = resolution instanceof Promise ? await resolution : resolution;
+      const prepare = this.codec.prepare?.();
+      let selected;
+      if (prepare) {
+        [selected] = await Promise.all([resolution, prepare]);
+      } else {
+        selected = resolution instanceof Promise ? await resolution : resolution;
+      }
       if (this.connectionAttempt !== attempt) return;
       this.helloAuth = selected.helloAuth;
       const baseTransportFactory =
@@ -3426,12 +3440,14 @@ export class DaemonClientCore {
       requestId: resolvedRequestId,
       ...(options?.filter ? { filter: options.filter } : {}),
       ...(options?.search ? { search: options.search } : {}),
+      ...(options?.searchGroup ? { searchGroup: options.searchGroup } : {}),
       ...(options?.sort ? { sort: options.sort } : {}),
       ...(options?.page ? { page: options.page } : {}),
     });
     return this.sendRequest({
       requestId: resolvedRequestId,
       message,
+      signal: options?.signal,
       options: { skipQueue: true },
       select: (msg) => {
         if (msg.type !== "fetch_agent_history_response") {
@@ -4624,11 +4640,19 @@ export class DaemonClientCore {
     agentId,
     query,
     cursor,
+    pageSize,
   }: AgentTimelineSearchOptions): Promise<AgentTimelineSearchPayload> {
     const requestId = this.createRequestId();
     const payload = await this.sendCorrelatedSessionRequest({
       requestId,
-      message: { type: "agent.timeline.search.request", requestId, agentId, query, cursor },
+      message: {
+        type: "agent.timeline.search.request",
+        requestId,
+        agentId,
+        query,
+        cursor,
+        pageSize,
+      },
       responseType: "agent.timeline.search.response",
     });
     if (payload.error) throw new Error(payload.error);
@@ -4637,13 +4661,22 @@ export class DaemonClientCore {
 
   async listAgentTimelinePrompts(
     agentId: string,
-    options: { requestId?: string; timeout?: number } = {},
+    options: {
+      requestId?: string;
+      timeout?: number;
+      page?: { direction: "before" | "after"; cursorSeq?: number };
+    } = {},
   ): Promise<AgentTimelinePromptIndexPayload> {
     const requestId = this.createRequestId(options.requestId);
+    // COMPAT(timelinePromptPages): added in v0.19.3-bun.3, remove after 2027-06-07.
+    const page = this.lastServerInfoMessage?.features?.timelinePromptPages
+      ? options.page
+      : undefined;
     const message = this.codec.parseInbound({
       type: "agent.timeline.list_prompts.request",
       agentId,
       requestId,
+      ...(page && { page }),
     });
     const payload = await this.sendRequest({
       requestId,
@@ -5989,6 +6022,7 @@ export class DaemonClientCore {
     sha: string,
     path: string,
     requestId?: string,
+    options?: { renameHint?: boolean },
   ): Promise<{ file: ParsedDiffFile | null }> {
     const payload =
       await this.sendNamespacedCorrelatedSessionRequest<"checkout.commits.file_diff.response">({
@@ -5998,6 +6032,7 @@ export class DaemonClientCore {
           cwd,
           sha,
           path,
+          renameHint: options?.renameHint,
         },
         timeout: 60000,
       });
@@ -6456,10 +6491,23 @@ export class DaemonClientCore {
     path: string,
     mode: "list" | "file",
     requestId?: string,
-    acceptBinary = false,
-    maxBytes?: number,
-    timeout?: number,
-    ifRevision?: string,
+    {
+      acceptBinary,
+      maxBytes,
+      timeout,
+      ifRevision,
+      probeOnly,
+      sort,
+      page,
+    }: {
+      acceptBinary?: boolean;
+      maxBytes?: number;
+      timeout?: number;
+      ifRevision?: string;
+      probeOnly?: boolean;
+      sort?: FileExplorerSort;
+      page?: FileExplorerDirectoryPageRequest;
+    } = {},
   ): Promise<FileExplorerPayload> {
     return this.sendCorrelatedSessionRequest({
       requestId,
@@ -6471,6 +6519,9 @@ export class DaemonClientCore {
         ...(acceptBinary ? { acceptBinary: true } : {}),
         ...(maxBytes ? { maxBytes } : {}),
         ...(ifRevision ? { ifRevision } : {}),
+        ...(probeOnly ? { probeOnly: true } : {}),
+        ...(sort ? { sort } : {}),
+        ...(page ? { page } : {}),
       },
       responseType: "file_explorer_response",
       timeout,
@@ -6481,8 +6532,13 @@ export class DaemonClientCore {
     cwd: string,
     path: string,
     requestId?: string,
+    options?: {
+      probeOnly?: boolean;
+      sort?: FileExplorerSort;
+      page?: FileExplorerDirectoryPageRequest;
+    },
   ): Promise<FileExplorerDirectoryPayload> {
-    const payload = await this.requestFileExplorer(cwd, path, "list", requestId);
+    const payload = await this.requestFileExplorer(cwd, path, "list", requestId, options);
     if (payload.error) {
       throw new Error(payload.error);
     }
@@ -6514,16 +6570,12 @@ export class DaemonClientCore {
       maxBytes: options?.maxBytes,
     });
     try {
-      const payload = await this.requestFileExplorer(
-        cwd,
-        path,
-        "file",
-        resolvedRequestId,
-        true,
-        options?.maxBytes,
-        options?.timeout,
-        options?.ifRevision,
-      );
+      const payload = await this.requestFileExplorer(cwd, path, "file", resolvedRequestId, {
+        acceptBinary: true,
+        maxBytes: options?.maxBytes,
+        timeout: options?.timeout,
+        ifRevision: options?.ifRevision,
+      });
       if (payload.error) {
         throw new Error(payload.error);
       }
@@ -8750,6 +8802,8 @@ export class DaemonClientCore {
     if (!frame) {
       return false;
     }
+    emitTerminalStage("daemon-client-binary-received");
+    emitTerminalStage("daemon-client-frame-decoded");
     this.traceInstant("paseo.ws.message.inbound", {
       envelopeType: "binary",
       messageType: "terminal",

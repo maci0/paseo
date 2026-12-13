@@ -87,6 +87,11 @@ class EnrichedMarkdownText
     private val executor = Executors.newSingleThreadExecutor()
     private var currentRenderId = 0L
 
+    // Forces scheduleRender onto the calling thread instead of the single-thread
+    // executor. Default false keeps renders on the worker; a test or caller sets
+    // it to run the same render inline and compare threaded vs inline output.
+    var renderInline: Boolean = false
+
     val layoutManager = EnrichedMarkdownTextLayoutManager(this)
 
     // used to force a Yoga re-measure when a block image resolves its box height
@@ -300,13 +305,14 @@ class EnrichedMarkdownText
       val codeLinkRegex = inlineCodeLinkRegex
       val renderId = ++currentRenderId
 
-      executor.execute {
+      val render: () -> Unit = render@{
         try {
           val ast =
-            parser.parseMarkdown(markdown, md4cFlags, isGFM, textLinkRegex, codeLinkRegex) ?: run {
-              mainHandler.post { if (renderId == currentRenderId && isAttachedToWindow) text = "" }
-              return@execute
-            }
+            parser.parseMarkdown(markdown, md4cFlags, isGFM, textLinkRegex, codeLinkRegex)
+          if (ast == null) {
+            mainHandler.post { if (renderId == currentRenderId && isAttachedToWindow) text = "" }
+            return@render
+          }
 
           renderer.configure(style, context, latexErrorReporter)
           val styledText = renderer.renderDocument(ast, onLinkPressCallback, onLinkLongPressCallback)
@@ -325,6 +331,7 @@ class EnrichedMarkdownText
           mainHandler.post { if (renderId == currentRenderId && isAttachedToWindow) text = "" }
         }
       }
+      if (renderInline) render() else executor.execute(render)
     }
 
     private fun applyRenderedText(styledText: CharSequence) {

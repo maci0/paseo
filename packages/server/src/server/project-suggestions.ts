@@ -64,6 +64,7 @@ export async function listProjectSuggestions(
     input.workspaceGitService,
     input.paseoWorktreesRoot ?? null,
   );
+  if (rootByCwd.size === 0) return { suggestions: [], providerErrors: listing.providerErrors };
   const excludedRoots = await collectExcludedRoots(input.projectRegistry);
   const groups = new Map<string, SuggestionGroup>();
   for (const session of sessions) {
@@ -99,30 +100,46 @@ function parseSince(since: string | undefined, now: Date): number {
   return timestamp;
 }
 
-/** Maps each session cwd to the folder a project would be added at, or null when it is gone. */
+/** Maps existing session directories to the folder a project would be added at. */
 async function resolveProjectRoots(
   cwds: Set<string>,
   workspaceGitService: Pick<WorkspaceGitService, "getCheckout">,
   paseoWorktreesRoot: string | null,
-): Promise<Map<string, string | null>> {
+): Promise<Map<string, string>> {
   const limit = pLimit(CHECKOUT_READ_CONCURRENCY);
-  const entries = await Promise.all(
+  const directoryChecks = new Map<string, Promise<boolean>>();
+  const directoryExists = (path: string) => {
+    let check = directoryChecks.get(path);
+    if (!check) {
+      check = isDirectory(path);
+      directoryChecks.set(path, check);
+    }
+    return check;
+  };
+  const roots = new Map<string, string>();
+  await Promise.all(
     Array.from(cwds, (cwd) =>
-      limit(
-        async () =>
-          [cwd, await resolveProjectRoot(cwd, workspaceGitService, paseoWorktreesRoot)] as const,
-      ),
+      limit(async () => {
+        const root = await resolveProjectRoot(
+          cwd,
+          workspaceGitService,
+          directoryExists,
+          paseoWorktreesRoot,
+        );
+        if (root) roots.set(cwd, root);
+      }),
     ),
   );
-  return new Map(entries);
+  return roots;
 }
 
 async function resolveProjectRoot(
   cwd: string,
   workspaceGitService: Pick<WorkspaceGitService, "getCheckout">,
+  directoryExists: (path: string) => Promise<boolean>,
   paseoWorktreesRoot: string | null,
 ): Promise<string | null> {
-  if (!(await isDirectory(cwd))) {
+  if (!(await directoryExists(cwd))) {
     return null;
   }
   const checkout = await workspaceGitService.getCheckout(cwd);
@@ -131,7 +148,7 @@ async function resolveProjectRoot(
   }
   // Git reports Windows roots with forward slashes; resolve to the form project.add keys by.
   const rootPath = resolve(checkout.mainRepoRoot ?? checkout.worktreeRoot ?? cwd);
-  if (rootPath !== cwd && !(await isDirectory(rootPath))) {
+  if (rootPath !== cwd && !(await directoryExists(rootPath))) {
     return null;
   }
   return rootPath;

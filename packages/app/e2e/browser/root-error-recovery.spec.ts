@@ -1,5 +1,6 @@
+import { timingTest as test } from "../support/helpers/ui-action-timing";
 import { createServer, type Server } from "node:http";
-import { expect, test, type Page, type TestInfo } from "@playwright/test";
+import { expect, type Page, type TestInfo } from "@playwright/test";
 import { acquireDevMetroPort, type DevMetroLease } from "../support/fixtures";
 import { DEV_METRO_SETUP_TIMEOUT_MS } from "../support/global-setup";
 import { COLD_BUNDLE_TIMEOUT_MS } from "../support/metro-warmup.mjs";

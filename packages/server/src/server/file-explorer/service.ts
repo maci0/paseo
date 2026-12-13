@@ -1,9 +1,16 @@
-import { constants, promises as fs, type BigIntStats, type Stats } from "fs";
+import { constants, promises as fs, type BigIntStats, type Dirent, type Stats } from "fs";
 import type { FileHandle } from "fs/promises";
 import path from "path";
 import { randomUUID } from "crypto";
+import { setImmediate } from "node:timers/promises";
 import { expandUserPath, resolvePathFromBase } from "../path-utils.js";
 import { runGitCommand } from "../../utils/run-git-command.js";
+import type {
+  FileExplorerDirectoryPageRequest,
+  FileExplorerPageCursor,
+  FileExplorerSort,
+} from "@getpaseo/protocol/messages";
+import { DirectoryPage } from "./directory-page.js";
 
 export type ExplorerEntryKind = "file" | "directory";
 export type ExplorerFileKind = "text" | "image" | "binary";
@@ -12,6 +19,10 @@ export type ExplorerEncoding = "utf-8" | "base64" | "none";
 export interface ListDirectoryParams {
   root: string;
   relativePath?: string;
+  probeOnly?: boolean;
+  sort?: FileExplorerSort;
+  page?: FileExplorerDirectoryPageRequest;
+  includeEntry?: (entry: FileExplorerEntry) => boolean;
 }
 
 export interface ReadFileParams {
@@ -57,6 +68,9 @@ export interface FileExplorerEntry {
 export interface FileExplorerDirectory {
   path: string;
   entries: FileExplorerEntry[];
+  sort?: FileExplorerSort;
+  hasHiddenEntries?: boolean;
+  page?: { next: FileExplorerPageCursor | null };
 }
 
 export interface FileExplorerFile {
@@ -107,6 +121,8 @@ const BINARY_MIME_TYPES: Record<string, string> = {
 
 const DEFAULT_TEXT_MIME_TYPE = "text/plain";
 const FILE_TYPE_SAMPLE_BYTES = 8192;
+const DIRECTORY_ENTRY_BATCH_SIZE = 64;
+const DIRECTORY_SORT_BATCH_SIZE = 8_192;
 export const FILE_EXPLORER_STREAM_CHUNK_BYTES = 256 * 1024;
 export const MAX_EDITABLE_FILE_BYTES = 1024 * 1024;
 const READ_FILE_OPEN_FLAGS =
@@ -144,17 +160,16 @@ interface ScopedPathParams {
 interface ScopedPath {
   requestedPath: string;
   resolvedPath: string;
-}
-
-interface EntryPayloadParams {
-  root: string;
-  targetPath: string;
-  name: string;
+  canonicalRoot: string;
 }
 
 export async function listDirectoryEntries({
   root,
   relativePath = ".",
+  probeOnly,
+  sort,
+  page,
+  includeEntry,
 }: ListDirectoryParams): Promise<FileExplorerDirectory> {
   const directoryPath = await resolveScopedPath({ root, relativePath });
   const stats = await fs.stat(directoryPath.resolvedPath);
@@ -163,44 +178,412 @@ export async function listDirectoryEntries({
     throw new Error("Requested path is not a directory");
   }
 
-  const dirents = await fs.readdir(directoryPath.resolvedPath, { withFileTypes: true });
+  const listedPath = normalizeRelativePath({ root, targetPath: directoryPath.requestedPath });
+  if (probeOnly) {
+    await (await fs.opendir(directoryPath.resolvedPath)).close();
+    return { path: listedPath, entries: [] };
+  }
 
-  const entriesWithNulls = await Promise.all(
-    dirents.map(async (dirent) => {
-      const targetPath = path.join(directoryPath.requestedPath, dirent.name);
-      try {
-        return await buildEntryPayload({
-          root,
-          targetPath,
-          name: dirent.name,
-        });
-      } catch (error) {
-        // One unavailable child must not hide the rest of the directory.
-        if (
-          isMissingEntryError(error) ||
-          isEntryPermissionError(error) ||
-          isOutsideWorkspaceError(error)
-        ) {
-          return null;
+  const relativeParent = path.relative(expandUserPath(root), directoryPath.requestedPath);
+  const listedPrefix = relativeParent ? relativeParent + "/" : "";
+  const canonicalPrefix = directoryPath.canonicalRoot.endsWith(path.sep)
+    ? directoryPath.canonicalRoot
+    : directoryPath.canonicalRoot + path.sep;
+  const order = sort ? resolveDirectoryOrder(sort) : undefined;
+  const compare = order?.compare ?? compareDirectoryEntries;
+  const pageSelection = page ? new DirectoryPage(page, compare) : undefined;
+  const entries: FileExplorerEntry[] = [];
+  let hasHiddenEntries = false;
+  const batch: Dirent[] = [];
+  const appendBatch = async () => {
+    const results = await Promise.all(
+      batch.map(async (dirent) => {
+        try {
+          let entryStats: Stats;
+          if (dirent.isFile() || dirent.isDirectory()) {
+            const directPath = path.join(directoryPath.resolvedPath, dirent.name);
+            const directStats = await fs.lstat(directPath);
+            if (!directStats.isSymbolicLink()) {
+              entryStats = directStats;
+            } else {
+              const targetPath = path.join(directoryPath.requestedPath, dirent.name);
+              const resolvedPath = await fs.realpath(targetPath);
+              if (!resolvedPath.startsWith(canonicalPrefix)) {
+                assertWithinWorkspace(directoryPath.canonicalRoot, resolvedPath);
+              }
+              entryStats = await fs.stat(resolvedPath);
+            }
+          } else {
+            const targetPath = path.join(directoryPath.requestedPath, dirent.name);
+            const resolvedPath = await fs.realpath(targetPath);
+            if (!resolvedPath.startsWith(canonicalPrefix)) {
+              assertWithinWorkspace(directoryPath.canonicalRoot, resolvedPath);
+            }
+            entryStats = await fs.stat(resolvedPath);
+          }
+          const kind: ExplorerEntryKind = entryStats.isDirectory() ? "directory" : "file";
+          return {
+            name: dirent.name,
+            // The legacy path normalizer trims the end of the absolute path.
+            path:
+              path.sep === "/" && dirent.name.trimEnd() === dirent.name
+                ? listedPrefix + dirent.name
+                : normalizeRelativePath({
+                    root,
+                    targetPath: path.join(directoryPath.requestedPath, dirent.name),
+                  }),
+            kind,
+            size: entryStats.size,
+            modifiedAt: entryStats.mtime.toISOString(),
+          };
+        } catch (error) {
+          // Directories can contain dangling links (e.g. AGENTS.md -> CLAUDE.md).
+          // Skip entries whose targets disappeared instead of failing the whole listing.
+          if (isMissingEntryError(error) || isEntryPermissionError(error) || isOutsideWorkspaceError(error)) {
+            return null;
+          }
+          throw error;
         }
-        throw error;
+      }),
+    );
+    for (const entry of results) {
+      if (entry === null || (includeEntry && !includeEntry(entry))) continue;
+      if (pageSelection) {
+        pageSelection.add(entry);
+        continue;
       }
-    }),
-  );
-  const entries = entriesWithNulls.filter((entry): entry is FileExplorerEntry => entry !== null);
-
-  entries.sort((a, b) => {
-    const modifiedComparison = new Date(b.modifiedAt).getTime() - new Date(a.modifiedAt).getTime();
-    if (modifiedComparison !== 0) {
-      return modifiedComparison;
+      entries.push(entry);
+      hasHiddenEntries ||= entry.name.startsWith(".");
     }
-    return a.name.localeCompare(b.name);
-  });
-
-  return {
-    path: normalizeRelativePath({ root, targetPath: directoryPath.requestedPath }),
-    entries,
+    batch.length = 0;
   };
+  const directory = await fs.opendir(directoryPath.resolvedPath, {
+    bufferSize: DIRECTORY_ENTRY_BATCH_SIZE,
+  });
+  for await (const dirent of directory) {
+    batch.push(dirent);
+    if (batch.length === DIRECTORY_ENTRY_BATCH_SIZE) await appendBatch();
+  }
+  if (batch.length > 0) await appendBatch();
+
+  if (pageSelection) {
+    const result = pageSelection.finish();
+    return {
+      path: listedPath,
+      entries: result.entries,
+      page: { next: result.next },
+      ...(order
+        ? {
+            sort: order.sort,
+            hasHiddenEntries: result.entries.some((entry) => entry.name.startsWith(".")),
+          }
+        : {}),
+    };
+  }
+  return {
+    path: listedPath,
+    entries: await sortDirectoryEntries(entries, compare),
+    ...(order ? { sort: order.sort, hasHiddenEntries } : {}),
+  };
+}
+
+const DEFAULT_DIRECTORY_COLLATOR = new Intl.Collator();
+const DEFAULT_DIRECTORY_COLLATOR_OPTIONS = DEFAULT_DIRECTORY_COLLATOR.resolvedOptions();
+const DEFAULT_DIRECTORY_SORT_LOCALE = DEFAULT_DIRECTORY_COLLATOR_OPTIONS.locale;
+const canUseSimpleAsciiDefaultSort =
+  (DEFAULT_DIRECTORY_SORT_LOCALE === "en" ||
+    DEFAULT_DIRECTORY_SORT_LOCALE.startsWith("en-") ||
+    DEFAULT_DIRECTORY_SORT_LOCALE === "und") &&
+  DEFAULT_DIRECTORY_COLLATOR_OPTIONS.usage === "sort" &&
+  DEFAULT_DIRECTORY_COLLATOR_OPTIONS.sensitivity === "variant" &&
+  !DEFAULT_DIRECTORY_COLLATOR_OPTIONS.ignorePunctuation &&
+  !DEFAULT_DIRECTORY_COLLATOR_OPTIONS.numeric &&
+  DEFAULT_DIRECTORY_COLLATOR_OPTIONS.collation === "default";
+const NON_SIMPLE_ASCII = /[^-./0-9a-z]/;
+
+interface ResolvedDirectoryOrder {
+  sort: FileExplorerSort;
+  compare: typeof compareDirectoryEntries;
+}
+
+const DIRECTORY_COLLATOR_CACHE = new Map<string, ResolvedDirectoryOrder>();
+const MAX_CACHED_DIRECTORY_COLLATORS = 64;
+
+export function compareDirectoryEntries(
+  left: FileExplorerPageCursor,
+  right: FileExplorerPageCursor,
+): number {
+  if (left.modifiedAt !== right.modifiedAt) {
+    if (left.modifiedAt.length !== 24 || right.modifiedAt.length !== 24) {
+      return Date.parse(right.modifiedAt) - Date.parse(left.modifiedAt);
+    }
+    return left.modifiedAt < right.modifiedAt ? 1 : -1;
+  }
+  return left.name === right.name ? 0 : left.name.localeCompare(right.name);
+}
+
+function compareDirectoryEntriesSimpleAscii(
+  left: FileExplorerPageCursor,
+  right: FileExplorerPageCursor,
+): number {
+  if (left.modifiedAt !== right.modifiedAt) {
+    if (left.modifiedAt.length !== 24 || right.modifiedAt.length !== 24) {
+      return Date.parse(right.modifiedAt) - Date.parse(left.modifiedAt);
+    }
+    return left.modifiedAt < right.modifiedAt ? 1 : -1;
+  }
+  if (left.name === right.name) return 0;
+  return left.name < right.name ? -1 : 1;
+}
+
+function compareByDefaultName(left: FileExplorerPageCursor, right: FileExplorerPageCursor): number {
+  if (left.kind !== right.kind) return left.kind === "directory" ? -1 : 1;
+  if (left.name !== right.name) {
+    const nameOrder = left.name.localeCompare(right.name);
+    if (nameOrder !== 0) return nameOrder;
+  }
+  if (left.modifiedAt !== right.modifiedAt) {
+    if (left.modifiedAt.length !== 24 || right.modifiedAt.length !== 24) {
+      return Date.parse(right.modifiedAt) - Date.parse(left.modifiedAt);
+    }
+    return left.modifiedAt < right.modifiedAt ? 1 : -1;
+  }
+  return 0;
+}
+
+function compareByDefaultNameSimpleAscii(
+  left: FileExplorerPageCursor,
+  right: FileExplorerPageCursor,
+): number {
+  if (left.kind !== right.kind) return left.kind === "directory" ? -1 : 1;
+  if (left.name !== right.name) return left.name < right.name ? -1 : 1;
+  if (left.modifiedAt !== right.modifiedAt) {
+    if (left.modifiedAt.length !== 24 || right.modifiedAt.length !== 24) {
+      return Date.parse(right.modifiedAt) - Date.parse(left.modifiedAt);
+    }
+    return left.modifiedAt < right.modifiedAt ? 1 : -1;
+  }
+  return 0;
+}
+
+function compareBySize(left: FileExplorerPageCursor, right: FileExplorerPageCursor): number {
+  if (left.kind !== right.kind) return left.kind === "directory" ? -1 : 1;
+  if (left.size !== right.size) return right.size - left.size;
+  if (left.modifiedAt !== right.modifiedAt) {
+    if (left.modifiedAt.length !== 24 || right.modifiedAt.length !== 24) {
+      return Date.parse(right.modifiedAt) - Date.parse(left.modifiedAt);
+    }
+    return left.modifiedAt < right.modifiedAt ? 1 : -1;
+  }
+  return left.name === right.name ? 0 : left.name.localeCompare(right.name);
+}
+
+function compareBySizeSimpleAscii(
+  left: FileExplorerPageCursor,
+  right: FileExplorerPageCursor,
+): number {
+  if (left.kind !== right.kind) return left.kind === "directory" ? -1 : 1;
+  if (left.size !== right.size) return right.size - left.size;
+  if (left.modifiedAt !== right.modifiedAt) {
+    if (left.modifiedAt.length !== 24 || right.modifiedAt.length !== 24) {
+      return Date.parse(right.modifiedAt) - Date.parse(left.modifiedAt);
+    }
+    return left.modifiedAt < right.modifiedAt ? 1 : -1;
+  }
+  if (left.name === right.name) return 0;
+  return left.name < right.name ? -1 : 1;
+}
+
+function compareByModified(left: FileExplorerPageCursor, right: FileExplorerPageCursor): number {
+  if (left.kind !== right.kind) return left.kind === "directory" ? -1 : 1;
+  if (left.modifiedAt !== right.modifiedAt) {
+    if (left.modifiedAt.length !== 24 || right.modifiedAt.length !== 24) {
+      return Date.parse(right.modifiedAt) - Date.parse(left.modifiedAt);
+    }
+    return left.modifiedAt < right.modifiedAt ? 1 : -1;
+  }
+  return left.name === right.name ? 0 : left.name.localeCompare(right.name);
+}
+
+function compareByModifiedSimpleAscii(
+  left: FileExplorerPageCursor,
+  right: FileExplorerPageCursor,
+): number {
+  if (left.kind !== right.kind) return left.kind === "directory" ? -1 : 1;
+  if (left.modifiedAt !== right.modifiedAt) {
+    if (left.modifiedAt.length !== 24 || right.modifiedAt.length !== 24) {
+      return Date.parse(right.modifiedAt) - Date.parse(left.modifiedAt);
+    }
+    return left.modifiedAt < right.modifiedAt ? 1 : -1;
+  }
+  if (left.name === right.name) return 0;
+  return left.name < right.name ? -1 : 1;
+}
+
+const SIMPLE_ASCII_COMPARATOR_MAP = new WeakMap<
+  typeof compareDirectoryEntries,
+  typeof compareDirectoryEntries
+>([
+  [compareDirectoryEntries, compareDirectoryEntriesSimpleAscii],
+  [compareByDefaultName, compareByDefaultNameSimpleAscii],
+  [compareBySize, compareBySizeSimpleAscii],
+  [compareByModified, compareByModifiedSimpleAscii],
+]);
+
+const DEFAULT_NAME_ORDER: ResolvedDirectoryOrder = {
+  sort: { by: "name", locale: DEFAULT_DIRECTORY_SORT_LOCALE },
+  compare: compareByDefaultName,
+};
+
+const SIZE_ORDER: ResolvedDirectoryOrder = {
+  sort: { by: "size" },
+  compare: compareBySize,
+};
+
+const MODIFIED_ORDER: ResolvedDirectoryOrder = {
+  sort: { by: "modified" },
+  compare: compareByModified,
+};
+
+function getDirectoryNameOrder(localeInput: string | undefined): ResolvedDirectoryOrder {
+  if (localeInput === undefined) {
+    return DEFAULT_NAME_ORDER;
+  }
+  const cached = DIRECTORY_COLLATOR_CACHE.get(localeInput);
+  if (cached) return cached;
+  const collator = new Intl.Collator(localeInput);
+  const resolvedLocale = collator.resolvedOptions().locale;
+  const entry: ResolvedDirectoryOrder =
+    resolvedLocale === DEFAULT_DIRECTORY_SORT_LOCALE
+      ? DEFAULT_NAME_ORDER
+      : {
+          sort: { by: "name", locale: resolvedLocale },
+          compare(left, right) {
+            if (left.kind !== right.kind) return left.kind === "directory" ? -1 : 1;
+            return collator.compare(left.name, right.name) || compareDirectoryEntries(left, right);
+          },
+        };
+  if (DIRECTORY_COLLATOR_CACHE.size >= MAX_CACHED_DIRECTORY_COLLATORS) {
+    const oldestKey = DIRECTORY_COLLATOR_CACHE.keys().next().value;
+    if (oldestKey !== undefined) DIRECTORY_COLLATOR_CACHE.delete(oldestKey);
+  }
+  DIRECTORY_COLLATOR_CACHE.set(localeInput, entry);
+  return entry;
+}
+
+export function resolveDirectoryOrder(sort: FileExplorerSort): ResolvedDirectoryOrder {
+  if (sort.by === "name") return getDirectoryNameOrder(sort.locale);
+  if (sort.by === "size") return SIZE_ORDER;
+  if (sort.by === "modified") return MODIFIED_ORDER;
+  return {
+    sort: { by: sort.by },
+    compare: compareByModified,
+  };
+}
+
+function selectDirectorySortComparator(
+  entries: readonly FileExplorerEntry[],
+  compare: typeof compareDirectoryEntries,
+): typeof compareDirectoryEntries {
+  if (!canUseSimpleAsciiDefaultSort) return compare;
+  const simpleAsciiCompare = SIMPLE_ASCII_COMPARATOR_MAP.get(compare);
+  if (!simpleAsciiCompare) return compare;
+  for (let i = 0; i < entries.length; i += 1) {
+    if (NON_SIMPLE_ASCII.test(entries[i]!.name)) return compare;
+  }
+  return simpleAsciiCompare;
+}
+
+async function mergeDirectoryRunPair(
+  source: readonly FileExplorerEntry[],
+  target: FileExplorerEntry[],
+  start: number,
+  middle: number,
+  end: number,
+  compare: typeof compareDirectoryEntries,
+  nextYield: number,
+): Promise<number> {
+  if (middle >= end || compare(source[middle - 1]!, source[middle]!) <= 0) {
+    for (let index = start; index < end; index++) {
+      target[index] = source[index]!;
+    }
+    if (end >= nextYield) {
+      await setImmediate();
+      return Math.floor(end / DIRECTORY_SORT_BATCH_SIZE + 1) * DIRECTORY_SORT_BATCH_SIZE;
+    }
+    return nextYield;
+  }
+  let left = start;
+  let right = middle;
+  let index = start;
+  while (left < middle && right < end) {
+    // Equal entries retain enumeration order, as in the small stable Array.sort path.
+    target[index] =
+      compare(source[left]!, source[right]!) <= 0 ? source[left++]! : source[right++]!;
+    index += 1;
+    if (index === nextYield) {
+      nextYield += DIRECTORY_SORT_BATCH_SIZE;
+      await setImmediate();
+    }
+  }
+  while (left < middle) {
+    target[index] = source[left++]!;
+    index += 1;
+    if (index === nextYield) {
+      nextYield += DIRECTORY_SORT_BATCH_SIZE;
+      await setImmediate();
+    }
+  }
+  while (right < end) {
+    target[index] = source[right++]!;
+    index += 1;
+    if (index === nextYield) {
+      nextYield += DIRECTORY_SORT_BATCH_SIZE;
+      await setImmediate();
+    }
+  }
+  return nextYield;
+}
+
+export async function sortDirectoryEntries(
+  entries: FileExplorerEntry[],
+  compare: typeof compareDirectoryEntries,
+): Promise<FileExplorerEntry[]> {
+  const length = entries.length;
+  if (length <= 1) return entries;
+
+  const activeCompare = selectDirectorySortComparator(entries, compare);
+  if (length <= DIRECTORY_SORT_BATCH_SIZE) return entries.sort(activeCompare);
+
+  for (let start = 0; start < length; start += DIRECTORY_SORT_BATCH_SIZE) {
+    const end = Math.min(start + DIRECTORY_SORT_BATCH_SIZE, length);
+    const run = entries.slice(start, end).sort(activeCompare);
+    for (let index = 0; index < run.length; index++) entries[start + index] = run[index]!;
+    await setImmediate();
+  }
+
+  let source = entries;
+  const targetBuffer: FileExplorerEntry[] = [];
+  targetBuffer.length = length;
+  let target = targetBuffer;
+  for (let size = DIRECTORY_SORT_BATCH_SIZE; size < length; size *= 2) {
+    let nextYield = DIRECTORY_SORT_BATCH_SIZE;
+    for (let start = 0; start < length; start += size * 2) {
+      const middle = Math.min(start + size, length);
+      const end = Math.min(start + size * 2, length);
+      nextYield = await mergeDirectoryRunPair(
+        source,
+        target,
+        start,
+        middle,
+        end,
+        activeCompare,
+        nextYield,
+      );
+    }
+    [source, target] = [target, source];
+  }
+  return source;
 }
 
 export async function readExplorerFile({
@@ -833,9 +1216,10 @@ async function resolveScopedPath({
   try {
     const canonicalPath = await fs.realpath(requestedPath);
     assertWithinWorkspace(canonicalRoot, canonicalPath);
-    return { requestedPath, resolvedPath: canonicalPath };
+    return { requestedPath, resolvedPath: canonicalPath, canonicalRoot };
   } catch (error) {
-    if (isMissingEntryError(error)) return { requestedPath, resolvedPath: requestedPath };
+    if (isMissingEntryError(error))
+      return { requestedPath, resolvedPath: requestedPath, canonicalRoot };
     throw error;
   }
 }
@@ -849,28 +1233,6 @@ function assertWithinWorkspace(root: string, candidate: string): void {
 
 async function openFileForRead(filePath: string): Promise<FileHandle> {
   return fs.open(filePath, READ_FILE_OPEN_FLAGS);
-}
-
-async function buildEntryPayload({
-  root,
-  targetPath,
-  name,
-}: EntryPayloadParams): Promise<FileExplorerEntry> {
-  const entryPath = await resolveScopedPath({
-    root,
-    relativePath: normalizeRelativePath({ root, targetPath }),
-  });
-  // Follow symlinks so a link to a directory (e.g. macOS /tmp -> private/tmp) lists as one,
-  // matching the size and modification time already read from the link target.
-  const stats = await fs.stat(entryPath.resolvedPath);
-  const kind: ExplorerEntryKind = stats.isDirectory() ? "directory" : "file";
-  return {
-    name,
-    path: normalizeRelativePath({ root, targetPath }),
-    kind,
-    size: stats.size,
-    modifiedAt: stats.mtime.toISOString(),
-  };
 }
 
 function isMissingEntryError(error: unknown): boolean {

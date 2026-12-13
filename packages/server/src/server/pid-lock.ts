@@ -4,6 +4,7 @@ import type { FileHandle } from "node:fs/promises";
 import { ensurePrivateDirectory } from "./private-files.js";
 import { join } from "node:path";
 import { uptime } from "node:os";
+import { writeJsonFileAtomic } from "./atomic-file.js";
 import { getHostName } from "./host-name.js";
 
 export interface PidLockInfo {
@@ -404,27 +405,16 @@ export async function updatePidLock(
   const pidPath = getPidFilePath(paseoHome);
   const lockOwnerPid = resolveOwnerPid(options?.ownerPid);
   const fd = await open(pidPath, "r+");
-  try {
-    const existingLock = await readPidLockFromHandleWithRetry(fd);
-    if (!existingLock) {
-      throw new PidLockError("Cannot update PID lock: invalid lock file");
-    }
-    if (existingLock.pid !== lockOwnerPid) {
-      throw new PidLockError(
-        `Cannot update PID lock owned by PID ${existingLock.pid}`,
-        existingLock,
-      );
-    }
-
-    const updatedLock: PidLockInfo = {
-      ...existingLock,
-      ...patch,
-    };
-    await fd.truncate(0);
-    await fd.writeFile(JSON.stringify(updatedLock));
-  } finally {
-    await fd.close();
+  const existingLock = await readPidLockFromHandleWithRetry(fd).finally(() => fd.close());
+  if (!existingLock) {
+    throw new PidLockError("Cannot update PID lock: invalid lock file");
   }
+  if (existingLock.pid !== lockOwnerPid) {
+    throw new PidLockError(`Cannot update PID lock owned by PID ${existingLock.pid}`, existingLock);
+  }
+
+  // Close our handle before replacement because Windows can block renames of open files.
+  await writeJsonFileAtomic(pidPath, { ...existingLock, ...patch });
 }
 
 export async function releasePidLock(

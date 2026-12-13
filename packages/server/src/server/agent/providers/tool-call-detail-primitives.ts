@@ -323,8 +323,13 @@ function flattenReadContent(
   return flattenToolReadContent(value);
 }
 
+const XML_TAG_PATTERNS: Record<"path" | "content", RegExp> = {
+  path: /<path>([\s\S]*?)<\/path>/i,
+  content: /<content>([\s\S]*?)<\/content>/i,
+};
+
 function readXmlTag(value: string, tagName: "path" | "content"): string | undefined {
-  const match = value.match(new RegExp(`<${tagName}>([\\s\\S]*?)</${tagName}>`, "i"));
+  const match = value.match(XML_TAG_PATTERNS[tagName]);
   return match?.[1];
 }
 

@@ -113,10 +113,16 @@ function isScrollContainerMeasurable(
 }
 
 function hasLayoutBox(element: HTMLElement, bounds?: DOMRect): boolean {
+  // Callers measuring rows already have their bounds. Only ambiguous zero-size
+  // bounds need a separate check to distinguish a box from display:none.
+  if (bounds && (bounds.width > 0 || bounds.height > 0)) {
+    return true;
+  }
   if (element.getClientRects().length > 0) {
     return true;
   }
-  const rect = bounds ?? element.getBoundingClientRect();
+  if (bounds) return false;
+  const rect = element.getBoundingClientRect();
   return rect.width > 0 || rect.height > 0;
 }
 
@@ -765,16 +771,18 @@ function WebStreamViewport(props: StreamRenderInput & { isMobileBreakpoint: bool
 
   const measureVirtualizedRows = useStableEvent(() => {
     const container = scrollContainerRef.current;
+    const rows = contentRef.current?.querySelectorAll<HTMLElement>(
+      "[data-history-row-id][data-index]",
+    );
     if (
       !container ||
+      !rows?.length ||
       (!hasLayoutBox(container) && container.offsetWidth === 0 && container.offsetHeight === 0)
     ) {
       return false;
     }
     let resized = false;
-    for (const element of contentRef.current?.querySelectorAll<HTMLElement>(
-      "[data-history-row-id][data-index]",
-    ) ?? []) {
+    for (const element of rows) {
       const index = Number(element.dataset.index);
       const measurement = rowVirtualizer.measurementsCache[index];
       if (!measurement) continue;

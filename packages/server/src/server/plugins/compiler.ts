@@ -1,4 +1,5 @@
-import { type ChildProcess, fork } from "node:child_process";
+import { type ChildProcess, fork, spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import pLimit from "p-limit";
 import { ZodError } from "zod";
 import type * as build from "./compiler-build.js";
@@ -28,24 +29,6 @@ interface TaskResult {
 }
 
 const IDLE_TIMEOUT_MS = 1_000;
-const source = import.meta.url.endsWith(".ts");
-const workerUrl = new URL(
-  source ? "./compiler-worker.ts" : "./compiler-worker.js",
-  import.meta.url,
-);
-const workerExecArgv = source
-  ? [
-      "--experimental-strip-types",
-      "--import",
-      `data:text/javascript,${encodeURIComponent(
-        [
-          'import { register } from "node:module";',
-          'import { pathToFileURL } from "node:url";',
-          `register(${JSON.stringify(new URL("../../terminal/terminal-ts-loader.mjs", import.meta.url).href)}, pathToFileURL("./"));`,
-        ].join(" "),
-      )}`,
-    ]
-  : [];
 
 interface CompilerProcess {
   child: ChildProcess;
@@ -73,13 +56,13 @@ export class PluginCompiler {
       await this.stopping;
       const worker = this.worker ?? this.startWorker();
       worker.child.ref();
-      worker.child.channel?.ref();
+      worker.child.channel?.ref?.();
       try {
         return await this.request<T>(worker, task, onLog);
       } finally {
         if (this.worker === worker) {
           worker.child.unref();
-          worker.child.channel?.unref();
+          worker.child.channel?.unref?.();
           this.idleTimer = setTimeout(() => this.stopWorker(worker), IDLE_TIMEOUT_MS);
           this.idleTimer.unref();
         } else {
@@ -90,12 +73,42 @@ export class PluginCompiler {
   }
 
   private startWorker(): CompilerProcess {
-    const child = this.forkWorker(workerUrl, [], {
-      execArgv: workerExecArgv,
-      serialization: "advanced",
-      stdio: ["ignore", "inherit", "inherit", "ipc"],
-      windowsHide: true,
-    });
+    const source = import.meta.url.endsWith(".ts");
+    const workerUrl = new URL(
+      source ? "./compiler-worker.ts" : "./compiler-worker.js",
+      import.meta.url,
+    );
+    const workerExecArgv = source
+      ? [
+          "--experimental-strip-types",
+          "--import",
+          `data:text/javascript,${encodeURIComponent(
+            [
+              'import { register } from "node:module";',
+              'import { pathToFileURL } from "node:url";',
+              `register(${JSON.stringify(new URL("../../terminal/terminal-ts-loader.mjs", import.meta.url).href)}, pathToFileURL("./"));`,
+            ].join(" "),
+          )}`,
+        ]
+      : [];
+    let child: ChildProcess;
+    if ("paseoAot" in globalThis) {
+      const aotEnv = { ...process.env };
+      delete aotEnv.BUN_BE_BUN;
+      child = spawn(process.execPath, [fileURLToPath(workerUrl)], {
+        env: aotEnv,
+        serialization: "advanced",
+        windowsHide: true,
+        stdio: ["ignore", "inherit", "inherit", "ipc"],
+      });
+    } else {
+      child = this.forkWorker(workerUrl, [], {
+        execArgv: workerExecArgv,
+        serialization: "advanced",
+        windowsHide: true,
+        stdio: ["ignore", "inherit", "inherit", "ipc"],
+      });
+    }
     const exited = new Promise<void>((resolve) => {
       child.once("exit", () => resolve());
       child.on("error", () => {

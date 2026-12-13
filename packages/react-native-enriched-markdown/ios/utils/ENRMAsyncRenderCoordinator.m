@@ -18,6 +18,11 @@
   if (_blockAsyncRender)
     return;
   NSUInteger renderId = ++_currentRenderId;
+  if (_renderInline) {
+    if (renderBlock() && renderId == _currentRenderId)
+      applyBlock();
+    return;
+  }
   dispatch_async(_queue, ^{
     if (!renderBlock())
       return;

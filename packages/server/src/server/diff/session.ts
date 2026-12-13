@@ -1,5 +1,5 @@
 import type { Logger } from "pino";
-import { encodeDiffFrame } from "@getpaseo/protocol/binary-frames/index";
+import { encodeDiffFrame, encodeDiffFrameChunks } from "@getpaseo/protocol/binary-frames/index";
 import type {
   DiffSubscribeRequest,
   SessionOutboundMessage,
@@ -39,9 +39,15 @@ export class DiffSession {
     try {
       subscription = await this.subscriptions.subscribe(msg, async (frame) => {
         if (owner.signal.aborted) return;
-        const bytes = encodeDiffFrame({ ...frame, slot });
         try {
-          await owner.emitBinaryAndWait(bytes);
+          const slotted = { ...frame, slot };
+          const frames = msg.chunkedManifest
+            ? encodeDiffFrameChunks(slotted)
+            : [encodeDiffFrame(slotted)];
+          for (const bytes of frames) {
+            if (owner.signal.aborted) return;
+            await owner.emitBinaryAndWait(bytes);
+          }
         } catch (error) {
           void this.stopFailedSource(owner, error);
         }

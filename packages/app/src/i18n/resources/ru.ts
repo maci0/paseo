@@ -301,6 +301,8 @@ export const ru: TranslationResources = {
   agentStream: {
     empty: "Начните общаться с этим агентом...",
     scrollToBottom: "Прокрутить вниз",
+    outlineOlder: "Более ранние запросы",
+    outlineNewer: "Более поздние запросы",
     historyLoadFailed: "Не удалось загрузить историю агента",
     messageCapped: "Это сообщение было обрезано ({{bytes}} байт).",
     permission: {
@@ -685,6 +687,8 @@ export const ru: TranslationResources = {
           "Откройте это рабочее пространство в Electron, чтобы использовать встроенный браузер.",
       },
       session: "Сеанс браузера {{browserId}}",
+      localOnly:
+        "Введите URL localhost, чтобы открыть его здесь. Другие сайты открываются в браузере.",
       profiles: {
         default: "По умолчанию",
         label: "Профиль браузера: {{profile}}",

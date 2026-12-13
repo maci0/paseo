@@ -56,6 +56,16 @@ type Isolation = "local" | "worktree";
 export type IsolationChoice = Isolation | "existing";
 type RenderOption = NonNullable<ComboboxProps["renderOption"]>;
 
+// Keep the picker mounted after first use so its close and focus effects still run.
+function DeferredPicker(props: ComboboxProps & { open: boolean }) {
+  const [hasOpened, setHasOpened] = useState(props.open);
+  if (!hasOpened) {
+    if (!props.open) return null;
+    setHasOpened(true);
+  }
+  return <Combobox {...props} />;
+}
+
 interface PickerControl {
   anchorRef: RefObject<View | null>;
   open: () => void;
@@ -77,6 +87,7 @@ export interface NewWorkspaceFormProps {
     options: ComboboxOption[];
     projectByOptionId: Map<string, HostProjectListItem>;
     iconDataByProjectViewKey: Map<string, string | null>;
+    loadIconsInRows: boolean;
     selectedProject: HostProjectListItem | null;
     selectedOptionId: string;
     triggerLabel: string;
@@ -151,7 +162,8 @@ function useProjectPicker(
   project: NewWorkspaceFormProps["project"],
   isPending: boolean,
 ): { renderOption: RenderOption; footer: ReactNode } {
-  const { projectByOptionId, iconDataByProjectViewKey, selectedServerId } = project;
+  const { projectByOptionId, iconDataByProjectViewKey, loadIconsInRows, selectedServerId } =
+    project;
   const { supportsWorkspaceMultiplicity, onAddProject } = project;
   const renderOption = useCallback<RenderOption>(
     (row) => {
@@ -160,6 +172,7 @@ function useProjectPicker(
         <ProjectOption
           {...row}
           project={item}
+          loadIconInRow={loadIconsInRows}
           iconDataUri={item ? (iconDataByProjectViewKey.get(item.viewKey) ?? null) : null}
           selectedServerId={selectedServerId}
           disabled={isPending || !item || !isProjectSelectable(item, supportsWorkspaceMultiplicity)}
@@ -168,6 +181,7 @@ function useProjectPicker(
     },
     [
       iconDataByProjectViewKey,
+      loadIconsInRows,
       isPending,
       projectByOptionId,
       selectedServerId,
@@ -238,11 +252,24 @@ function useWorktreePicker(isolation: NewWorkspaceFormProps["isolation"], isPend
   const { existingWorktrees, existingWorktreePath, onChooseExistingWorktree } = isolation;
   const anchorRef = useRef<View>(null);
   const [openState, setOpenState] = useState(false);
-  const selected = existingWorktrees.find((worktree) => worktree.path === existingWorktreePath);
-  const options = useMemo<ComboboxOption[]>(
-    () => existingWorktrees.map((worktree) => ({ id: worktree.path, label: worktree.name })),
-    [existingWorktrees],
+  const selected = useMemo(
+    () =>
+      existingWorktreePath
+        ? existingWorktrees.find((worktree) => worktree.path === existingWorktreePath)
+        : undefined,
+    [existingWorktreePath, existingWorktrees],
   );
+  const { options, worktreeByPath } = useMemo(() => {
+    const worktreeOptions: ComboboxOption[] = [];
+    const lookup = new Map<string, ExistingWorktree>();
+    if (openState) {
+      for (const worktree of existingWorktrees) {
+        worktreeOptions.push({ id: worktree.path, label: worktree.name });
+        if (!lookup.has(worktree.path)) lookup.set(worktree.path, worktree);
+      }
+    }
+    return { options: worktreeOptions, worktreeByPath: lookup };
+  }, [existingWorktrees, openState]);
   const open = useCallback(() => setOpenState(true), []);
   const onSelect = useCallback(
     (path: string) => {
@@ -253,13 +280,9 @@ function useWorktreePicker(isolation: NewWorkspaceFormProps["isolation"], isPend
   );
   const renderOption = useCallback<RenderOption>(
     (row) => (
-      <WorktreeOption
-        {...row}
-        worktree={existingWorktrees.find((worktree) => worktree.path === row.option.id)}
-        disabled={isPending}
-      />
+      <WorktreeOption {...row} worktree={worktreeByPath.get(row.option.id)} disabled={isPending} />
     ),
-    [existingWorktrees, isPending],
+    [isPending, worktreeByPath],
   );
   return {
     anchorRef,
@@ -303,9 +326,17 @@ function useRefPicker(base: NewWorkspaceFormProps["base"], isPending: boolean) {
   const options = useMemo(() => {
     // Wait for the initial branch list instead of painting a lone base row at index 0 that
     // jumps down the moment newer branches arrive; the trigger already names the current base.
-    if (list === "branch" && base.isBranchesLoading) return [];
+    if (!base.openState || (list === "branch" && base.isBranchesLoading)) return [];
     return refListOptions({ options: allOptions, itemById, selectedOptionId, kind: list, action });
-  }, [action, allOptions, base.isBranchesLoading, itemById, list, selectedOptionId]);
+  }, [
+    action,
+    allOptions,
+    base.isBranchesLoading,
+    base.openState,
+    itemById,
+    list,
+    selectedOptionId,
+  ]);
   // Opens on the list the current pick is in.
   const open = useCallback(() => {
     setList(refListOf(selectedItem));
@@ -542,7 +573,7 @@ export function useNewWorkspaceForm(props: NewWorkspaceFormProps): ReactElement 
 
   const pickers = (
     <>
-      <Combobox
+      <DeferredPicker
         options={project.options}
         value={project.selectedOptionId}
         onSelect={project.onSelect}
@@ -553,13 +584,14 @@ export function useNewWorkspaceForm(props: NewWorkspaceFormProps): ReactElement 
         onOpenChange={project.onOpenChange}
         desktopPlacement="bottom-start"
         desktopMinWidth={360}
+        virtualizeDesktopOptions
         anchorRef={project.anchorRef}
         restoreFocusRef={restoreFocusRef}
         emptyText="No projects available."
         renderOption={projectPicker.renderOption}
         footer={projectPicker.footer}
       />
-      <Combobox
+      <DeferredPicker
         options={isolationPicker.options}
         value={choice}
         onSelect={isolationPicker.onSelect}
@@ -573,7 +605,7 @@ export function useNewWorkspaceForm(props: NewWorkspaceFormProps): ReactElement 
         desktopMinWidth={280}
         renderOption={isolationPicker.renderOption}
       />
-      <Combobox
+      <DeferredPicker
         options={refPicker.options}
         value={base.selectedOptionId}
         onSelect={refPicker.onSelect}
@@ -592,7 +624,7 @@ export function useNewWorkspaceForm(props: NewWorkspaceFormProps): ReactElement 
         toolbar={refPicker.toolbar}
         renderOption={refPicker.renderOption}
       />
-      <Combobox
+      <DeferredPicker
         options={worktreePicker.options}
         value={worktreePicker.selected?.path ?? ""}
         onSelect={worktreePicker.onSelect}

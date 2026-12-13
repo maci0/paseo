@@ -1,4 +1,5 @@
 import { ClipboardAddon } from "@xterm/addon-clipboard";
+import { emitTerminalStage } from "@getpaseo/client/internal/terminal-probe";
 import { FitAddon } from "@xterm/addon-fit";
 import { ImageAddon } from "@xterm/addon-image";
 import { SearchAddon } from "@xterm/addon-search";
@@ -195,6 +196,35 @@ export interface TerminalClipboard {
   writeText(text: string): Promise<void>;
 }
 
+function isBunDesktop(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    Boolean((window as { __PASEO_BUN_DESKTOP__?: boolean }).__PASEO_BUN_DESKTOP__)
+  );
+}
+
+async function readDesktopClipboardText(): Promise<string> {
+  const response = await fetch("/__paseo_ui/clipboard", {
+    headers: { "x-paseo-clipboard": "1" },
+  });
+  if (!response.ok) throw new Error("Desktop clipboard read failed");
+  const payload = (await response.json()) as { text?: unknown };
+  if (typeof payload.text !== "string") throw new Error("Invalid desktop clipboard payload");
+  return payload.text;
+}
+
+async function writeDesktopClipboardText(text: string): Promise<void> {
+  const response = await fetch("/__paseo_ui/clipboard", {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "x-paseo-clipboard": "1",
+    },
+    body: JSON.stringify({ text }),
+  });
+  if (!response.ok) throw new Error("Desktop clipboard write failed");
+}
+
 function getBrowserClipboard(): Clipboard | undefined {
   return typeof navigator !== "undefined" ? navigator.clipboard : undefined;
 }
@@ -204,10 +234,29 @@ function rejectUnavailableClipboard(): Promise<never> {
 }
 
 const browserClipboard: TerminalClipboard = {
-  isAvailable: () => !!getBrowserClipboard(),
-  readText: () => getBrowserClipboard()?.readText() ?? rejectUnavailableClipboard(),
+  isAvailable: () => isBunDesktop() || !!getBrowserClipboard(),
+  readText: async () => {
+    if (isBunDesktop()) {
+      try {
+        return await readDesktopClipboardText();
+      } catch {
+        // Fall through to the browser Clipboard API.
+      }
+    }
+    return getBrowserClipboard()?.readText() ?? rejectUnavailableClipboard();
+  },
   read: () => getBrowserClipboard()?.read() ?? rejectUnavailableClipboard(),
-  writeText: (text) => getBrowserClipboard()?.writeText(text) ?? rejectUnavailableClipboard(),
+  writeText: async (text) => {
+    if (isBunDesktop()) {
+      try {
+        await writeDesktopClipboardText(text);
+        return;
+      } catch {
+        // Fall through to the browser Clipboard API.
+      }
+    }
+    return getBrowserClipboard()?.writeText(text) ?? rejectUnavailableClipboard();
+  },
 };
 
 async function readClipboardImage(clipboard: TerminalClipboard): Promise<TerminalFile | null> {
@@ -262,6 +311,7 @@ export class TerminalEmulatorRuntime {
   private searchAddon: SearchAddon | null = null;
   private findResult = { resultIndex: -1, resultCount: 0 };
   private findQuery = "";
+  private lastProgrammaticPasteAt = 0;
   private findOutputAnchor: IMarker | undefined;
   private findWidgetSize = { width: 0, height: 0 };
 
@@ -306,6 +356,10 @@ export class TerminalEmulatorRuntime {
   private lastSize: { rows: number; cols: number } | null = null;
   private cleanup: (() => void) | null = null;
   private outputOperations: TerminalOutputOperation[] = [];
+  // Head cursor into outputOperations: shifting out of the front re-copies every
+  // queued op per drain under burst. Ops before the cursor are already consumed;
+  // the array resets when the cursor catches the tail.
+  private outputOperationHead = 0;
   private inFlightOutputOperation: TerminalOutputOperation | null = null;
   private inFlightOutputOperationTimeout: ReturnType<typeof setTimeout> | null = null;
   // Plain writes are submitted to xterm without waiting, so their onCommitted callbacks are
@@ -400,11 +454,32 @@ export class TerminalEmulatorRuntime {
       if (
         !this.options.isMac &&
         event.ctrlKey &&
-        !event.shiftKey &&
         !event.altKey &&
         !event.metaKey
       ) {
         return !this.handleCtrlClipboardShortcut(terminal, event);
+      }
+
+      if (
+        this.options.isMac &&
+        isBunDesktop() &&
+        event.metaKey &&
+        !event.ctrlKey &&
+        !event.altKey &&
+        !event.shiftKey
+      ) {
+        const key = event.key.toLowerCase();
+        if (key === "c" && terminal.hasSelection()) {
+          event.preventDefault();
+          void this.clipboard.writeText(terminal.getSelection()).catch(() => undefined);
+          return false;
+        }
+        if (key === "v") {
+          event.preventDefault();
+          this.lastProgrammaticPasteAt = Date.now();
+          this.pasteClipboard(terminal);
+          return false;
+        }
       }
 
       if (this.maybeSendMacEditingShortcut(terminal, event)) {
@@ -463,18 +538,23 @@ export class TerminalEmulatorRuntime {
     // copy/paste events still fire and xterm handles them, so leave the default action.
     const clipboardAvailable = this.clipboard.isAvailable?.() ?? true;
 
-    // Ctrl+C: copy selection to clipboard if text is selected, otherwise let xterm send SIGINT
-    if (key === "c" && terminal.hasSelection()) {
-      if (clipboardAvailable) {
-        void this.clipboard.writeText(terminal.getSelection());
+    // Ctrl+C / Ctrl+Shift+C: copy selection to clipboard if text is selected.
+    // Plain Ctrl+C without a selection still sends SIGINT; Ctrl+Shift+C without a selection is a no-op.
+    if (key === "c" && (terminal.hasSelection() || event.shiftKey)) {
+      if (terminal.hasSelection() && clipboardAvailable) {
+        if (event.shiftKey || isBunDesktop()) {
+          event.preventDefault();
+        }
+        void this.clipboard.writeText(terminal.getSelection()).catch(() => undefined);
       }
       return true;
     }
 
-    // Ctrl+V: paste clipboard text, or the clipboard image when there is no text
+    // Ctrl+V / Ctrl+Shift+V: paste clipboard text, or the clipboard image when there is no text
     if (key === "v") {
       if (clipboardAvailable) {
         event.preventDefault();
+        this.lastProgrammaticPasteAt = Date.now();
         this.pasteClipboard(terminal);
       }
       return true;
@@ -777,9 +857,26 @@ export class TerminalEmulatorRuntime {
 
     this.attachKeyEventHandler(terminal);
 
+    const copyHandler = (event: ClipboardEvent): void => {
+      if (!terminal.hasSelection()) return;
+      const selected = terminal.getSelection();
+      if (!selected) return;
+      event.clipboardData?.setData("text/plain", selected);
+      event.preventDefault();
+      if (isBunDesktop()) {
+        void this.clipboard.writeText(selected).catch(() => undefined);
+      }
+    };
+    input.host.addEventListener("copy", copyHandler, true);
+
     // Cmd+V and context-menu paste arrive as DOM paste events. Take file-only
     // pastes before xterm's own listener consumes them as empty text.
     const filePasteHandler = (event: ClipboardEvent): void => {
+      if (Date.now() - this.lastProgrammaticPasteAt < 50) {
+        event.preventDefault();
+        event.stopPropagation();
+        return;
+      }
       const onFilePaste = this.callbacks.onFilePaste;
       const file = findFileOnlyPaste(event.clipboardData);
       if (!onFilePaste || !file) {
@@ -891,6 +988,7 @@ export class TerminalEmulatorRuntime {
         fontSet?.removeEventListener?.("loadingdone", fontReadyHandler);
       },
       removeFilePasteListener: () => {
+        input.host.removeEventListener("copy", copyHandler, true);
         input.host.removeEventListener("paste", filePasteHandler, true);
       },
       removeMiddleClickListeners: () => {
@@ -957,6 +1055,10 @@ export class TerminalEmulatorRuntime {
       suppressInput: input.suppressInput ?? false,
       ...(input.onCommitted ? { onCommitted: input.onCommitted } : {}),
     });
+    emitTerminalStage(
+      "runtime-write-enqueued",
+      this.outputOperations.length - this.outputOperationHead,
+    );
     this.processOutputQueue();
   }
 
@@ -1149,7 +1251,10 @@ export class TerminalEmulatorRuntime {
     if (inFlightOperation?.onCommitted) {
       inFlightOperation.onCommitted();
     }
-    const pendingOperations = this.outputOperations.splice(0, this.outputOperations.length);
+    // Consumed ops sit before outputOperationHead; only the queued tail is pending.
+    const pendingOperations = this.outputOperations.slice(this.outputOperationHead);
+    this.outputOperations = [];
+    this.outputOperationHead = 0;
     for (const operation of pendingOperations) {
       operation.onCommitted?.();
     }
@@ -1198,17 +1303,35 @@ export class TerminalEmulatorRuntime {
     // Fast path: drain contiguous plain writes back-to-back without waiting for each
     // write's completion callback. xterm buffers internally and parses in submission
     // order, so serializing one frame per parse tick only adds latency under burst.
-    while (this.outputOperations[0] && !this.isBarrierOperation(this.outputOperations[0])) {
-      const writeOperation = this.outputOperations.shift();
-      if (!writeOperation) {
-        break;
-      }
+    // The cursor is re-read every iteration: submitWrite can re-enter write(), which
+    // drains from the same cursor.
+    if (this.outputOperationHead >= 1024) {
+      this.outputOperations = this.outputOperations.slice(this.outputOperationHead);
+      this.outputOperationHead = 0;
+    }
+    while (
+      this.outputOperationHead < this.outputOperations.length &&
+      !this.isBarrierOperation(this.outputOperations[this.outputOperationHead])
+    ) {
+      const writeOperation = this.outputOperations[this.outputOperationHead];
+      this.outputOperations[this.outputOperationHead] =
+        undefined as unknown as TerminalOutputOperation;
+      this.outputOperationHead += 1;
       this.submitWrite(terminal, writeOperation);
     }
 
-    const operation = this.outputOperations.shift();
-    if (!operation) {
+    if (this.outputOperationHead >= this.outputOperations.length) {
+      this.outputOperations.length = 0;
+      this.outputOperationHead = 0;
       return;
+    }
+    const operation = this.outputOperations[this.outputOperationHead];
+    this.outputOperations[this.outputOperationHead] =
+      undefined as unknown as TerminalOutputOperation;
+    this.outputOperationHead += 1;
+    if (this.outputOperationHead >= this.outputOperations.length) {
+      this.outputOperations.length = 0;
+      this.outputOperationHead = 0;
     }
 
     // The next op is a barrier. Before clear()/reset()/resize() touches the terminal, any
@@ -1252,13 +1375,16 @@ export class TerminalEmulatorRuntime {
     }
     this.hasUngatedWrites = true;
     const onCommitted = operation.onCommitted;
+    emitTerminalStage("runtime-operation-start");
     const commit = () => {
       if (!this.pendingWriteCommits.delete(commit)) {
         return;
       }
+      emitTerminalStage("runtime-xterm-committed");
       onCommitted?.();
     };
     this.pendingWriteCommits.add(commit);
+    emitTerminalStage("runtime-xterm-write");
     try {
       terminal.write(operation.data, commit);
     } catch {
@@ -1351,7 +1477,9 @@ export class TerminalEmulatorRuntime {
     }, OUTPUT_OPERATION_TIMEOUT_MS);
 
     try {
+      emitTerminalStage("runtime-xterm-write");
       terminal.write(data, () => {
+        emitTerminalStage("runtime-xterm-committed");
         finalizeOperation(operation);
       });
     } catch {
