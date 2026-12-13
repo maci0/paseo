@@ -25,6 +25,7 @@ import {
   WORKSPACE_GIT_WATCHER_SUBSCRIBE_TIMEOUT_MS,
   WorkspaceGitServiceImpl,
   computeBackgroundGitFetchDelayMs,
+  sameWorkspaceGitRuntimeSnapshot,
   type WorkspaceGitRuntimeSnapshot,
   workspaceFolderExists,
 } from "./workspace-git-service.js";
@@ -4670,5 +4671,414 @@ describe("PriorityConcurrencyLimit", () => {
     const baselineResult = await runWorkload(new BaselinePriorityConcurrencyLimit<string>(4));
     const optimizedResult = await runWorkload(new PriorityConcurrencyLimit<string>(4));
     expect(optimizedResult).toEqual(baselineResult);
+  });
+});
+
+describe("sameWorkspaceGitRuntimeSnapshot", () => {
+  function createRichSnapshot(): WorkspaceGitRuntimeSnapshot {
+    return {
+      cwd: REPO_CWD,
+      git: {
+        isGit: true,
+        repoRoot: REPO_CWD,
+        mainRepoRoot: REPO_CWD,
+        currentBranch: "feat/perf",
+        headSha: "abc1234567890",
+        remoteUrl: "git@github.com:org/repo.git",
+        isPaseoOwnedWorktree: true,
+        isDirty: true,
+        baseRef: "origin/main",
+        baseRefExact: "refs/remotes/origin/main",
+        comparisonBaseRef: "origin/main",
+        defaultBaseRef: "origin/main",
+        baseRefBranch: {
+          remote: "origin",
+          branch: "main",
+          isCurrent: false,
+        },
+        aheadBehind: { ahead: 3, behind: 1 },
+        upstreamRef: "origin/feat/perf",
+        aheadOfOrigin: 2,
+        behindOfOrigin: 0,
+        upstreamState: "tracked",
+        hasRemote: true,
+        pullRemote: "origin",
+        pushRemote: "origin",
+        firstPushRemote: "origin",
+        diffStat: { additions: 42, deletions: 7 },
+      },
+      forge: {
+        featuresEnabled: true,
+        authState: "authenticated",
+        forge: "github",
+        pullRequest: {
+          number: 123,
+          repoOwner: "org",
+          repoName: "repo",
+          projectPath: "org/repo",
+          url: "https://github.com/org/repo/pull/123",
+          title: "Improve snapshot dedup",
+          state: "OPEN",
+          baseRefName: "main",
+          headRefName: "feat/perf",
+          headSha: "abc1234567890",
+          isMerged: false,
+          isDraft: false,
+          mergeable: "MERGEABLE",
+          checks: [
+            {
+              name: "unit-tests",
+              status: "success",
+              url: "https://github.com/org/repo/runs/1",
+              workflow: "CI",
+              duration: "1m 12s",
+              checkRunId: 1001,
+              workflowRunId: 2001,
+              traits: ["required", "linux"],
+            },
+            {
+              name: "lint",
+              status: "pending",
+              url: null,
+            },
+          ],
+          checksStatus: "pending",
+          reviewDecision: "approved",
+          forgeSpecific: {
+            forge: "github",
+            mergeStateStatus: "CLEAN",
+            autoMergeRequest: {
+              enabledAt: "2026-01-01T00:00:00Z",
+              mergeMethod: "SQUASH",
+              enabledBy: "alice",
+            },
+            labels: ["perf", "server"],
+          },
+        },
+        error: { message: "transient warning" },
+      },
+      forgeWeb: {
+        host: "github.com",
+        referenceRepository: "upstream/repo",
+      },
+    };
+  }
+
+  function expectMatchesJsonStringify(
+    a: WorkspaceGitRuntimeSnapshot,
+    b: WorkspaceGitRuntimeSnapshot,
+    label: string,
+  ): void {
+    const expected = JSON.stringify(a) === JSON.stringify(b);
+    expect(sameWorkspaceGitRuntimeSnapshot(a, b), `forward: ${label}`).toBe(expected);
+    expect(sameWorkspaceGitRuntimeSnapshot(b, a), `reverse: ${label}`).toBe(expected);
+  }
+
+  test("returns true for same reference and deep clones", () => {
+    const a = createRichSnapshot();
+    const b = createRichSnapshot();
+    expect(sameWorkspaceGitRuntimeSnapshot(a, a)).toBe(true);
+    expect(sameWorkspaceGitRuntimeSnapshot(a, b)).toBe(true);
+    expectMatchesJsonStringify(a, b, "deep clone");
+  });
+
+  test("matches JSON.stringify for undefined vs omitted keys and null distinctions", () => {
+    const omitted: WorkspaceGitRuntimeSnapshot = {
+      cwd: REPO_CWD,
+      git: {
+        isGit: true,
+        repoRoot: REPO_CWD,
+        mainRepoRoot: REPO_CWD,
+        currentBranch: "main",
+        remoteUrl: null,
+        isPaseoOwnedWorktree: false,
+        isDirty: false,
+        baseRef: null,
+        defaultBaseRef: null,
+        baseRefBranch: null,
+        aheadBehind: null,
+        upstreamRef: null,
+        aheadOfOrigin: null,
+        behindOfOrigin: null,
+        upstreamState: "none",
+        hasRemote: false,
+        pullRemote: null,
+        pushRemote: null,
+        firstPushRemote: null,
+        diffStat: null,
+      },
+      forge: {
+        featuresEnabled: false,
+        authState: "no_remote",
+        pullRequest: {
+          url: "https://github.com/org/repo/pull/1",
+          title: "PR",
+          state: "OPEN",
+          baseRefName: "main",
+          headRefName: "feat",
+          isMerged: false,
+          forgeSpecific: { forge: "github" },
+        },
+        error: null,
+      },
+    };
+
+    const explicitUndefined: WorkspaceGitRuntimeSnapshot = {
+      cwd: REPO_CWD,
+      git: {
+        ...omitted.git,
+        headSha: undefined,
+        baseRefExact: undefined,
+        comparisonBaseRef: undefined,
+      },
+      forge: {
+        ...omitted.forge,
+        forge: undefined,
+        pullRequest: {
+          ...omitted.forge.pullRequest!,
+          number: undefined,
+          repoOwner: undefined,
+          repoName: undefined,
+          projectPath: undefined,
+          headSha: undefined,
+          isDraft: undefined,
+          mergeable: undefined,
+          checks: undefined,
+          checksStatus: undefined,
+          reviewDecision: undefined,
+          forgeSpecific: { forge: "github", extra: undefined },
+        },
+      },
+      forgeWeb: undefined,
+    };
+
+    expectMatchesJsonStringify(omitted, explicitUndefined, "omitted vs explicit undefined");
+    expect(sameWorkspaceGitRuntimeSnapshot(omitted, explicitUndefined)).toBe(true);
+
+    const nullVsUndefinedCases: Array<[string, WorkspaceGitRuntimeSnapshot]> = [
+      [
+        "git.baseRefExact null vs undefined",
+        { ...omitted, git: { ...omitted.git, baseRefExact: null } },
+      ],
+      [
+        "git.comparisonBaseRef null vs undefined",
+        { ...omitted, git: { ...omitted.git, comparisonBaseRef: null } },
+      ],
+      [
+        "forge.forge empty string vs undefined",
+        { ...omitted, forge: { ...omitted.forge, forge: "" } },
+      ],
+      [
+        "pr.checks empty array vs undefined",
+        {
+          ...omitted,
+          forge: {
+            ...omitted.forge,
+            pullRequest: { ...omitted.forge.pullRequest!, checks: [] },
+          },
+        },
+      ],
+      [
+        "pr.reviewDecision null vs undefined",
+        {
+          ...omitted,
+          forge: {
+            ...omitted.forge,
+            pullRequest: { ...omitted.forge.pullRequest!, reviewDecision: null },
+          },
+        },
+      ],
+      [
+        "pr.isDraft false vs undefined",
+        {
+          ...omitted,
+          forge: {
+            ...omitted.forge,
+            pullRequest: { ...omitted.forge.pullRequest!, isDraft: false },
+          },
+        },
+      ],
+      [
+        "pr.forgeSpecific extra null vs omitted",
+        {
+          ...omitted,
+          forge: {
+            ...omitted.forge,
+            pullRequest: {
+              ...omitted.forge.pullRequest!,
+              forgeSpecific: { forge: "github", extra: null },
+            },
+          },
+        },
+      ],
+      [
+        "forgeWeb.referenceRepository omitted vs explicit undefined",
+        {
+          ...omitted,
+          forgeWeb: { host: "github.com" },
+        },
+      ],
+    ];
+
+    for (const [label, variant] of nullVsUndefinedCases) {
+      expectMatchesJsonStringify(omitted, variant, label);
+    }
+
+    const webOmitted: WorkspaceGitRuntimeSnapshot = {
+      ...omitted,
+      forgeWeb: { host: "github.com" },
+    };
+    const webExplicitUndef: WorkspaceGitRuntimeSnapshot = {
+      ...omitted,
+      forgeWeb: { host: "github.com", referenceRepository: undefined },
+    };
+    expectMatchesJsonStringify(
+      webOmitted,
+      webExplicitUndef,
+      "forgeWeb.referenceRepository omitted vs undefined",
+    );
+    expect(sameWorkspaceGitRuntimeSnapshot(webOmitted, webExplicitUndef)).toBe(true);
+
+    const checkTraitsOmitted = createRichSnapshot();
+    delete checkTraitsOmitted.forge.pullRequest!.checks![0]!.traits;
+    const checkTraitsUndef = createRichSnapshot();
+    checkTraitsUndef.forge.pullRequest!.checks![0]!.traits = undefined;
+    const checkTraitsEmpty = createRichSnapshot();
+    checkTraitsEmpty.forge.pullRequest!.checks![0]!.traits = [];
+    expectMatchesJsonStringify(checkTraitsOmitted, checkTraitsUndef, "traits omitted vs undefined");
+    expectMatchesJsonStringify(checkTraitsOmitted, checkTraitsEmpty, "traits omitted vs empty");
+  });
+
+  test("matches JSON.stringify for non-finite numbers and forgeSpecific edge values", () => {
+    const base = createRichSnapshot();
+    const withNaN = createRichSnapshot();
+    withNaN.git.aheadOfOrigin = Number.NaN;
+    const withNull = createRichSnapshot();
+    withNull.git.aheadOfOrigin = null;
+    expectMatchesJsonStringify(withNaN, withNull, "aheadOfOrigin NaN vs null");
+    expect(sameWorkspaceGitRuntimeSnapshot(withNaN, withNull)).toBe(true);
+
+    const prNumNaN = createRichSnapshot();
+    prNumNaN.forge.pullRequest!.number = Number.NaN;
+    const prNumInf = createRichSnapshot();
+    prNumInf.forge.pullRequest!.number = Number.POSITIVE_INFINITY;
+    const prNumUndef = createRichSnapshot();
+    prNumUndef.forge.pullRequest!.number = undefined;
+    expectMatchesJsonStringify(prNumNaN, prNumInf, "pr.number NaN vs Infinity");
+    expectMatchesJsonStringify(prNumNaN, prNumUndef, "pr.number NaN vs undefined");
+
+    const fsArrNull = createRichSnapshot();
+    fsArrNull.forge.pullRequest!.forgeSpecific = { forge: "github", arr: [null, 1] };
+    const fsArrUndef = createRichSnapshot();
+    fsArrUndef.forge.pullRequest!.forgeSpecific = {
+      forge: "github",
+      arr: [undefined, 1],
+    };
+    expectMatchesJsonStringify(fsArrNull, fsArrUndef, "forgeSpecific array null vs undefined");
+    expect(sameWorkspaceGitRuntimeSnapshot(fsArrNull, fsArrUndef)).toBe(true);
+    expectMatchesJsonStringify(base, fsArrNull, "forgeSpecific different shape");
+  });
+
+  test("detects every single-field mutation across all nested branches", () => {
+    const base = createRichSnapshot();
+
+    const mutators: Array<[string, (s: WorkspaceGitRuntimeSnapshot) => void]> = [
+      ["cwd", (s) => (s.cwd = "/other/repo")],
+      ["git.isGit", (s) => (s.git.isGit = false)],
+      ["git.repoRoot", (s) => (s.git.repoRoot = "/other")],
+      ["git.mainRepoRoot", (s) => (s.git.mainRepoRoot = "/other")],
+      ["git.currentBranch", (s) => (s.git.currentBranch = "main")],
+      ["git.headSha", (s) => (s.git.headSha = "def9876543210")],
+      ["git.headSha removed", (s) => delete s.git.headSha],
+      ["git.remoteUrl", (s) => (s.git.remoteUrl = "git@github.com:org/other.git")],
+      ["git.isPaseoOwnedWorktree", (s) => (s.git.isPaseoOwnedWorktree = false)],
+      ["git.isDirty", (s) => (s.git.isDirty = false)],
+      ["git.baseRef", (s) => (s.git.baseRef = "origin/develop")],
+      ["git.baseRefExact", (s) => (s.git.baseRefExact = "refs/heads/main")],
+      ["git.comparisonBaseRef", (s) => (s.git.comparisonBaseRef = "origin/develop")],
+      ["git.defaultBaseRef", (s) => (s.git.defaultBaseRef = "origin/master")],
+      ["git.baseRefBranch null", (s) => (s.git.baseRefBranch = null)],
+      ["git.baseRefBranch.remote", (s) => (s.git.baseRefBranch!.remote = "upstream")],
+      ["git.baseRefBranch.branch", (s) => (s.git.baseRefBranch!.branch = "develop")],
+      ["git.baseRefBranch.isCurrent", (s) => (s.git.baseRefBranch!.isCurrent = true)],
+      ["git.aheadBehind null", (s) => (s.git.aheadBehind = null)],
+      ["git.aheadBehind.ahead", (s) => (s.git.aheadBehind!.ahead = 4)],
+      ["git.aheadBehind.behind", (s) => (s.git.aheadBehind!.behind = 2)],
+      ["git.upstreamRef", (s) => (s.git.upstreamRef = "origin/other")],
+      ["git.aheadOfOrigin", (s) => (s.git.aheadOfOrigin = 3)],
+      ["git.behindOfOrigin", (s) => (s.git.behindOfOrigin = 1)],
+      ["git.upstreamState", (s) => (s.git.upstreamState = "gone")],
+      ["git.hasRemote", (s) => (s.git.hasRemote = false)],
+      ["git.pullRemote", (s) => (s.git.pullRemote = "upstream")],
+      ["git.pushRemote", (s) => (s.git.pushRemote = "upstream")],
+      ["git.firstPushRemote", (s) => (s.git.firstPushRemote = "upstream")],
+      ["git.diffStat null", (s) => (s.git.diffStat = null)],
+      ["git.diffStat.additions", (s) => (s.git.diffStat!.additions = 43)],
+      ["git.diffStat.deletions", (s) => (s.git.diffStat!.deletions = 8)],
+      ["forge.featuresEnabled", (s) => (s.forge.featuresEnabled = false)],
+      ["forge.authState", (s) => (s.forge.authState = "unauthenticated")],
+      ["forge.forge", (s) => (s.forge.forge = "gitlab")],
+      ["forge.error null", (s) => (s.forge.error = null)],
+      ["forge.error.message", (s) => (s.forge.error!.message = "other error")],
+      ["forge.pullRequest null", (s) => (s.forge.pullRequest = null)],
+      ["pr.number", (s) => (s.forge.pullRequest!.number = 124)],
+      ["pr.repoOwner", (s) => (s.forge.pullRequest!.repoOwner = "other")],
+      ["pr.repoName", (s) => (s.forge.pullRequest!.repoName = "other")],
+      ["pr.projectPath", (s) => (s.forge.pullRequest!.projectPath = "other/repo")],
+      ["pr.url", (s) => (s.forge.pullRequest!.url = "https://github.com/org/repo/pull/124")],
+      ["pr.title", (s) => (s.forge.pullRequest!.title = "Updated title")],
+      ["pr.state", (s) => (s.forge.pullRequest!.state = "MERGED")],
+      ["pr.baseRefName", (s) => (s.forge.pullRequest!.baseRefName = "develop")],
+      ["pr.headRefName", (s) => (s.forge.pullRequest!.headRefName = "feat/other")],
+      ["pr.headSha", (s) => (s.forge.pullRequest!.headSha = "fff000")],
+      ["pr.isMerged", (s) => (s.forge.pullRequest!.isMerged = true)],
+      ["pr.isDraft", (s) => (s.forge.pullRequest!.isDraft = true)],
+      ["pr.mergeable", (s) => (s.forge.pullRequest!.mergeable = "CONFLICTING")],
+      ["pr.checksStatus", (s) => (s.forge.pullRequest!.checksStatus = "success")],
+      ["pr.reviewDecision", (s) => (s.forge.pullRequest!.reviewDecision = "changes_requested")],
+      ["pr.checks length", (s) => s.forge.pullRequest!.checks!.pop()],
+      ["pr.checks[0].name", (s) => (s.forge.pullRequest!.checks![0]!.name = "other")],
+      ["pr.checks[0].status", (s) => (s.forge.pullRequest!.checks![0]!.status = "failure")],
+      [
+        "pr.checks[0].url",
+        (s) => (s.forge.pullRequest!.checks![0]!.url = "https://github.com/org/repo/runs/2"),
+      ],
+      ["pr.checks[0].workflow", (s) => (s.forge.pullRequest!.checks![0]!.workflow = "Release")],
+      ["pr.checks[0].duration", (s) => (s.forge.pullRequest!.checks![0]!.duration = "2m 00s")],
+      ["pr.checks[0].checkRunId", (s) => (s.forge.pullRequest!.checks![0]!.checkRunId = 1002)],
+      [
+        "pr.checks[0].workflowRunId",
+        (s) => (s.forge.pullRequest!.checks![0]!.workflowRunId = 2002),
+      ],
+      ["pr.checks[0].traits element", (s) => (s.forge.pullRequest!.checks![0]!.traits![1] = "mac")],
+      ["pr.checks[0].traits length", (s) => s.forge.pullRequest!.checks![0]!.traits!.push("fast")],
+      ["pr.forgeSpecific removed", (s) => delete s.forge.pullRequest!.forgeSpecific],
+      [
+        "pr.forgeSpecific top-level field",
+        (s) => (s.forge.pullRequest!.forgeSpecific!.mergeStateStatus = "BLOCKED"),
+      ],
+      [
+        "pr.forgeSpecific nested object field",
+        (s) =>
+          ((
+            s.forge.pullRequest!.forgeSpecific!.autoMergeRequest as Record<string, unknown>
+          ).mergeMethod = "REBASE"),
+      ],
+      [
+        "pr.forgeSpecific array element",
+        (s) => ((s.forge.pullRequest!.forgeSpecific!.labels as string[])[0] = "bug"),
+      ],
+      ["pr.forgeSpecific extra key", (s) => (s.forge.pullRequest!.forgeSpecific!.extraFlag = true)],
+      ["forgeWeb removed", (s) => delete s.forgeWeb],
+      ["forgeWeb.host", (s) => (s.forgeWeb!.host = "gitlab.com")],
+      ["forgeWeb.referenceRepository", (s) => (s.forgeWeb!.referenceRepository = "other/repo")],
+    ];
+
+    for (const [label, mutate] of mutators) {
+      const mutated = createRichSnapshot();
+      mutate(mutated);
+      expect(sameWorkspaceGitRuntimeSnapshot(base, mutated), `should detect ${label}`).toBe(false);
+      expectMatchesJsonStringify(base, mutated, label);
+    }
   });
 });
