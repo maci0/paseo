@@ -122,11 +122,26 @@ export function recordRowHeight(
 ): ReadonlyMap<string, number> {
   const previous = heights.get(measured.workspaceKey);
   if (previous === measured.height) return heights;
-  const kept =
-    previous === undefined
-      ? heights
-      : new Map([...heights].filter(([key]) => rendered.includes(key)));
-  return new Map(kept).set(measured.workspaceKey, measured.height);
+  if (previous === undefined) {
+    return new Map(heights).set(measured.workspaceKey, measured.height);
+  }
+  const next = new Map<string, number>();
+  if (rendered.length > 4) {
+    const renderedSet = new Set(rendered);
+    for (const [key, height] of heights) {
+      if (renderedSet.has(key)) {
+        next.set(key, height);
+      }
+    }
+  } else if (rendered.length > 0) {
+    for (const [key, height] of heights) {
+      if (rendered.includes(key)) {
+        next.set(key, height);
+      }
+    }
+  }
+  next.set(measured.workspaceKey, measured.height);
+  return next;
 }
 
 /** How tall the open group is with these rows, counting each at the tallest measured height. */

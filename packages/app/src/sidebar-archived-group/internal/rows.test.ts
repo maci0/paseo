@@ -283,4 +283,141 @@ describe("recordRowHeight", () => {
       ]),
     );
   });
+
+  it("returns the same map reference when the measured height is unchanged", () => {
+    const heights = measuredTall();
+
+    const next = recordRowHeight(
+      heights,
+      { workspaceKey: rendered[0], height: twoLineRow },
+      rendered,
+    );
+
+    expect(next).toBe(heights);
+  });
+
+  it("adds a new measurement at the end without pruning existing entries or mutating input", () => {
+    const initial = new Map<string, number>([
+      ["host:a", twoLineRow],
+      ["host:b", oneLineRow],
+    ]);
+
+    const next = recordRowHeight(initial, { workspaceKey: "host:c", height: twoLineRow }, [
+      "host:b",
+    ]);
+
+    expect(next).not.toBe(initial);
+    expect([...initial.entries()]).toEqual([
+      ["host:a", twoLineRow],
+      ["host:b", oneLineRow],
+    ]);
+    expect([...next.entries()]).toEqual([
+      ["host:a", twoLineRow],
+      ["host:b", oneLineRow],
+      ["host:c", twoLineRow],
+    ]);
+  });
+
+  it("preserves insertion order on height change when rendered has >4 entries", () => {
+    const heights = new Map<string, number>([
+      ["host:1", 40],
+      ["host:2", 40],
+      ["host:3", 40],
+      ["host:4", 40],
+      ["host:5", 40],
+      ["host:6", 40],
+      ["host:7", 40],
+    ]);
+    // 5 rendered keys in a different order than `heights` insertion order.
+    const manyRendered = ["host:6", "host:4", "host:2", "host:7", "host:1"];
+
+    const next = recordRowHeight(heights, { workspaceKey: "host:4", height: 56 }, manyRendered);
+
+    expect([...next.entries()]).toEqual([
+      ["host:1", 40],
+      ["host:2", 40],
+      ["host:4", 56],
+      ["host:6", 40],
+      ["host:7", 40],
+    ]);
+  });
+
+  it("appends the changed key at the end when it is no longer in rendered", () => {
+    const heights = new Map<string, number>([
+      ["host:1", 40],
+      ["host:2", 40],
+      ["host:3", 40],
+      ["host:4", 40],
+      ["host:5", 40],
+      ["host:6", 40],
+    ]);
+    const manyRendered = ["host:1", "host:3", "host:4", "host:5", "host:6"];
+
+    const next = recordRowHeight(heights, { workspaceKey: "host:2", height: 56 }, manyRendered);
+
+    expect([...next.entries()]).toEqual([
+      ["host:1", 40],
+      ["host:3", 40],
+      ["host:4", 40],
+      ["host:5", 40],
+      ["host:6", 40],
+      ["host:2", 56],
+    ]);
+  });
+
+  it("handles an empty rendered list on height change", () => {
+    const heights = new Map<string, number>([
+      ["host:1", 40],
+      ["host:2", 48],
+    ]);
+
+    const next = recordRowHeight(heights, { workspaceKey: "host:1", height: 56 }, []);
+
+    expect([...next.entries()]).toEqual([["host:1", 56]]);
+  });
+
+  it("matches baseline behavior and insertion order across boundary sizes", () => {
+    function baselineRecordRowHeight(
+      heights: ReadonlyMap<string, number>,
+      measured: { workspaceKey: string; height: number },
+      renderedKeys: readonly string[],
+    ): ReadonlyMap<string, number> {
+      const previous = heights.get(measured.workspaceKey);
+      if (previous === measured.height) return heights;
+      const kept =
+        previous === undefined
+          ? heights
+          : new Map([...heights].filter(([key]) => renderedKeys.includes(key)));
+      return new Map(kept).set(measured.workspaceKey, measured.height);
+    }
+
+    const baseHeights = new Map<string, number>(
+      Array.from({ length: 20 }, (_, i) => [`host:${i}`, 32 + (i % 3) * 8]),
+    );
+
+    const renderedCases: string[][] = [
+      [],
+      ["host:3"],
+      ["host:10", "host:2", "host:19", "host:5"],
+      ["host:10", "host:2", "host:19", "host:5", "host:0"],
+      ["host:15", "host:1", "host:1", "host:8", "host:12", "host:4", "host:18"],
+    ];
+
+    const measuredCases = [
+      { workspaceKey: "host:2", height: 32 + (2 % 3) * 8 }, // unchanged
+      { workspaceKey: "host:2", height: 64 }, // changed, in most rendered lists
+      { workspaceKey: "host:7", height: 64 }, // changed, not in rendered lists
+      { workspaceKey: "host:new", height: 44 }, // new measurement
+    ];
+
+    for (const renderedKeys of renderedCases) {
+      for (const measured of measuredCases) {
+        const expected = baselineRecordRowHeight(baseHeights, measured, renderedKeys);
+        const actual = recordRowHeight(baseHeights, measured, renderedKeys);
+
+        expect(actual === baseHeights).toBe(expected === baseHeights);
+        expect([...actual.entries()]).toEqual([...expected.entries()]);
+      }
+    }
+  });
 });
