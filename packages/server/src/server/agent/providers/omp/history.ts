@@ -16,8 +16,7 @@ import type { OmpAgentMessage } from "./rpc-types.js";
 import type { OmpRuntimeSession } from "./runtime.js";
 import { OMP_HISTORY_MAPPER_HOOKS } from "./history-hooks.js";
 import { formatOmpSubagentTitle } from "./subagent-title.js";
-import { mapOmpTodoPhases } from "./todo-mapper.js";
-import { OmpTodoPhaseSchema } from "./rpc-types.js";
+import { isOmpTodoPhaseArray, mapOmpTodoPhases } from "./todo-mapper.js";
 
 interface OmpSessionEntry {
   type?: string;
@@ -44,8 +43,8 @@ export async function readOmpHistoryTodoState(
     if (message?.role !== "toolResult" || message.toolName !== "todo") continue;
     const details = message.details;
     if (!details || typeof details !== "object") return null;
-    const phases = OmpTodoPhaseSchema.array().safeParse(Reflect.get(details, "phases"));
-    return phases.success ? mapOmpTodoPhases(phases.data) : null;
+    const phases = Reflect.get(details, "phases");
+    return isOmpTodoPhaseArray(phases) ? mapOmpTodoPhases(phases) : null;
   }
   return null;
 }
