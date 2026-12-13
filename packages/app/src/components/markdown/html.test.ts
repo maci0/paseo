@@ -470,4 +470,56 @@ describe("normalizeMarkdownHtml", () => {
     ).join("\n\n");
     expect(normalizeMarkdownHtml(richSections)).toBe(baselineNormalizeMarkdownHtml(richSections));
   });
+
+  it("matches baseline across CommonMark HTML block types, containers, inline code, links, and GFM tables", () => {
+    const edgeCases = [
+      "<pre>\n\n<b>bold</b>\n\n</script>\nafter",
+      "<SCRIPT>\nvar x = <b>1</b>;\n</SCRIPT>",
+      "<pre/>hello <b>world</b>",
+      "<!-->hello <b>world</b>",
+      "<!--->hello <b>world</b>",
+      "<!-- a -- b -->hello <b>world</b>",
+      '<?xml version="1.0"?>\n<b>ok</b>',
+      "<!DOCTYPE html>\n<b>ok</b>",
+      "<![CDATA[<b>not</b>]]>\n<b>yes</b>",
+      "para\n<div>block</div>\nafter",
+      'para\n<span class="x">\nstill para\n</span>',
+      '<span class="x">\ntype 7 block\n</span>\n\nafter',
+      '<a\nhref="https://example.com">multi\nline</a>',
+      "\\<b>escaped</b> and \\\\<b>not escaped</b>",
+      "<https://example.com/`a`> and <b>bold</b>",
+      "<user@example.com> and <b>bold</b>",
+      "Array<T> and Map<K, V>",
+      "`<div>` and `` `<div>` `` and `foo\n<div>\nbar`",
+      "unclosed `<div>`? no: `<div>",
+      "\\`<div>`",
+      "`\\`<div>`",
+      "    <div>indented code</div>\n\n    <b>still indented</b>",
+      "-     <div>5 spaces after marker</div>\n- <div>in list</div>",
+      "> <div>\n> hello <b>world</b>\n> </div>\noutside <b>ok</b>",
+      "- <div>\n  hello <b>world</b>\n  </div>\n\noutside <b>ok</b>",
+      "- <div>\noutside <b>ok</b>",
+      "# Heading <b>bold</b>\n\nSub <em>em</em>\n===",
+      "[link](<https://example.com>) and [link2](<tag>)",
+      '[link](https://example.com "<b>title</b>")',
+      '[link](https://example.com "`<b>`")',
+      "[ref]: <tag>\n\n[ref]",
+      "<details><summary><h3>Title</h3>\n\n<p>Sub</p></summary>\nBody\n</details>",
+      '<a href="https://a.com?x=1&amp;y=2">link</a>',
+      "<a href='single' href=\"dup\">link</a>",
+      '<img src="a.png" alt="x &quot;y&quot; [z]">',
+      "Para\n| A | B |\n| - | - |\n| 1<br>2 | 3 |",
+      "| A \\| B | C |\n| - | - |\n| 1<br>2 | 3 |",
+      "> | A | B |\n> | - | - |\n> | 1<br>2 | 3 |",
+      "- | A | B |\n  | - | - |\n  | 1<br>2 | 3 |",
+      "```\n| A | B |\n| - | - |\n| 1<br>2 | 3 |\n```\nOutside<br>line",
+      "<div>first</div>\r\n<p>second<br>third</p>\r\n\r\n| A | B |\r\n| - | - |\r\n| x<br>y | z |",
+      "```html\n<div>code</div>\n```\n~~~\n<span>tilde</span>\n~~~",
+      "  <summary>indented summary</summary>\n\n<b>after</b>",
+      "text\n- item 1 `open\n- item 2 <b>not in code</b> close`",
+    ];
+    for (const source of edgeCases) {
+      expect(normalizeMarkdownHtml(source)).toBe(baselineNormalizeMarkdownHtml(source));
+    }
+  });
 });
