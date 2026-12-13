@@ -1424,7 +1424,7 @@ export class AgentStorage {
         if (this.loaded) {
           previousRecord = this.cache.get(record.id) ?? null;
         } else {
-          const raw = this.catalog!.get(record.id);
+          const raw = this.catalog!.find(record.id);
           previousRecord = raw === undefined ? null : parseStoredAgentRecord(JSON.parse(raw));
         }
       }
@@ -1479,7 +1479,7 @@ export class AgentStorage {
     let removedRecord: StoredAgentRecord | null = this.cache.get(agentId) ?? null;
     if (this.catalogReady) {
       if (!this.loaded && this.recordChangeListeners.size > 0 && removedRecord === null) {
-        const raw = this.catalog!.get(agentId);
+        const raw = this.catalog!.find(agentId);
         removedRecord = raw === undefined ? null : parseStoredAgentRecord(JSON.parse(raw));
       }
       this.catalog!.remove(agentId);
