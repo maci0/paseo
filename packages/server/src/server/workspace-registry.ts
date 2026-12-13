@@ -125,6 +125,240 @@ const PersistedWorkspaceRecordSchema = z.object({
 
 export type PersistedProjectRecord = z.infer<typeof PersistedProjectRecordSchema>;
 export type PersistedWorkspaceRecord = z.infer<typeof PersistedWorkspaceRecordSchema>;
+
+const INVALID_RECORD = Symbol("invalid-record");
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function validateNullableOptionalString(value: unknown): string | null | typeof INVALID_RECORD {
+  if (value === undefined || value === null) return null;
+  return typeof value === "string" ? value : INVALID_RECORD;
+}
+
+function validateMetadataRecord(value: unknown): Record<string, JsonValue> | typeof INVALID_RECORD {
+  if (!isPlainRecord(value)) return INVALID_RECORD;
+  const keys = Object.keys(value);
+  const out: Record<string, JsonValue> = {};
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i]!;
+    if (key === "__proto__") return INVALID_RECORD;
+    out[key] = value[key] as JsonValue;
+  }
+  return out;
+}
+
+function validateUntrustedSource(value: unknown): UntrustedWorkspaceSource | typeof INVALID_RECORD {
+  if (!isPlainRecord(value)) return INVALID_RECORD;
+  const { kind, forge, number, headRepository } = value;
+  if (
+    kind !== "change_request" ||
+    typeof forge !== "string" ||
+    typeof number !== "number" ||
+    !Number.isSafeInteger(number) ||
+    number <= 0 ||
+    typeof headRepository !== "string"
+  ) {
+    return INVALID_RECORD;
+  }
+  return { kind, forge, number, headRepository };
+}
+
+function parsePersistedProjectRecordFast(
+  value: unknown,
+): PersistedProjectRecord | typeof INVALID_RECORD {
+  if (!isPlainRecord(value)) return INVALID_RECORD;
+  const { projectId, rootPath, kind, displayName, createdAt, updatedAt, archivedAt } = value;
+  if (
+    typeof projectId !== "string" ||
+    typeof rootPath !== "string" ||
+    (kind !== "git" && kind !== "non_git") ||
+    typeof displayName !== "string" ||
+    typeof createdAt !== "string" ||
+    typeof updatedAt !== "string" ||
+    (archivedAt !== null && typeof archivedAt !== "string")
+  ) {
+    return INVALID_RECORD;
+  }
+  const projectKey = validateNullableOptionalString(value.projectKey);
+  if (projectKey === INVALID_RECORD) return INVALID_RECORD;
+  const customName = validateNullableOptionalString(value.customName);
+  if (customName === INVALID_RECORD) return INVALID_RECORD;
+  const customIconRevision = validateNullableOptionalString(value.customIconRevision);
+  if (customIconRevision === INVALID_RECORD) return INVALID_RECORD;
+
+  return {
+    projectId,
+    rootPath,
+    kind,
+    displayName,
+    projectKey,
+    customName,
+    customIconRevision,
+    createdAt,
+    updatedAt,
+    archivedAt,
+  };
+}
+
+export function parsePersistedProjectRecord(value: unknown): PersistedProjectRecord {
+  const parsed = parsePersistedProjectRecordFast(value);
+  return parsed === INVALID_RECORD ? PersistedProjectRecordSchema.parse(value) : parsed;
+}
+
+function validateOptionalBooleanDefault(value: unknown): boolean | typeof INVALID_RECORD {
+  if (value === undefined) return false;
+  return typeof value === "boolean" ? value : INVALID_RECORD;
+}
+
+function validateStringArray(value: unknown): string[] | typeof INVALID_RECORD {
+  if (!Array.isArray(value)) return INVALID_RECORD;
+  const out: string[] = [];
+  for (let i = 0; i < value.length; i++) {
+    const entry = value[i];
+    if (typeof entry !== "string") return INVALID_RECORD;
+    out.push(entry);
+  }
+  return out;
+}
+
+function assignWorkspaceOptionalFields(
+  out: PersistedWorkspaceRecord,
+  value: Record<string, unknown>,
+): boolean {
+  const { parentWorkspaceId, head, worktreeManagerPluginId, labels, untrustedSource } = value;
+  if (parentWorkspaceId !== undefined) {
+    if (typeof parentWorkspaceId !== "string") return false;
+    out.parentWorkspaceId = parentWorkspaceId;
+  } else if ("parentWorkspaceId" in value) {
+    out.parentWorkspaceId = undefined;
+  }
+  if (head !== undefined) {
+    if (typeof head !== "string") return false;
+    out.head = head;
+  } else if ("head" in value) {
+    out.head = undefined;
+  }
+  if (worktreeManagerPluginId !== undefined) {
+    if (typeof worktreeManagerPluginId !== "string" || worktreeManagerPluginId.length === 0) {
+      return false;
+    }
+    out.worktreeManagerPluginId = worktreeManagerPluginId;
+  } else if ("worktreeManagerPluginId" in value) {
+    out.worktreeManagerPluginId = undefined;
+  }
+  if (labels !== undefined) {
+    const validatedLabels = validateStringArray(labels);
+    if (validatedLabels === INVALID_RECORD) return false;
+    out.labels = validatedLabels;
+  } else if ("labels" in value) {
+    out.labels = undefined;
+  }
+  if (untrustedSource !== undefined) {
+    const validatedSource = validateUntrustedSource(untrustedSource);
+    if (validatedSource === INVALID_RECORD) return false;
+    out.untrustedSource = validatedSource;
+  } else if ("untrustedSource" in value) {
+    out.untrustedSource = undefined;
+  }
+  return true;
+}
+
+function isWorkspaceKind(value: unknown): value is PersistedWorkspaceKind {
+  return value === "local_checkout" || value === "worktree" || value === "directory";
+}
+
+function parseWorkspaceNullableDefaults(value: Record<string, unknown>) {
+  const title = validateNullableOptionalString(value.title);
+  const branch = validateNullableOptionalString(value.branch);
+  const worktreeRoot = validateNullableOptionalString(value.worktreeRoot);
+  const baseBranch = validateNullableOptionalString(value.baseBranch);
+  const mainRepoRoot = validateNullableOptionalString(value.mainRepoRoot);
+  const autoArchivedChangeRequestUrl = validateNullableOptionalString(
+    value.autoArchivedChangeRequestUrl,
+  );
+  const pinnedAt = validateNullableOptionalString(value.pinnedAt);
+  if (
+    title === INVALID_RECORD ||
+    branch === INVALID_RECORD ||
+    worktreeRoot === INVALID_RECORD ||
+    baseBranch === INVALID_RECORD ||
+    mainRepoRoot === INVALID_RECORD ||
+    autoArchivedChangeRequestUrl === INVALID_RECORD ||
+    pinnedAt === INVALID_RECORD
+  ) {
+    return INVALID_RECORD;
+  }
+  return {
+    title,
+    branch,
+    worktreeRoot,
+    baseBranch,
+    mainRepoRoot,
+    autoArchivedChangeRequestUrl,
+    pinnedAt,
+  };
+}
+
+function parsePersistedWorkspaceRecordFast(
+  value: unknown,
+): PersistedWorkspaceRecord | typeof INVALID_RECORD {
+  if (!isPlainRecord(value)) return INVALID_RECORD;
+  const { workspaceId, projectId, cwd, kind, displayName, createdAt, updatedAt, archivedAt } =
+    value;
+  if (
+    typeof workspaceId !== "string" ||
+    (projectId !== null && typeof projectId !== "string") ||
+    typeof cwd !== "string" ||
+    !isWorkspaceKind(kind) ||
+    typeof displayName !== "string" ||
+    typeof createdAt !== "string" ||
+    typeof updatedAt !== "string" ||
+    (archivedAt !== null && typeof archivedAt !== "string")
+  ) {
+    return INVALID_RECORD;
+  }
+
+  const nullableFields = parseWorkspaceNullableDefaults(value);
+  const isPaseoOwnedWorktree = validateOptionalBooleanDefault(value.isPaseoOwnedWorktree);
+  const isPaseoOwnedDirectory = validateOptionalBooleanDefault(value.isPaseoOwnedDirectory);
+  const background = validateOptionalBooleanDefault(value.background);
+  const metadata = value.metadata === undefined ? {} : validateMetadataRecord(value.metadata);
+
+  if (
+    nullableFields === INVALID_RECORD ||
+    isPaseoOwnedWorktree === INVALID_RECORD ||
+    isPaseoOwnedDirectory === INVALID_RECORD ||
+    background === INVALID_RECORD ||
+    metadata === INVALID_RECORD
+  ) {
+    return INVALID_RECORD;
+  }
+
+  const out: PersistedWorkspaceRecord = {
+    workspaceId,
+    projectId,
+    cwd,
+    kind,
+    displayName,
+    ...nullableFields,
+    isPaseoOwnedWorktree,
+    isPaseoOwnedDirectory,
+    createdAt,
+    updatedAt,
+    archivedAt,
+    metadata,
+    background,
+  };
+
+  return assignWorkspaceOptionalFields(out, value) ? out : INVALID_RECORD;
+}
+
+export function parsePersistedWorkspaceRecord(value: unknown): PersistedWorkspaceRecord {
+  const parsed = parsePersistedWorkspaceRecordFast(value);
+  return parsed === INVALID_RECORD ? PersistedWorkspaceRecordSchema.parse(value) : parsed;
+}
 export type WorkspaceActivityRecord = Pick<
   PersistedWorkspaceRecord,
   "workspaceId" | "projectId" | "createdAt" | "updatedAt" | "background"
@@ -271,6 +505,7 @@ class FileBackedRegistry<TRecord extends RegistryRecord> {
   protected readonly filePath: string;
   protected readonly logger: Logger;
   private readonly schema: z.ZodType<TRecord, unknown>;
+  private readonly parseRecord: (value: unknown) => TRecord;
   private readonly getId: (record: TRecord) => string;
   private readonly activeIds = new Set<string>();
   private loaded = false;
@@ -286,6 +521,7 @@ class FileBackedRegistry<TRecord extends RegistryRecord> {
     filePath: string;
     logger: Logger;
     schema: z.ZodType<TRecord, unknown>;
+    parseRecord?: (value: unknown) => TRecord;
     getId: (record: TRecord) => string;
     component: string;
     storage?: { database: DaemonDatabase; getPath: (record: TRecord) => string };
@@ -293,6 +529,7 @@ class FileBackedRegistry<TRecord extends RegistryRecord> {
   }) {
     this.filePath = options.filePath;
     this.schema = options.schema;
+    this.parseRecord = options.parseRecord ?? ((value) => this.schema.parse(value));
     this.getId = options.getId;
     this.logger = options.logger.child({
       module: "workspace-registry",
@@ -336,7 +573,7 @@ class FileBackedRegistry<TRecord extends RegistryRecord> {
     const storage = this.coldStorage();
     if (storage) {
       const records: TRecord[] = [];
-      storage.readRecords((record) => records.push(this.schema.parse(record)), true);
+      storage.readRecords((record) => records.push(this.parseRecord(record)), true);
       return records;
     }
     await this.load();
@@ -354,7 +591,7 @@ class FileBackedRegistry<TRecord extends RegistryRecord> {
     };
     if (!this.loaded) {
       this.storage.readActiveProject(projectId, (json) =>
-        collect(this.schema.parse(JSON.parse(json))),
+        collect(this.parseRecord(JSON.parse(json))),
       );
     } else if (this.shouldScanCachedProject(projectId)) {
       for (const id of this.activeIds) collect(this.cache.get(id));
@@ -409,7 +646,7 @@ class FileBackedRegistry<TRecord extends RegistryRecord> {
       const found = storage.readRecordsById(uniqueIds);
       for (const id of uniqueIds) {
         const record = found.get(id);
-        if (record !== undefined) records.push(this.schema.parse(record));
+        if (record !== undefined) records.push(this.parseRecord(record));
       }
       return records;
     }
@@ -428,7 +665,7 @@ class FileBackedRegistry<TRecord extends RegistryRecord> {
     const target = resolvePath(cwd);
     const storage = this.coldStorage();
     if (storage) {
-      return storage.recordsAtPath(target).map((record) => this.schema.parse(record));
+      return storage.recordsAtPath(target).map((record) => this.parseRecord(record));
     }
     await this.load();
     if (!this.storage)
@@ -448,18 +685,18 @@ class FileBackedRegistry<TRecord extends RegistryRecord> {
 
   private readStoredRecord(storage: SqliteWorkspaceRegistryStorage<TRecord>, id: string) {
     const record = storage.readRecord(id);
-    return record === undefined ? null : this.schema.parse(record);
+    return record === undefined ? null : this.parseRecord(record);
   }
 
   async upsert(record: TRecord): Promise<void> {
-    const parsed = this.schema.parse(record);
+    const parsed = this.parseRecord(record);
     await this.mutateRecord(this.getId(parsed), () => ({ next: parsed, result: undefined }));
   }
 
   async update(id: string, updater: (record: TRecord) => TRecord): Promise<TRecord | null> {
     return this.mutateRecord(id, (existing) => {
       if (!existing) return { next: null, result: null };
-      const next = this.schema.parse(updater(existing));
+      const next = this.parseRecord(updater(existing));
       return { next, result: next };
     });
   }
@@ -467,7 +704,7 @@ class FileBackedRegistry<TRecord extends RegistryRecord> {
   protected async archiveIfActive(id: string, archivedAt: string): Promise<TRecord | null> {
     return this.mutateRecord(id, (existing) => {
       if (!existing || existing.archivedAt) return { next: existing, result: null };
-      const next = this.schema.parse({ ...existing, updatedAt: archivedAt, archivedAt });
+      const next = this.parseRecord({ ...existing, updatedAt: archivedAt, archivedAt });
       return { next, result: next };
     });
   }
@@ -530,13 +767,13 @@ class FileBackedRegistry<TRecord extends RegistryRecord> {
       try {
         const { size } = await file.stat();
         if (size <= 64 * 1024 * 1024) {
-          return z.array(this.schema).parse(JSON.parse(await file.readFile("utf8")));
+          return this.parseRecordArray(JSON.parse(await file.readFile("utf8")));
         }
         const records: TRecord[] = [];
         await readJsonRecordArray(
           file.createReadStream({ encoding: "utf8", autoClose: false }),
           (raw) => {
-            records.push(this.schema.parse(raw));
+            records.push(this.parseRecord(raw));
           },
         );
         return records;
@@ -586,10 +823,19 @@ class FileBackedRegistry<TRecord extends RegistryRecord> {
     this.loaded = true;
   }
 
+  private parseRecordArray(parsedJson: unknown): TRecord[] {
+    if (!Array.isArray(parsedJson)) return z.array(this.schema).parse(parsedJson);
+    try {
+      return parsedJson.map((raw) => this.parseRecord(raw));
+    } catch {
+      return z.array(this.schema).parse(parsedJson);
+    }
+  }
+
   private readPersistedRows(storage: SqliteWorkspaceRegistryStorage<TRecord>): void {
     this.cache.clear();
     storage.readRecords((raw) => {
-      const record = this.schema.parse(raw);
+      const record = this.parseRecord(raw);
       this.cache.set(this.getId(record), record);
     });
   }
@@ -698,6 +944,7 @@ export class FileBackedProjectRegistry
       filePath,
       logger,
       schema: PersistedProjectRecordSchema,
+      parseRecord: parsePersistedProjectRecord,
       getId: (record) => record.projectId,
       component: "projects",
       writeRecords: options?.writeRecords,
@@ -873,6 +1120,7 @@ export class FileBackedWorkspaceRegistry
       filePath,
       logger,
       schema: PersistedWorkspaceRecordSchema,
+      parseRecord: parsePersistedWorkspaceRecord,
       getId: (record) => record.workspaceId,
       component: "workspaces",
       storage: options?.database
@@ -1156,7 +1404,7 @@ export class FileBackedWorkspaceRegistry
   ): Promise<boolean> {
     const workspace = await this.mutateRecord(workspaceId, (existing) => {
       if (!existing || existing.archivedAt) return { next: existing, result: null };
-      const next = PersistedWorkspaceRecordSchema.parse({
+      const next = parsePersistedWorkspaceRecord({
         ...existing,
         updatedAt: archivedAt,
         archivedAt,
@@ -1214,7 +1462,7 @@ export class FileBackedWorkspaceRegistry
           selected = matching;
         }
         const staged = input.stage(selected);
-        changed = staged.updates.map((record) => PersistedWorkspaceRecordSchema.parse(record));
+        changed = staged.updates.map((record) => parsePersistedWorkspaceRecord(record));
         return { ...staged, updates: changed };
       },
     });
@@ -1275,7 +1523,7 @@ export function createPersistedProjectRecord(input: {
   updatedAt: string;
   archivedAt?: string | null;
 }): PersistedProjectRecord {
-  return PersistedProjectRecordSchema.parse({
+  return parsePersistedProjectRecord({
     ...input,
     customName: input.customName ?? null,
     projectKey: input.projectKey ?? null,
@@ -1314,7 +1562,7 @@ export function createPersistedWorkspaceRecord(input: {
   background?: boolean;
 }): PersistedWorkspaceRecord {
   const { background, worktreeManagerPluginId, ...rest } = input;
-  return PersistedWorkspaceRecordSchema.parse({
+  return parsePersistedWorkspaceRecord({
     ...rest,
     background: background ?? false,
     title: input.title ?? null,
