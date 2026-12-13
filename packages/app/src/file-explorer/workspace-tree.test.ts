@@ -1,3 +1,4 @@
+import { PanelPathCatalog } from "@/stores/panel-store/path-catalog";
 import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { useFileFilterStore } from "@/file-explorer/filter/internal/store";
@@ -73,7 +74,7 @@ describe("workspace file explorer cross-host isolation", () => {
   const hostB = workspaceRef("host-b", "ws-shared");
 
   beforeEach(() => {
-    usePanelStore.setState({ expandedPathsByWorkspace: {} });
+    usePanelStore.setState({ expandedPathsByWorkspace: PanelPathCatalog.fromRecord() });
     useExplorerRevealStore.setState({ pathByWorkspaceKey: {} });
     useFileFilterStore.setState({ queryByWorkspaceKey: {} });
     useWorkspaceLayoutStore.setState({
@@ -155,16 +156,18 @@ describe("workspace file explorer cross-host isolation", () => {
 
   it("migrates legacy workspace:${workspaceId} expanded paths when expanding via workspace-tree", () => {
     usePanelStore.setState({
-      expandedPathsByWorkspace: {
+      expandedPathsByWorkspace: PanelPathCatalog.fromRecord({
         "workspace:ws-shared": [".", "legacy"],
-      },
+      }),
     });
 
     expandWorkspaceExplorerPaths(hostA, ["src"]);
 
-    expect(usePanelStore.getState().expandedPathsByWorkspace).toEqual({
-      "host-a:ws-shared": [".", "legacy", "src"],
-    });
+    expect(usePanelStore.getState().expandedPathsByWorkspace.get(hostA.key)).toEqual([
+      ".",
+      "legacy",
+      "src",
+    ]);
   });
 
   it("opens the Files view and reveals a directory only for the target host workspace", async () => {

@@ -18,6 +18,7 @@ import {
   type PluginClientBundle,
   type PluginClientBundleStore,
 } from "./daemon-client";
+import { strictProtocolCodec } from "./daemon-protocol-codec-strict.js";
 import { createHostChannelTransport } from "./hosts/index.js";
 import { CLIENT_CAPS } from "@getpaseo/protocol/client-capabilities";
 import { ChunkedTransport } from "@getpaseo/protocol/chunked-transport";
@@ -928,6 +929,52 @@ test("dedupes in-flight checkout status requests per agentId", async () => {
     requestId: request2.requestId,
     isGit: false,
   });
+});
+
+test("waits for protocol preparation before opening a transport", async () => {
+  const mock = createMockTransport();
+  const transportFactory = vi.fn(() => mock.transport);
+  let ready!: () => void;
+  const preparation = new Promise<void>((resolve) => {
+    ready = resolve;
+  });
+  const client = new DaemonClient({
+    url: "ws://test",
+    clientId: "clsk_unit_test",
+    transportFactory,
+    protocolCodec: { ...strictProtocolCodec, prepare: () => preparation },
+  });
+  clients.push(client);
+
+  const connection = client.connect();
+  expect(transportFactory).not.toHaveBeenCalled();
+  ready();
+  await vi.waitFor(() => expect(transportFactory).toHaveBeenCalledOnce());
+  mock.triggerOpen();
+  await connection;
+});
+
+test("does not open a transport after closing during protocol preparation", async () => {
+  let ready!: () => void;
+  const preparation = new Promise<void>((resolve) => {
+    ready = resolve;
+  });
+  const transportFactory = vi.fn(() => createMockTransport().transport);
+  const client = new DaemonClient({
+    url: "ws://test",
+    clientId: "clsk_unit_test",
+    transportFactory,
+    protocolCodec: { ...strictProtocolCodec, prepare: () => preparation },
+  });
+  clients.push(client);
+
+  const connection = client.connect();
+  const rejected = expect(connection).rejects.toThrow();
+  await client.close();
+  ready();
+  await preparation;
+  await rejected;
+  expect(transportFactory).not.toHaveBeenCalled();
 });
 
 test("passes password as HTTP bearer header and WebSocket subprotocol", async () => {
@@ -2172,50 +2219,56 @@ test("honors explicit fetchAgentTimeline timeout below the session RPC default",
   );
 });
 
-test("lists the full agent prompt index", async () => {
-  const logger = createMockLogger();
-  const mock = createMockTransport();
-  const client = new DaemonClient({
-    url: "ws://test",
-    clientId: "clsk_unit_test",
-    logger,
-    reconnect: { enabled: false },
-    transportFactory: () => mock.transport,
-  });
-  clients.push(client);
+test.each([false, true])(
+  "negotiates prompt paging with server support %s",
+  async (timelinePromptPages) => {
+    const logger = createMockLogger();
+    const mock = createMockTransport();
+    const client = new DaemonClient({
+      url: "ws://test",
+      clientId: "clsk_unit_test",
+      logger,
+      reconnect: { enabled: false },
+      transportFactory: () => mock.transport,
+    });
+    clients.push(client);
 
-  const connectPromise = client.connect();
-  mock.triggerOpen();
-  await connectPromise;
+    const connectPromise = client.connect();
+    mock.triggerOpen({ features: { timelinePromptPages } });
+    await connectPromise;
 
-  const responsePromise = client.listAgentTimelinePrompts("agent-1", {
-    requestId: "req-prompts-1",
-  });
+    const page = { direction: "before", cursorSeq: 3 } as const;
+    const responsePromise = client.listAgentTimelinePrompts("agent-1", {
+      requestId: "req-prompts-1",
+      page,
+    });
 
-  expect(parseSentFrame(mock.sent[0])).toEqual({
-    type: "agent.timeline.list_prompts.request",
-    requestId: "req-prompts-1",
-    agentId: "agent-1",
-  });
+    expect(parseSentFrame(mock.sent[0])).toEqual({
+      type: "agent.timeline.list_prompts.request",
+      requestId: "req-prompts-1",
+      agentId: "agent-1",
+      ...(timelinePromptPages && { page }),
+    });
 
-  mock.triggerMessage(
-    wrapSessionMessage({
-      type: "agent.timeline.list_prompts.response",
-      payload: {
-        requestId: "req-prompts-1",
-        agentId: "agent-1",
-        epoch: "epoch-1",
-        prompts: [{ seq: 1, timestamp: "2026-01-01T00:00:00.000Z", preview: "First prompt" }],
-        error: null,
-      },
-    }),
-  );
+    mock.triggerMessage(
+      wrapSessionMessage({
+        type: "agent.timeline.list_prompts.response",
+        payload: {
+          requestId: "req-prompts-1",
+          agentId: "agent-1",
+          epoch: "epoch-1",
+          prompts: [{ seq: 1, timestamp: "2026-01-01T00:00:00.000Z", preview: "First prompt" }],
+          error: null,
+        },
+      }),
+    );
 
-  await expect(responsePromise).resolves.toMatchObject({
-    epoch: "epoch-1",
-    prompts: [{ seq: 1, preview: "First prompt" }],
-  });
-});
+    await expect(responsePromise).resolves.toMatchObject({
+      epoch: "epoch-1",
+      prompts: [{ seq: 1, preview: "First prompt" }],
+    });
+  },
+);
 
 test("honors explicit fetchAgents timeout below the session RPC default", async () => {
   useHeartbeatClock();
@@ -4259,7 +4312,7 @@ test("a connection loss rejects an in-flight file context action", async () => {
   await expect(pending).rejects.toThrow(/network lost|disconnected|closed/i);
 });
 
-test("listDirectory sends a list file explorer request and returns directory entries", async () => {
+test.each([false, true])("listDirectory sends a request with probeOnly=%s", async (probeOnly) => {
   const logger = createMockLogger();
   const mock = createMockTransport();
 
@@ -4276,7 +4329,11 @@ test("listDirectory sends a list file explorer request and returns directory ent
   mock.triggerOpen();
   await connectPromise;
 
-  const responsePromise = client.listDirectory("/tmp/project", "src", "req-list");
+  const sort = probeOnly ? undefined : { by: "name" as const, locale: "en-US" };
+  const responsePromise = client.listDirectory("/tmp/project", "src", "req-list", {
+    probeOnly,
+    sort,
+  });
 
   expect(JSON.parse(assertStr(mock.sent[0]))).toEqual({
     type: "session",
@@ -4285,6 +4342,8 @@ test("listDirectory sends a list file explorer request and returns directory ent
       cwd: "/tmp/project",
       path: "src",
       mode: "list",
+      ...(probeOnly ? { probeOnly: true } : {}),
+      ...(sort ? { sort } : {}),
       requestId: "req-list",
     },
   });
@@ -4298,6 +4357,7 @@ test("listDirectory sends a list file explorer request and returns directory ent
         mode: "list",
         directory: {
           path: "src",
+          ...(sort ? { sort } : {}),
           entries: [
             {
               name: "index.ts",
@@ -4317,6 +4377,7 @@ test("listDirectory sends a list file explorer request and returns directory ent
 
   await expect(responsePromise).resolves.toEqual({
     path: "src",
+    ...(sort ? { sort } : {}),
     entries: [
       {
         name: "index.ts",
@@ -7274,6 +7335,18 @@ test("fetches paginated agent history separately from active agents", async () =
       hasMore: false,
     },
   });
+  const controller = new AbortController();
+  const cancelled = client.fetchAgentHistory({
+    search: "old search",
+    searchGroup: "history-tab",
+    signal: controller.signal,
+  });
+  expect(parseSentFrame(mock.sent[1])).toMatchObject({
+    type: "fetch_agent_history_request",
+    searchGroup: "history-tab",
+  });
+  controller.abort();
+  await expect(cancelled).rejects.toMatchObject({ name: "AbortError" });
 });
 
 test("fetches scoped recent provider sessions", async () => {

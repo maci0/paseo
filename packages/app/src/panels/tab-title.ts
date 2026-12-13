@@ -46,7 +46,9 @@ export function readTabTitle({ serverId, workspaceId, target }: TabTitleInput): 
       return providerSubagentTabLabel(
         useProviderSubagentStore
           .getState()
-          .descriptors.get(providerSubagentKey(serverId, target.parentAgentId, target.subagentId)),
+          .descriptors.getItem(
+            providerSubagentKey(serverId, target.parentAgentId, target.subagentId),
+          ),
       );
     case "terminal":
       return readTerminalTitle(serverId, workspaceId, target.terminalId);

@@ -128,6 +128,7 @@ import {
 } from "./agent/timeline/index.js";
 import { openDaemonDatabase, type DaemonDatabase } from "./database/index.js";
 import { AgentStorage } from "./agent/agent-storage.js";
+import { agentCatalogSchema, SqliteAgentCatalog } from "./agent/agent-catalog-storage.js";
 import { attachAgentStoragePersistence } from "./persistence-hooks.js";
 import { createAgentMcpServer, createPaseoMcpServer } from "./agent/mcp-server.js";
 import { mcpServerSchema, PaseoMcpServer } from "./mcp-server/index.js";
@@ -146,8 +147,9 @@ import {
   FileBackedProjectRegistry,
   FileBackedWorkspaceRegistry,
   type WorkspaceArchiveContext,
+  type WorkspaceRegistry,
 } from "./workspace-registry.js";
-import { workspaceRegistryFiles } from "./workspace-registry-storage.js";
+import { workspaceRegistryFiles, workspaceRegistrySchema } from "./workspace-registry-storage.js";
 import { CheckoutDiffManager } from "./checkout-diff-manager.js";
 import { ScheduleService } from "./schedule/service.js";
 import { DaemonConfigStore, type MutableDaemonConfig } from "./daemon-config-store.js";
@@ -167,7 +169,7 @@ import { isPaseoToolPolicyEnabled, resolvePaseoToolPolicy } from "./agent/paseo-
 import { BrowserToolsBroker } from "./browser-tools/broker.js";
 import { DaemonConfigBrowserToolsPolicy } from "./browser-tools/policy.js";
 import { WorkspaceGitServiceImpl } from "./workspace-git-service.js";
-import { resolveWorkspaceIdForPath } from "./resolve-workspace-id-for-path.js";
+import { resolveRegisteredWorkspaceIdForPath } from "./resolve-workspace-id-for-path.js";
 import {
   archivePersistedWorkspaceRecord,
   killTerminalsForWorkspace,
@@ -243,7 +245,7 @@ import {
 import { createWebUiMiddleware } from "./web-ui.js";
 import { WorkspaceAutoName } from "./workspace-auto-name.js";
 import { createGitMutationService } from "./session/git-mutation/git-mutation-service.js";
-import { workspaceIdsOnCheckout } from "./workspace-directory.js";
+import { registeredWorkspaceIdsOnCheckout } from "./workspace-directory.js";
 import { configureGitProcessPolicy } from "../utils/run-git-command.js";
 import { resolveGitProcessPolicy } from "../utils/git-process-scheduler.js";
 import { acquireDaemonProcessLauncher } from "../utils/spawn.js";
@@ -480,6 +482,7 @@ export interface PaseoDaemon {
   config: PaseoDaemonConfig;
   agentManager: AgentManager;
   agentStorage: AgentStorage;
+  workspaceRegistry: WorkspaceRegistry;
   terminalManager: TerminalManager;
   tunnelManager: TunnelManager;
   scriptRuntimeStore: WorkspaceScriptRuntimeStore;
@@ -666,7 +669,14 @@ export async function createPaseoDaemon(
     await mkdir(config.paseoHome, { recursive: true });
     database = openDaemonDatabase({
       path: path.join(config.paseoHome, "paseo.db"),
-      modules: [timelineSchema, agentMessageQueueSchema, agentSubscriptionsSchema, mcpServerSchema],
+      modules: [
+        timelineSchema,
+        agentMessageQueueSchema,
+        agentSubscriptionsSchema,
+        mcpServerSchema,
+        workspaceRegistrySchema,
+        agentCatalogSchema,
+      ],
       logger: rootLogger.child({ module: "database" }),
     });
     timeline = createStoredAgentTimeline(database);
@@ -1070,7 +1080,11 @@ async function assemblePaseoDaemon({
   });
   daemonConfigStore.attachListeners(listeners);
 
-  const agentStorage = new AgentStorage(config.agentStoragePath, logger);
+  const agentStorage = new AgentStorage(
+    config.agentStoragePath,
+    logger,
+    new SqliteAgentCatalog(database),
+  );
   const projectRegistry = new FileBackedProjectRegistry(
     path.join(config.paseoHome, "projects", "projects.json"),
     logger,
@@ -1082,6 +1096,7 @@ async function assemblePaseoDaemon({
   const workspaceRegistryFile = workspaceRegistryFiles(config.paseoHome);
   workspaceRegistry = new FileBackedWorkspaceRegistry(workspaceRegistryFile.filePath, logger, {
     legacyFilePath: workspaceRegistryFile.legacyFilePath,
+    database,
   });
   const workspaceLabelService = createWorkspaceLabelService({
     paseoHome: config.paseoHome,
@@ -1104,11 +1119,8 @@ async function assemblePaseoDaemon({
   workspaceRegistry.subscribeToMutations(async (mutation) => {
     if (mutation.kind === "remove" && mutation.workspace) {
       const cwd = path.resolve(mutation.workspace.cwd);
-      const workspaces = await workspaceRegistry.listActive();
-      const hasActiveWorkspace = workspaces.some(
-        (workspace) => !workspace.archivedAt && path.resolve(workspace.cwd) === cwd,
-      );
-      if (!hasActiveWorkspace) workspaceRuntimeStore.remove(cwd);
+      const workspaceIds = await registeredWorkspaceIdsOnCheckout(workspaceRegistry, cwd);
+      if (workspaceIds.length === 0) workspaceRuntimeStore.remove(cwd);
     }
     if (mutation.kind === "archive" && mutation.workspace) {
       pluginRuntime.emit("workspace.archive.after", {
@@ -1314,7 +1326,7 @@ async function assemblePaseoDaemon({
   // arrive with a worktree path and no workspaceId (old clients / CLI).
   const findWorkspaceIdForCwdExternal = async (cwd: string): Promise<string | null> => {
     // Explicit archive administration must prefer an archived exact match to an active ancestor.
-    return resolveWorkspaceIdForPath(cwd, await workspaceRegistry.listAll());
+    return resolveRegisteredWorkspaceIdForPath(workspaceRegistry, cwd);
   };
   const ensureWorkspaceForCreateExternal = async (
     cwd: string,
@@ -1369,7 +1381,7 @@ async function assemblePaseoDaemon({
     return workspaceId;
   };
   const emitWorkspaceUpdateForCwdExternal = async (cwd: string) => {
-    const workspaceIds = workspaceIdsOnCheckout(await workspaceRegistry.listActive(), cwd);
+    const workspaceIds = await registeredWorkspaceIdsOnCheckout(workspaceRegistry, cwd);
     await emitWorkspaceUpdatesExternal(workspaceIds);
   };
   const emitExternalSessionMessage = (message: SessionOutboundMessage) => {
@@ -1761,13 +1773,6 @@ async function assemblePaseoDaemon({
     }
   });
   logger.info({ elapsed: elapsed() }, "Schedule service recovered");
-  logger.info({ elapsed: elapsed() }, "Loading persisted agent registry");
-  // Startup loads persisted agent history once before restoring the registry.
-  const persistedRecords = await agentStorage.listAll();
-  logger.info(
-    { elapsed: elapsed() },
-    `Agent registry loaded (${persistedRecords.length} record${persistedRecords.length === 1 ? "" : "s"}); agents will initialize on demand`,
-  );
   logger.info(
     "Voice mode configured for agent-scoped resume flow (no dedicated voice assistant provider)",
   );
@@ -2581,6 +2586,7 @@ async function assemblePaseoDaemon({
     config,
     agentManager,
     agentStorage,
+    workspaceRegistry,
     terminalManager,
     tunnelManager,
     scriptRuntimeStore,

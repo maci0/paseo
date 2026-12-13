@@ -1,4 +1,38 @@
 import type { AgentAttentionReason } from "@getpaseo/protocol/agent-attention-notification";
+import type { AgentSnapshotPayload } from "@getpaseo/protocol/messages";
+
+type AgentAttentionSnapshot = Pick<
+  AgentSnapshotPayload,
+  | "id"
+  | "workspaceId"
+  | "archivedAt"
+  | "requiresAttention"
+  | "pendingPermissions"
+  | "attentionReason"
+>;
+
+/** Attention belongs to the owning workspace, including when siblings share a directory. */
+export function groupClearableAgentIds(
+  agents: readonly AgentAttentionSnapshot[],
+): Map<string, string[]> {
+  const byWorkspace = new Map<string, string[]>();
+  for (const agent of agents) {
+    const { workspaceId } = agent;
+    if (
+      workspaceId == null ||
+      agent.archivedAt ||
+      agent.requiresAttention !== true ||
+      (agent.pendingPermissions?.length ?? 0) > 0 ||
+      agent.attentionReason === "permission"
+    ) {
+      continue;
+    }
+    const ids = byWorkspace.get(workspaceId);
+    if (ids) ids.push(agent.id);
+    else byWorkspace.set(workspaceId, [agent.id]);
+  }
+  return byWorkspace;
+}
 
 export const PRESENCE_THRESHOLD_MS = 180_000;
 

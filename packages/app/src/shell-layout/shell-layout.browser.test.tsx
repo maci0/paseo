@@ -232,7 +232,6 @@ function SingleTabRail({
         ownsKeyboardShortcuts={false}
         tabs={tabs}
         workspace={workspaceRef("srv", "ws")}
-        setHoveredCloseTabKey={NOOP}
         onNavigateTab={NOOP}
         onCloseTab={NOOP}
         onCopyResumeCommand={NOOP}

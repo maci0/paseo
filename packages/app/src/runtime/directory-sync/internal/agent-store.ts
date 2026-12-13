@@ -66,19 +66,23 @@ export class AgentStoreProjection {
     options?: { cleanDirectorySideEffects?: boolean },
   ): void {
     const store = useSessionStore.getState();
-    store.setAgents(this.serverId, (current) => {
-      const previous = current.get(agentId);
-      if (projected.active) {
-        if (previous === projected.active) return current;
+    store.setAgents(
+      this.serverId,
+      (current) => {
+        const previous = current.get(agentId);
+        if (projected.active) {
+          if (previous === projected.active) return current;
+          const next = new Map(current);
+          next.set(agentId, projected.active);
+          return next;
+        }
+        if (!previous) return current;
         const next = new Map(current);
-        next.set(agentId, projected.active);
+        next.delete(agentId);
         return next;
-      }
-      if (!previous) return current;
-      const next = new Map(current);
-      next.delete(agentId);
-      return next;
-    });
+      },
+      agentId,
+    );
 
     store.setAgentDetails(this.serverId, (current) => {
       const previous = current.get(agentId);
@@ -166,7 +170,7 @@ export class AgentStoreProjection {
   removeFromDirectory(agentId: string): void {
     const store = useSessionStore.getState();
     const removeKey = withoutAgent(agentId);
-    store.setAgents(this.serverId, removeKey);
+    store.setAgents(this.serverId, removeKey, agentId);
     // Leaving the active directory (for example an archived agent loaded for history) must not
     // wipe an archived detail snapshot that an open pane is currently displaying.
     store.setAgentDetails(this.serverId, (current) => {

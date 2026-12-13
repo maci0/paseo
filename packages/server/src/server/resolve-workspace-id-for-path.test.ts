@@ -36,6 +36,18 @@ describe("resolveWorkspaceIdForPath", () => {
     expect(["ws-1", "ws-2"]).toContain(id);
   });
 
+  test("stops reading the catalog when it finds an active exact match", () => {
+    function* records() {
+      yield createWorkspaceRecord("/workspace/project", "old", {
+        archivedAt: "2026-03-05T00:00:00.000Z",
+      });
+      yield createWorkspaceRecord("/workspace/project", "active");
+      throw new Error("Catalog read continued after an active exact match");
+    }
+
+    expect(resolveWorkspaceIdForPath("/workspace/project", records())).toBe("active");
+  });
+
   test("resolves an exact archived workspace match for archive-by-path", () => {
     expect(
       resolveWorkspaceIdForPath("/workspace/project", [

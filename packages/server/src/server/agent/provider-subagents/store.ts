@@ -216,10 +216,12 @@ export class ProviderSubagentStore {
   /** The parent's listed children, oldest first. Retired children are not listed. */
   async list(
     parentAgentId: string,
-    options?: { includeArchived?: boolean },
+    selection?: ReadonlySet<string> | { includeArchived?: boolean; ids?: ReadonlySet<string> },
   ): Promise<ProviderSubagentDescriptor[]> {
-    const includeArchived = options?.includeArchived === true;
-    return (await this.timeline.listChildren(parentAgentId))
+    const options = selection && "has" in selection ? { ids: selection } : selection;
+    const includeArchived =
+      options !== undefined && "includeArchived" in options && options.includeArchived === true;
+    return (await this.timeline.listChildren(parentAgentId, options?.ids))
       .flatMap((child) => {
         if (child.retired || !child.descriptor) return [];
         if (!includeArchived && child.descriptor.archivedAt != null) return [];
@@ -229,11 +231,8 @@ export class ProviderSubagentStore {
   }
 
   async get(parentAgentId: string, subagentId: string): Promise<ProviderSubagentDescriptor | null> {
-    return (
-      (await this.list(parentAgentId, { includeArchived: true })).find(
-        (child) => child.id === subagentId,
-      ) ?? null
-    );
+    const child = await this.timeline.getChild(childScope(parentAgentId, subagentId));
+    return child && !child.retired ? child.descriptor : null;
   }
 
   /**

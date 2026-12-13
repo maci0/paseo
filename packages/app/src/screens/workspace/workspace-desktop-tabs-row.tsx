@@ -1,3 +1,4 @@
+import { inlineUnistylesStyle } from "@/styles/unistyles-inline-style";
 import { LoadingSpinner } from "@/components/ui/loading-spinner";
 import React, {
   Fragment,
@@ -9,8 +10,6 @@ import React, {
   useMemo,
   useRef,
   useState,
-  type Dispatch,
-  type SetStateAction,
 } from "react";
 import { Pressable, Text, View, type LayoutChangeEvent } from "react-native";
 import { useFilePanelOpenWithMenu } from "@/file-panels";
@@ -191,30 +190,55 @@ function AgentTabTooltipBody({
   );
 }
 
-function TabLabelMeasurement({
+const webTabLabelCallbacks = new WeakMap<Element, (width: number) => void>();
+let webTabLabelObserver: ResizeObserver | undefined;
+
+const TabLabelMeasurement = React.memo(function TabLabelMeasurement({
   tabKey,
   label,
   onMeasure,
 }: {
   tabKey: string;
   label: string;
-  onMeasure: (tabKey: string, label: string, event: LayoutChangeEvent) => void;
+  onMeasure: (tabKey: string, label: string, width: number) => void;
 }) {
+  const ref = useRef<React.ComponentRef<typeof Text>>(null);
+  const useWebObserver = isWeb && typeof ResizeObserver !== "undefined";
+  useLayoutEffect(() => {
+    const element = ref.current as unknown as HTMLElement | null;
+    if (!useWebObserver || !element) return;
+    // Read the delivered widths together without React Native Web's timer per label.
+    const observer = (webTabLabelObserver ??= new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        const width = entry.borderBoxSize?.[0]?.inlineSize ?? entry.contentRect.width;
+        webTabLabelCallbacks.get(entry.target)?.(Math.round(width));
+      }
+    }));
+    webTabLabelCallbacks.set(element, (width) => onMeasure(tabKey, label, width));
+    observer.observe(element, { box: "border-box" });
+    return () => {
+      observer.unobserve(element);
+      webTabLabelCallbacks.delete(element);
+    };
+  }, [label, onMeasure, tabKey, useWebObserver]);
+
   const handleLayout = useCallback(
-    (event: LayoutChangeEvent) => onMeasure(tabKey, label, event),
+    (event: LayoutChangeEvent) =>
+      onMeasure(tabKey, label, Math.ceil(event.nativeEvent.layout.width)),
     [label, onMeasure, tabKey],
   );
 
   return (
     <Text
+      ref={useWebObserver ? ref : undefined}
       style={[styles.tabLabel, styles.tabLabelMeasurement]}
       numberOfLines={1}
-      onLayout={handleLayout}
+      onLayout={useWebObserver ? undefined : handleLayout}
     >
       {label}
     </Text>
   );
-}
+});
 
 type PanePanelKinds = readonly WorkspaceTabDescriptor["kind"][];
 
@@ -463,7 +487,6 @@ function tabKeyExtractor(tab: WorkspaceDesktopTabRowItem) {
 export interface WorkspaceDesktopTabRowItem {
   tab: WorkspaceTabDescriptor;
   isActive: boolean;
-  isCloseHovered: boolean;
   isClosingTab: boolean;
 }
 
@@ -535,7 +558,6 @@ export interface WorkspaceDesktopTabsRowProps {
   ownsKeyboardShortcuts?: boolean;
   tabs: WorkspaceDesktopTabRowItem[];
   workspace: WorkspaceRef;
-  setHoveredCloseTabKey: Dispatch<SetStateAction<string | null>>;
   onNavigateTab: (tabId: string) => void;
   onCloseTab: (tabId: string) => Promise<void> | void;
   onCopyResumeCommand: (agentId: string) => Promise<void> | void;
@@ -576,23 +598,25 @@ interface WorkspaceDesktopTabPresentationSlotProps {
 
 const EMPTY_RESOLVED_TAB_ROWS: ResolvedWorkspaceDesktopTabRowItem[] = [];
 
-function WorkspaceDesktopTabPresentationSlot({
-  tab,
-  workspace,
-  onResolve,
-}: WorkspaceDesktopTabPresentationSlotProps) {
-  return (
-    <WorkspaceTabPresentationResolver tab={tab} workspace={workspace}>
-      {(presentation) => (
-        <WorkspaceDesktopTabPresentationCommit
-          tabKey={tab.key}
-          presentation={presentation}
-          onResolve={onResolve}
-        />
-      )}
-    </WorkspaceTabPresentationResolver>
-  );
-}
+const WorkspaceDesktopTabPresentationSlot = React.memo(
+  function WorkspaceDesktopTabPresentationSlot({
+    tab,
+    workspace,
+    onResolve,
+  }: WorkspaceDesktopTabPresentationSlotProps) {
+    return (
+      <WorkspaceTabPresentationResolver tab={tab} workspace={workspace}>
+        {(presentation) => (
+          <WorkspaceDesktopTabPresentationCommit
+            tabKey={tab.key}
+            presentation={presentation}
+            onResolve={onResolve}
+          />
+        )}
+      </WorkspaceTabPresentationResolver>
+    );
+  },
+);
 
 function WorkspaceDesktopTabPresentationCommit({
   tabKey,
@@ -741,13 +765,11 @@ function TabChip({
   showLabel,
   showCloseButton,
   rail,
-  isCloseHovered,
   isClosingTab,
   presentation,
   tooltipLabel,
   accessibilityLabel,
   resolvedTab,
-  setHoveredCloseTabKey,
   onNavigateTab,
   onCloseTab,
   dragHandleProps,
@@ -762,13 +784,11 @@ function TabChip({
   showCloseButton: boolean;
   /** The surface the row paints, so chip fills and their knockouts match the host. */
   rail: WorkspaceTabRailSurface;
-  isCloseHovered: boolean;
   isClosingTab: boolean;
   presentation: WorkspaceTabPresentation;
   tooltipLabel: string;
   accessibilityLabel: string;
   resolvedTab: WorkspaceDesktopTabActions;
-  setHoveredCloseTabKey: Dispatch<SetStateAction<string | null>>;
   onNavigateTab: (tabId: string) => void;
   onCloseTab: (tabId: string) => Promise<void> | void;
   dragHandleProps: DraggableListDragHandleProps | undefined;
@@ -780,6 +800,7 @@ function TabChip({
   );
   const revealsWithoutHover = useRevealsWithoutHover();
   const [hovered, setHovered] = useState(false);
+  const [isCloseHovered, setCloseHovered] = useState(false);
   // An active tab in a pane that does not have focus stays legible but quiet: it keeps the fill of
   // a hovered chip and the muted label, so only one chip in the window reads as the live one.
   const isActiveFocused = isActive && isFocused;
@@ -808,11 +829,11 @@ function TabChip({
       styles.tab,
       isFilled && styles.tabFill(chipBackdrop),
       isWeb && isDragging && ({ cursor: "grabbing" } as object),
-      {
+      inlineUnistylesStyle({
         minWidth: resolvedTabWidth,
         width: resolvedTabWidth,
         maxWidth: resolvedTabWidth,
-      },
+      }),
     ],
     [chipBackdrop, isDragging, isFilled, resolvedTabWidth],
   );
@@ -834,12 +855,12 @@ function TabChip({
   }, []);
 
   const handleCloseButtonHoverIn = useCallback(() => {
-    setHoveredCloseTabKey(tab.key);
-  }, [setHoveredCloseTabKey, tab.key]);
+    setCloseHovered(true);
+  }, []);
 
   const handleCloseButtonHoverOut = useCallback(() => {
-    setHoveredCloseTabKey((current) => (current === tab.key ? null : current));
-  }, [setHoveredCloseTabKey, tab.key]);
+    setCloseHovered(false);
+  }, []);
 
   const handleCloseButtonPress = useCallback(
     (event: { stopPropagation?: () => void }) => {
@@ -853,8 +874,8 @@ function TabChip({
   // the chip would keep its hover state and its close control after the dialog.
   const clearTabHover = useCallback(() => {
     setHovered(false);
-    setHoveredCloseTabKey((current) => (current === tab.key ? null : current));
-  }, [setHoveredCloseTabKey, tab.key]);
+    setCloseHovered(false);
+  }, []);
 
   const tabMenuEntries = useMemo(
     () =>
@@ -1058,19 +1079,37 @@ export function WorkspaceDesktopTabsRow(props: WorkspaceDesktopTabsRowProps) {
   const [presentations, setPresentations] = useState(
     () => new Map<string, WorkspaceTabPresentation>(),
   );
+  const pendingPresentations = useRef<Map<string, WorkspaceTabPresentation> | null>(null);
+  const flushPresentations = useCallback(() => {
+    const batch = pendingPresentations.current;
+    if (!batch) return;
+    pendingPresentations.current = null;
+    setPresentations((current) => {
+      let next = current;
+      for (const [key, value] of batch) {
+        if (current.get(key) === value) continue;
+        if (next === current) next = new Map(current);
+        next.set(key, value);
+      }
+      return next;
+    });
+  }, []);
   const handlePresentation = useCallback(
     (tabKey: string, presentation: WorkspaceTabPresentation) => {
-      setPresentations((current) => {
-        if (current.get(tabKey) === presentation) {
-          return current;
-        }
-        const next = new Map(current);
-        next.set(tabKey, presentation);
-        return next;
+      if (pendingPresentations.current) {
+        pendingPresentations.current.set(tabKey, presentation);
+        return;
+      }
+      const batch = new Map([[tabKey, presentation]]);
+      pendingPresentations.current = batch;
+      // A presentation can change without a commit of the parent tab strip.
+      queueMicrotask(() => {
+        if (pendingPresentations.current === batch) flushPresentations();
       });
     },
-    [],
+    [flushPresentations],
   );
+  useLayoutEffect(flushPresentations);
   const currentTabKeys = useMemo(
     () => new Set(props.tabs.map((item) => item.tab.key)),
     [props.tabs],
@@ -1145,6 +1184,7 @@ function buildWorkspaceTabLayoutMetrics(input: {
 function useTabLabelMeasurements(expectedTabKeys: ReadonlySet<string>) {
   const measurementCache = useContext(TabMeasurementCache);
   const [labelMeasurements, setLabelMeasurements] = useState(() => new Map(measurementCache ?? []));
+  const pendingLabelMeasurements = useRef<Map<string, WorkspaceTabLabelMeasurement> | null>(null);
 
   useLayoutEffect(() => {
     if (!measurementCache) return;
@@ -1169,24 +1209,33 @@ function useTabLabelMeasurements(expectedTabKeys: ReadonlySet<string>) {
     });
   }, [expectedTabKeys]);
 
-  const handleTabLabelLayout = useCallback(
-    (key: string, label: string, event: LayoutChangeEvent) => {
-      const width = Math.ceil(event.nativeEvent.layout.width);
-      if (width <= 0) {
-        return;
-      }
+  const handleTabLabelLayout = useCallback((key: string, label: string, width: number) => {
+    if (width <= 0) {
+      return;
+    }
+    if (pendingLabelMeasurements.current) {
+      pendingLabelMeasurements.current.set(key, { label, width });
+      return;
+    }
+    const batch = new Map([[key, { label, width }]]);
+    pendingLabelMeasurements.current = batch;
+    // ResizeObserver delivers many tab labels together. Copy the previous snapshot once.
+    queueMicrotask(() => {
+      pendingLabelMeasurements.current = null;
       setLabelMeasurements((current) => {
-        const measurement = current.get(key);
-        if (measurement?.label === label && measurement.width === width) {
-          return current;
+        let next: Map<string, WorkspaceTabLabelMeasurement> | undefined;
+        for (const [tabKey, measurement] of batch) {
+          const previous = current.get(tabKey);
+          if (previous?.label === measurement.label && previous.width === measurement.width) {
+            continue;
+          }
+          next ??= new Map(current);
+          next.set(tabKey, measurement);
         }
-        const next = new Map(current);
-        next.set(key, { label, width });
-        return next;
+        return next ?? current;
       });
-    },
-    [],
-  );
+    });
+  }, []);
 
   return { labelMeasurements, handleTabLabelLayout };
 }
@@ -1202,10 +1251,13 @@ function useWorkspaceTabTrackSnapshot(input: {
   const [retainedTrackSnapshot, setRetainedTrackSnapshot] =
     useState<WorkspaceTabTrackSnapshot | null>(null);
 
+  const hasMeasuredTabsContainer = tabsContainerWidth > 0;
   const measuredLabelWidths = useMemo(
     () =>
-      tabsContainerWidth > 0 ? completeWorkspaceTabLabelWidths(tabLabels, labelMeasurements) : null,
-    [labelMeasurements, tabLabels, tabsContainerWidth],
+      hasMeasuredTabsContainer
+        ? completeWorkspaceTabLabelWidths(tabLabels, labelMeasurements)
+        : null,
+    [hasMeasuredTabsContainer, labelMeasurements, tabLabels],
   );
   const synchronousTrackSnapshot = useMemo<WorkspaceTabTrackSnapshot | null>(() => {
     if (!measuredLabelWidths) {
@@ -1251,7 +1303,6 @@ function ResolvedWorkspaceDesktopTabsRow({
   tabs,
   expectedTabKeys,
   workspace,
-  setHoveredCloseTabKey,
   onNavigateTab,
   onCloseTab,
   onCopyResumeCommand,
@@ -1375,12 +1426,13 @@ function ResolvedWorkspaceDesktopTabsRow({
     activeTabKey,
   );
 
-  // A scroll view keeps its offset when its content shrinks under the viewport, so a row that
-  // stops scrolling would leave the tabs it had panned past out of view with no way back.
+  // Reset an offset left behind when a tab strip that had overflowed fits again.
+  const hadHorizontalOverflow = useRef(false);
   useEffect(() => {
-    if (!layout.requiresHorizontalScrollFallback) {
+    if (hadHorizontalOverflow.current && !layout.requiresHorizontalScrollFallback) {
       tabsScrollRef.current?.scrollTo({ x: 0, animated: false });
     }
+    hadHorizontalOverflow.current = layout.requiresHorizontalScrollFallback;
   }, [layout.requiresHorizontalScrollFallback, tabsScrollRef]);
 
   const handleDragEnd = useCallback(
@@ -1428,7 +1480,10 @@ function ResolvedWorkspaceDesktopTabsRow({
         <ResolvedDesktopTabChip
           key={`${item.tab.key}:${item.tab.kind}`}
           workspace={workspace}
-          item={item}
+          tab={item.tab}
+          presentation={item.presentation}
+          isActive={item.isActive}
+          isClosingTab={item.isClosingTab}
           isFocused={isFocused}
           isDragging={isActive}
           index={index}
@@ -1445,7 +1500,6 @@ function ResolvedWorkspaceDesktopTabsRow({
           showLabel={showLabel}
           showCloseButton={shouldShowCloseButton}
           rail={rail}
-          setHoveredCloseTabKey={setHoveredCloseTabKey}
           onNavigateTab={onNavigateTab}
           onCloseTab={onCloseTab}
           labels={tabMenuLabels}
@@ -1472,7 +1526,6 @@ function ResolvedWorkspaceDesktopTabsRow({
       onReloadAgent,
       onRenameTab,
       rail,
-      setHoveredCloseTabKey,
       tabMenuLabels,
       tabDropPreviewIndex,
       displayedTabs.length,
@@ -1575,9 +1628,12 @@ function ResolvedWorkspaceDesktopTabsRow({
 
   return <RenderProfile id="WorkspaceDesktopTabsRow">{row}</RenderProfile>;
 }
-function ResolvedDesktopTabChip({
+const ResolvedDesktopTabChip = React.memo(function ResolvedDesktopTabChip({
   workspace,
-  item,
+  tab,
+  presentation,
+  isActive,
+  isClosingTab,
   isFocused,
   isDragging,
   index,
@@ -1594,7 +1650,6 @@ function ResolvedDesktopTabChip({
   showLabel,
   showCloseButton,
   rail,
-  setHoveredCloseTabKey,
   onNavigateTab,
   onCloseTab,
   labels,
@@ -1603,7 +1658,10 @@ function ResolvedDesktopTabChip({
   showDropIndicatorAfter,
 }: {
   workspace: WorkspaceRef;
-  item: ResolvedWorkspaceDesktopTabRowItem;
+  tab: WorkspaceTabDescriptor;
+  presentation: WorkspaceTabPresentation;
+  isActive: boolean;
+  isClosingTab: boolean;
   isFocused: boolean;
   isDragging: boolean;
   index: number;
@@ -1620,7 +1678,6 @@ function ResolvedDesktopTabChip({
   showLabel: boolean;
   showCloseButton: boolean;
   rail: WorkspaceTabRailSurface;
-  setHoveredCloseTabKey: Dispatch<SetStateAction<string | null>>;
   onNavigateTab: (tabId: string) => void;
   onCloseTab: (tabId: string) => Promise<void> | void;
   labels: WorkspaceTabMenuLabels;
@@ -1629,11 +1686,10 @@ function ResolvedDesktopTabChip({
   showDropIndicatorAfter: boolean;
 }) {
   const { t } = useTranslation();
-  const presentation = item.presentation;
   const resolvedTab = useMemo(
     () =>
       buildWorkspaceDesktopTabActions({
-        tab: item.tab,
+        tab,
         index,
         tabCount,
         onCopyResumeCommand,
@@ -1649,7 +1705,7 @@ function ResolvedDesktopTabChip({
       }),
     [
       index,
-      item.tab,
+      tab,
       onCloseOtherTabs,
       onCloseTab,
       onCloseTabsToLeft,
@@ -1667,13 +1723,9 @@ function ResolvedDesktopTabChip({
   const rawTooltipLabel =
     presentation.titleState === "loading" ? t("common.states.loading") : presentation.tooltip;
   const accessibilityLabel =
-    item.tab.target.kind === "agent"
-      ? normalizeAgentTooltipTitle(rawTooltipLabel)
-      : rawTooltipLabel;
+    tab.target.kind === "agent" ? normalizeAgentTooltipTitle(rawTooltipLabel) : rawTooltipLabel;
   const tooltipLabel =
-    item.tab.target.kind === "agent"
-      ? formatAgentTooltipTitle(accessibilityLabel)
-      : rawTooltipLabel;
+    tab.target.kind === "agent" ? formatAgentTooltipTitle(accessibilityLabel) : rawTooltipLabel;
 
   return (
     <View style={styles.tabSlot}>
@@ -1682,21 +1734,19 @@ function ResolvedDesktopTabChip({
       ) : null}
       <TabChip
         workspace={workspace}
-        tab={item.tab}
-        isActive={item.isActive}
+        tab={tab}
+        isActive={isActive}
         isDragging={isDragging}
         isFocused={isFocused}
         resolvedTabWidth={resolvedTabWidth}
         showLabel={showLabel}
         showCloseButton={showCloseButton}
         rail={rail}
-        isCloseHovered={item.isCloseHovered}
-        isClosingTab={item.isClosingTab}
+        isClosingTab={isClosingTab}
         presentation={presentation}
         tooltipLabel={tooltipLabel}
         accessibilityLabel={accessibilityLabel}
         resolvedTab={resolvedTab}
-        setHoveredCloseTabKey={setHoveredCloseTabKey}
         onNavigateTab={onNavigateTab}
         onCloseTab={onCloseTab}
         dragHandleProps={dragHandleProps}
@@ -1706,7 +1756,7 @@ function ResolvedDesktopTabChip({
       ) : null}
     </View>
   );
-}
+});
 
 const styles = StyleSheet.create((theme) => ({
   tabsContainer: {

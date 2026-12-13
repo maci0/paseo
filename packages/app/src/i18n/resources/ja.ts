@@ -374,6 +374,8 @@ export const ja: TranslationResources = {
   agentStream: {
     empty: "このエージェントとチャットを始めましょう...",
     scrollToBottom: "下にスクロール",
+    outlineOlder: "古いプロンプト",
+    outlineNewer: "新しいプロンプト",
     historyLoadFailed: "エージェントの履歴を読み込めませんでした",
     messageCapped: "このメッセージは上限で切り詰められました（{{bytes}}バイト）。",
     permission: {
@@ -758,6 +760,8 @@ export const ja: TranslationResources = {
         subtitle: "組み込みブラウザを使用するには、このワークスペースをElectronで開いてください。",
       },
       session: "ブラウザセッション{{browserId}}",
+      localOnly:
+        "localhost の URL を入力するとここでプレビューできます。その他のサイトはブラウザーで開きます。",
       profiles: {
         default: "デフォルト",
         label: "ブラウザープロファイル: {{profile}}",

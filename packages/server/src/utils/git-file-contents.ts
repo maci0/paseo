@@ -47,6 +47,40 @@ export async function readGitFileContents(
   return contents;
 }
 
+/** Preflight likely large sources so Git never writes their blob bodies to the pipe. */
+export async function readGitFileContentsWithinBudget(
+  cwd: string,
+  specs: string[],
+  maxBlobBytes: number,
+): Promise<Map<string, string | null> | null> {
+  const unique = [...new Set(specs)];
+  if (unique.some((spec) => spec.includes("\n"))) return null;
+  if (unique.length === 0) return new Map();
+  const result = await runGitCommand(["cat-file", "--batch-check=%(objecttype) %(objectsize)"], {
+    cwd,
+    input: unique.join("\n") + "\n",
+    envOverlay: { GIT_OPTIONAL_LOCKS: "0", LC_ALL: "C" },
+  });
+  if (result.truncated) return null;
+  const rows = result.stdout.trimEnd().split("\n");
+  if (rows.length !== unique.length) return null;
+  const selected: string[] = [];
+  const contents = new Map<string, string | null>();
+  for (let index = 0; index < unique.length; index++) {
+    const spec = unique[index]!;
+    const row = rows[index]!;
+    contents.set(spec, null);
+    if (row === `${spec} missing`) continue;
+    const match = /^blob (\d+)$/.exec(row);
+    if (!match) return null;
+    if (Number(match[1]) <= maxBlobBytes) selected.push(spec);
+  }
+  const loaded = await readGitFileContents(cwd, selected);
+  if (!loaded) return null;
+  for (const [spec, content] of loaded) contents.set(spec, content);
+  return contents;
+}
+
 export async function readGitFileContentAtRef(
   cwd: string,
   ref: string,

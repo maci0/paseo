@@ -25,7 +25,6 @@ import type { WorkspaceRef } from "@/workspace/ref";
 
 interface ExplorerSidebarDockProps extends Pick<
   WorkspaceDesktopTabsRowProps,
-  | "setHoveredCloseTabKey"
   | "onCopyResumeCommand"
   | "onCopyAgentId"
   | "onCopyTerminalId"
@@ -33,7 +32,6 @@ interface ExplorerSidebarDockProps extends Pick<
   | "onRenameTab"
   | "onExitFocusMode"
 > {
-  hoveredCloseTabKey: string | null;
   pane: SplitPane;
   uiTabs: WorkspaceTab[];
   workspace: WorkspaceRef;
@@ -55,8 +53,6 @@ export function ExplorerSidebarDock({
   isWorkspaceFocused,
   paneFocusSuspended,
   closingTabIds,
-  hoveredCloseTabKey,
-  setHoveredCloseTabKey,
   onCopyResumeCommand,
   onCopyAgentId,
   onCopyTerminalId,
@@ -82,10 +78,9 @@ export function ExplorerSidebarDock({
       tabs.map((tab) => ({
         tab,
         isActive: tab.tabId === activeTabId,
-        isCloseHovered: hoveredCloseTabKey === tab.key,
         isClosingTab: closingTabIds.has(tab.tabId),
       })),
-    [activeTabId, closingTabIds, hoveredCloseTabKey, tabs],
+    [activeTabId, closingTabIds, tabs],
   );
   const handleSelectTab = useCallback(
     (tabId: string) => commands.tabs.selectInPane(pane.id, tabId),
@@ -126,7 +121,6 @@ export function ExplorerSidebarDock({
                   launchPurpose="supporting"
                   isFocused={isWorkspaceFocused}
                   ownsKeyboardShortcuts={false}
-                  setHoveredCloseTabKey={setHoveredCloseTabKey}
                   onCopyResumeCommand={onCopyResumeCommand}
                   onCopyAgentId={onCopyAgentId}
                   onCopyTerminalId={onCopyTerminalId}

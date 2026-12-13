@@ -78,23 +78,20 @@ export function buildProviderLabelMap(
 }
 
 export function aggregateSessionEntries(
-  queries: ReadonlyArray<SessionsQueryResult>,
+  entryPages: ReadonlyArray<readonly FetchRecentProviderSessionEntry[] | undefined>,
 ): FetchRecentProviderSessionEntry[] {
   const seen = new Set<string>();
-  const collected: FetchRecentProviderSessionEntry[] = [];
-  for (const query of queries) {
-    if (!query.data?.response) continue;
-    for (const entry of query.data.response.entries) {
+  const collected: Array<{ entry: FetchRecentProviderSessionEntry; timestamp: number }> = [];
+  for (const page of entryPages) {
+    if (!page) continue;
+    for (const entry of page) {
       const key = `${entry.providerId}:${entry.providerHandleId}`;
       if (seen.has(key)) continue;
       seen.add(key);
-      collected.push(entry);
+      collected.push({ entry, timestamp: Date.parse(entry.lastActivityAt) });
     }
   }
-  collected.sort(
-    (a, b) => new Date(b.lastActivityAt).getTime() - new Date(a.lastActivityAt).getTime(),
-  );
-  return collected;
+  return collected.sort((a, b) => b.timestamp - a.timestamp).map(({ entry }) => entry);
 }
 
 export function sumFilteredAlreadyImportedCount(
@@ -164,6 +161,11 @@ export function collectProviderErrorRows(
 }
 
 export interface DirectoryProject {
+  iconWorkingDir: string;
+  projectName: string;
+}
+
+export interface DirectoryRoot {
   rootPath: string;
   name: string;
 }
@@ -186,7 +188,7 @@ function withoutTrailingSlash(path: string): string {
 /** The project's name when the app knows the directory, else the directory itself. */
 export function resolveDirectoryLabel(
   directory: string,
-  projects: ReadonlyArray<DirectoryProject>,
+  projects: ReadonlyArray<DirectoryRoot>,
 ): DirectoryLabel {
   const windows = isWindowsPath(directory);
   const labelPath = (path: string) => {
@@ -216,6 +218,33 @@ export function resolveDirectoryLabel(
   }
   const relative = normalized.slice(bestRoot.length + 1);
   return relative ? { name: bestName, detail: relative } : { name: bestName };
+}
+
+export function prepareDirectoryLabel(projects: Iterable<DirectoryProject>) {
+  const roots: DirectoryRoot[] = [];
+  const nameByRoot = new Map<string, string>();
+  for (const project of projects) {
+    roots.push({ rootPath: project.iconWorkingDir, name: project.projectName });
+    const root = withoutTrailingSlash(project.iconWorkingDir);
+    if (root && !nameByRoot.has(root)) nameByRoot.set(root, project.projectName);
+  }
+  return (directory: string): DirectoryLabel => {
+    // Windows paths need case-insensitive, separator-normalized matching.
+    if (isWindowsPath(directory)) return resolveDirectoryLabel(directory, roots);
+    const normalized = withoutTrailingSlash(directory);
+    let root = normalized;
+    while (root) {
+      const name = nameByRoot.get(root);
+      if (name !== undefined) {
+        const detail = normalized.slice(root.length + 1);
+        return detail ? { name, detail } : { name };
+      }
+      const separator = root.lastIndexOf("/");
+      if (separator <= 0) break;
+      root = root.slice(0, separator);
+    }
+    return { name: normalized };
+  };
 }
 
 /** The one-line form a row shows under its prompt preview. */

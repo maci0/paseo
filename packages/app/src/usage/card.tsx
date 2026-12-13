@@ -42,6 +42,7 @@ function statusText(report: UsageReport, t: TFunction): string | null {
 
 const ThemedRotateCw = withUnistyles(RotateCw);
 const ThemedGripVertical = withUnistyles(GripVertical);
+const DRAG_HANDLE_DATASET = { usageDragHandle: "true" };
 
 /** A card in the user's arrangement: dragged by its handle. */
 export interface UsageCardArrangement {
@@ -271,6 +272,7 @@ function UsageCardDragHandle({ name, visible }: { name: string; visible: boolean
     <DraggableListHandle
       accessibilityLabel={t("providerUsage.reorderCard", { source: name })}
       style={visible ? styles.dragHandle : styles.dragHandleHidden}
+      dataSet={DRAG_HANDLE_DATASET}
       testID="usage-card-drag-handle"
     >
       <ThemedGripVertical size={DRAG_GRIP_SIZE} uniProps={extraMutedIconColorMapping} />

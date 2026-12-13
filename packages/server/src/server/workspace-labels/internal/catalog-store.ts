@@ -10,21 +10,23 @@ import type { PersistedWorkspaceRecord } from "../../workspace-registry.js";
 
 interface WorkspaceLabelCompoundRegistry {
   blockAllMutationsUntilRestart(): void;
+  countLabelAssignments(key: string): Promise<number>;
   commitWorkspaceLabelMutation<TResult>(input: {
     stage: (records: ReadonlyMap<string, PersistedWorkspaceRecord>) => {
       updates: readonly PersistedWorkspaceRecord[];
       result: TResult;
       forcePersist: boolean;
     };
-    beforeWorkspaceWrite: (records: readonly PersistedWorkspaceRecord[]) => Promise<void>;
+    beforeWorkspaceWrite: () => Promise<void>;
     afterWorkspaceWrite: () => Promise<void>;
     afterCommit: () => void;
     publish?: boolean;
+    labelKey?: string;
   }): Promise<TResult>;
 }
 
 interface WorkspaceLabelMutation<TResult> {
-  labels: WorkspaceLabelDefinition[];
+  labels: readonly WorkspaceLabelDefinition[];
   workspaceUpdates: PersistedWorkspaceRecord[];
   result: TResult;
 }
@@ -40,13 +42,22 @@ const WorkspaceLabelWorkspaceStateSchema = z.object({
   labels: z.array(z.string()).optional(),
   updatedAt: z.string(),
 });
-const WorkspaceLabelTransactionSchema = z.object({
+const WorkspaceLabelTransactionStateSchema = z.object({
   phase: z.enum(["prepared", "committed"]),
-  beforeLabels: StoredCatalogSchema,
-  afterLabels: StoredCatalogSchema,
   beforeWorkspaces: z.array(WorkspaceLabelWorkspaceStateSchema),
   afterWorkspaces: z.array(WorkspaceLabelWorkspaceStateSchema),
 });
+const WorkspaceLabelTransactionSchema = z.union([
+  WorkspaceLabelTransactionStateSchema.extend({
+    beforeLabels: StoredCatalogSchema,
+    afterLabels: StoredCatalogSchema,
+  }),
+  // A workspace-only rollback leaves the catalog on disk untouched.
+  WorkspaceLabelTransactionStateSchema.extend({
+    beforeLabels: z.null(),
+    afterLabels: z.null(),
+  }),
+]);
 
 type WorkspaceLabelTransaction = z.infer<typeof WorkspaceLabelTransactionSchema>;
 
@@ -62,7 +73,7 @@ export class WorkspaceLabelStorageUncertainError extends Error {
 export class WorkspaceLabelCatalogStore {
   private loaded = false;
   private initializing: Promise<void> | null = null;
-  private labels: WorkspaceLabelDefinition[] = [];
+  private labels: readonly WorkspaceLabelDefinition[] = [];
   private blocked = false;
 
   constructor(
@@ -95,11 +106,18 @@ export class WorkspaceLabelCatalogStore {
     return this.labels.map((label) => ({ ...label }));
   }
 
+  async countAssignments(key: string): Promise<number> {
+    await this.initialize();
+    if (this.blocked) throw new WorkspaceLabelStorageUncertainError();
+    return this.workspaces.countLabelAssignments(key);
+  }
+
   async commit<TResult>(
     planner: (
       labels: readonly WorkspaceLabelDefinition[],
       workspaces: ReadonlyMap<string, PersistedWorkspaceRecord>,
     ) => WorkspaceLabelMutation<TResult>,
+    labelKey?: string,
   ): Promise<TResult> {
     await this.initialize();
     if (this.blocked) throw new WorkspaceLabelStorageUncertainError();
@@ -108,20 +126,26 @@ export class WorkspaceLabelCatalogStore {
     let transaction: WorkspaceLabelTransaction | null = null;
     const result = await this.workspaces
       .commitWorkspaceLabelMutation({
+        labelKey,
         stage: (workspaces) => {
           mutation = planner(this.labels, workspaces);
-          transaction = transactionFor(this.labels, mutation, workspaces);
+          const catalogChanged = !catalogsEqual(this.labels, mutation.labels);
+          const forcePersist = mutation.workspaceUpdates.length > 0 || catalogChanged;
+          if (forcePersist) {
+            transaction = transactionFor(this.labels, mutation, workspaces, catalogChanged);
+          }
           return {
             updates: mutation.workspaceUpdates,
             result: mutation.result,
-            forcePersist:
-              mutation.workspaceUpdates.length > 0 || !catalogsEqual(this.labels, mutation.labels),
+            forcePersist,
           };
         },
         beforeWorkspaceWrite: async () => {
           if (!transaction) throw new Error("Workspace label transaction was not staged");
           await this.writeTransaction(this.transactionPath, transaction);
-          await this.writeCatalog(this.filePath, transaction.afterLabels);
+          if (transaction.afterLabels !== null) {
+            await this.writeCatalog(this.filePath, transaction.afterLabels);
+          }
         },
         afterWorkspaceWrite: async () => {
           if (!transaction) throw new Error("Workspace label transaction was not staged");
@@ -129,7 +153,7 @@ export class WorkspaceLabelCatalogStore {
           await this.writeTransaction(this.transactionPath, transaction);
         },
         afterCommit: () => {
-          this.labels = [...mutation.labels];
+          if (mutation.labels !== this.labels) this.labels = [...mutation.labels];
         },
       })
       .catch(async (error: unknown) => {
@@ -208,7 +232,8 @@ export class WorkspaceLabelCatalogStore {
       await this.removeTransaction(this.transactionPath).catch(() => undefined);
       return;
     }
-    const labels = transaction.beforeLabels;
+    const beforeLabels = transaction.beforeLabels;
+    const labels = beforeLabels ?? (await this.readCatalog());
     const workspaceStates = transaction.beforeWorkspaces;
     await this.workspaces.commitWorkspaceLabelMutation({
       stage: (workspaces) => ({
@@ -219,7 +244,9 @@ export class WorkspaceLabelCatalogStore {
         result: undefined,
         forcePersist: true,
       }),
-      beforeWorkspaceWrite: () => this.writeCatalog(this.filePath, labels),
+      beforeWorkspaceWrite: async () => {
+        if (beforeLabels !== null) await this.writeCatalog(this.filePath, beforeLabels);
+      },
       afterWorkspaceWrite: () => this.removeTransaction(this.transactionPath),
       afterCommit: () => {
         this.labels = [...labels];
@@ -233,18 +260,24 @@ function transactionFor<TResult>(
   currentLabels: readonly WorkspaceLabelDefinition[],
   mutation: WorkspaceLabelMutation<TResult>,
   workspaces: ReadonlyMap<string, PersistedWorkspaceRecord>,
+  catalogChanged: boolean,
 ): WorkspaceLabelTransaction {
   const beforeWorkspaces = mutation.workspaceUpdates.flatMap((workspace) => {
     const current = workspaces.get(workspace.workspaceId);
     return current ? [workspaceState(current)] : [];
   });
-  return {
-    phase: "prepared",
-    beforeLabels: currentLabels.map((label) => ({ ...label })),
-    afterLabels: mutation.labels.map((label) => ({ ...label })),
+  const workspaceStateImages = {
+    phase: "prepared" as const,
     beforeWorkspaces,
     afterWorkspaces: mutation.workspaceUpdates.map(workspaceState),
   };
+  return catalogChanged
+    ? {
+        ...workspaceStateImages,
+        beforeLabels: currentLabels.map((label) => ({ ...label })),
+        afterLabels: mutation.labels.map((label) => ({ ...label })),
+      }
+    : { ...workspaceStateImages, beforeLabels: null, afterLabels: null };
 }
 
 function workspaceState(workspace: PersistedWorkspaceRecord) {
@@ -260,9 +293,10 @@ function catalogsEqual(
   right: readonly WorkspaceLabelDefinition[],
 ): boolean {
   return (
-    left.length === right.length &&
-    left.every(
-      (label, index) => label.name === right[index]?.name && label.color === right[index]?.color,
-    )
+    left === right ||
+    (left.length === right.length &&
+      left.every(
+        (label, index) => label.name === right[index]?.name && label.color === right[index]?.color,
+      ))
   );
 }

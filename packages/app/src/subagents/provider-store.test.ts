@@ -1,3 +1,4 @@
+import { ProviderChildIndex } from "./provider-index";
 import { createHistoryStartPagination } from "@/agent-stream/history-start-pagination";
 import { DaemonConnectionError } from "@getpaseo/client/internal/daemon-client";
 import { afterEach, describe, expect, test, vi } from "vitest";
@@ -17,11 +18,11 @@ const PARENT_ID = "parent-1";
 const SUBAGENT_ID = "child-1";
 
 /** The pane's history load is what opens a child's transcript. */
-function openTimeline(provider: "codex" | "claude" = "codex") {
+function openTimeline(provider: "codex" | "claude" = "codex", parentAgentId = PARENT_ID) {
   useProviderSubagentStore.getState().replaceTimeline(SERVER_ID, {
     projection: "projected",
     requestId: "open-1",
-    parentAgentId: PARENT_ID,
+    parentAgentId,
     subagentId: SUBAGENT_ID,
     provider,
     direction: "tail",
@@ -39,12 +40,12 @@ function openTimeline(provider: "codex" | "claude" = "codex") {
 
 afterEach(() => {
   useProviderSubagentStore.setState({
-    descriptors: new Map(),
-    timelines: new Map(),
-    hiddenFromTrack: new Set(),
+    descriptors: new ProviderChildIndex(),
+    timelines: new ProviderChildIndex(),
+    hiddenFromTrack: new ProviderChildIndex(),
     pendingArchivedIds: new Set(),
     archiveFenceByParent: new Map(),
-    trackedParents: new Set(),
+    trackedParents: new Map(),
   });
 });
 
@@ -79,8 +80,8 @@ describe("provider subagent client store", () => {
     });
 
     const key = providerSubagentKey(SERVER_ID, PARENT_ID, SUBAGENT_ID);
-    expect(useProviderSubagentStore.getState().descriptors.get(key)?.status).toBe("completed");
-    expect(useProviderSubagentStore.getState().timelines.has(key)).toBe(false);
+    expect(useProviderSubagentStore.getState().descriptors.getItem(key)?.status).toBe("completed");
+    expect(useProviderSubagentStore.getState().timelines.getItem(key)).toBeUndefined();
   });
 
   test("keeps streaming output into a transcript that was opened", () => {
@@ -98,7 +99,7 @@ describe("provider subagent client store", () => {
 
     const timeline = useProviderSubagentStore
       .getState()
-      .timelines.get(providerSubagentKey(SERVER_ID, PARENT_ID, SUBAGENT_ID));
+      .timelines.getItem(providerSubagentKey(SERVER_ID, PARENT_ID, SUBAGENT_ID));
     expect(timeline?.lastSeq).toBe(1);
   });
 
@@ -154,7 +155,7 @@ describe("provider subagent client store", () => {
     });
     const liveTimeline = useProviderSubagentStore
       .getState()
-      .timelines.get(providerSubagentKey(SERVER_ID, PARENT_ID, SUBAGENT_ID));
+      .timelines.getItem(providerSubagentKey(SERVER_ID, PARENT_ID, SUBAGENT_ID));
     subagents.applyUpdate(SERVER_ID, {
       kind: "upsert",
       subagent: {
@@ -172,7 +173,7 @@ describe("provider subagent client store", () => {
     expect(
       useProviderSubagentStore
         .getState()
-        .timelines.get(providerSubagentKey(SERVER_ID, PARENT_ID, SUBAGENT_ID)),
+        .timelines.getItem(providerSubagentKey(SERVER_ID, PARENT_ID, SUBAGENT_ID)),
     ).toBe(liveTimeline);
     subagents.applyUpdate(SERVER_ID, {
       kind: "upsert",
@@ -191,11 +192,11 @@ describe("provider subagent client store", () => {
 
     const key = providerSubagentKey(SERVER_ID, PARENT_ID, SUBAGENT_ID);
     const state = useProviderSubagentStore.getState();
-    expect(state.descriptors.get(key)?.status).toBe("completed");
-    expect(state.timelines.get(key)?.head).toEqual([]);
+    expect(state.descriptors.getItem(key)?.status).toBe("completed");
+    expect(state.timelines.getItem(key)?.head).toEqual([]);
     expect(
       state.timelines
-        .get(key)
+        .getItem(key)
         ?.tail.map((item) => (item.kind === "assistant_message" ? item.text : ""))
         .join(""),
     ).toBe("Older history.New live output.");
@@ -215,13 +216,32 @@ describe("provider subagent client store", () => {
       item: { type: "assistant_message", text: "Removed child output." },
     });
 
+    const otherParent = `${PARENT_ID}-other`;
+    openTimeline("codex", otherParent);
+    store.applyUpdate(SERVER_ID, {
+      kind: "timeline",
+      parentAgentId: otherParent,
+      subagentId: SUBAGENT_ID,
+      provider: "codex",
+      epoch: "epoch-1",
+      seq: 1,
+      timestamp: "2026-07-12T10:00:01.000Z",
+      item: { type: "assistant_message", text: "Unrelated output." },
+    });
+    const otherKey = providerSubagentKey(SERVER_ID, otherParent, SUBAGENT_ID);
+    const previous = useProviderSubagentStore.getState().timelines;
+    const otherTimeline = previous.getItem(otherKey);
+    expect(otherTimeline).toBeDefined();
+
     store.replaceList(SERVER_ID, PARENT_ID, []);
 
     expect(
       useProviderSubagentStore
         .getState()
-        .timelines.has(providerSubagentKey(SERVER_ID, PARENT_ID, SUBAGENT_ID)),
-    ).toBe(false);
+        .timelines.getItem(providerSubagentKey(SERVER_ID, PARENT_ID, SUBAGENT_ID)),
+    ).toBeUndefined();
+    expect(useProviderSubagentStore.getState().timelines.getItem(otherKey)).toBe(otherTimeline);
+    expect(previous.getItem(providerSubagentKey(SERVER_ID, PARENT_ID, SUBAGENT_ID))).toBeDefined();
   });
 
   test("hides finished children locally without removing their timelines", () => {
@@ -256,9 +276,9 @@ describe("provider subagent client store", () => {
 
     const state = useProviderSubagentStore.getState();
     const key = providerSubagentKey(SERVER_ID, PARENT_ID, SUBAGENT_ID);
-    expect(state.descriptors.get(key)?.title).toBe("Finished child");
-    expect(state.hiddenFromTrack.has(key)).toBe(true);
-    expect(state.timelines.get(key)?.tail).toEqual([
+    expect(state.descriptors.getItem(key)?.title).toBe("Finished child");
+    expect(state.hiddenFromTrack.getItem(key)).toBe(true);
+    expect(state.timelines.getItem(key)?.tail).toEqual([
       expect.objectContaining({ kind: "assistant_message", text: "Finished output." }),
     ]);
   });
@@ -281,14 +301,14 @@ describe("provider subagent client store", () => {
     store.replaceList(SERVER_ID, PARENT_ID, [completed]);
 
     const key = providerSubagentKey(SERVER_ID, PARENT_ID, SUBAGENT_ID);
-    expect(useProviderSubagentStore.getState().hiddenFromTrack.has(key)).toBe(true);
+    expect(useProviderSubagentStore.getState().hiddenFromTrack.getItem(key)).toBe(true);
 
     store.applyUpdate(SERVER_ID, {
       kind: "upsert",
       subagent: { ...completed, status: "running", updatedAt: "2026-07-12T10:01:00.000Z" },
     });
 
-    expect(useProviderSubagentStore.getState().hiddenFromTrack.has(key)).toBe(false);
+    expect(useProviderSubagentStore.getState().hiddenFromTrack.getItem(key)).toBeUndefined();
   });
 
   test("keeps hidden state when a child temporarily disappears from the provider list", () => {
@@ -313,8 +333,8 @@ describe("provider subagent client store", () => {
 
     const state = useProviderSubagentStore.getState();
     const key = providerSubagentKey(SERVER_ID, PARENT_ID, SUBAGENT_ID);
-    expect(state.descriptors.has(key)).toBe(false);
-    expect(state.hiddenFromTrack.has(key)).toBe(true);
+    expect(state.descriptors.getItem(key)).toBeUndefined();
+    expect(state.hiddenFromTrack.getItem(key)).toBe(true);
   });
 
   test("keeps a finished child hidden across remove and history replay", () => {
@@ -340,7 +360,7 @@ describe("provider subagent client store", () => {
     store.applyUpdate(SERVER_ID, { kind: "upsert", subagent: completed });
 
     const key = providerSubagentKey(SERVER_ID, PARENT_ID, SUBAGENT_ID);
-    expect(useProviderSubagentStore.getState().hiddenFromTrack.has(key)).toBe(true);
+    expect(useProviderSubagentStore.getState().hiddenFromTrack.getItem(key)).toBe(true);
   });
   test("applies terminal list status to a timeline received before its descriptor", () => {
     openTimeline();
@@ -356,7 +376,7 @@ describe("provider subagent client store", () => {
       item: { type: "assistant_message", text: "Restored output." },
     });
     const key = providerSubagentKey(SERVER_ID, PARENT_ID, SUBAGENT_ID);
-    expect(useProviderSubagentStore.getState().timelines.get(key)?.head).not.toEqual([]);
+    expect(useProviderSubagentStore.getState().timelines.getItem(key)?.head).not.toEqual([]);
 
     store.replaceList(SERVER_ID, PARENT_ID, [
       {
@@ -372,7 +392,7 @@ describe("provider subagent client store", () => {
       },
     ]);
 
-    const timeline = useProviderSubagentStore.getState().timelines.get(key);
+    const timeline = useProviderSubagentStore.getState().timelines.getItem(key);
     expect(timeline?.head).toEqual([]);
     expect(timeline?.tail).toEqual([
       expect.objectContaining({ kind: "assistant_message", text: "Restored output." }),
@@ -409,7 +429,7 @@ describe("provider subagent client store", () => {
 
     const timeline = useProviderSubagentStore
       .getState()
-      .timelines.get(providerSubagentKey(SERVER_ID, PARENT_ID, SUBAGENT_ID));
+      .timelines.getItem(providerSubagentKey(SERVER_ID, PARENT_ID, SUBAGENT_ID));
     expect(timeline?.head).toEqual([]);
     expect(timeline?.tail).toEqual([
       expect.objectContaining({ kind: "assistant_message", text: "Late restored output." }),
@@ -467,7 +487,7 @@ describe("provider subagent client store", () => {
 
     const timeline = useProviderSubagentStore
       .getState()
-      .timelines.get(providerSubagentKey(SERVER_ID, PARENT_ID, SUBAGENT_ID));
+      .timelines.getItem(providerSubagentKey(SERVER_ID, PARENT_ID, SUBAGENT_ID));
     expect(timeline?.hasOlder).toBe(false);
     expect(timeline?.cursor).toMatchObject({ startSeq: 1, endSeq: 2 });
     expect([...(timeline?.tail ?? []), ...(timeline?.head ?? [])]).toEqual([
@@ -514,7 +534,7 @@ describe("provider subagent client store", () => {
 
     const timeline = useProviderSubagentStore
       .getState()
-      .timelines.get(providerSubagentKey(SERVER_ID, PARENT_ID, SUBAGENT_ID));
+      .timelines.getItem(providerSubagentKey(SERVER_ID, PARENT_ID, SUBAGENT_ID));
     expect(timeline?.epoch).toBe("epoch-current");
     expect(timeline?.cursor).toMatchObject({ startSeq: 2, endSeq: 2 });
     expect([...(timeline?.tail ?? []), ...(timeline?.head ?? [])]).toEqual([
@@ -573,7 +593,7 @@ describe("provider subagent client store", () => {
 
     const timeline = useProviderSubagentStore
       .getState()
-      .timelines.get(providerSubagentKey(SERVER_ID, PARENT_ID, SUBAGENT_ID));
+      .timelines.getItem(providerSubagentKey(SERVER_ID, PARENT_ID, SUBAGENT_ID));
     expect(timeline?.cursor).toMatchObject({ startSeq: 401, endSeq: 401 });
     expect([...(timeline?.tail ?? []), ...(timeline?.head ?? [])]).toEqual([
       expect.objectContaining({ kind: "assistant_message", text: "Current tail output." }),
@@ -584,7 +604,7 @@ describe("provider subagent client store", () => {
 describe("projected child history", () => {
   const key = providerSubagentKey(SERVER_ID, PARENT_ID, SUBAGENT_ID);
   const timestamp = "2026-09-14T00:00:00.000Z";
-  const current = () => useProviderSubagentStore.getState().timelines.get(key)!;
+  const current = () => useProviderSubagentStore.getState().timelines.getItem(key)!;
   const text = () =>
     [...current().tail, ...current().head]
       .map((item) => (item.kind === "assistant_message" ? item.text : ""))
@@ -947,7 +967,7 @@ describe("resyncing after the update feed resubscribes", () => {
   const status = (parentAgentId: string, subagentId: string) =>
     useProviderSubagentStore
       .getState()
-      .descriptors.get(providerSubagentKey(SERVER_ID, parentAgentId, subagentId))?.status;
+      .descriptors.getItem(providerSubagentKey(SERVER_ID, parentAgentId, subagentId))?.status;
 
   test("catches up on children that finished or started while updates were not delivered", async () => {
     const daemon = fakeDaemon({ [PARENT_ID]: [child("child-1", PARENT_ID, "running")] });
@@ -985,6 +1005,31 @@ describe("resyncing after the update feed resubscribes", () => {
     await resyncProviderSubagents(daemon.client, SERVER_ID);
 
     expect(status(PARENT_ID, "child-1")).toBe("completed");
+  });
+
+  test("bounds concurrent reconnect requests and keeps going after a failed list", async () => {
+    const parentIds = Array.from({ length: 40 }, (_, index) => `parent-${index}`);
+    const store = useProviderSubagentStore.getState();
+    for (const parentId of parentIds) store.trackParent(SERVER_ID, parentId);
+    const daemon = fakeDaemon({});
+    let active = 0;
+    let peak = 0;
+    await resyncProviderSubagents(
+      {
+        async listProviderSubagents(parentId) {
+          active++;
+          peak = Math.max(peak, active);
+          await Promise.resolve();
+          active--;
+          const response = await daemon.client.listProviderSubagents(parentId);
+          if (parentId === parentIds[0]) throw new Error("archived");
+          return response;
+        },
+      },
+      SERVER_ID,
+    );
+    expect(daemon.requested).toEqual(parentIds);
+    expect(peak).toBe(8);
   });
 
   test("lists again only the parents this server was showing", async () => {
@@ -1079,14 +1124,14 @@ describe("optimistic provider subagent archival and descriptor hydration", () =>
       { subagentId: "child-a", archivedAt: "2026-12-16T10:01:00.000Z" },
     ]);
     expect(useProviderSubagentStore.getState().pendingArchivedIds.has(keyA)).toBe(false);
-    expect(useProviderSubagentStore.getState().descriptors.get(keyA)?.archivedAt).toBe(
+    expect(useProviderSubagentStore.getState().descriptors.getItem(keyA)?.archivedAt).toBe(
       "2026-12-16T10:01:00.000Z",
     );
 
     // Partial failure rollback restores ONLY child-b while child-a remains archived.
     store.rollbackPendingArchive(SERVER_ID, PARENT_ID, ["child-b"]);
     expect(useProviderSubagentStore.getState().pendingArchivedIds.has(keyB)).toBe(false);
-    expect(useProviderSubagentStore.getState().descriptors.get(keyA)?.archivedAt).toBe(
+    expect(useProviderSubagentStore.getState().descriptors.getItem(keyA)?.archivedAt).toBe(
       "2026-12-16T10:01:00.000Z",
     );
 
@@ -1100,8 +1145,8 @@ describe("optimistic provider subagent archival and descriptor hydration", () =>
         updatedAt: "2026-12-16T10:02:00.000Z",
       },
     });
-    expect(useProviderSubagentStore.getState().descriptors.get(keyA)?.archivedAt).toBeNull();
-    expect(useProviderSubagentStore.getState().descriptors.get(keyA)?.status).toBe("running");
+    expect(useProviderSubagentStore.getState().descriptors.getItem(keyA)?.archivedAt).toBeNull();
+    expect(useProviderSubagentStore.getState().descriptors.getItem(keyA)?.status).toBe("running");
   });
 
   test("fresh replaceList clears archivedAt when a child resumed and finished while disconnected", () => {
@@ -1116,7 +1161,7 @@ describe("optimistic provider subagent archival and descriptor hydration", () =>
         updatedAt: "2026-12-16T10:00:00.000Z",
       }),
     });
-    expect(useProviderSubagentStore.getState().descriptors.get(key)?.archivedAt).toBe(
+    expect(useProviderSubagentStore.getState().descriptors.getItem(key)?.archivedAt).toBe(
       "2026-12-16T10:01:00.000Z",
     );
 
@@ -1137,7 +1182,7 @@ describe("optimistic provider subagent archival and descriptor hydration", () =>
       { expectedArchiveFence: currentFence },
     );
 
-    expect(useProviderSubagentStore.getState().descriptors.get(key)?.archivedAt).toBeNull();
+    expect(useProviderSubagentStore.getState().descriptors.getItem(key)?.archivedAt).toBeNull();
   });
 
   test("replaceTimeline ignores an older archived descriptor after the child resumed running", () => {
@@ -1185,7 +1230,7 @@ describe("optimistic provider subagent archival and descriptor hydration", () =>
       error: null,
     });
 
-    expect(useProviderSubagentStore.getState().descriptors.get(key)).toMatchObject({
+    expect(useProviderSubagentStore.getState().descriptors.getItem(key)).toMatchObject({
       status: "running",
       archivedAt: null,
       updatedAt: "2026-12-16T10:02:00.000Z",
@@ -1224,7 +1269,7 @@ describe("optimistic provider subagent archival and descriptor hydration", () =>
       rows: [],
       error: null,
     });
-    expect(useProviderSubagentStore.getState().descriptors.get(sameTsKey)?.archivedAt).toBe(
+    expect(useProviderSubagentStore.getState().descriptors.getItem(sameTsKey)?.archivedAt).toBe(
       "2026-12-16T10:01:00.000Z",
     );
 
@@ -1250,7 +1295,9 @@ describe("optimistic provider subagent archival and descriptor hydration", () =>
       rows: [],
       error: null,
     });
-    expect(useProviderSubagentStore.getState().descriptors.get(sameTsKey)?.archivedAt).toBeNull();
+    expect(
+      useProviderSubagentStore.getState().descriptors.getItem(sameTsKey)?.archivedAt,
+    ).toBeNull();
   });
 
   test("hydrates descriptor from timeline.get.response.descriptor and retains archived descriptors across default list refresh", () => {
@@ -1289,13 +1336,17 @@ describe("optimistic provider subagent archival and descriptor hydration", () =>
     });
 
     const key = providerSubagentKey(SERVER_ID, PARENT_ID, "archived-child");
-    expect(useProviderSubagentStore.getState().descriptors.get(key)).toEqual(archivedDescriptor);
+    expect(useProviderSubagentStore.getState().descriptors.getItem(key)).toEqual(
+      archivedDescriptor,
+    );
 
     // Default list omits archived subagents: descriptor and timeline must stay intact for open/reopened tabs.
     store.replaceList(SERVER_ID, PARENT_ID, [descriptor("active-child", { status: "running" })]);
 
-    expect(useProviderSubagentStore.getState().descriptors.get(key)).toEqual(archivedDescriptor);
-    expect(useProviderSubagentStore.getState().timelines.get(key)?.tail).toEqual([
+    expect(useProviderSubagentStore.getState().descriptors.getItem(key)).toEqual(
+      archivedDescriptor,
+    );
+    expect(useProviderSubagentStore.getState().timelines.getItem(key)?.tail).toEqual([
       expect.objectContaining({ kind: "assistant_message", text: "Preserved transcript" }),
     ]);
   });
@@ -1338,7 +1389,7 @@ describe("optimistic provider subagent archival and descriptor hydration", () =>
     expect(
       useProviderSubagentStore
         .getState()
-        .hiddenFromTrack.has(providerSubagentKey(SERVER_ID, PARENT_ID, "child-a")),
+        .hiddenFromTrack.getItem(providerSubagentKey(SERVER_ID, PARENT_ID, "child-a")),
     ).toBe(true);
 
     // Capable daemon: marks pending synchronously, sends parentSubagentId, confirms archived & skips skippedIds.
@@ -1399,7 +1450,7 @@ describe("optimistic provider subagent archival and descriptor hydration", () =>
     expect(
       useProviderSubagentStore
         .getState()
-        .descriptors.get(providerSubagentKey(SERVER_ID, PARENT_ID, "child-a"))?.archivedAt,
+        .descriptors.getItem(providerSubagentKey(SERVER_ID, PARENT_ID, "child-a"))?.archivedAt,
     ).toBe("2026-12-16T10:10:00.000Z");
     expect(
       useProviderSubagentStore
@@ -1429,7 +1480,7 @@ describe("optimistic provider subagent archival and descriptor hydration", () =>
     expect(
       useProviderSubagentStore
         .getState()
-        .descriptors.get(providerSubagentKey(SERVER_ID, PARENT_ID, "child-a"))?.archivedAt,
+        .descriptors.getItem(providerSubagentKey(SERVER_ID, PARENT_ID, "child-a"))?.archivedAt,
     ).toBe("2026-12-16T10:10:00.000Z");
   });
 });

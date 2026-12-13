@@ -61,6 +61,8 @@ export interface GitCommandOptions {
   maxOutputBytes?: number;
   /** Raise it when a caller reads stderr as data. The default keeps only a diagnostic preview. */
   maxStderrBytes?: number;
+  /** Consume stdout chunks instead of collecting and returning stdout. */
+  onStdout?: (chunk: Buffer) => void;
   acceptExitCodes?: number[];
 }
 
@@ -511,7 +513,7 @@ function executeGitCommand<Output>(
       }, timeout);
 
       stdout.on("data", (chunk: Buffer | string) => {
-        if (settled || truncated) return;
+        if (settled || truncated || processError) return;
 
         const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
         const remainingBytes = maxOutputBytes - stdoutBytes;
@@ -522,16 +524,21 @@ function executeGitCommand<Output>(
           return;
         }
 
-        if (buffer.length > remainingBytes) {
-          stdoutChunks.push(buffer.subarray(0, remainingBytes));
-          stdoutBytes += remainingBytes;
-          truncated = true;
+        const accepted =
+          buffer.length > remainingBytes ? buffer.subarray(0, remainingBytes) : buffer;
+        try {
+          if (options.onStdout) options.onStdout(accepted);
+          else stdoutChunks.push(accepted);
+        } catch (error) {
+          processError = error instanceof Error ? error : new Error(String(error));
           void terminate();
           return;
         }
-
-        stdoutChunks.push(buffer);
-        stdoutBytes += buffer.length;
+        stdoutBytes += accepted.length;
+        if (accepted.length < buffer.length) {
+          truncated = true;
+          void terminate();
+        }
       });
 
       stderr.on("data", (chunk: Buffer | string) => {

@@ -204,6 +204,7 @@ export function createAgentComposer(
     const selection = agent ? selectModel(agent, catalog) : null;
     return {
       context: "agent",
+      agentId,
       prompt: draft?.text ?? "",
       attachments: draft?.attachments ?? NO_ATTACHMENTS,
       provider: agent?.provider ?? null,

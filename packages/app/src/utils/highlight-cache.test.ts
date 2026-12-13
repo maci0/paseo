@@ -2,6 +2,7 @@ import { beforeAll, describe, expect, it } from "vitest";
 import {
   createHighlightEngineLoader,
   ensureHighlightEngineLoaded,
+  highlightToKeyedLines,
   MAX_HIGHLIGHT_CHARS,
   plainToKeyedLines,
   tokenizeToLines,
@@ -148,5 +149,23 @@ describe("plainToKeyedLines", () => {
       { key: "line-1", tokens: [{ key: "1-0", token: { text: "beta", style: null } }] },
     ]);
     expect(plainToKeyedLines("x".repeat(MAX_HIGHLIGHT_CHARS + 1))).toBeNull();
+  });
+});
+
+describe("highlightToKeyedLines", () => {
+  it("produces stable keys for lines and tokens", () => {
+    const keyed = highlightToKeyedLines("const a = 1;", "ts");
+    expect(keyed?.[0].key).toBe("line-0");
+    expect(keyed?.[0].tokens[0].key).toBe("0-0");
+  });
+
+  it("serves a cached result on repeat calls (identity-stable)", () => {
+    const first = highlightToKeyedLines("const cachedKeyed = true;", "ts");
+    const second = highlightToKeyedLines("const cachedKeyed = true;", "ts");
+    expect(first).toBe(second);
+  });
+
+  it("returns null when highlighting is unavailable", () => {
+    expect(highlightToKeyedLines("text", null)).toBeNull();
   });
 });

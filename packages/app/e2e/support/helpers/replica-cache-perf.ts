@@ -5,13 +5,11 @@ import {
   resetReplicaCacheStorageWriteObserver,
 } from "./replica-cache-storage";
 
-export interface ReplicaCachePerfReport {
+export type ReplicaCachePerfReport = Awaited<
+  ReturnType<typeof readReplicaCacheStorageWriteObserver>
+> & {
   elapsedMs: number;
-  redundantWrites: number;
-  serializedChars: number;
-  storageDurationMs: number;
-  writes: number;
-}
+};
 
 interface ReplicaCachePerfState {
   resetAt: number;

@@ -22,10 +22,10 @@ const DICTATION_FINAL_TIMEOUT_MAX_MS = 5 * 60 * 1000;
 const DICTATION_FINAL_TIMEOUT_PER_PENDING_SEGMENT_MS = 15 * 1000;
 const DICTATION_FINAL_TIMEOUT_PER_PENDING_AUDIO_SECOND_MS = 1500;
 const DICTATION_FINAL_TIMEOUT_PER_MISSING_SEQ_MS = 250;
-const DICTATION_SILENCE_PEAK_THRESHOLD = Number.parseInt(
-  process.env.PASEO_DICTATION_SILENCE_PEAK_THRESHOLD ?? "300",
-  10,
-);
+const DICTATION_SILENCE_PEAK_THRESHOLD = (() => {
+  const parsed = Number.parseInt(process.env.PASEO_DICTATION_SILENCE_PEAK_THRESHOLD ?? "300", 10);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : 300;
+})();
 
 function parseNonNegativeNumber(value: string | undefined): number | null {
   if (value === undefined) {
@@ -45,6 +45,11 @@ function convertPCMToWavBuffer(
   bitsPerSample: number,
 ): Buffer {
   const headerSize = 44;
+  // RIFF size and data size are 32-bit; beyond the limit the header would wrap
+  // and produce a corrupt WAV. Reject instead of overflowing.
+  if (pcmBuffer.length > 0xff_ff_ff_ff - 36) {
+    throw new Error("PCM buffer too large for WAV container");
+  }
   const wavBuffer = Buffer.alloc(headerSize + pcmBuffer.length);
   const byteRate = (sampleRate * channels * bitsPerSample) / 8;
   const blockAlign = (channels * bitsPerSample) / 8;

@@ -1,5 +1,6 @@
 import type { AgentTimelineRow } from "./agent-timeline-store-types.js";
 
+export const TIMELINE_PROMPT_PAGE_SIZE = 120;
 const PROMPT_PREVIEW_MAX_LENGTH = 120;
 
 export interface TimelinePromptIndexEntry {

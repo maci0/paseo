@@ -1502,9 +1502,10 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
               alreadyAnnounced: clearedIds !== null && clearedIds.has(record.id),
             });
         }
+        const purgedSet = purged.length ? new Set(purged) : null;
         restore(
           recipientId,
-          records.filter((record) => !purged.includes(record)),
+          purgedSet ? records.filter((record) => !purgedSet.has(record)) : records,
           waitForResume,
         );
       }

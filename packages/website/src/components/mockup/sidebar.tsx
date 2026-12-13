@@ -192,7 +192,7 @@ function AvatarIcon({ avatar }: { avatar: Avatar }) {
     );
   }
   if (avatar.kind === "blank-page") {
-    return <img src="/blank-page.svg" alt="" className="size-[16px]" />;
+    return <img src="/blank-page.svg" alt="" width={16} height={16} className="size-[16px]" />;
   }
   return (
     <span

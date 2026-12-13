@@ -48,7 +48,7 @@ export function stampTimelineTurnMetrics(
       if (!withinSnapshot) break;
       if (stamp.turnId === undefined || items[i].turnId === stamp.turnId) index = i;
     }
-    next = stampRuntimeFooter(next, index, stamp.turnMetrics);
+    next = stampRuntimeFooter(next, index, stamp.turnMetrics, next !== items);
   });
   return next;
 }
@@ -59,6 +59,7 @@ function stampRuntimeFooter(
   items: StreamItem[],
   index: number,
   metrics: AgentMetric[],
+  ownsArray = false,
 ): StreamItem[] {
   let last = index;
   while (last + 1 < items.length) {
@@ -68,7 +69,7 @@ function stampRuntimeFooter(
   }
   const footer = findTimelineTurnFooter(rowsEndingAt(items, last));
   if (footer === null) return items;
-  return replaceAt(items, footer, metrics);
+  return replaceAt(items, footer, metrics, ownsArray);
 }
 
 function* rowsEndingAt(items: StreamItem[], last: number) {
@@ -94,12 +95,17 @@ function cursorSeqIn(cursor: TimelinePosition | undefined, epoch: string): numbe
 }
 
 /** Returns `items` itself when the row already shows these metrics, so unchanged rows keep identity. */
-function replaceAt(items: StreamItem[], index: number, metrics: AgentMetric[]): StreamItem[] {
+function replaceAt(
+  items: StreamItem[],
+  index: number,
+  metrics: AgentMetric[],
+  ownsArray = false,
+): StreamItem[] {
   const item = items[index];
   if (!item || areMetricsEqual(item.turnMetrics, metrics)) {
     return items;
   }
-  const next = [...items];
+  const next = ownsArray ? items : [...items];
   next[index] = { ...item, turnMetrics: metrics };
   return next;
 }

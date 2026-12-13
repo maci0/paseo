@@ -11,6 +11,7 @@ const RUNTIME_CONTROL_ENV_KEYS = [
   ELECTRON_RUN_AS_NODE,
   "ELECTRON_NO_ATTACH_CONSOLE",
   "ESBUILD_BINARY_PATH",
+  "BUN_BE_BUN",
 ] as const;
 
 const APPIMAGE_RUNTIME_ENV_KEYS = [
@@ -177,6 +178,9 @@ export function buildSelfNodeCommand(
 } {
   const env = buildExternalProcessEnv(baseEnv, []);
   env[ELECTRON_RUN_AS_NODE] = "1";
+  if (process.versions.bun && !("paseoAot" in globalThis)) {
+    env.BUN_BE_BUN = "1";
+  }
   return {
     command: process.execPath,
     args,

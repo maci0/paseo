@@ -482,11 +482,36 @@ describe("paseo.json observation", () => {
     expect(h.configWatchCalls).toEqual([WS1, WS2]);
   });
 
-  test("reconcile and dispose release watches", () => {
+  test("reconcile keeps live watch changes and cancels obsolete batches", async () => {
+    const h = buildHarness();
+    const candidates = Array.from({ length: 300 }, (_, index) =>
+      makeDescriptor({ id: `candidate-${index}`, workspaceDirectory: WS1 }),
+    );
+    const abandoned = new AbortController();
+    const stale = h.service.reconcileObservers(candidates, { signal: abandoned.signal });
+    abandoned.abort();
+    await stale;
+    expect(h.configWatchCalls).toEqual([]);
+
+    const pending = h.service.reconcileObservers(candidates);
+    const imported = makeDescriptor({ id: "imported", workspaceDirectory: WS2 });
+    h.service.syncObservers([imported]);
+    h.service.removeForWorkspaceId("candidate-0");
+    await pending;
+    expect(h.configWatchCalls).toEqual([WS2, WS1]);
+
+    expect(h.service.getMetrics().workspaceRecordCount).toBe(300);
+    await h.service.reconcileObservers([imported]);
+    expect(h.service.getMetrics().workspaceRecordCount).toBe(1);
+    expect(h.configUnwatchCalls).toContain(WS1);
+    expect(h.configUnwatchCalls).not.toContain(WS2);
+  });
+
+  test("reconcile and dispose release watches", async () => {
     const h = buildHarness();
     h.service.syncObservers([directory("ws1", WS1), directory("ws2", WS2)]);
 
-    h.service.reconcileObservers([directory("ws2", WS2)]);
+    await h.service.reconcileObservers([directory("ws2", WS2)]);
     expect(h.configUnwatchCalls).toEqual([WS1]);
     h.service.dispose();
     expect(h.configUnwatchCalls).toEqual([WS1, WS2]);

@@ -16,7 +16,12 @@ import { describe, expect, test } from "vitest";
 import { PARENT_AGENT_ID_LABEL } from "@getpaseo/protocol/agent-labels";
 import { createTestLogger } from "../test-utils/test-logger.js";
 import type { AgentSnapshotPayload, WorkspaceDescriptorPayload } from "./messages.js";
-import { WorkspaceDirectory } from "./workspace-directory.js";
+import {
+  compareWorkspaceObservationPriority,
+  prepareWorkspaceObservationTargets,
+  sortWorkspaceObservationTargets,
+  WorkspaceDirectory,
+} from "./workspace-directory.js";
 import type { PersistedProjectRecord, PersistedWorkspaceRecord } from "./workspace-registry.js";
 import type { TerminalActivity } from "@getpaseo/protocol/terminal-activity";
 import type { ProviderSubagentWorkspaceActivity } from "./workspace-directory.js";
@@ -89,49 +94,97 @@ class WorkspaceStatus {
     workspaceId?: string;
     activity: TerminalActivity | null;
   }> = [];
-  private readonly directory = new WorkspaceDirectory({
-    getArchivingAt: () => null,
-    logger: createTestLogger(),
-    projectRegistry: projectRegistry([this.project]),
-    workspaceRegistry: {
-      listActive: async () => this.workspaces.filter((w) => !w.archivedAt),
-      get: async (id) => this.workspaces.find((w) => w.workspaceId === id) ?? null,
-    },
-    listAgentPayloads: async () => this.agents,
-    workspaceLastUserMessageTimes: async () => {
-      const times = new Map<string, string>();
-      for (const agent of this.agents) {
-        if (!agent.workspaceId || !agent.lastUserMessageAt) continue;
-        const previous = times.get(agent.workspaceId);
-        if (!previous || agent.lastUserMessageAt > previous)
-          times.set(agent.workspaceId, agent.lastUserMessageAt);
-      }
-      return times;
-    },
-    listProviderSubagentActivity: async () => this.providerSubagents,
-    listTerminalActivityContributions: async () => this.terminals,
-    isProviderVisibleToClient: () => true,
-    resolveWorkspaceName: (workspace) => resolveWorkspaceDisplayName(workspace),
-    buildWorkspaceDescriptor: async ({ workspace }) => ({
-      id: workspace.workspaceId,
-      projectId: workspace.projectId,
-      projectDisplayName: "project",
-      projectCustomName: null,
-      projectRootPath: this.project.rootPath,
-      workspaceDirectory: workspace.cwd,
-      projectKind: "git",
-      workspaceKind: workspace.kind,
-      background: workspace.background,
-      name: workspace.displayName,
-      archivingAt: null,
-      status: "done",
-      activityAt: null,
-      diffStat: null,
-      scripts: [],
-      gitRuntime: null,
-      githubRuntime: null,
-    }),
-  });
+  readonly scriptReads: string[] = [];
+  readonly descriptorReads: string[] = [];
+  readonly nameReads: string[] = [];
+  readonly promptReads: Array<string[] | undefined> = [];
+  readonly archiveReads: string[] = [];
+  readonly hydratedWorkspaceIds: string[] = [];
+  private readonly directory: WorkspaceDirectory;
+
+  constructor(preview = false, projectProjection = false) {
+    this.directory = new WorkspaceDirectory({
+      workspacePagePreview: preview,
+      getArchivingAt: (id) => {
+        this.archiveReads.push(id);
+        return null;
+      },
+      logger: createTestLogger(),
+      projectRegistry: {
+        list: async () => [this.project],
+        get: async (id) => (id === this.project.projectId ? this.project : null),
+      },
+      workspaceRegistry: {
+        listActive: async () => this.workspaces.filter((w) => !w.archivedAt),
+        get: async (id) => this.workspaces.find((w) => w.workspaceId === id) ?? null,
+        getMany: async (ids) => {
+          this.hydratedWorkspaceIds.push(...ids);
+          return ids.flatMap((id) => {
+            const workspace = this.workspaces.find((row) => row.workspaceId === id);
+            return workspace ? [workspace] : [];
+          });
+        },
+        listColdProjectActivity: projectProjection
+          ? (requestedProjectId) =>
+              this.workspaces
+                .filter((row) => row.projectId === requestedProjectId && !row.archivedAt)
+                .map(({ workspaceId, projectId, background, createdAt, updatedAt }) => ({
+                  workspaceId,
+                  projectId,
+                  background,
+                  createdAt,
+                  updatedAt,
+                }))
+          : undefined,
+      },
+      listAgentPayloads: async () => this.agents,
+      workspaceLastUserMessageTimes: async (workspaceIds) => {
+        this.promptReads.push(workspaceIds === undefined ? undefined : [...workspaceIds]);
+        const times = new Map<string, string>();
+        for (const agent of this.agents) {
+          if (!agent.workspaceId || !agent.lastUserMessageAt) continue;
+          const previous = times.get(agent.workspaceId);
+          if (!previous || agent.lastUserMessageAt > previous)
+            times.set(agent.workspaceId, agent.lastUserMessageAt);
+        }
+        return times;
+      },
+      listProviderSubagentActivity: async () => this.providerSubagents,
+      listTerminalActivityContributions: async () => this.terminals,
+      isProviderVisibleToClient: () => true,
+      resolveWorkspaceName: (workspace) => {
+        this.nameReads.push(workspace.workspaceId);
+        return resolveWorkspaceDisplayName(workspace);
+      },
+      workspaceScriptsSnapshot: async (workspace) => {
+        this.scriptReads.push(workspace.workspaceId);
+        return [];
+      },
+      buildWorkspaceDescriptor: async ({ workspace, includeScripts = true }) => {
+        this.descriptorReads.push(workspace.workspaceId);
+        if (includeScripts) this.scriptReads.push(workspace.workspaceId);
+        return {
+          id: workspace.workspaceId,
+          projectId: workspace.projectId,
+          projectDisplayName: "project",
+          projectCustomName: null,
+          projectRootPath: this.project.rootPath,
+          workspaceDirectory: workspace.cwd,
+          projectKind: "git",
+          workspaceKind: workspace.kind,
+          background: workspace.background,
+          name: workspace.displayName,
+          archivingAt: null,
+          status: "done",
+          activityAt: null,
+          diffStat: null,
+          scripts: [],
+          gitRuntime: null,
+          githubRuntime: null,
+        };
+      },
+    });
+  }
 
   hasRootAgent(input: AgentState): void {
     this.agents.push(
@@ -197,6 +250,23 @@ class WorkspaceStatus {
 
   hasWorktreeWorkspace(): void {
     this.workspaces.push(this.worktreeWorkspace);
+  }
+
+  addNamedWorkspace(id: string, name: string): void {
+    this.workspaces.push({ ...this.workspace, workspaceId: id, displayName: name });
+  }
+
+  addBackgroundWorkspace(id: string): void {
+    this.workspaces.push({ ...this.workspace, workspaceId: id, background: true });
+  }
+
+  projectActivityPage(cursor?: string, includeBackground = false) {
+    return this.directory.listFetchEntries({
+      type: "fetch_workspaces_request",
+      requestId: "project-activity",
+      filter: { projectId: this.project.projectId, includeBackground },
+      page: { limit: 1, cursor },
+    });
   }
 
   hasDelegatedAgentInWorktree(input: AgentState): void {
@@ -297,6 +367,20 @@ class WorkspaceStatus {
     return (await this.workspaceDescriptor()).heartbeatCount;
   }
 
+  workspacePage(
+    cursor?: string,
+    key: "name" | "status_priority" | "activity_at" = "name",
+    query?: string,
+  ) {
+    return this.directory.listFetchEntries({
+      type: "fetch_workspaces_request",
+      requestId: "workspace-page",
+      sort: [{ key, direction: "asc" }],
+      ...(query === undefined ? {} : { filter: { query } }),
+      page: { limit: 1, cursor },
+    });
+  }
+
   async workspaceDescriptor(): Promise<WorkspaceDescriptorPayload> {
     const entries = await this.directory.listFetchEntries({
       type: "fetch_workspaces_request",
@@ -309,6 +393,121 @@ class WorkspaceStatus {
     return entry;
   }
 }
+
+test("paginates large previews across tied sort keys without repeats", async () => {
+  const scenario = new WorkspaceStatus(true);
+  for (const id of ["z", "a", "f", "c", "b"]) scenario.addNamedWorkspace(id, "duplicate");
+  const ids: string[] = [];
+  let cursor: string | undefined;
+  for (let i = 0; i < 6; i++) {
+    const page = await scenario.workspacePage(cursor);
+    expect(page.entries).toHaveLength(1);
+    ids.push(page.entries[0]!.id);
+    expect(page.pageInfo.hasMore).toBe(i < 5);
+    cursor = page.pageInfo.nextCursor ?? undefined;
+  }
+  expect(ids).toEqual(["a", "b", "c", "f", "z", "workspace-1"]);
+});
+
+test("only materializes selected previews for the activity cursor", async () => {
+  const scenario = new WorkspaceStatus(true);
+  for (const id of ["z", "a", "f", "c", "b"]) scenario.addNamedWorkspace(id, "duplicate");
+  const first = await scenario.workspacePage(undefined, "activity_at");
+  expect(first.entries.map(({ id }) => id)).toEqual(["a"]);
+  scenario.hasStampedRootAgent({
+    id: "off-page-agent",
+    workspaceId: "b",
+    status: "running",
+    updatedAt: "2026-03-01T12:01:00.000Z",
+  });
+  const second = await scenario.workspacePage(first.pageInfo.nextCursor!, "activity_at");
+  expect(second.entries.map(({ id }) => id)).toEqual(["b"]);
+  expect(second.entries[0]?.status).toBe("running");
+  expect(second.entries[0]?.statusEnteredAt).toBe("2026-03-01T12:00:00.000Z");
+  expect(scenario.archiveReads).toEqual(["a", "b"]);
+  expect(scenario.descriptorReads).toEqual(["a", "b"]);
+});
+
+test("cold project activity pages hydrate only the returned records", async () => {
+  const projected = new WorkspaceStatus(true, true);
+  const full = new WorkspaceStatus(true);
+  for (const scenario of [projected, full]) {
+    scenario.addBackgroundWorkspace("a");
+    scenario.addNamedWorkspace("b", "foreground");
+  }
+  const first = await projected.projectActivityPage();
+  expect(first).toEqual(await full.projectActivityPage());
+  expect(first.entries.map(({ id }) => id)).toEqual(["b"]);
+  const cursor = first.pageInfo.nextCursor!;
+  expect(await projected.projectActivityPage(cursor)).toEqual(
+    await full.projectActivityPage(cursor),
+  );
+  expect(await projected.projectActivityPage(undefined, true)).toEqual(
+    await full.projectActivityPage(undefined, true),
+  );
+  expect(projected.hydratedWorkspaceIds).toEqual(["b", "workspace-1", "a"]);
+});
+
+test("reads workspace scripts only for the selected page", async () => {
+  const scenario = new WorkspaceStatus();
+  scenario.hasWorktreeWorkspace();
+  const first = await scenario.workspacePage();
+  expect(first.entries).toHaveLength(1);
+  expect(scenario.scriptReads).toEqual([first.entries[0].id]);
+  expect(first.pageInfo.nextCursor).toBeTruthy();
+
+  const second = await scenario.workspacePage(first.pageInfo.nextCursor!);
+  expect(second.entries).toHaveLength(1);
+  expect(scenario.scriptReads).toEqual([first.entries[0].id, second.entries[0].id]);
+});
+
+test.each(["agent", "terminal", "provider subagent"] as const)(
+  "hydrates only the selected workspace and preserves its %s activity",
+  async (source) => {
+    const scenario = new WorkspaceStatus(true);
+    scenario.hasWorktreeWorkspace();
+    const updatedAt = "2026-03-01T12:01:00.000Z";
+    if (source === "agent") {
+      scenario.hasRootAgent({
+        id: "running-agent",
+        status: "running",
+        lastUserMessageAt: updatedAt,
+      });
+    } else if (source === "terminal") {
+      scenario.hasWorkingTerminal(Date.parse(updatedAt));
+    } else {
+      scenario.hasRootAgent({ id: "parent", status: "idle" });
+      scenario.hasProviderSubagent({ parentAgentId: "parent", status: "running", updatedAt });
+    }
+    const first = await scenario.workspacePage(undefined, "status_priority");
+    expect(first.entries).toHaveLength(1);
+    expect(first.entries[0].status).toBe("running");
+    expect(first.entries[0].name).toBe("main");
+    expect(first.entries[0].lastUserMessageAt).toBe(source === "agent" ? updatedAt : null);
+    expect(scenario.nameReads).toEqual([]);
+    if (source !== "agent") expect(first.entries[0].statusEnteredAt).toBe(updatedAt);
+    expect(first.entries[0].workspaceDirectory).toBeTruthy();
+    expect(scenario.descriptorReads).toEqual([first.entries[0].id]);
+    expect(scenario.scriptReads).toEqual(scenario.descriptorReads);
+    expect(scenario.promptReads).toEqual([[first.entries[0].id]]);
+
+    const second = await scenario.workspacePage(first.pageInfo.nextCursor!, "status_priority");
+    expect(second.entries[0].status).toBe("done");
+    expect(scenario.descriptorReads).toEqual([first.entries[0].id, second.entries[0].id]);
+    expect(scenario.promptReads).toEqual([[first.entries[0].id], [second.entries[0].id]]);
+  },
+);
+
+test("uses workspace names for ordering, cursors, and query matches", async () => {
+  const scenario = new WorkspaceStatus(true);
+  scenario.hasWorktreeWorkspace();
+  const first = await scenario.workspacePage();
+  expect(first.entries[0].name).toBe("feature");
+  const second = await scenario.workspacePage(first.pageInfo.nextCursor!);
+  expect(second.entries[0].name).toBe("main");
+  const filtered = await scenario.workspacePage(undefined, "status_priority", "feature");
+  expect(filtered.entries.map(({ name }) => name)).toEqual(["feature"]);
+});
 
 interface AgentState {
   id: string;
@@ -1038,12 +1237,27 @@ describe("WorkspaceDirectory empty projects", () => {
       }),
     ];
 
+    const projectScopedReads: string[] = [];
+    let fullReads = 0;
     const directory = new WorkspaceDirectory({
       getArchivingAt: () => null,
       logger: createTestLogger(),
-      projectRegistry: projectRegistry(projects),
+      projectRegistry: {
+        ...projectRegistry(projects),
+        get: async (id) => {
+          projectScopedReads.push(`project:${id}`);
+          return projects.find((project) => project.projectId === id) ?? null;
+        },
+      },
       workspaceRegistry: {
-        listActive: async () => workspaces.filter((w) => !w.archivedAt),
+        listActive: async () => {
+          fullReads++;
+          return workspaces.filter((w) => !w.archivedAt);
+        },
+        listActiveForProject: async (id) => {
+          projectScopedReads.push(`workspaces:${id}`);
+          return workspaces.filter((w) => !w.archivedAt && w.projectId === id);
+        },
         get: async (id) => workspaces.find((w) => w.workspaceId === id) ?? null,
       },
       listAgentPayloads: async (workspaceIds) => {
@@ -1108,14 +1322,29 @@ describe("WorkspaceDirectory empty projects", () => {
 
     // 3. projectId filter: builds ONLY visible workspaces in that project and scopes emptyProjects.
     builtWorkspaceIds.length = 0;
+    fullReads = 0;
     const byProject = await directory.listFetchEntries({
       type: "fetch_workspaces_request",
       requestId: "r-project",
-      filter: { projectId: "prj_alpha" },
+      filter: { projectId: " prj_alpha " },
     });
     expect(byProject.entries.map((e) => e.id)).toEqual(["wks_alpha_1"]);
     expect(builtWorkspaceIds).toEqual(["wks_alpha_1"]);
     expect(byProject.emptyProjects).toEqual([]);
+    const emptyProject = await directory.listFetchEntries({
+      type: "fetch_workspaces_request",
+      requestId: "r-empty-project",
+      filter: { projectId: "prj_empty" },
+    });
+    expect(emptyProject.entries).toEqual([]);
+    expect(emptyProject.emptyProjects.map((record) => record.projectId)).toEqual(["prj_empty"]);
+    expect(fullReads).toBe(0);
+    expect(projectScopedReads).toEqual([
+      "workspaces:prj_alpha",
+      "project:prj_alpha",
+      "workspaces:prj_empty",
+      "project:prj_empty",
+    ]);
 
     // 4. Default listing (no includeBackground): skips building hidden background workspaces.
     builtWorkspaceIds.length = 0;
@@ -1239,6 +1468,40 @@ test("Git observation targets exclude archived records without hydrating app des
   ]);
 });
 
+test("memoized workspace observation ordering preserves ties and invalid dates", () => {
+  const targets = Array.from({ length: 600 }, (_, index) => ({
+    id: index,
+    background: index % 7 === 0,
+    pinnedAt: index % 5 === 0 ? NOW : null,
+    status: index % 3 === 0 ? ("running" as const) : ("done" as const),
+    activityAt: index % 2 === 0 ? "invalid" : NOW,
+    createdAt: index % 11 === 0 ? "2026-02-01T01:00:00.000+01:00" : null,
+  }));
+  expect(sortWorkspaceObservationTargets(targets.slice())).toEqual(
+    targets.slice().sort(compareWorkspaceObservationPriority),
+  );
+});
+
+test("cooperative observation ranking preserves signed dates and mixed priorities", async () => {
+  const targets = Array.from({ length: 35_000 }, (_, index) => ({
+    id: index,
+    status: index % 4 === 0 ? ("running" as const) : ("done" as const),
+    background: index % 11 === 0,
+    pinnedAt: index % 5 === 0 ? NOW : null,
+    updatedAt:
+      index % 7 === 0
+        ? "invalid"
+        : new Date((Math.imul(index, 2_654_435_761) | 0) * 3_000_000).toISOString(),
+  }));
+  const expected = targets.slice().sort(compareWorkspaceObservationPriority);
+  expect(await prepareWorkspaceObservationTargets(targets)).toEqual(expected);
+
+  const controller = new AbortController();
+  const ranking = prepareWorkspaceObservationTargets(targets, controller.signal);
+  controller.abort();
+  await expect(ranking).rejects.toMatchObject({ name: "AbortError" });
+});
+
 test("listObservationTargets orders non-background, pinned, and most recently updated workspaces first without hydrating app data", async () => {
   const workspace = (
     id: string,
@@ -1318,7 +1581,7 @@ test("listObservationTargets orders non-background, pinned, and most recently up
     isProviderVisibleToClient: () => true,
   });
 
-  expect((await directory.listObservationTargets()).map((target) => target.id)).toEqual([
+  expect(Array.from(await directory.listObservationTargets(), (target) => target.id)).toEqual([
     "pinned-older",
     "newest",
     "middle",
@@ -1393,7 +1656,7 @@ test("prompt recency reads archived records without projecting agents or exposin
       projectLive: unexpectedProjection,
       projectStored: unexpectedProjection,
       isProviderVisible: () => false,
-      isStoredProviderAvailable: () => false,
+      registeredProviders: () => [],
     });
     expect(await directory.workspaceLastUserMessageTimes()).toEqual(
       new Map([["w", "2026-03-04T00:00:00.000Z"]]),
@@ -1474,7 +1737,7 @@ test("scoped descriptor builds allocate independently of archived history", asyn
       projectStored: (record) =>
         buildStoredAgentPayload(record, ["codex"], (_provider, own) => own ?? {}),
       isProviderVisible: () => true,
-      isStoredProviderAvailable: () => true,
+      registeredProviders: () => ["codex"],
     });
     const directory = new WorkspaceDirectory({
       getArchivingAt: () => null,

@@ -11,6 +11,7 @@ import { connectToDaemon } from "../../utils/client.js";
 import {
   awaitSubscriptionReadyOrStop,
   createStopWatcher,
+  writeFollowLine,
   rethrowCommandOrDisconnectError,
 } from "../../utils/wait-for-stop.js";
 import { fetchLiveTimelineHistory, LIVE_HISTORY_FETCH_TIMEOUT_MS } from "../../utils/timeline.js";
@@ -30,20 +31,20 @@ function printTimelineItem(item: AgentTimelineItem): void {
 
     case "reasoning":
       // Print reasoning in a muted color if available
-      console.log(`\n[Reasoning] ${item.text}`);
+      writeFollowLine(`\n[Reasoning] ${item.text}`);
       break;
 
     case "tool_call": {
       const toolName = item.name;
       const status = item.status ?? "started";
-      console.log(`\n[Tool: ${toolName}] ${status}`);
+      writeFollowLine(`\n[Tool: ${toolName}] ${status}`);
       break;
     }
 
     case "todo": {
       const completed = item.items.filter((i) => i.completed).length;
       const total = item.items.length;
-      console.log(`\n[Todo] ${completed}/${total} completed`);
+      writeFollowLine(`\n[Todo] ${completed}/${total} completed`);
       break;
     }
 
@@ -52,7 +53,7 @@ function printTimelineItem(item: AgentTimelineItem): void {
       break;
 
     case "user_message":
-      console.log(`\n[User] ${item.text}`);
+      writeFollowLine(`\n[User] ${item.text}`);
       break;
 
     default:
@@ -67,14 +68,14 @@ function printTimelineItem(item: AgentTimelineItem): void {
 function printStreamEvent(event: AgentStreamEventPayload): void {
   switch (event.type) {
     case "permission_requested":
-      console.log(`\n[Permission Required] ${event.request.name}`);
+      writeFollowLine(`\n[Permission Required] ${event.request.name}`);
       if (event.request.description) {
-        console.log(`  ${event.request.description}`);
+        writeFollowLine(`  ${event.request.description}`);
       }
       break;
 
     case "permission_resolved":
-      console.log(`\n[Permission ${event.resolution.behavior}]`);
+      writeFollowLine(`\n[Permission ${event.resolution.behavior}]`);
       break;
 
     case "turn_failed":
@@ -82,7 +83,7 @@ function printStreamEvent(event: AgentStreamEventPayload): void {
       break;
 
     case "attention_required":
-      console.log(`\n[Attention Required: ${event.reason}]`);
+      writeFollowLine(`\n[Attention Required: ${event.reason}]`);
       break;
 
     default:
@@ -114,7 +115,7 @@ export async function runAttachSession({
 }: AttachSessionInput): Promise<void> {
   const stopWatcher = createStopWatcher({ signal, client });
   const { stopped } = stopWatcher;
-  const notice = json ? console.error : console.log;
+  const notice = json ? console.error : writeFollowLine;
   const printItem = json ? createJsonLineWriter().push : printTimelineItem;
   let unsubscribe: (() => void) | undefined;
 

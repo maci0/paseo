@@ -6,6 +6,12 @@ import path from "node:path";
 import { expect, test, type Page } from "../support/fixtures";
 import { TerminalE2EHarness } from "../support/helpers/terminal-dsl";
 import { getTerminalBufferText, buildTerminalWorkspaceUrl } from "../support/helpers/terminal-perf";
+import {
+  expectMobileAgentSidebarHidden,
+  expectMobileAgentSidebarVisible,
+  expectMobileExplorerHidden,
+  expectMobileExplorerVisible,
+} from "../support/helpers/sidebar";
 
 function query(page: Page) {
   return page.getByRole("textbox", { name: "Find in pane", exact: true }).filter({ visible: true });
@@ -122,8 +128,9 @@ async function expectVimPageDown(page: Page, before: { topLine: number; lastLine
   await test.step("Vim pages down while Find stays closed", async () => {
     try {
       // Vim's Ctrl+F keeps two lines of overlap, so the new page starts before the old page ends.
-      await expect.poll(() => visibleTopLineNumber(page)).toBeGreaterThan(before.topLine);
-      await expect.poll(() => visibleTopLineNumber(page)).toBeGreaterThanOrEqual(40);
+      await expect
+        .poll(() => visibleTopLineNumber(page))
+        .toBeGreaterThanOrEqual(Math.max(before.topLine + 1, before.lastLine - 1));
       await expectFindClosed(page);
     } finally {
       await recordTerminalEvidence("vim-after-control-f", await getTerminalBufferText(page));
@@ -530,6 +537,18 @@ test.describe("terminal history with a finger", () => {
     await expect(input(page)).not.toHaveAttribute("virtualkeyboardpolicy");
   });
 
+  test("swiping left on the terminal opens Explorer", async ({ page }) => {
+    await openPhoneTerminalHistory(page);
+    await expectMobileExplorerHidden(page);
+    await dragTerminalWithFinger(page, 24, () => expectMobileExplorerVisible(page), "left");
+  });
+
+  test("swiping right on the terminal opens the sidebar", async ({ page }) => {
+    await openPhoneTerminalHistory(page);
+    await expectMobileAgentSidebarHidden(page);
+    await dragTerminalWithFinger(page, 24, () => expectMobileAgentSidebarVisible(page), "right");
+  });
+
   for (const mode of ["alternate", "mouse"] as const) {
     test(`preserves finger navigation in ${mode} input mode`, async ({ page }) => {
       await openPhoneInputCapture(page, mode);
@@ -658,8 +677,9 @@ async function dragTerminalWithFinger(
   page: Page,
   moves: number,
   inspect: (state: { lineHeight: number; before: number }) => Promise<void>,
+  direction: "down" | "left" | "right" = "down",
 ) {
-  await test.step(`Drag history with ${moves} touch moves`, async () => {
+  await test.step(`Drag ${direction} with ${moves} touch moves`, async () => {
     const screen = page
       .getByTestId("terminal-surface")
       .filter({ visible: true })
@@ -672,14 +692,23 @@ async function dragTerminalWithFinger(
     const session = await page.context().newCDPSession(page);
     try {
       const start = { x: box.x + box.width / 2, y: box.y + box.height / 3 };
+      const directionX = { down: 0, left: -1, right: 1 }[direction];
+      const directionY = direction === "down" ? 1 : 0;
       await session.send("Input.dispatchTouchEvent", {
         type: "touchStart",
         touchPoints: [{ ...start, id: 1 }],
       });
       for (let step = 1; step <= moves; step++) {
+        const distance = (120 * step) / moves;
         await session.send("Input.dispatchTouchEvent", {
           type: "touchMove",
-          touchPoints: [{ x: start.x, y: start.y + (120 * step) / moves, id: 1 }],
+          touchPoints: [
+            {
+              x: start.x + directionX * distance,
+              y: start.y + directionY * distance,
+              id: 1,
+            },
+          ],
         });
       }
       // Check before lifting the finger to exclude inertial scrolling.

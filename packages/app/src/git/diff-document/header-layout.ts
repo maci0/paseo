@@ -5,19 +5,24 @@ export interface VisibleDiffFileSections {
   sticky: { file: DiffFileSection; y: number } | null;
 }
 
-export function diffInteractionWindowTop(scrollTop: number, viewportHeight: number): number {
+export function diffInteractionWindowTop(
+  scrollTop: number,
+  viewportHeight: number,
+  windowViewports = 2,
+): number {
   "worklet";
-  const bucketHeight = Math.max(1, viewportHeight * 2);
+  const bucketHeight = Math.max(1, viewportHeight * windowViewports);
   return Math.floor(Math.max(0, scrollTop) / bucketHeight) * bucketHeight;
 }
 
 export function diffMaterializationWindow(
   windowTop: number,
   viewportHeight: number,
+  windowViewports = 2,
 ): { top: number; height: number } {
   return {
     top: Math.max(0, windowTop - viewportHeight * 2),
-    height: viewportHeight * 5,
+    height: viewportHeight * (windowViewports + 3),
   };
 }
 

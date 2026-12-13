@@ -93,23 +93,47 @@ export function readExifOrientation(bytes: Uint8Array): number {
 }
 
 // Photon's rotate is affine and not pixel-exact for 90° turns.
-function rotate90(
-  photon: Photon,
-  image: PhotonImage,
-  dstIndex: (x: number, y: number, w: number, h: number) => number,
-): PhotonImage {
+// Both quarter turns share one span fill: a destination row is a strided
+// run of one source column, stepped with two adds a pixel. The direction
+// picks which source row the walk starts on and whether it steps down or
+// up that column; every index lands on the same bytes as the per-pixel
+// form, and the inner loop holds no callback.
+function rotate90(photon: Photon, image: PhotonImage, dir: "cw" | "ccw"): PhotonImage {
   const w = image.get_width();
   const h = image.get_height();
   const src = image.get_raw_pixels();
   const dst = new Uint8Array(src.length);
-  for (let y = 0; y < h; y += 1) {
+  const rowBytes = w * 4;
+  const colStep = h * 4;
+  if (dir === "cw") {
+    // to = x*h + (h-1-y): dst row x reads source column x, bottom row first.
     for (let x = 0; x < w; x += 1) {
-      const from = (y * w + x) * 4;
-      const to = dstIndex(x, y, w, h) * 4;
-      dst[to] = src[from]!;
-      dst[to + 1] = src[from + 1]!;
-      dst[to + 2] = src[from + 2]!;
-      dst[to + 3] = src[from + 3]!;
+      let to = x * colStep;
+      let from = ((h - 1) * w + x) * 4;
+      const end = to + colStep;
+      while (to < end) {
+        dst[to] = src[from]!;
+        dst[to + 1] = src[from + 1]!;
+        dst[to + 2] = src[from + 2]!;
+        dst[to + 3] = src[from + 3]!;
+        to += 4;
+        from -= rowBytes;
+      }
+    }
+  } else {
+    // to = (w-1-x)*h + y: dst row (w-1-x) reads source column x, top row first.
+    for (let x = 0; x < w; x += 1) {
+      let to = (w - 1 - x) * colStep;
+      let from = x * 4;
+      const end = to + colStep;
+      while (to < end) {
+        dst[to] = src[from]!;
+        dst[to + 1] = src[from + 1]!;
+        dst[to + 2] = src[from + 2]!;
+        dst[to + 3] = src[from + 3]!;
+        to += 4;
+        from += rowBytes;
+      }
     }
   }
   return new photon.PhotonImage(dst, h, w);
@@ -135,19 +159,19 @@ export function applyExifOrientation(options: ApplyExifOrientationOptions): Phot
       photon.flipv(image);
       return image;
     case 5: {
-      const rotated = rotate90(photon, image, (x, y, _w, h) => x * h + (h - 1 - y));
+      const rotated = rotate90(photon, image, "cw");
       photon.fliph(rotated);
       return rotated;
     }
     case 6:
-      return rotate90(photon, image, (x, y, _w, h) => x * h + (h - 1 - y));
+      return rotate90(photon, image, "cw");
     case 7: {
-      const rotated = rotate90(photon, image, (x, y, w, h) => (w - 1 - x) * h + y);
+      const rotated = rotate90(photon, image, "ccw");
       photon.fliph(rotated);
       return rotated;
     }
     case 8:
-      return rotate90(photon, image, (x, y, w, h) => (w - 1 - x) * h + y);
+      return rotate90(photon, image, "ccw");
     default:
       return image;
   }

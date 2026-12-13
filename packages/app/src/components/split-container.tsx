@@ -11,9 +11,7 @@ import {
   useMemo,
   useRef,
   useState,
-  type Dispatch,
   type ReactNode,
-  type SetStateAction,
 } from "react";
 import { useStableEvent } from "@/hooks/use-stable-event";
 import { View, type LayoutChangeEvent } from "react-native";
@@ -66,7 +64,7 @@ import {
 } from "@/stores/workspace-layout-store";
 import type { WorkspaceTab } from "@/workspace-tabs/model";
 import { recordRenderProfileReasons, RenderProfile } from "@/utils/render-profiler";
-import { isNative } from "@/constants/platform";
+import { isNative, isWeb } from "@/constants/platform";
 import { useCenterChromeLayout } from "@/shell-layout/provider";
 import { useWorkspaceScreenModel } from "@/workspace/context";
 
@@ -83,7 +81,6 @@ interface SplitContainerProps {
   isWorkspaceFocused: boolean;
   uiTabs: WorkspaceTab[];
   hoveredCloseTabKey: string | null;
-  setHoveredCloseTabKey: Dispatch<SetStateAction<string | null>>;
   closingTabIds: ReadonlySet<string>;
   onCopyResumeCommand: (agentId: string) => Promise<void> | void;
   onCopyAgentId: (agentId: string) => Promise<void> | void;
@@ -148,7 +145,6 @@ export function SplitContainer({
   isWorkspaceFocused,
   uiTabs,
   hoveredCloseTabKey,
-  setHoveredCloseTabKey,
   closingTabIds,
   onCopyResumeCommand,
   onCopyAgentId,
@@ -253,7 +249,6 @@ export function SplitContainer({
                 focusedPaneId={layout.focusedPaneId}
                 isWorkspaceFocused={isWorkspaceFocused}
                 hoveredCloseTabKey={hoveredCloseTabKey}
-                setHoveredCloseTabKey={setHoveredCloseTabKey}
                 closingTabIds={closingTabIds}
                 onCopyResumeCommand={onCopyResumeCommand}
                 onCopyAgentId={onCopyAgentId}
@@ -380,7 +375,6 @@ function SplitNodeView({
   focusedPaneId,
   isWorkspaceFocused,
   hoveredCloseTabKey,
-  setHoveredCloseTabKey,
   closingTabIds,
   onCopyResumeCommand,
   onCopyAgentId,
@@ -408,6 +402,7 @@ function SplitNodeView({
   const { commands } = useWorkspaceScreenModel();
   const [groupContainerSize, setGroupContainerSize] = useState(0);
   const workspaceKey = workspace.key;
+  const groupRef = useRef<View>(null);
   const groupId = node.kind === "group" ? node.group.id : null;
   const groupDirection = node.kind === "group" ? node.group.direction : null;
 
@@ -445,6 +440,12 @@ function SplitNodeView({
     [groupDirection],
   );
 
+  const measureGroupForDrag = useCallback(() => {
+    const group = groupRef.current as unknown as HTMLElement | null;
+    if (!group) return 0;
+    return groupDirection === "horizontal" ? group.offsetWidth : group.offsetHeight;
+  }, [groupDirection]);
+
   const groupStyle = useMemo(
     () => [
       styles.group,
@@ -466,7 +467,6 @@ function SplitNodeView({
             workspace={workspace}
             isWorkspaceFocused={isWorkspaceFocused}
             hoveredCloseTabKey={hoveredCloseTabKey}
-            setHoveredCloseTabKey={setHoveredCloseTabKey}
             closingTabIds={closingTabIds}
             onCopyResumeCommand={onCopyResumeCommand}
             onCopyAgentId={onCopyAgentId}
@@ -503,7 +503,7 @@ function SplitNodeView({
   const horizontalUsableWidth = Math.max(0, availableWidth - horizontalDividerBudget);
 
   return (
-    <View style={groupStyle} onLayout={handleGroupLayout}>
+    <View ref={groupRef} style={groupStyle} onLayout={isWeb ? undefined : handleGroupLayout}>
       {node.group.children.map((child, index) => {
         const childAvailableWidth =
           groupDirection !== "horizontal" || visibleChildCount <= 1
@@ -523,7 +523,6 @@ function SplitNodeView({
                 focusedPaneId={focusedPaneId}
                 isWorkspaceFocused={isWorkspaceFocused}
                 hoveredCloseTabKey={hoveredCloseTabKey}
-                setHoveredCloseTabKey={setHoveredCloseTabKey}
                 closingTabIds={closingTabIds}
                 onCopyResumeCommand={onCopyResumeCommand}
                 onCopyAgentId={onCopyAgentId}
@@ -570,6 +569,7 @@ function SplitNodeView({
                 index={index}
                 sizes={groupSizes}
                 containerSize={groupContainerSize}
+                getContainerSize={isWeb ? measureGroupForDrag : undefined}
                 onPreviewResizeSplit={previewResizeSplit}
                 onResizeSplit={commands.panes.resize}
               />
@@ -588,7 +588,6 @@ const SplitPaneView = memo(function SplitPaneView({
   workspace,
   isWorkspaceFocused,
   hoveredCloseTabKey,
-  setHoveredCloseTabKey,
   closingTabIds,
   onCopyResumeCommand,
   onCopyAgentId,
@@ -782,7 +781,6 @@ const SplitPaneView = memo(function SplitPaneView({
                     isFocused={isFocused && isWorkspaceFocused}
                     tabs={desktopTabRowItems}
                     workspace={workspace}
-                    setHoveredCloseTabKey={setHoveredCloseTabKey}
                     onNavigateTab={commands.tabs.reveal}
                     onCloseTab={commands.tabs.close}
                     onCopyResumeCommand={onCopyResumeCommand}

@@ -457,6 +457,17 @@ describe("ProjectIconStore and ProjectIconReader", () => {
     await expect(sessionA.read(target.record())).resolves.toEqual(PNG_1X1_ALT_ICON);
   });
 
+  it("does not serve a cached snapshot after the project revision changes", async () => {
+    const target = await createProjectFixture();
+    await target.set({ type: "upload", data: PNG_1X1.toString("base64") });
+    const first = await target.read();
+    expect(first).not.toBeNull();
+
+    await target.set({ type: "automatic" });
+
+    await expect(target.read()).resolves.toBeNull();
+  });
+
   it("drops the stored image and invalidates cache when reverting to automatic", async () => {
     const target = await createProjectFixture();
     await mkdir(join(target.rootPath, "public"));

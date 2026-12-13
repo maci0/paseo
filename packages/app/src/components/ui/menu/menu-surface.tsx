@@ -200,7 +200,7 @@ export function MenuSurface(props: MenuSurfaceProps): ReactElement | null {
       <MenuSheetSurface {...props} onDismiss={handleSheetDismissed} />
     ) : null;
   }
-  return <MenuPopoverSurface {...props} />;
+  return open ? <MenuPopoverSurface {...props} /> : null;
 }
 
 function useSubAnchors(): {
