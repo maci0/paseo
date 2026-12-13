@@ -13,6 +13,7 @@
   "bracketSpacing": true,
   "ignorePatterns": [
     "*.lock",
+    "packages/app/public/mermaid-runtime.html",
     "**/*.gen.ts",
     "**/*.gen.tsx",
     "**/*.icon/**",

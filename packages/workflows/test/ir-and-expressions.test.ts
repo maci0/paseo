@@ -7,7 +7,12 @@ import {
   parseTemplateExpression,
   type ExpressionContext,
 } from "../src/internal/expression.js";
-import { validateWorkflowIR, WorkflowValidationError, type WorkflowIR } from "../src/ir.js";
+import {
+  parseDurationMs,
+  validateWorkflowIR,
+  WorkflowValidationError,
+  type WorkflowIR,
+} from "../src/ir.js";
 
 const sampleContext: ExpressionContext = {
   event: {
@@ -198,5 +203,16 @@ describe("static WorkflowIR validation", () => {
     expect(() => validateWorkflowIR(invalidSleep)).toThrowError(
       /exactly one of durationMs or until/i,
     );
+  });
+
+  it("rejects numeric durations that truncate to zero or exceed safe integers", () => {
+    expect(parseDurationMs(1.9)).toBe(1);
+    expect(() => parseDurationMs(0.5)).toThrowError(/out of range/i);
+    expect(() => parseDurationMs(0.9)).toThrowError(/out of range/i);
+    expect(() => parseDurationMs(1e20)).toThrowError(/out of range/i);
+  });
+
+  it("rejects number literals that overflow to Infinity", () => {
+    expect(() => parseExpression("event.x == 1e999")).toThrowError(/out of range/i);
   });
 });

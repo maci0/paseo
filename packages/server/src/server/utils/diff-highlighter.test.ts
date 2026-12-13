@@ -708,6 +708,30 @@ describe("highlightDiffFromHunks", () => {
 });
 
 describe("highlightDiffWithFileContent", () => {
+  it("does not load Git source context for unsupported filenames", async () => {
+    const file = parseDiff(ASTRO_DIFF)[0];
+    const unsupported = { ...file, path: "notes.txt" };
+    const result = await highlightDiffWithFileContent(unsupported, ".", {
+      loadSource: async () => {
+        throw new Error("Unsupported files do not need source context");
+      },
+    });
+    expect(result).toBe(unsupported);
+  });
+
+  it("requests source sizes for late wide hunks and preserves hunk highlighting", async () => {
+    const file = parseDiff(
+      `diff --git a/example.ts b/example.ts\n--- a/example.ts\n+++ b/example.ts\n@@ -8192 +8192 @@\n-const value = "${"x".repeat(2000)}";\n+const value = "${"y".repeat(2000)}";\n`,
+    )[0]!;
+    const highlighted = await highlightDiffWithFileContent(file, ".", {
+      loadSource: async (checkSizes) => {
+        expect(checkSizes).toBe(true);
+        return { oldFileContent: null, newFileContent: null };
+      },
+    });
+    expect(highlighted.hunks[0]?.lines.find((line) => line.type === "add")?.tokens).toBeDefined();
+  });
+
   it("renders an Astro diff with an empty expression and keeps surrounding highlighting", async () => {
     const diff = ASTRO_DIFF.replace("{title}", "{title} {}");
     const file = parseDiff(diff)[0];

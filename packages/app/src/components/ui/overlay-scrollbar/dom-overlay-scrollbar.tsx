@@ -13,30 +13,38 @@ export function DomOverlayScrollbar({
     viewportSize: 0,
     contentSize: 0,
   });
-  const syncMetrics = useCallback(() => {
-    const scrollContainer = scrollContainerRef.current;
-    if (!scrollContainer) return;
-    setMetrics({
-      offset: Math.max(0, scrollContainer.scrollTop),
-      viewportSize: Math.max(0, scrollContainer.clientHeight),
-      contentSize: Math.max(0, scrollContainer.scrollHeight),
-    });
-  }, [scrollContainerRef]);
-
   useLayoutEffect(() => {
     const scrollContainer = scrollContainerRef.current;
     if (!scrollContainer) return;
-    syncMetrics();
-    scrollContainer.addEventListener("scroll", syncMetrics, { passive: true });
-    const observer = new ResizeObserver(syncMetrics);
+    let frame: number | null = null;
+    const scheduleMetrics = () => {
+      if (frame !== null) return;
+      frame = requestAnimationFrame(() => {
+        frame = null;
+        const offset = Math.max(0, scrollContainer.scrollTop);
+        const viewportSize = Math.max(0, scrollContainer.clientHeight);
+        const contentSize = Math.max(0, scrollContainer.scrollHeight);
+        setMetrics((previous) =>
+          previous.offset === offset &&
+          previous.viewportSize === viewportSize &&
+          previous.contentSize === contentSize
+            ? previous
+            : { offset, viewportSize, contentSize },
+        );
+      });
+    };
+    scheduleMetrics();
+    scrollContainer.addEventListener("scroll", scheduleMetrics, { passive: true });
+    const observer = new ResizeObserver(scheduleMetrics);
     observer.observe(scrollContainer);
     const content = scrollContainer.firstElementChild;
     if (content) observer.observe(content);
     return () => {
-      scrollContainer.removeEventListener("scroll", syncMetrics);
+      scrollContainer.removeEventListener("scroll", scheduleMetrics);
       observer.disconnect();
+      if (frame !== null) cancelAnimationFrame(frame);
     };
-  }, [scrollContainerRef, syncMetrics]);
+  }, [scrollContainerRef]);
 
   const scrollToOffset = useCallback(
     (offset: number) => {

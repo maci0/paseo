@@ -842,34 +842,36 @@ export async function killTerminalsForWorkspace(
     return;
   }
 
-  const terminalIds: string[] = [];
-  const terminalLists = await Promise.all(
-    terminalManager.listDirectories().map(async (terminalCwd) => {
-      try {
-        return await terminalManager.getTerminals(terminalCwd, { workspaceId });
-      } catch (error) {
-        dependencies.sessionLogger.warn(
-          { err: error, cwd: terminalCwd },
-          "Failed to enumerate workspace terminals during archive",
-        );
-        return [];
-      }
-    }),
-  );
+  const terminalIds = new Set<string>();
+  const terminalLists = terminalManager.listTerminalSessions
+    ? [terminalManager.listTerminalSessions(workspaceId)]
+    : await Promise.all(
+        terminalManager.listDirectories().map(async (terminalCwd) => {
+          try {
+            return await terminalManager.getTerminals(terminalCwd, { workspaceId });
+          } catch (error) {
+            dependencies.sessionLogger.warn(
+              { err: error, cwd: terminalCwd },
+              "Failed to enumerate workspace terminals during archive",
+            );
+            return [];
+          }
+        }),
+      );
   for (const terminals of terminalLists) {
     for (const terminal of terminals) {
       if (terminal.workspaceId === workspaceId) {
-        terminalIds.push(terminal.id);
+        terminalIds.add(terminal.id);
       }
     }
   }
 
-  if (terminalIds.length === 0) {
+  if (terminalIds.size === 0) {
     return;
   }
 
   await Promise.allSettled(
-    terminalIds.map(async (terminalId) => {
+    [...terminalIds].map(async (terminalId) => {
       try {
         dependencies.detachTerminalStream?.(terminalId, { emitExit: true });
         await terminalManager.killTerminalAndWait(terminalId, {

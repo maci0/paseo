@@ -1,11 +1,9 @@
 import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
-import {
-  workspaceLabelKey,
-  type WorkspaceLabelDefinition,
-} from "@getpaseo/protocol/workspace-labels";
+import type { WorkspaceLabelDefinition } from "@getpaseo/protocol/workspace-labels";
 import { useMemo } from "react";
 import { create } from "zustand";
 import { HostWorkspaceLabelReplica } from "./internal/host-replica";
+import { resolveWorkspaceLabelDefinitions } from "./internal/definitions";
 import { mergeWorkspaceLabelCatalogs } from "./internal/merge";
 import { WorkspaceLabelManagerModel, WorkspaceLabelPickerModel } from "./internal/workflow-model";
 import { i18n } from "@/i18n/i18next";
@@ -35,7 +33,7 @@ export function createWorkspaceLabelManagerModel(
 
 export interface WorkspaceLabelHostSnapshot {
   serverId: string;
-  labels: WorkspaceLabelDefinition[];
+  labels: readonly WorkspaceLabelDefinition[];
   status: "offline" | "online" | "unsupported";
   error: string | null;
 }
@@ -47,7 +45,18 @@ interface WorkspaceLabelState {
 
 export const useWorkspaceLabels = create<WorkspaceLabelState>((set) => ({
   hosts: {},
-  setHost: (host) => set((state) => ({ hosts: { ...state.hosts, [host.serverId]: host } })),
+  setHost: (host) =>
+    set((state) => {
+      const previous = state.hosts[host.serverId];
+      if (
+        previous?.labels === host.labels &&
+        previous.status === host.status &&
+        previous.error === host.error
+      ) {
+        return state;
+      }
+      return { hosts: { ...state.hosts, [host.serverId]: host } };
+    }),
 }));
 
 export interface WorkspaceLabelProjection {
@@ -108,11 +117,10 @@ export function useWorkspaceLabelDefinitions(
   serverId: string,
   names: readonly string[] | undefined,
 ): readonly WorkspaceLabelDefinition[] {
-  const hostsById = useWorkspaceLabels((state) => state.hosts);
-  return useMemo(
-    () => selectWorkspaceLabelDefinitions({ hostsById, serverId, names }),
-    [hostsById, names, serverId],
+  const catalog = useWorkspaceLabels((state) =>
+    names?.length ? state.hosts[serverId]?.labels : undefined,
   );
+  return useMemo(() => resolveWorkspaceLabelDefinitions(catalog, names), [catalog, names]);
 }
 
 export function selectWorkspaceLabelDefinitions(input: {
@@ -121,16 +129,8 @@ export function selectWorkspaceLabelDefinitions(input: {
   names: readonly string[] | undefined;
 }): readonly WorkspaceLabelDefinition[] {
   const { hostsById, serverId, names } = input;
-  if (!names || names.length === 0) return EMPTY_LABEL_DEFINITIONS;
-  const catalog = hostsById[serverId]?.labels ?? [];
-  const byKey = new Map(catalog.map((label) => [workspaceLabelKey(label.name), label]));
-  return names.flatMap((name) => {
-    const definition = byKey.get(workspaceLabelKey(name));
-    return definition ? [definition] : [];
-  });
+  return resolveWorkspaceLabelDefinitions(hostsById[serverId]?.labels, names);
 }
-
-const EMPTY_LABEL_DEFINITIONS: readonly WorkspaceLabelDefinition[] = [];
 
 interface HostConnection {
   client: DaemonClient;
@@ -232,7 +232,7 @@ class WorkspaceLabelsController {
     if (!connection) return;
     try {
       const payload = await connection.client.listWorkspaceLabels({
-        sync: connection.replica.snapshot().cursor,
+        sync: connection.replica.readCursor(),
       });
       if (this.connections.get(serverId) !== connection) return;
       connection.replica.applyList(payload);
@@ -268,7 +268,7 @@ class WorkspaceLabelsController {
   ): void {
     useWorkspaceLabels.getState().setHost({
       serverId,
-      labels: replica.snapshot().labels,
+      labels: replica.readLabels(),
       status,
       error,
     });

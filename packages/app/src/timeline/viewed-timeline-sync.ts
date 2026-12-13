@@ -4,7 +4,7 @@ import {
   planTimelineResumeFetch,
   type ProjectedTimelineForwardFetchPlan,
 } from "./timeline-sync-plan";
-import type { CachedTimeline } from "@/runtime/replica-cache";
+import type { CachedTimeline, TimelineCacheUpdate } from "@/runtime/replica-cache";
 import {
   selectAgentTimelineState,
   selectAgentUnsettledTurn,
@@ -35,7 +35,7 @@ import type { TurnLivenessTransition } from "./turn-liveness";
 
 export interface TimelineReplicaStorage {
   readTimeline(serverId: string, agentId: string): Promise<CachedTimeline | undefined>;
-  commitTimeline(serverId: string, agentId: string, timeline: CachedTimeline): void;
+  commitTimeline(serverId: string, agentId: string, timeline: TimelineCacheUpdate): void;
 }
 
 async function prepareCachedTimeline(input: {
@@ -172,7 +172,8 @@ class TimelineReplicaOwner implements TimelineReplica {
     if (timeline.status === "synced") this.cachedRanges.delete(agentId);
     this.storage.commitTimeline(this.serverId, agentId, {
       agentId,
-      items: [...timeline.items, ...(session?.agentStreamHead.get(agentId) ?? [])],
+      items: timeline.items,
+      liveHead: session?.agentStreamHead.get(agentId),
       range: timeline.status === "synced" ? timeline.range : null,
       hasOlder: timeline.status === "synced" && timeline.older === "available",
       unsettledTurn: selectAgentUnsettledTurn(session, agentId),

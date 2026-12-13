@@ -1231,7 +1231,7 @@ describe("ClaudeAgentSession persisted subagent replay", () => {
         item: expect.objectContaining({
           detail: expect.objectContaining({
             type: "shell",
-            output: expect.stringMatching(/^x+…\[truncated \d+\.\d KB\]$/),
+            output: expect.stringMatching(/^x+…\[truncated \d+\.\d KiB\]$/),
           }),
         }),
       }),

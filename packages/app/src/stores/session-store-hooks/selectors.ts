@@ -219,6 +219,29 @@ export function createWorkspaceStructureProjectsSelector(
   };
 }
 
+let lastHostCatalog:
+  | {
+      serverIds: readonly string[];
+      select: ReturnType<typeof createWorkspaceStructureProjectsSelector>;
+    }
+  | undefined;
+
+export function getHostCatalogSelector(serverIds: readonly string[]) {
+  const last = lastHostCatalog;
+  if (
+    last &&
+    last.serverIds.length === serverIds.length &&
+    serverIds.every((serverId, index) => serverId === last.serverIds[index])
+  ) {
+    return last.select;
+  }
+
+  const ids = [...serverIds];
+  const select = createWorkspaceStructureProjectsSelector(ids);
+  lastHostCatalog = { serverIds: ids, select };
+  return select;
+}
+
 export function selectProject(
   state: SessionsSnapshot,
   serverId: string | null,
@@ -263,6 +286,10 @@ export function composeWorkspaceStructure(input: {
     storedOrder: input.projectOrder,
     getKey: (project) => project.viewKey,
   });
+
+  if (!input.workspaceOrderByProject) {
+    return { projects: orderedProjects };
+  }
 
   return {
     // Keep the shared automatic projection immutable when applying a sidebar preference.

@@ -1,30 +1,44 @@
 import { z } from "zod";
 import type { PersistStorage, StateStorage, StorageValue } from "zustand/middleware";
 
-export function createValidatedPersistStorage<State>(
+export function createValidatedPersistStorage<State, WriteState = State>(
   backingStorage: StateStorage,
   stateSchema: z.ZodType<State>,
   // Opt in only when callers preserve state references until values change.
-  options: { skipUnchanged?: boolean } = {},
-): PersistStorage<State> {
+  options: {
+    skipUnchanged?: boolean;
+    writeSchema?: z.ZodType<WriteState>;
+    read?: (name: string) => Promise<unknown>;
+    write?: (name: string, value: StorageValue<State | WriteState>) => unknown;
+    serialize?: (value: StorageValue<State | WriteState>) => string;
+  } = {},
+): PersistStorage<State | WriteState> {
   const envelopeSchema = z.strictObject({
     state: stateSchema,
     version: z.number().int().nonnegative().optional(),
   });
 
-  const accepted = new Map<string, StorageValue<State>>();
+  const writeEnvelopeSchema = options.writeSchema
+    ? envelopeSchema.extend({ state: options.writeSchema })
+    : envelopeSchema;
+
+  const accepted = new Map<string, StorageValue<State | WriteState>>();
   const reading = new Set<string>();
 
   async function read(name: string): Promise<StorageValue<State> | null> {
-    const raw = await backingStorage.getItem(name);
-    if (raw === null) return null;
-
     let decoded: unknown;
-    try {
-      decoded = JSON.parse(raw);
-    } catch {
-      await backingStorage.removeItem(name);
-      return null;
+    if (options.read) {
+      decoded = await options.read(name);
+      if (decoded === null) return null;
+    } else {
+      const raw = await backingStorage.getItem(name);
+      if (raw === null) return null;
+      try {
+        decoded = JSON.parse(raw);
+      } catch {
+        await backingStorage.removeItem(name);
+        return null;
+      }
     }
 
     const result = envelopeSchema.safeParse(decoded);
@@ -58,7 +72,7 @@ export function createValidatedPersistStorage<State>(
         previous.version === value.version
       )
         return;
-      const result = envelopeSchema.safeParse(value);
+      const result = writeEnvelopeSchema.safeParse(value);
       if (!result.success) {
         accepted.delete(name);
         await backingStorage.removeItem(name);
@@ -66,7 +80,8 @@ export function createValidatedPersistStorage<State>(
       }
       if (options.skipUnchanged) accepted.set(name, value);
       try {
-        await backingStorage.setItem(name, JSON.stringify(result.data));
+        if (options.write) await options.write(name, result.data);
+        else await backingStorage.setItem(name, (options.serialize ?? JSON.stringify)(result.data));
       } catch (error) {
         if (accepted.get(name) === value) accepted.delete(name);
         throw error;

@@ -450,24 +450,37 @@ function splitFileName(fileName: string): { base: string; ext: string } {
   };
 }
 
+const SPEED_UNITS = ["B/s", "KiB/s", "MiB/s", "GiB/s"] as const;
+
 export function formatSpeed(bytesPerSecond: number): string {
-  if (bytesPerSecond < 1024) {
-    return `${Math.round(bytesPerSecond)} B/s`;
+  if (!Number.isFinite(bytesPerSecond) || bytesPerSecond < 0) {
+    return "0 B/s";
   }
-  if (bytesPerSecond < 1024 * 1024) {
-    return `${(bytesPerSecond / 1024).toFixed(1)} KB/s`;
+  let value = bytesPerSecond;
+  let unit = 0;
+  // Advance while the one-decimal display would reach 1024.0 of the current unit.
+  while (unit < SPEED_UNITS.length - 1 && Math.round((value / 1024) * 10) / 10 >= 1024) {
+    value /= 1024;
+    unit += 1;
   }
-  return `${(bytesPerSecond / (1024 * 1024)).toFixed(1)} MB/s`;
+  if (unit === 0 && value < 1024) {
+    return `${Math.round(value)} B/s`;
+  }
+  value /= 1024;
+  unit += 1;
+  return `${value.toFixed(1)} ${SPEED_UNITS[unit]}`;
 }
 
 export function formatEta(seconds: number): string {
-  if (seconds < 1) {
+  if (!Number.isFinite(seconds) || seconds < 1) {
     return "< 1s";
   }
-  if (seconds < 60) {
-    return `${Math.round(seconds)}s`;
+  // Round once, then split, so 119.9s reads "2m 0s" instead of "1m 60s".
+  const totalSeconds = Math.round(seconds);
+  if (totalSeconds < 60) {
+    return `${totalSeconds}s`;
   }
-  const mins = Math.floor(seconds / 60);
-  const secs = Math.round(seconds % 60);
+  const mins = Math.floor(totalSeconds / 60);
+  const secs = totalSeconds % 60;
   return `${mins}m ${secs}s`;
 }

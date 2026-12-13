@@ -3,6 +3,7 @@ import { connectToDaemon } from "../../utils/client.js";
 import {
   awaitSubscriptionReadyOrStop,
   createStopWatcher,
+  writeFollowLine,
   rethrowCommandOrDisconnectError,
 } from "../../utils/wait-for-stop.js";
 import type { CommandError, CommandOptions } from "../../output/index.js";
@@ -545,7 +546,7 @@ export async function runFollowMode({
 
     if (json) {
       for (const item of selectTailItems(existingItems, tailCount)) {
-        console.log(JSON.stringify(item));
+        writeFollowLine(JSON.stringify(item));
       }
     }
 
@@ -554,7 +555,7 @@ export async function runFollowMode({
       tailCount === 0 ? "no history" : `last ${tailCount} entr${tailCount === 1 ? "y" : "ies"}`;
 
     // Keep stdout parseable in JSON mode: one timeline item per line, notices on stderr.
-    const notice = json ? console.error : console.log;
+    const notice = json ? console.error : writeFollowLine;
 
     const subscription = client.subscribeAgentTimeline(agentId, (message) => {
       if (message.type === "agent.timeline.replacement") {

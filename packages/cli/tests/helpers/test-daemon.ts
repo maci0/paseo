@@ -45,6 +45,10 @@ const TEST_DAEMON_ENV_DEFAULTS: Record<string, string> = {
 };
 const TEST_DAEMON_HOST = "127.0.0.1";
 const TSX_ENTRY = fileURLToPath(import.meta.resolve("tsx/cli"));
+const CLI_SOURCE = join(import.meta.dirname, "..", "..", "src", "index.ts");
+const nativeCli = process.env.PASEO_TEST_CLI;
+const cliCommand = nativeCli ?? process.execPath;
+const cliArgs = nativeCli ? [] : [TSX_ENTRY, CLI_SOURCE];
 
 const DEFAULT_OUTPUT_CAPTURE_LIMIT = 256 * 1024;
 const TEST_OUTPUT_CAPTURE_LIMIT = Number.parseInt(
@@ -245,12 +249,7 @@ export async function startTestDaemon(options?: {
       : await createTempDirs();
   const timeout = options?.timeout ?? 30000;
 
-  // Find the CLI entry point - use the source file directly with tsx
-  const cliDir = join(import.meta.dirname, "..", "..");
-  const cliSrcPath = join(cliDir, "src", "index.ts");
-
-  // Start daemon process using tsx to run TypeScript directly
-  const daemonProcess = spawn(process.execPath, [TSX_ENTRY, cliSrcPath, "daemon", "run"], {
+  const daemonProcess = spawn(cliCommand, [...cliArgs, "daemon", "run"], {
     cwd: options?.cwd,
     env: {
       ...Object.fromEntries(
@@ -367,11 +366,8 @@ export async function runPaseoCli(
   const timeout = options?.timeout ?? 60000;
   const cwd = options?.cwd ?? ctx.workDir;
 
-  const cliDir = join(import.meta.dirname, "..", "..");
-  const cliSrcPath = join(cliDir, "src", "index.ts");
-
   return new Promise((resolve, reject) => {
-    const proc = spawn(process.execPath, [TSX_ENTRY, cliSrcPath, ...args], {
+    const proc = spawn(cliCommand, [...cliArgs, ...args], {
       env: {
         ...Object.fromEntries(
           Object.entries(process.env).filter(([key]) => !key.startsWith("PASEO_")),

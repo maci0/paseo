@@ -69,8 +69,7 @@ export async function expectSeparateProjects(
 
 export async function beginWorkspaceFromProject(page: Page, projectName: string): Promise<void> {
   const group = projectGroup(page, projectName);
-  await expect(group).toBeVisible({ timeout: PROJECT_VISIBILITY_TIMEOUT });
-  await group.hover();
+  await group.getByTestId(/^sidebar-project-row-/).hover({ timeout: PROJECT_VISIBILITY_TIMEOUT });
   await group.getByLabel(`Create a new workspace for ${projectName}`).click();
   await expect(page.getByRole("button", { name: "Workspace project", exact: true })).toContainText(
     projectName,

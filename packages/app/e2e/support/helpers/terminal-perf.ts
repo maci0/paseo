@@ -199,9 +199,23 @@ export async function waitForTerminalAttached(page: Page): Promise<void> {
 }
 
 export function computePercentile(samples: number[], p: number): number {
+  if (samples.length === 0) {
+    // Empty input used to return sorted[-1] = undefined, which a toBeLessThan
+    // budget compared as a pass. NaN fails every budget comparison instead.
+    return NaN;
+  }
   const sorted = [...samples].sort((a, b) => a - b);
   const index = Math.ceil((p / 100) * sorted.length) - 1;
   return sorted[Math.max(0, index)];
+}
+
+/**
+ * True only when `sentinel` appears as its own output line. The typed command
+ * line echoes `echo <sentinel>` verbatim, so a substring wait matched the
+ * input echo and reported the budget before `seq` had printed anything.
+ */
+export function hasStandaloneLine(text: string, sentinel: string): boolean {
+  return text.split("\n").some((line) => line.trim() === sentinel);
 }
 
 export function round2(value: number): number {

@@ -1,11 +1,12 @@
 import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   createSubagentsForParentSelector,
   selectProviderSubagentsForParent,
   selectSubagentsForParent,
 } from "./select";
 import { createWorkspaceAgentVisibilitySelector } from "@/workspace-tabs/agent-visibility";
+import { ProviderChildIndex } from "./provider-index";
 import { useProviderSubagentStore } from "./provider-store";
 import { useSessionStore, type Agent } from "@/stores/session-store";
 
@@ -72,13 +73,40 @@ function setAgents(agents: Agent[]): void {
 afterEach(() => {
   useSessionStore.getState().clearSession(SERVER_ID);
   useProviderSubagentStore.setState({
-    descriptors: new Map(),
-    timelines: new Map(),
-    hiddenFromTrack: new Set(),
+    descriptors: new ProviderChildIndex(),
+    timelines: new ProviderChildIndex(),
+    hiddenFromTrack: new ProviderChildIndex(),
   });
 });
 
 describe("selectSubagentsForParent", () => {
+  it("reuses membership on an unrelated update and keeps tied rows ordered after reparenting", () => {
+    const first = makeAgent({ id: "first" });
+    const child = makeAgent({ id: "child", parentAgentId: "parent" });
+    setAgents([first, child]);
+    const store = useSessionStore.getState();
+    const select = createSubagentsForParentSelector(
+      { serverId: SERVER_ID, parentAgentId: "parent" },
+      EMPTY_PENDING_ARCHIVE_IDS,
+    );
+    const original = select(useSessionStore.getState());
+    expect(original.map(({ id }) => id)).toEqual(["child"]);
+
+    const update = (agent: Agent) =>
+      store.setAgents(SERVER_ID, (current) => new Map(current).set(agent.id, agent), agent.id);
+    update({ ...first, title: "Updated" });
+    const state = useSessionStore.getState();
+    const iterate = vi.spyOn(state.sessions[SERVER_ID]!.agents, Symbol.iterator);
+    expect(select(state)).toBe(original);
+    expect(iterate).not.toHaveBeenCalled();
+    iterate.mockRestore();
+
+    update(makeAgent({ id: "first", parentAgentId: "parent" }));
+    expect(select(useSessionStore.getState()).map(({ id }) => id)).toEqual(["first", "child"]);
+    update({ ...child, archivedAt: AGENT_TIMESTAMP });
+    expect(select(useSessionStore.getState()).map(({ id }) => id)).toEqual(["first"]);
+  });
+
   it("keeps equal child IDs on different hosts qualified to the complete parent address", () => {
     const parentId = "shared-parent";
     const childId = "shared-child";
@@ -146,6 +174,50 @@ describe("selectSubagentsForParent", () => {
     ).toBe("Codex worker · 4.2k tokens");
   });
 
+  it("reuses provider parent membership across descriptor updates", () => {
+    const store = useProviderSubagentStore.getState();
+    const subagent = {
+      id: "provider-child",
+      parentAgentId: "parent-a",
+      provider: "codex" as const,
+      title: "Provider child",
+      description: null,
+      status: "running" as const,
+      createdAt: "2026-03-08T10:01:00.000Z",
+      updatedAt: "2026-03-08T10:02:00.000Z",
+      toolCallId: null,
+    };
+    const params = { serverId: SERVER_ID, parentAgentId: "parent-a" };
+    store.applyUpdate(SERVER_ID, { kind: "upsert", subagent });
+    const select = () =>
+      selectProviderSubagentsForParent(useProviderSubagentStore.getState(), params, true);
+    expect(select().map(({ status }) => status)).toEqual(["running"]);
+
+    store.applyUpdate(SERVER_ID, {
+      kind: "upsert",
+      subagent: { ...subagent, status: "completed" },
+    });
+    expect(select().map(({ status }) => status)).toEqual(["completed"]);
+
+    const previous = useProviderSubagentStore.getState();
+    store.applyUpdate(SERVER_ID, {
+      kind: "upsert",
+      subagent: { ...subagent, id: "other", parentAgentId: "parent-b" },
+    });
+    const other = { ...params, parentAgentId: "parent-b" };
+    expect(selectProviderSubagentsForParent(previous, other, true)).toEqual([]);
+    expect(
+      selectProviderSubagentsForParent(useProviderSubagentStore.getState(), other, true),
+    ).toHaveLength(1);
+
+    store.applyUpdate(SERVER_ID, {
+      kind: "remove",
+      parentAgentId: params.parentAgentId,
+      subagentId: subagent.id,
+    });
+    expect(select()).toEqual([]);
+  });
+
   it("hides locally dismissed provider children while retaining their descriptor", () => {
     const store = useProviderSubagentStore.getState();
     store.applyUpdate(SERVER_ID, {
@@ -171,7 +243,9 @@ describe("selectSubagentsForParent", () => {
         true,
       ),
     ).toEqual([]);
-    expect(useProviderSubagentStore.getState().descriptors.size).toBe(1);
+    expect(
+      useProviderSubagentStore.getState().descriptors.get(`${SERVER_ID}\0parent-a\0`)?.size,
+    ).toBe(1);
   });
 
   it("places nested provider children only beneath their direct provider parent", () => {

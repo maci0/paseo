@@ -1,7 +1,28 @@
 import { homedir } from "node:os";
-import { resolve, sep } from "node:path";
+import { dirname, resolve, sep } from "node:path";
 
-import type { PersistedWorkspaceRecord } from "./workspace-registry.js";
+import type { PersistedWorkspaceRecord, WorkspaceRegistry } from "./workspace-registry.js";
+
+export async function resolveRegisteredWorkspaceIdForPath(
+  registry: WorkspaceRegistry,
+  cwd: string,
+): Promise<string | null> {
+  if (!registry.listAtPath) return resolveWorkspaceIdForPath(cwd, await registry.listAll());
+  const exactPath = resolve(cwd);
+  const exact = await registry.listAtPath(exactPath);
+  const match = exact.find((workspace) => !workspace.archivedAt) ?? exact[0];
+  if (match) return match.workspaceId;
+
+  const userHome = resolve(homedir());
+  let path = exactPath;
+  for (let parent = dirname(path); parent !== path; parent = dirname(path)) {
+    path = parent;
+    if (path === userHome) continue;
+    const ancestor = (await registry.listAtPath(path)).find((workspace) => !workspace.archivedAt);
+    if (ancestor) return ancestor.workspaceId;
+  }
+  return null;
+}
 
 // external path→workspace adapter, not ownership.
 //
@@ -18,32 +39,30 @@ export function resolveWorkspaceIdForPath(
   cwd: string,
   workspaces: Iterable<PersistedWorkspaceRecord>,
 ): string | null {
-  const workspaceRecords = Array.from(workspaces);
   const resolvedCwd = resolve(cwd);
-  const exactMatches = workspaceRecords.filter(
-    (workspace) => resolve(workspace.cwd) === resolvedCwd,
-  );
-  const exactMatch = exactMatches.find((workspace) => !workspace.archivedAt) ?? exactMatches[0];
-  if (exactMatch) {
-    return exactMatch.workspaceId;
-  }
-
   const userHome = resolve(homedir());
+  let archivedExactId: string | null = null;
   let bestMatchLength = 0;
-  let bestMatch: PersistedWorkspaceRecord | null = null;
-  for (const workspace of workspaceRecords) {
-    if (workspace.archivedAt) continue;
+  let bestMatchId: string | null = null;
+  for (const workspace of workspaces) {
     const workspaceCwd = resolve(workspace.cwd);
-    if (workspaceCwd === userHome) continue;
-    const prefix = workspaceCwd.endsWith(sep) ? workspaceCwd : `${workspaceCwd}${sep}`;
-    if (!resolvedCwd.startsWith(prefix)) {
+    if (workspaceCwd === resolvedCwd) {
+      if (!workspace.archivedAt) return workspace.workspaceId;
+      archivedExactId ??= workspace.workspaceId;
       continue;
     }
-    if (workspaceCwd.length > bestMatchLength) {
-      bestMatchLength = workspaceCwd.length;
-      bestMatch = workspace;
+    if (
+      archivedExactId !== null ||
+      workspace.archivedAt ||
+      workspaceCwd.length <= bestMatchLength ||
+      workspaceCwd === userHome ||
+      !resolvedCwd.startsWith(workspaceCwd) ||
+      (!workspaceCwd.endsWith(sep) && resolvedCwd[workspaceCwd.length] !== sep)
+    ) {
+      continue;
     }
+    bestMatchLength = workspaceCwd.length;
+    bestMatchId = workspace.workspaceId;
   }
-
-  return bestMatch?.workspaceId ?? null;
+  return archivedExactId ?? bestMatchId;
 }

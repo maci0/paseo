@@ -62,30 +62,33 @@ interface FileRowsResult {
 export function buildDiffDocumentModel(input: BuildDiffDocumentModelInput): DiffDocumentModel {
   const rows: DiffRow[] = [];
   const files: DiffFileSection[] = [];
-  const reusableModels = indexReusableModels(input.reuseFrom);
+  let reusableModels: ReusableModelIndex[] | undefined;
+  const collapsedGutterWidth = lineNumberGutterWidth(0, input.typography.size);
   const currentReviewGeometryKey = reviewGeometryKey(input.reviewActions);
   let documentTop = 0;
 
-  for (const [fileIndex, file] of input.files.entries()) {
+  for (let fileIndex = 0; fileIndex < input.files.length; fileIndex++) {
+    const file = input.files[fileIndex]!;
     const fileTop = documentTop;
     const isCollapsed = input.collapsedFilePaths.has(file.path);
     documentTop += FILE_HEADER_HEIGHT;
     const bodyTop = documentTop;
     const rowStart = rows.length;
-    const gutterWidth = lineNumberGutterWidth(maximumLineNumber(file), input.typography.size);
+    let gutterWidth = collapsedGutterWidth;
     let maximumHorizontalOverflow = 0;
 
-    const reusable = findReusableFileRows({
-      indexes: reusableModels,
-      buildInput: input,
-      sourceFile: file,
-      fileTop,
-      bodyTop,
-    });
-    const reusableModel = reusable?.model;
-    const reusableFile = reusable?.file;
-
     if (!isCollapsed) {
+      reusableModels ??= indexReusableModels(input.reuseFrom);
+      const reusable = findReusableFileRows({
+        indexes: reusableModels,
+        buildInput: input,
+        sourceFile: file,
+        fileTop,
+        bodyTop,
+      });
+      const reusableModel = reusable?.model;
+      const reusableFile = reusable?.file;
+      gutterWidth = lineNumberGutterWidth(maximumLineNumber(file), input.typography.size);
       const result =
         reusableModel && reusableFile
           ? appendReusableFileRows({
@@ -152,14 +155,14 @@ function appendReusableFileRows(candidate: {
   bodyTop: number;
   reviewGeometryKey: string;
 }): FileRowsResult {
-  const reusedRows = candidate.model.rows.slice(candidate.file.rowStart, candidate.file.rowEnd);
   const retainsRowGeometry =
     candidate.model.reviewGeometryKey === candidate.reviewGeometryKey &&
     candidate.file.top === candidate.fileTop &&
     candidate.file.fileIndex === candidate.fileIndex &&
     candidate.file.rowStart === candidate.rows.length;
   let top = candidate.bodyTop;
-  for (const reusedRow of reusedRows) {
+  for (let index = candidate.file.rowStart; index < candidate.file.rowEnd; index++) {
+    const reusedRow = candidate.model.rows[index]!;
     let nextRow =
       retainsRowGeometry && reusedRow.top === top
         ? reusedRow
@@ -336,17 +339,91 @@ function displayLineText(text: string): string {
     : text;
 }
 
+type ReviewActions = NonNullable<BuildDiffDocumentModelInput["reviewActions"]>;
+type CommentsByTarget = ReviewActions["commentsByTarget"];
+
+interface CommentsByTargetCacheEntry {
+  size: number;
+  json: string;
+}
+
+interface ReviewActionsCacheEntry {
+  commentsByTarget: CommentsByTarget;
+  commentsSize: number;
+  hasEditor: boolean;
+  editorTargetKey: string | undefined;
+  editorCommentId: string | null | undefined;
+  key: string;
+}
+
+const commentsByTargetKeyCache = new WeakMap<CommentsByTarget, CommentsByTargetCacheEntry>();
+const reviewActionsKeyCache = new WeakMap<ReviewActions, ReviewActionsCacheEntry>();
+
+function commentsByTargetJson(commentsByTarget: CommentsByTarget): string {
+  const size = commentsByTarget.size;
+  if (size === 0) return "[]";
+  const cached = commentsByTargetKeyCache.get(commentsByTarget);
+  if (cached && cached.size === size) {
+    return cached.json;
+  }
+  const comments: Array<[string, string[]]> = [];
+  for (const [target, targetComments] of commentsByTarget) {
+    const ids: string[] = [];
+    for (let i = 0; i < targetComments.length; i++) {
+      ids.push(targetComments[i]!.id);
+    }
+    if (ids.length > 1) ids.sort();
+    comments.push([target, ids]);
+  }
+  if (comments.length > 1) {
+    comments.sort(([left], [right]) => String(left).localeCompare(String(right)));
+  }
+  const json = JSON.stringify(comments);
+  commentsByTargetKeyCache.set(commentsByTarget, { size, json });
+  return json;
+}
+
 export function reviewGeometryKey(
   reviewActions: BuildDiffDocumentModelInput["reviewActions"],
 ): string {
   if (!reviewActions) return "";
-  const comments = [...reviewActions.commentsByTarget.entries()]
-    .map(([target, targetComments]) => [target, targetComments.map((comment) => comment.id).sort()])
-    .sort(([left], [right]) => String(left).localeCompare(String(right)));
-  const editor = reviewActions.editor
-    ? [reviewActions.editor.target.key, reviewActions.editor.commentId]
-    : null;
-  return JSON.stringify([comments, editor]);
+  const commentsByTarget = reviewActions.commentsByTarget;
+  const commentsSize = commentsByTarget.size;
+  const editor = reviewActions.editor;
+  const hasEditor = editor !== null && editor !== undefined;
+  const editorTargetKey = hasEditor ? editor.target.key : undefined;
+  const editorCommentId = hasEditor ? editor.commentId : undefined;
+
+  const cached = reviewActionsKeyCache.get(reviewActions);
+  if (
+    cached &&
+    cached.commentsByTarget === commentsByTarget &&
+    cached.commentsSize === commentsSize &&
+    cached.hasEditor === hasEditor &&
+    cached.editorTargetKey === editorTargetKey &&
+    cached.editorCommentId === editorCommentId
+  ) {
+    return cached.key;
+  }
+
+  let key: string;
+  if (commentsSize === 0 && !hasEditor) {
+    key = "[[],null]";
+  } else {
+    const commentsJson = commentsByTargetJson(commentsByTarget);
+    const editorJson = hasEditor ? JSON.stringify([editorTargetKey, editorCommentId]) : "null";
+    key = `[${commentsJson},${editorJson}]`;
+  }
+
+  reviewActionsKeyCache.set(reviewActions, {
+    commentsByTarget,
+    commentsSize,
+    hasEditor,
+    editorTargetKey,
+    editorCommentId,
+    key,
+  });
+  return key;
 }
 
 export function expandedBodyBorderTop(file: DiffFileSection): number | null {
@@ -358,11 +435,12 @@ export function retainReusableModels(
   previous: readonly DiffDocumentModel[] | undefined,
   next: DiffDocumentModel,
 ): DiffDocumentModel[] {
+  if (!previous?.length) return [next];
   const sources = new Set(next.files.map((file) => file.file));
-  const compatible = previous?.filter((model) =>
+  const compatible = previous.filter((model) =>
     model.files.every((file) => sources.has(file.file)),
   );
-  const fullest = [...(compatible ?? []), next].reduce((best, candidate) =>
+  const fullest = [...compatible, next].reduce((best, candidate) =>
     measuredFileCount(candidate) > measuredFileCount(best) ? candidate : best,
   );
   return fullest === next ? [next] : [fullest, next];
@@ -533,10 +611,12 @@ function intersectsMaterializationWindow(
 
 function hasMeasuredFileRows(model: DiffDocumentModel, file: DiffFileSection): boolean {
   if (file.isCollapsed) return false;
-  return model.rows.slice(file.rowStart, file.rowEnd).some((row) => {
+  for (let index = file.rowStart; index < file.rowEnd; index++) {
+    const row = model.rows[index]!;
     if (row.kind !== "line") return true;
-    return row.cells.some((cell) => cell && cell.fragments.length > 0);
-  });
+    if (row.cells.some((cell) => cell && cell.fragments.length > 0)) return true;
+  }
+  return false;
 }
 
 function indexReusableModels(
@@ -547,6 +627,7 @@ function indexReusableModels(
     const filesBySource = new Map<BuildDiffDocumentModelInput["files"][number], DiffFileSection>();
     const measuredFiles = new Set<DiffFileSection>();
     for (const file of model.files) {
+      if (file.isCollapsed) continue;
       filesBySource.set(file.file, file);
       if (hasMeasuredFileRows(model, file)) measuredFiles.add(file);
     }
@@ -586,7 +667,6 @@ function canReuseFileRows(candidate: {
   fileTop: number;
   bodyTop: number;
 }): boolean {
-  if (candidate.file.isCollapsed) return false;
   if (candidate.isMeasured) return true;
   return !intersectsMaterializationWindow(
     candidate.buildInput,
@@ -763,18 +843,38 @@ function measureGraphemeSlice(
   };
 }
 
+function firstGraphemeAtOrAfter(fragment: DiffFragment, offset: number): number {
+  "worklet";
+  let low = 0;
+  let high = fragment.graphemes.length;
+  while (low < high) {
+    const middle = (low + high) >>> 1;
+    if (fragment.graphemes[middle]!.start < offset) low = middle + 1;
+    else high = middle;
+  }
+  return low;
+}
+
 export function fragmentTextForRange(fragment: DiffFragment, start: number, end: number): string {
   "worklet";
-  return fragment.graphemes
-    .filter((grapheme) => grapheme.start >= start && grapheme.end <= end)
-    .map((grapheme) => grapheme.text)
-    .join("");
+  if (start <= fragment.start && end >= fragment.end) return fragment.text;
+  let text = "";
+  for (let i = firstGraphemeAtOrAfter(fragment, start); i < fragment.graphemes.length; i++) {
+    const grapheme = fragment.graphemes[i]!;
+    if (grapheme.end > end) break;
+    text += grapheme.text;
+  }
+  return text;
 }
 
 export function fragmentWidthForRange(fragment: DiffFragment, start: number, end: number): number {
-  return fragment.graphemes
-    .filter((grapheme) => grapheme.start >= start && grapheme.end <= end)
-    .reduce((width, grapheme) => width + grapheme.width, 0);
+  let width = 0;
+  for (let i = firstGraphemeAtOrAfter(fragment, start); i < fragment.graphemes.length; i++) {
+    const grapheme = fragment.graphemes[i]!;
+    if (grapheme.end > end) break;
+    width += grapheme.width;
+  }
+  return width;
 }
 
 export function graphemeBoundaries(text: string): number[] {
@@ -819,13 +919,10 @@ function maximumLineNumber(file: BuildDiffDocumentModelInput["files"][number]): 
   return maximum;
 }
 
-export function visibleRowRange(
-  rows: readonly DiffRow[],
-  viewportTop: number,
-  viewportHeight: number,
-): { start: number; end: number } {
+type VerticalSpan = Pick<DiffRow, "top" | "height">;
+
+function firstSpanEndingAfter(rows: readonly VerticalSpan[], viewportTop: number): number {
   "worklet";
-  const viewportBottom = viewportTop + viewportHeight;
   let low = 0;
   let high = rows.length;
   while (low < high) {
@@ -834,12 +931,49 @@ export function visibleRowRange(
     if (row && row.top + row.height <= viewportTop) low = middle + 1;
     else high = middle;
   }
-  const start = low;
-  high = rows.length;
+  return low;
+}
+
+export function visibleRowRange(
+  rows: readonly VerticalSpan[],
+  viewportTop: number,
+  viewportHeight: number,
+): { start: number; end: number } {
+  "worklet";
+  const viewportBottom = viewportTop + viewportHeight;
+  const start = firstSpanEndingAfter(rows, viewportTop);
+  let low = start;
+  let high = rows.length;
   while (low < high) {
     const middle = (low + high) >>> 1;
     const row = rows[middle];
     if (row && row.top < viewportBottom) low = middle + 1;
+    else high = middle;
+  }
+  return { start, end: low };
+}
+
+export function visibleFileRange(
+  files: readonly DiffFileSection[],
+  viewportTop: number,
+  viewportHeight: number,
+): { start: number; end: number } {
+  const viewportBottom = viewportTop + viewportHeight;
+  let low = 0;
+  let high = files.length;
+  while (low < high) {
+    const middle = (low + high) >>> 1;
+    const file = files[middle];
+    if (file && file.bottom <= viewportTop) low = middle + 1;
+    else high = middle;
+  }
+  const start = low;
+  low = start;
+  high = files.length;
+  while (low < high) {
+    const middle = (low + high) >>> 1;
+    const file = files[middle];
+    if (file && file.top < viewportBottom) low = middle + 1;
     else high = middle;
   }
   return { start, end: low };
@@ -866,9 +1000,8 @@ export function captureScrollAnchor(
 ): DiffScrollAnchor | null {
   const file = fileAtDocumentOffset(model.files, scrollTop);
   if (!file) return null;
-  const row = model.rows
-    .slice(file.rowStart, file.rowEnd)
-    .find((candidate) => candidate.top + candidate.height > scrollTop);
+  const rowIndex = Math.max(file.rowStart, firstSpanEndingAfter(model.rows, scrollTop));
+  const row = rowIndex < file.rowEnd ? model.rows[rowIndex] : undefined;
   if (!row || row.kind !== "line") {
     return { kind: "header", path: file.path, viewportDelta: file.top - scrollTop };
   }
@@ -931,20 +1064,24 @@ export function resolveRelayoutScrollTop(
   next: DiffDocumentModel,
   scrollTop: number,
 ): number {
-  const changedFiles = previous.files.filter((file) => {
-    const nextFile = next.files.find((candidate) => candidate.path === file.path);
-    return nextFile && nextFile.isCollapsed !== file.isCollapsed;
-  });
-  if (changedFiles.length === 1) {
-    const previousFile = changedFiles[0]!;
-    const nextFile = next.files.find((candidate) => candidate.path === previousFile.path);
-    if (nextFile) {
-      const headerDelta =
-        previousFile.top <= scrollTop && scrollTop < previousFile.bottom
-          ? 0
-          : previousFile.top - scrollTop;
-      return Math.max(0, nextFile.top - headerDelta);
+  const byPath = new Map<string, DiffFileSection>();
+  for (const file of next.files) {
+    if (!byPath.has(file.path)) byPath.set(file.path, file);
+  }
+  let changed: DiffFileSection | undefined;
+  for (const file of previous.files) {
+    const nextFile = byPath.get(file.path);
+    if (!nextFile || nextFile.isCollapsed === file.isCollapsed) continue;
+    if (changed) {
+      changed = undefined;
+      break;
     }
+    changed = file;
+  }
+  if (changed) {
+    const headerDelta =
+      changed.top <= scrollTop && scrollTop < changed.bottom ? 0 : changed.top - scrollTop;
+    return Math.max(0, byPath.get(changed.path)!.top - headerDelta);
   }
   const anchor = captureScrollAnchor(previous, scrollTop);
   return anchor ? resolveScrollAnchor(next, anchor) : scrollTop;

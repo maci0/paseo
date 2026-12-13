@@ -54,6 +54,7 @@ export type DiffDocumentProps = DiffDocumentBaseProps &
         mode: WorkingDiffMode;
         collapseState: {
           paths: readonly string[];
+          pathSet: ReadonlySet<string>;
           onChange: (paths: string[]) => void;
         };
       }

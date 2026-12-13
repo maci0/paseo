@@ -2,7 +2,7 @@ import {
   findPaneById,
   type SplitPane,
   type WorkspaceLayout,
-} from "@/stores/workspace-layout-store";
+} from "@/stores/workspace-layout-actions";
 import type { WorkspaceTab, WorkspaceTabTarget } from "@/workspace-tabs/model";
 import type { WorkspaceTabDescriptor } from "@/screens/workspace/workspace-tabs-types";
 import { normalizeWorkspaceTabTarget, workspaceTabTargetsEqual } from "@/workspace-tabs/identity";
@@ -28,7 +28,7 @@ export type WorkspaceSideFileOpenPlacement =
 
 interface NormalizeWorkspacePaneTabsResult {
   tabs: WorkspaceDerivedTab[];
-  openTabIds: Set<string>;
+  tabsById: Map<string, WorkspaceDerivedTab>;
 }
 
 function trimNonEmpty(value: string | null | undefined): string | null {
@@ -81,16 +81,15 @@ function orderPaneTabs(input: { pane: SplitPane | null; tabs: WorkspaceTab[] }):
 
 function normalizeWorkspacePaneTabs(tabs: WorkspaceTab[]): NormalizeWorkspacePaneTabsResult {
   const nextTabs: WorkspaceDerivedTab[] = [];
-  const openTabIds = new Set<string>();
+  const tabsById = new Map<string, WorkspaceDerivedTab>();
 
   for (const tab of tabs) {
     const normalizedTab = normalizeWorkspaceTab(tab);
-    if (!normalizedTab || openTabIds.has(normalizedTab.tabId)) {
+    if (!normalizedTab || tabsById.has(normalizedTab.tabId)) {
       continue;
     }
 
-    openTabIds.add(normalizedTab.tabId);
-    nextTabs.push({
+    const entry = {
       descriptor: {
         key: normalizedTab.tabId,
         tabId: normalizedTab.tabId,
@@ -98,18 +97,41 @@ function normalizeWorkspacePaneTabs(tabs: WorkspaceTab[]): NormalizeWorkspacePan
         target: normalizedTab.target,
         state: normalizedTab.state,
       },
-    });
+    };
+    nextTabs.push(entry);
+    tabsById.set(normalizedTab.tabId, entry);
   }
 
   return {
     tabs: nextTabs,
-    openTabIds,
+    tabsById,
   };
+}
+
+const unscopedTabs: string[] = [];
+const paneTabSnapshots = new WeakMap<
+  WorkspaceTab[],
+  WeakMap<string[], NormalizeWorkspacePaneTabsResult>
+>();
+
+function getPaneTabSnapshot(pane: SplitPane | null, tabs: WorkspaceTab[]) {
+  let snapshots = paneTabSnapshots.get(tabs);
+  if (!snapshots) {
+    snapshots = new WeakMap();
+    paneTabSnapshots.set(tabs, snapshots);
+  }
+  const tabIds = pane?.tabIds ?? unscopedTabs;
+  let snapshot = snapshots.get(tabIds);
+  if (!snapshot) {
+    snapshot = normalizeWorkspacePaneTabs(orderPaneTabs({ pane, tabs }));
+    snapshots.set(tabIds, snapshot);
+  }
+  return snapshot;
 }
 
 function getActiveTabId(input: {
   tabs: WorkspaceDerivedTab[];
-  openTabIds: Set<string>;
+  tabsById: Map<string, WorkspaceDerivedTab>;
   focusedTabId?: string | null;
   preferredTarget?: WorkspaceTabTarget | null;
 }): string | null {
@@ -127,10 +149,10 @@ function getActiveTabId(input: {
     return matchingTab?.descriptor.tabId ?? null;
   })();
 
-  if (preferredTabId && input.openTabIds.has(preferredTabId)) {
+  if (preferredTabId && input.tabsById.has(preferredTabId)) {
     return preferredTabId;
   }
-  if (focusedTabId && input.openTabIds.has(focusedTabId)) {
+  if (focusedTabId && input.tabsById.has(focusedTabId)) {
     return focusedTabId;
   }
   return input.tabs[0]?.descriptor.tabId ?? null;
@@ -171,15 +193,11 @@ export function deriveWorkspacePaneState(input: {
     pane: input.pane ?? null,
     paneId: input.paneId,
   });
-  const orderedTabs = orderPaneTabs({
-    pane,
-    tabs: input.tabs,
-  });
-  const normalizedTabs = normalizeWorkspacePaneTabs(orderedTabs);
+  const normalizedTabs = getPaneTabSnapshot(pane, input.tabs);
   const focusedTabId = pane?.focusedTabId ?? trimNonEmpty(input.focusedTabId) ?? null;
   const activeTabId = getActiveTabId({
     tabs: normalizedTabs.tabs,
-    openTabIds: normalizedTabs.openTabIds,
+    tabsById: normalizedTabs.tabsById,
     focusedTabId,
     preferredTarget: input.preferredTarget,
   });
@@ -189,9 +207,7 @@ export function deriveWorkspacePaneState(input: {
     tabs: normalizedTabs.tabs,
     focusedTabId,
     activeTabId,
-    activeTab: activeTabId
-      ? (normalizedTabs.tabs.find((tab) => tab.descriptor.tabId === activeTabId) ?? null)
-      : null,
+    activeTab: activeTabId ? (normalizedTabs.tabsById.get(activeTabId) ?? null) : null,
   };
 }
 

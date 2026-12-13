@@ -64,6 +64,8 @@ import type {
   WorkerTerminalInfo,
 } from "./terminal-worker-protocol.js";
 
+import { TerminalWorkspaceIndex } from "./terminal-workspace-index.js";
+
 const REQUEST_TIMEOUT_MS = 10000;
 
 type RequiredWorkerTerminalInfo = WorkerTerminalInfo & { workspaceId: string };
@@ -127,6 +129,7 @@ interface WorkerTerminalManagerOptions {
 
 /** The daemon's terminal manager: its terminals live in a worker that can outlive it. */
 export interface DaemonTerminalManager extends TerminalManager {
+  listTerminalSessions(workspaceId?: string): TerminalSession[];
   /** Registers every terminal the connected worker already runs. Resolves with their count. */
   adoptTerminals(): Promise<number>;
   /** Kills every terminal and verifies their programs ended. */
@@ -177,11 +180,15 @@ export function createWorkerTerminalManager(
   const pendingRequests = new Map<string, PendingRequest>();
   const inFlight = new Set<Promise<void>>();
   const recordsById = new Map<string, WorkerTerminalRecord>();
+  const terminalsByWorkspace = new TerminalWorkspaceIndex();
   const terminalIdsByCwd = new Map<string, Set<string>>();
   const terminalActivityTokenById = new Map<string, string>();
   // Creation owns a reference to the session independently of the live-terminal
   // index. Only terminalCreated registers it; terminalExit removes it permanently.
-  const pendingCreationsById = new Map<string, { session: TerminalSession | null }>();
+  const pendingCreationsById = new Map<
+    string,
+    { session: TerminalSession | null; settled: Promise<void> }
+  >();
   const terminalsChangedListeners = new Set<TerminalsChangedListener>();
   const terminalActivityListeners = new Set<TerminalActivityListener>();
   const terminalWorkspaceContributionChangedListeners =
@@ -250,7 +257,10 @@ export function createWorkerTerminalManager(
   }): TerminalSession {
     const existing = recordsById.get(input.info.id);
     if (existing) {
+      const movedOwner = existing.info.workspaceId !== input.info.workspaceId;
+      if (movedOwner) terminalsByWorkspace.delete(existing.session);
       existing.info = cloneTerminalInfo(input.info);
+      if (movedOwner) terminalsByWorkspace.add(existing.session);
       existing.state = input.state;
       return existing.session;
     }
@@ -392,6 +402,7 @@ export function createWorkerTerminalManager(
         }
         emitTerminalsChanged({
           cwd: record.info.cwd,
+          workspaceId: record.info.workspaceId,
           terminals: listTerminalItemsForCwd(record.info.cwd),
         });
       },
@@ -415,6 +426,7 @@ export function createWorkerTerminalManager(
 
     record.session = session;
     recordsById.set(record.info.id, record);
+    terminalsByWorkspace.add(session);
     const terminalIds = terminalIdsByCwd.get(record.info.cwd) ?? new Set<string>();
     terminalIds.add(record.info.id);
     terminalIdsByCwd.set(record.info.cwd, terminalIds);
@@ -427,6 +439,7 @@ export function createWorkerTerminalManager(
       return undefined;
     }
     recordsById.delete(terminalId);
+    terminalsByWorkspace.delete(record.session);
     terminalActivityTokenById.delete(terminalId);
     const terminalIds = terminalIdsByCwd.get(record.info.cwd);
     if (terminalIds) {
@@ -475,6 +488,7 @@ export function createWorkerTerminalManager(
     }
     emitTerminalsChanged({
       cwd: record.info.cwd,
+      workspaceId: record.info.workspaceId,
       terminals: listTerminalItemsForCwd(record.info.cwd),
     });
   }
@@ -502,6 +516,7 @@ export function createWorkerTerminalManager(
     }
     emitTerminalsChanged({
       cwd: record.info.cwd,
+      workspaceId: record.info.workspaceId,
       terminals: listTerminalItemsForCwd(record.info.cwd),
     });
   }
@@ -553,6 +568,7 @@ export function createWorkerTerminalManager(
     }
     emitTerminalsChanged({
       cwd: record.info.cwd,
+      workspaceId: record.info.workspaceId,
       terminals: listTerminalItemsForCwd(record.info.cwd),
     });
   }
@@ -570,6 +586,7 @@ export function createWorkerTerminalManager(
         }
         emitTerminalsChanged({
           cwd: message.terminal.cwd,
+          workspaceId: message.terminal.workspaceId,
           terminals: listTerminalItemsForCwd(message.terminal.cwd),
         });
         return;
@@ -810,6 +827,11 @@ export function createWorkerTerminalManager(
       options?: { workspaceId?: string },
     ): Promise<TerminalSession[]> {
       assertAbsolutePath(cwd);
+      if (options?.workspaceId !== undefined) {
+        return terminalsByWorkspace
+          .list(options.workspaceId)
+          .filter((session) => isSameOrDescendantPath(cwd, session.cwd));
+      }
 
       // Served from the local mirror, exactly like every other parent read.
       // Terminals are bucketed by exact cwd, but an agent can open a terminal in
@@ -828,12 +850,6 @@ export function createWorkerTerminalManager(
         }
       }
 
-      // When the query carries a workspaceId, two workspaces sharing a cwd must
-      // not see each other's terminals. A missing owner is not workspace
-      // membership; unscoped callers can still list those legacy terminals.
-      if (options?.workspaceId !== undefined) {
-        return sessions.filter((session) => session.workspaceId === options.workspaceId);
-      }
       return sessions;
     },
 
@@ -843,8 +859,22 @@ export function createWorkerTerminalManager(
       const terminalId = options.id ?? randomUUID();
       const activityToken = createActivityToken();
       const terminalActivityUrl = managerOptions.getTerminalActivityUrl?.() ?? null;
+      // Queue behind an in-flight create for this id. The check and the
+      // pending-record install below must not span an await: two concurrent
+      // calls here would both pass an async check before either installs,
+      // then clobber each other's pending record and activity token.
+      for (let prior = pendingCreationsById.get(terminalId); prior; ) {
+        await prior.settled;
+        prior = pendingCreationsById.get(terminalId);
+      }
       terminalActivityTokenById.set(terminalId, activityToken);
-      const creation = { session: null as TerminalSession | null };
+      let settleCreation: (() => void) | undefined;
+      const creation = {
+        session: null as TerminalSession | null,
+        settled: new Promise<void>((resolve) => {
+          settleCreation = resolve;
+        }),
+      };
       pendingCreationsById.set(terminalId, creation);
       try {
         const environment = resolveCreateEnvironment();
@@ -867,7 +897,10 @@ export function createWorkerTerminalManager(
         terminalActivityTokenById.delete(terminalId);
         throw error;
       } finally {
-        pendingCreationsById.delete(terminalId);
+        if (pendingCreationsById.get(terminalId) === creation) {
+          pendingCreationsById.delete(terminalId);
+        }
+        settleCreation?.();
       }
     },
 
@@ -957,6 +990,16 @@ export function createWorkerTerminalManager(
         ...(options?.end === undefined ? {} : { end: options.end }),
         ...(options?.stripAnsi === undefined ? {} : { stripAnsi: options.stripAnsi }),
       })) as CaptureTerminalLinesResult;
+    },
+
+    listTerminalSessions(workspaceId?: string): TerminalSession[] {
+      return workspaceId === undefined
+        ? Array.from(recordsById.values(), (record) => record.session)
+        : terminalsByWorkspace.list(workspaceId);
+    },
+
+    terminalSessionCount(): number {
+      return recordsById.size;
     },
 
     listDirectories(): string[] {

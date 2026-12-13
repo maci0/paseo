@@ -23,7 +23,6 @@ import {
   ScrollView,
   Platform,
   StatusBar,
-  useWindowDimensions,
   type LayoutChangeEvent,
   type PressableStateCallbackType,
   type StyleProp,
@@ -31,9 +30,11 @@ import {
   type ViewStyle,
 } from "react-native";
 import { createPortal } from "react-dom";
+import { defaultRangeExtractor, useVirtualizer, type Range } from "@tanstack/react-virtual";
 import { useTranslation } from "react-i18next";
 import { EditingTextInput, type EditingTextInputHandle } from "@/components/ui/text-input";
 import { StyleSheet, useUnistyles } from "react-native-unistyles";
+import { useWindowMetric } from "@/hooks/use-window-metric";
 import { useIsCompactFormFactor } from "@/constants/layout";
 import { useRetainedPanelActive } from "@/components/retained-panel";
 import { BottomSheetScrollView, type BottomSheetBackgroundProps } from "@gorhom/bottom-sheet";
@@ -74,13 +75,14 @@ import { useDismissKeyboardOnOpen } from "@/components/ui/keyboard-dismiss";
 import { useDismissibleOverlay } from "@/components/ui/overlay-dismissal";
 import { scrollActiveOptionIntoView } from "@/components/ui/scroll-active-option";
 import { getOverlayRoot, OverlayLayerProvider, useOverlayLayer } from "@/lib/overlay-root";
-import { density, densityIconBox } from "@/styles/density";
+import { density, densityIconBox, resolveDensity } from "@/styles/density";
 import { DensityIcon } from "@/components/ui/density-icon";
 import { buildDesktopFrameStyle } from "./combobox-frame-style";
 
 export { buildDesktopFrameStyle } from "./combobox-frame-style";
 
 const IS_WEB = isWeb;
+const INACTIVE_VIEWPORT = { width: 0, height: 0 };
 const TRAILING_ACTION_DATASET = { comboboxTrailingAction: true };
 const FOOTER_DATASET = { comboboxFooter: true };
 const FOCUSED_COMBOBOX_ACTION_SELECTOR =
@@ -128,6 +130,8 @@ export interface ComboboxProps {
   mobileChildrenScrollEnabled?: boolean;
   /** Let custom desktop children own scrolling, for example a virtualized list. */
   desktopChildrenScrollEnabled?: boolean;
+  /** Window a large, below-search options list on desktop web. */
+  virtualizeDesktopOptions?: boolean;
   /** Overrides the mobile scroll container spacing for custom child content. */
   mobileChildrenContentContainerStyle?: StyleProp<ViewStyle>;
   presentation?: "push" | "replace";
@@ -231,13 +235,10 @@ export function SearchInput({
 }: SearchInputProps): ReactElement {
   const inputRef = useRef<EditingTextInputHandle>(null);
 
-  useEffect(() => {
-    if (autoFocus && IS_WEB && inputRef.current) {
-      const timer = setTimeout(() => {
-        inputRef.current?.focus();
-      }, 50);
-      return () => clearTimeout(timer);
-    }
+  useLayoutEffect(() => {
+    if (!autoFocus || !IS_WEB) return;
+    const input = inputRef.current?.getNativeRef();
+    if (input instanceof HTMLElement) input.focus({ preventScroll: true });
   }, [autoFocus]);
 
   return (
@@ -579,6 +580,104 @@ function OptionsList({
         />
       ))}
     </>
+  );
+}
+
+function VirtualizedOptionsList({
+  scrollRef,
+  options,
+  value,
+  activeIndex,
+  onSelect,
+  renderOption,
+  optionIdPrefix,
+  rowTabIndex,
+}: OptionsListProps & { scrollRef: React.RefObject<ScrollView | null> }) {
+  const getScrollElement = useCallback(() => {
+    const node: unknown = scrollRef.current?.getScrollableNode();
+    return node instanceof HTMLElement ? node : null;
+  }, [scrollRef]);
+  const getItemKey = useCallback((index: number) => options[index]!.id, [options]);
+  const rangeExtractor = useCallback(
+    (range: Range) => {
+      const visible = defaultRangeExtractor(range);
+      if (activeIndex < 0 || activeIndex >= range.count || visible.includes(activeIndex)) {
+        return visible;
+      }
+      // Keep the search field's active descendant present during a scroll.
+      return [...visible, activeIndex].sort((left, right) => left - right);
+    },
+    [activeIndex],
+  );
+  const rowHeight = resolveDensity(
+    { breakpoint: useIsCompactFormFactor() ? "xs" : "md" },
+    density.rowHeight,
+  );
+  const virtualizer = useVirtualizer({
+    count: options.length,
+    getScrollElement,
+    getItemKey,
+    // React Native Web replaces the DOM scrollTo method with its {x, y} API.
+    scrollToFn: (offset, { adjustments = 0 }, instance) => {
+      if (instance.scrollElement) instance.scrollElement.scrollTop = offset + adjustments;
+    },
+    estimateSize: () => rowHeight,
+    overscan: 4,
+    rangeExtractor,
+  });
+
+  const viewportHeight = virtualizer.scrollRect?.height;
+  useLayoutEffect(() => {
+    if (!viewportHeight || activeIndex < 0 || activeIndex >= options.length) return;
+    const viewport = getScrollElement()?.getBoundingClientRect();
+    const active = document
+      .getElementById(`${optionIdPrefix}-option-${activeIndex}`)
+      ?.getBoundingClientRect();
+    if (viewport && active && active.top >= viewport.top && active.bottom <= viewport.bottom) {
+      return;
+    }
+    // A distant row is initially positioned using estimates. Centering leaves room for measurement.
+    virtualizer.scrollToIndex(activeIndex, { align: "center" });
+  }, [activeIndex, getScrollElement, optionIdPrefix, options, viewportHeight, virtualizer]);
+
+  const rows = virtualizer.getVirtualItems();
+  const totalSize = virtualizer.getTotalSize();
+  const contentStyle = useMemo(
+    () => ({ position: "relative" as const, height: totalSize, overflowAnchor: "none" as const }),
+    [totalSize],
+  );
+  const rowStyle = (offset: number) => ({
+    position: "absolute" as const,
+    top: 0,
+    left: 0,
+    width: "100%",
+    transform: `translateY(${offset}px)`,
+  });
+  return (
+    <div style={contentStyle}>
+      {rows.map((row) => {
+        const option = options[row.index]!;
+        return (
+          <div
+            key={row.key}
+            data-index={row.index}
+            ref={virtualizer.measureElement}
+            style={rowStyle(row.start)}
+          >
+            <OptionRow
+              index={row.index}
+              option={option}
+              selected={option.id === value}
+              active={row.index === activeIndex}
+              onSelect={onSelect}
+              renderOption={renderOption}
+              optionIdPrefix={optionIdPrefix}
+              rowTabIndex={rowTabIndex}
+            />
+          </div>
+        );
+      })}
+    </div>
   );
 }
 
@@ -1305,6 +1404,7 @@ interface DesktopBodyProps {
   emptyText: string;
   handleSelect: (id: string) => void;
   renderOption: RenderOptionFn | undefined;
+  virtualizeDesktopOptions?: boolean;
   hasChildren: boolean;
   childrenScrollEnabled: boolean;
   children: ReactNode;
@@ -1365,18 +1465,27 @@ function DesktopComboboxOptionsBody(props: {
   hasHeaderSearch: boolean;
   isSearchOwned: boolean;
   activeOptionId: string | undefined;
+  virtualizeDesktopOptions?: boolean;
 }): ReactElement {
-  const list = (
-    <OptionsList
-      options={props.orderedVisibleOptions}
-      value={props.value}
-      activeIndex={props.activeIndex}
-      emptyText={props.emptyText}
-      onSelect={props.handleSelect}
-      renderOption={props.renderOption}
-      optionIdPrefix={props.optionIdPrefix}
-      rowTabIndex={IS_WEB ? -1 : undefined}
-    />
+  const virtualized =
+    IS_WEB &&
+    props.virtualizeDesktopOptions &&
+    props.effectiveOptionsPosition === "below-search" &&
+    props.orderedVisibleOptions.length > 32;
+  const listProps: OptionsListProps = {
+    options: props.orderedVisibleOptions,
+    value: props.value,
+    activeIndex: props.activeIndex,
+    emptyText: props.emptyText,
+    onSelect: props.handleSelect,
+    renderOption: props.renderOption,
+    optionIdPrefix: props.optionIdPrefix,
+    rowTabIndex: IS_WEB ? -1 : undefined,
+  };
+  const list = virtualized ? (
+    <VirtualizedOptionsList {...listProps} scrollRef={props.desktopOptionsScrollRef} />
+  ) : (
+    <OptionsList {...listProps} />
   );
   let renderedList: ReactNode = list;
   if (IS_WEB && props.isSearchOwned) {
@@ -1408,8 +1517,9 @@ function DesktopComboboxOptionsBody(props: {
   }, [props.activeOptionId, props.hasHeaderSearch, props.header, props.listboxId]);
 
   useEffect(() => {
-    scrollActiveOptionIntoView(props.desktopOptionsScrollRef, props.activeOptionId);
-  }, [props.activeOptionId, props.desktopOptionsScrollRef]);
+    if (!virtualized)
+      scrollActiveOptionIntoView(props.desktopOptionsScrollRef, props.activeOptionId);
+  }, [props.activeOptionId, props.desktopOptionsScrollRef, virtualized]);
 
   return (
     <>
@@ -1589,6 +1699,7 @@ function DesktopComboboxBody(props: DesktopBodyProps): ReactElement | null {
               hasHeaderSearch={hasHeaderSearch}
               isSearchOwned={isSearchOwned}
               activeOptionId={activeOptionId}
+              virtualizeDesktopOptions={props.virtualizeDesktopOptions}
             />
           )}
           {props.footer ? (
@@ -1642,6 +1753,7 @@ export function Combobox({
   header,
   mobileChildrenScrollEnabled = true,
   desktopChildrenScrollEnabled = true,
+  virtualizeDesktopOptions,
   mobileChildrenContentContainerStyle,
   presentation,
   open,
@@ -1671,7 +1783,6 @@ export function Combobox({
   const titleColor = theme.colors.foreground;
   const effectiveOptionsPosition = resolveEffectiveOptionsPosition(isMobile, optionsPosition);
   const isDesktopAboveSearch = resolveIsDesktopAboveSearch(isMobile, effectiveOptionsPosition);
-  const { height: windowHeight, width: windowWidth } = useWindowDimensions();
   const snapPoints = useMemo(() => ["60%", "90%"], []);
   const [availableSize, setAvailableSize] = useState<{ width?: number; height?: number } | null>(
     null,
@@ -1688,6 +1799,9 @@ export function Combobox({
 
   const [internalOpen, setInternalOpen] = useState(false);
   const { isControlled, isOpen } = resolveControlledOpen(open, internalOpen);
+  const { width: windowWidth, height: windowHeight } = useWindowMetric((size) =>
+    isOpen && !isMobile ? size : INACTIVE_VIEWPORT,
+  );
 
   const setOpen = useCallback(
     (nextOpen: boolean) => applySetOpen(isControlled, setInternalOpen, onOpenChange, nextOpen),
@@ -1779,17 +1893,6 @@ export function Combobox({
 
   const normalizedSearch = searchable ? searchQuery.trim().toLowerCase() : "";
   const sanitizedSearchValue = searchQuery.trim();
-  const showCustomOption = useMemo(
-    () =>
-      shouldShowCustomComboboxOption({
-        options,
-        searchQuery,
-        searchable,
-        allowCustomValue,
-      }),
-    [allowCustomValue, options, searchQuery, searchable],
-  );
-
   const visibleOptions = useMemo(
     () =>
       buildVisibleComboboxOptions({
@@ -1890,8 +1993,13 @@ export function Combobox({
   );
 
   const handleSubmitSearch = useCallback(
-    () => runIfSubmitSearch(showCustomOption, handleSelect, sanitizedSearchValue),
-    [handleSelect, sanitizedSearchValue, showCustomOption],
+    () =>
+      runIfSubmitSearch(
+        shouldShowCustomComboboxOption({ options, searchQuery, searchable, allowCustomValue }),
+        handleSelect,
+        sanitizedSearchValue,
+      ),
+    [allowCustomValue, handleSelect, options, sanitizedSearchValue, searchQuery, searchable],
   );
 
   const handleDesktopKey = useCallback(
@@ -2058,6 +2166,7 @@ export function Combobox({
       renderOption={renderOption}
       hasChildren={hasChildren}
       childrenScrollEnabled={desktopChildrenScrollEnabled}
+      virtualizeDesktopOptions={virtualizeDesktopOptions}
     >
       {coveredChildren}
     </DesktopComboboxBody>

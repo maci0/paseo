@@ -1,4 +1,6 @@
 import { basename, resolve } from "node:path";
+import { setImmediate } from "node:timers/promises";
+import { parseWorkspaceObservationTimestamp } from "./workspace-observation-time.js";
 import type pino from "pino";
 import type { JsonValue } from "@getpaseo/protocol/agent-types";
 import {
@@ -28,6 +30,10 @@ import type { WorkspaceGitRuntimeSnapshot } from "./workspace-git-service.js";
 import {
   type PersistedProjectRecord,
   type PersistedWorkspaceRecord,
+  type WorkspaceActivityRecord,
+  type WorkspaceObservationRecord,
+  type WorkspaceRegistry,
+  listActiveWorkspacesForProject,
   resolveProjectDisplayName,
   resolveWorkspaceDisplayName,
   resolveWorkspaceName,
@@ -103,72 +109,73 @@ export type ProviderSubagentWorkspaceActivity = Pick<
   "parentAgentId" | "status" | "updatedAt"
 >;
 
+type WorkspacePageFields = Pick<
+  WorkspaceDescriptorPayload,
+  | "id"
+  | "projectId"
+  | "status"
+  | "activityAt"
+  | "background"
+  | "createdAt"
+  | "lastUserMessageAt"
+  | "archivingAt"
+  | "statusEnteredAt"
+> & { name?: string };
+
+type WorkspaceStatusLookup = (id: string) => Pick<WorkspacePageFields, "status"> | undefined;
+
+type WorkspacePageCandidate = WorkspaceDescriptorPayload | WorkspacePagePreview;
+
+type WorkspacePagePreview = WorkspacePageFields & {
+  record: PersistedWorkspaceRecord;
+  projectRecord: PersistedProjectRecord | null;
+};
+
 export interface WorkspaceDirectoryDeps {
   logger: pino.Logger;
   projectRegistry: {
     list(): Promise<PersistedProjectRecord[]>;
+    get?(id: string): Promise<PersistedProjectRecord | null>;
   };
-  workspaceRegistry: {
-    listActive(): Promise<PersistedWorkspaceRecord[]>;
-    get(id: string): Promise<PersistedWorkspaceRecord | null>;
-    isPublicationDeferred?(workspaceId: string): boolean;
-  };
+  workspaceRegistry: Pick<
+    WorkspaceRegistry,
+    | "listActive"
+    | "listActiveForProject"
+    | "hasVisibleWorkspaceForProject"
+    | "listColdProjectActivity"
+    | "listColdObservationRecords"
+    | "get"
+    | "getMany"
+    | "isPublicationDeferred"
+  >;
   getArchivingAt(workspaceId: string): string | null;
   listAgentPayloads(workspaceIds?: Iterable<string>): Promise<AgentSnapshotPayload[]>;
   workspaceLastUserMessageTimes(
     workspaceIds?: Iterable<string>,
   ): Promise<ReadonlyMap<string, string>>;
-  listProviderSubagentActivity(): Promise<ProviderSubagentWorkspaceActivity[]>;
-  listTerminalActivityContributions(): Promise<
-    Array<{ cwd: string; workspaceId?: string; activity: TerminalActivity | null }>
-  >;
+  listProviderSubagentActivity(
+    parentIds?: Iterable<string>,
+  ): Promise<ProviderSubagentWorkspaceActivity[]>;
+  listTerminalActivityContributions(
+    workspaceIds?: ReadonlySet<string>,
+  ): Promise<Array<{ cwd: string; workspaceId?: string; activity: TerminalActivity | null }>>;
   isProviderVisibleToClient(provider: string): boolean;
   resolveWorkspaceName(
     workspace: PersistedWorkspaceRecord,
     options: { includeGitData: boolean },
   ): string;
   resolveWorkspaceBranch?(workspace: PersistedWorkspaceRecord): string | null;
+  /** The descriptor starts with done status and no activity before activity aggregation. */
+  workspacePagePreview?: boolean;
   buildWorkspaceDescriptor(input: {
     workspace: PersistedWorkspaceRecord;
     projectRecord?: PersistedProjectRecord | null;
     includeGitData: boolean;
+    includeScripts?: boolean;
   }): Promise<WorkspaceDescriptorPayload>;
-}
-
-export function summarizeFetchWorkspacesEntries(entries: Iterable<FetchWorkspacesResponseEntry>): {
-  count: number;
-  projectIds: string[];
-  statusCounts: Record<string, number>;
-  workspaces: Array<{
-    id: string;
-    projectId: string;
-    projectDisplayName: string;
-    name: string;
-    status: FetchWorkspacesResponseEntry["status"];
-    workspaceKind: FetchWorkspacesResponseEntry["workspaceKind"];
-    activityAt: string | null;
-  }>;
-} {
-  const workspaces = Array.from(entries, (entry) => ({
-    id: entry.id,
-    projectId: entry.projectId,
-    projectDisplayName: entry.projectDisplayName,
-    name: entry.name,
-    status: entry.status,
-    workspaceKind: entry.workspaceKind,
-    activityAt: entry.activityAt,
-  }));
-  const statusCounts = new Map<string, number>();
-  for (const workspace of workspaces) {
-    statusCounts.set(workspace.status, (statusCounts.get(workspace.status) ?? 0) + 1);
-  }
-
-  return {
-    count: workspaces.length,
-    projectIds: [...new Set(workspaces.map((workspace) => workspace.projectId))],
-    statusCounts: Object.fromEntries(statusCounts),
-    workspaces,
-  };
+  workspaceScriptsSnapshot?(
+    workspace: PersistedWorkspaceRecord,
+  ): Promise<WorkspaceDescriptorPayload["scripts"]>;
 }
 
 /**
@@ -185,6 +192,16 @@ export function workspaceIdsOnCheckout(
   const resolvedCwd = resolve(cwd);
   return Array.from(workspaces)
     .filter((workspace) => !workspace.archivedAt && resolve(workspace.cwd) === resolvedCwd)
+    .map((workspace) => workspace.workspaceId);
+}
+
+export async function registeredWorkspaceIdsOnCheckout(
+  registry: WorkspaceRegistry,
+  cwd: string,
+): Promise<string[]> {
+  if (!registry.listAtPath) return workspaceIdsOnCheckout(await registry.listActive(), cwd);
+  return (await registry.listAtPath(cwd))
+    .filter((workspace) => !workspace.archivedAt)
     .map((workspace) => workspace.workspaceId);
 }
 
@@ -263,7 +280,7 @@ function isAfterWorkspaceDiscoveryCursor(
   item: {
     matchClass: MatchClass | null;
     recencyMs: number;
-    workspace: PersistedWorkspaceRecord;
+    workspace: Pick<WorkspaceActivityRecord, "workspaceId">;
   },
   cursor: WorkspaceDiscoveryCursor,
 ): boolean {
@@ -293,10 +310,10 @@ function normalizeFetchWorkspacesFilter(
   };
 }
 
-function activeWorkspaceRecords(
-  workspaces: PersistedWorkspaceRecord[],
+function activeWorkspaceRecords<T extends { projectId: string; archivedAt?: string | null }>(
+  workspaces: T[],
   projects: PersistedProjectRecord[],
-): PersistedWorkspaceRecord[] {
+): T[] {
   const archivedProjects = new Set(
     projects.filter((project) => project.archivedAt).map((project) => project.projectId),
   );
@@ -412,7 +429,7 @@ export class WorkspaceDirectory {
   private readonly bucketHistoryByWorkspaceId = new Map<string, WorkspaceBucketHistoryEntry>();
 
   private readonly pager = new SortablePager<
-    WorkspaceDescriptorPayload,
+    WorkspacePageCandidate,
     FetchWorkspacesRequestSort["key"]
   >({
     validKeys: FETCH_WORKSPACES_SORT_KEYS,
@@ -431,7 +448,7 @@ export class WorkspaceDirectory {
           return recency > 0 ? recency : null;
         }
         case "name":
-          return workspace.name.toLocaleLowerCase();
+          return workspace.name?.toLocaleLowerCase() ?? null;
         case "project_id":
           return workspace.projectId.toLocaleLowerCase();
         default:
@@ -479,15 +496,12 @@ export class WorkspaceDirectory {
     if (requestedIds && requestedIds.size === 0) {
       return new Map();
     }
-    const [persistedWorkspaces, persistedProjects] = await Promise.all([
-      requestedIds
-        ? Promise.all(Array.from(requestedIds, (id) => this.deps.workspaceRegistry.get(id))).then(
-            (records) =>
-              records.filter((record): record is PersistedWorkspaceRecord => record !== null),
-          )
-        : this.deps.workspaceRegistry.listActive(),
-      this.deps.projectRegistry.list(),
-    ]);
+    const [persistedWorkspaces, persistedProjects] = requestedIds
+      ? await this.readRequestedRecords([...requestedIds])
+      : await Promise.all([
+          this.deps.workspaceRegistry.listActive(),
+          this.deps.projectRegistry.list(),
+        ]);
     const activeRecords = activeWorkspaceRecords(persistedWorkspaces, persistedProjects).filter(
       (workspace) => !this.deps.workspaceRegistry.isPublicationDeferred?.(workspace.workspaceId),
     );
@@ -499,10 +513,29 @@ export class WorkspaceDirectory {
     });
   }
 
+  private async readRequestedRecords(ids: readonly string[]) {
+    const { workspaceRegistry, projectRegistry } = this.deps;
+    const workspaces = workspaceRegistry.getMany
+      ? await workspaceRegistry.getMany(ids)
+      : (await Promise.all(ids.map((id) => workspaceRegistry.get(id)))).filter(
+          (record): record is PersistedWorkspaceRecord => record !== null,
+        );
+    const getProject = projectRegistry.get?.bind(projectRegistry);
+    if (!getProject) return [workspaces, await projectRegistry.list()] as const;
+    const projects = await Promise.all(
+      Array.from(new Set(workspaces.map((record) => record.projectId)), getProject),
+    );
+    return [
+      workspaces,
+      projects.filter((record): record is PersistedProjectRecord => record !== null),
+    ] as const;
+  }
+
   private async buildDescriptorsForRecords(options: {
     activeRecords: PersistedWorkspaceRecord[];
     persistedProjects: PersistedProjectRecord[];
     includeGitData: boolean;
+    includeScripts?: boolean;
     requestedIds: Set<string> | undefined;
     prefetchedLastUserMessageTimes?: ReadonlyMap<string, string>;
   }): Promise<Map<string, WorkspaceDescriptorPayload>> {
@@ -510,12 +543,13 @@ export class WorkspaceDirectory {
       activeRecords,
       persistedProjects,
       includeGitData,
+      includeScripts,
       requestedIds,
       prefetchedLastUserMessageTimes,
     } = options;
-    const includedWorkspaces = activeRecords.filter(
-      (workspace) => !requestedIds || requestedIds.has(workspace.workspaceId),
-    );
+    const includedWorkspaces = requestedIds
+      ? activeRecords.filter((workspace) => requestedIds.has(workspace.workspaceId))
+      : activeRecords;
     if (includedWorkspaces.length === 0) {
       return new Map();
     }
@@ -531,29 +565,29 @@ export class WorkspaceDirectory {
         : this.deps.workspaceLastUserMessageTimes(requestedIds ?? activeWorkspaceIds),
     ]);
 
-    const activeProjects = new Map(
-      persistedProjects
-        .filter((project) => !project.archivedAt)
-        .map((project) => [project.projectId, project] as const),
-    );
+    const activeProjects = activeProjectsById(persistedProjects);
     const descriptorsByWorkspaceId = new Map<string, WorkspaceDescriptorPayload>();
-    const workspaceDescriptors = await Promise.all(
-      includedWorkspaces.map((workspace) =>
-        this.deps.buildWorkspaceDescriptor({
-          workspace,
-          projectRecord: activeProjects.get(workspace.projectId) ?? null,
-          includeGitData,
-        }),
-      ),
-    );
-    for (let i = 0; i < includedWorkspaces.length; i += 1) {
-      const workspaceId = includedWorkspaces[i].workspaceId;
-      descriptorsByWorkspaceId.set(workspaceId, {
-        ...workspaceDescriptors[i],
-        createdAt: includedWorkspaces[i].createdAt,
-        lastUserMessageAt: lastUserMessageTimes.get(workspaceId) ?? null,
-        archivingAt: this.deps.getArchivingAt(workspaceId),
-      });
+    for (let start = 0; start < includedWorkspaces.length; start += 256) {
+      const batch = includedWorkspaces.slice(start, start + 256);
+      const workspaceDescriptors = await Promise.all(
+        batch.map((workspace) =>
+          this.deps.buildWorkspaceDescriptor({
+            workspace,
+            projectRecord: activeProjects.get(workspace.projectId) ?? null,
+            includeGitData,
+            ...(includeScripts === false ? { includeScripts: false } : {}),
+          }),
+        ),
+      );
+      for (let i = 0; i < batch.length; i += 1) {
+        const workspaceId = batch[i]!.workspaceId;
+        descriptorsByWorkspaceId.set(workspaceId, {
+          ...workspaceDescriptors[i]!,
+          createdAt: batch[i]!.createdAt,
+          lastUserMessageAt: lastUserMessageTimes.get(workspaceId) ?? null,
+          archivingAt: this.deps.getArchivingAt(workspaceId),
+        });
+      }
     }
 
     const enteredAtByWorkspaceId = this.updateBucketHistoryFromAggregation({
@@ -589,10 +623,17 @@ export class WorkspaceDirectory {
     contributingAgentsByWorkspaceId: Map<string, AgentSnapshotPayload[]>;
   }> {
     const requestedIds = new Set(input.records.map((workspace) => workspace.workspaceId));
+    const agentPayloads = this.deps.listAgentPayloads(requestedIds);
+    const providerActivity = agentPayloads.then((agents) => {
+      const parentIds = function* () {
+        for (const agent of agents) yield agent.id;
+      };
+      return this.deps.listProviderSubagentActivity(parentIds());
+    });
     const [agents, providerSubagentActivity, terminalContributions] = await Promise.all([
-      this.deps.listAgentPayloads(requestedIds),
-      this.deps.listProviderSubagentActivity(),
-      this.deps.listTerminalActivityContributions(),
+      agentPayloads,
+      providerActivity,
+      this.deps.listTerminalActivityContributions(requestedIds),
     ]);
 
     // Background agents report to their creator; they never move the workspace's status.
@@ -605,27 +646,31 @@ export class WorkspaceDirectory {
     const statusHolders = new Map<string, { status: WorkspaceStateBucket }>(
       input.records.map((workspace) => [workspace.workspaceId, { status: "done" }]),
     );
+    const descriptorFor: WorkspaceStatusLookup = (id) => statusHolders.get(id);
+    const activeAgentsById = new Map(activeAgents.map((agent) => [agent.id, agent] as const));
+    const roots = new Map<string, AgentSnapshotPayload | null>();
+    const resolveRoot = (agent: AgentSnapshotPayload) =>
+      resolveWorkspaceRootAgent(agent, activeAgentsById, roots);
     this.applyAgentBucketContributions({
       activeAgents,
-      descriptorsByWorkspaceId: statusHolders,
+      resolveRoot,
+      descriptorFor,
     });
     const activityEntriesByWorkspaceId = this.applyTerminalContributions(
       terminalContributions,
-      statusHolders,
+      descriptorFor,
     );
     this.applyProviderSubagentContributions({
-      activeAgents,
+      activeAgentsById,
+      resolveRoot,
       providerSubagentActivity,
-      descriptorsByWorkspaceId: statusHolders,
+      descriptorFor,
       activityEntriesByWorkspaceId,
     });
     return {
       statusHolders,
       activityEntriesByWorkspaceId,
-      contributingAgentsByWorkspaceId: groupAgentsByWorkspaceId(
-        activeAgents,
-        input.activeWorkspaceIds,
-      ),
+      contributingAgentsByWorkspaceId: groupAgentsByWorkspaceId(activeAgents),
     };
   }
 
@@ -652,26 +697,25 @@ export class WorkspaceDirectory {
       enteredAtByWorkspaceId.set(workspaceId, result.statusEnteredAt);
       if (result.recordUpdate) {
         this.bucketHistoryByWorkspaceId.set(workspaceId, result.recordUpdate);
-      } else if (result.recordDelete) {
-        this.bucketHistoryByWorkspaceId.delete(workspaceId);
       }
     }
     return enteredAtByWorkspaceId;
   }
 
   private applyProviderSubagentContributions(params: {
-    activeAgents: AgentSnapshotPayload[];
+    activeAgentsById: ReadonlyMap<string, AgentSnapshotPayload>;
+    resolveRoot: (agent: AgentSnapshotPayload) => AgentSnapshotPayload | null;
     providerSubagentActivity: ProviderSubagentWorkspaceActivity[];
-    descriptorsByWorkspaceId: Map<string, { status: WorkspaceStateBucket }>;
+    descriptorFor: WorkspaceStatusLookup;
     activityEntriesByWorkspaceId: Map<string, WorkspaceBucketTimestampEntry[]>;
   }): void {
     const {
-      activeAgents,
+      activeAgentsById,
+      resolveRoot,
       providerSubagentActivity,
-      descriptorsByWorkspaceId,
+      descriptorFor,
       activityEntriesByWorkspaceId,
     } = params;
-    const activeAgentsById = new Map(activeAgents.map((agent) => [agent.id, agent] as const));
 
     for (const subagent of providerSubagentActivity) {
       if (subagent.status !== "running") {
@@ -681,12 +725,12 @@ export class WorkspaceDirectory {
       if (!parent) {
         continue;
       }
-      const workspaceAgent = resolveWorkspaceRootAgent(parent, activeAgentsById);
+      const workspaceAgent = resolveRoot(parent);
       const workspaceId = workspaceAgent?.workspaceId;
       if (!workspaceId) {
         continue;
       }
-      const descriptor = descriptorsByWorkspaceId.get(workspaceId);
+      const descriptor = descriptorFor(workspaceId);
       if (!descriptor) {
         continue;
       }
@@ -709,13 +753,13 @@ export class WorkspaceDirectory {
   // running (a turn) or waiting (background work) to the nearest ancestor in that workspace.
   private applyAgentBucketContributions(params: {
     activeAgents: AgentSnapshotPayload[];
-    descriptorsByWorkspaceId: Map<string, { status: WorkspaceStateBucket }>;
+    resolveRoot: (agent: AgentSnapshotPayload) => AgentSnapshotPayload | null;
+    descriptorFor: WorkspaceStatusLookup;
   }): void {
-    const { activeAgents, descriptorsByWorkspaceId } = params;
-    const activeAgentsById = new Map(activeAgents.map((agent) => [agent.id, agent] as const));
+    const { activeAgents, resolveRoot, descriptorFor } = params;
 
     for (const agent of activeAgents) {
-      const workspaceAgent = resolveWorkspaceRootAgent(agent, activeAgentsById);
+      const workspaceAgent = resolveRoot(agent);
       if (!workspaceAgent) {
         continue;
       }
@@ -738,7 +782,7 @@ export class WorkspaceDirectory {
       if (!workspaceId) {
         continue;
       }
-      const existing = descriptorsByWorkspaceId.get(workspaceId);
+      const existing = descriptorFor(workspaceId);
       if (!existing) {
         continue;
       }
@@ -760,7 +804,7 @@ export class WorkspaceDirectory {
       workspaceId?: string;
       activity: TerminalActivity | null;
     }>,
-    descriptorsByWorkspaceId: Map<string, { status: WorkspaceStateBucket }>,
+    descriptorFor: WorkspaceStatusLookup,
   ): Map<string, WorkspaceBucketTimestampEntry[]> {
     const activityEntriesByWorkspaceId = new Map<string, WorkspaceBucketTimestampEntry[]>();
     for (const { workspaceId, activity } of terminalContributions) {
@@ -769,7 +813,7 @@ export class WorkspaceDirectory {
       }
       const bucket = deriveTerminalActivityStatusBucket(activity);
       if (!bucket) continue;
-      const existing = descriptorsByWorkspaceId.get(workspaceId);
+      const existing = descriptorFor(workspaceId);
       if (!existing) {
         continue;
       }
@@ -807,7 +851,6 @@ export class WorkspaceDirectory {
   }): {
     statusEnteredAt: string | null;
     recordUpdate?: WorkspaceBucketHistoryEntry;
-    recordDelete?: true;
   } {
     const {
       winningBucket,
@@ -867,54 +910,64 @@ export class WorkspaceDirectory {
   // whose bucket matches `winningBucket`. For agents, uses:
   //   - `attentionTimestamp` when attention is set (covers attention/failed)
   //   - `updatedAt` as a general fallback for any bucket
-  // Returns `null` if no matching contributor has a parseable timestamp.
+  // Returns `null` if no matching contributor has a timestamp.
   private findNewestTimestampInBucket(
     contributingAgents: AgentSnapshotPayload[],
     activityEntries: WorkspaceBucketTimestampEntry[],
     winningBucket: WorkspaceStateBucket,
   ): string | null {
-    const agentTimestamps = contributingAgents
-      .filter((agent) => {
-        const derived = deriveAgentStateBucket({
-          status: agent.status,
-          pendingPermissionCount: agent.pendingPermissions?.length ?? 0,
-          requiresAttention: agent.requiresAttention,
-          attentionReason: agent.attentionReason ?? null,
-          backgroundWork: agent.backgroundWork,
-          waitingOn: agent.waitingOn,
-        });
-        return derived === winningBucket;
-      })
-      .map((agent) => {
-        // Prefer attentionTimestamp when the agent has attention set — this is
-        // the most accurate "entered current status" signal.
-        if (agent.attentionTimestamp) {
-          return agent.attentionTimestamp;
-        }
-        // Fall back to updatedAt as a general proxy for recent activity.
-        return agent.updatedAt;
-      })
-      .filter((value): value is string => typeof value === "string" && value.length > 0);
-
-    const activityTimestamps = activityEntries
-      .filter((entry) => entry.bucket === winningBucket)
-      .map((entry) => entry.changedAtIso);
-
-    const candidates = [...agentTimestamps, ...activityTimestamps].sort();
-    return candidates.at(-1) ?? null;
+    let newest: string | null = null;
+    for (const agent of contributingAgents) {
+      const derived = deriveAgentStateBucket({
+        status: agent.status,
+        pendingPermissionCount: agent.pendingPermissions?.length ?? 0,
+        requiresAttention: agent.requiresAttention,
+        attentionReason: agent.attentionReason ?? null,
+        backgroundWork: agent.backgroundWork,
+        waitingOn: agent.waitingOn,
+      });
+      if (derived !== winningBucket) continue;
+      const timestamp = agent.attentionTimestamp || agent.updatedAt;
+      if (typeof timestamp === "string" && timestamp && (newest === null || timestamp > newest)) {
+        newest = timestamp;
+      }
+    }
+    for (const entry of activityEntries) {
+      if (entry.bucket === winningBucket && (newest === null || entry.changedAtIso > newest)) {
+        newest = entry.changedAtIso;
+      }
+    }
+    return newest;
   }
 
-  // Project parents that have no active workspaces. The wire field is the
-  // sidebar projection bucket for projects whose workspace list is currently
-  // empty; it is not a separate domain record.
-  async listEmptyProjects(options?: {
-    includeBackground?: boolean;
-  }): Promise<WorkspaceProjectDescriptor[]> {
-    const [persistedWorkspaces, persistedProjects] = await Promise.all([
-      this.deps.workspaceRegistry.listActive(),
-      this.deps.projectRegistry.list(),
-    ]);
-    return this.emptyProjectsFromRecords(persistedWorkspaces, persistedProjects, options);
+  async getEmptyProject(projectId: string): Promise<WorkspaceProjectDescriptor | null> {
+    const { projectRegistry, workspaceRegistry } = this.deps;
+    const project = projectRegistry.get
+      ? await projectRegistry.get(projectId)
+      : (await projectRegistry.list()).find((record) => record.projectId === projectId);
+    if (!project || project.archivedAt) return null;
+
+    const hasVisibleWorkspace = workspaceRegistry.hasVisibleWorkspaceForProject
+      ? await workspaceRegistry.hasVisibleWorkspaceForProject(projectId)
+      : (await listActiveWorkspacesForProject(workspaceRegistry, projectId)).some(
+          (record) =>
+            !record.archivedAt &&
+            !record.background &&
+            !workspaceRegistry.isPublicationDeferred?.(record.workspaceId),
+        );
+    return hasVisibleWorkspace ? null : this.describeProject(project);
+  }
+
+  private describeProject(project: PersistedProjectRecord): WorkspaceProjectDescriptor {
+    return {
+      projectId: project.projectId,
+      projectKey: project.projectKey ?? undefined,
+      projectDisplayName: resolveProjectDisplayName(project),
+      projectCustomName: project.customName ?? null,
+      projectCustomIconRevision: project.customIconRevision ?? null,
+      projectRootPath: project.rootPath,
+      projectKind: project.kind,
+    };
   }
 
   private emptyProjectsFromRecords(
@@ -923,48 +976,66 @@ export class WorkspaceDirectory {
     options?: { includeBackground?: boolean },
   ): WorkspaceProjectDescriptor[] {
     // A project whose only workspaces are hidden reads as empty to that caller.
-    const projectIdsWithActiveWorkspaces = new Set(
-      persistedWorkspaces
-        .filter(
-          (workspace) =>
-            !workspace.archivedAt &&
-            !this.deps.workspaceRegistry.isPublicationDeferred?.(workspace.workspaceId) &&
-            (options?.includeBackground === true || !workspace.background),
-        )
-        .map((workspace) => workspace.projectId),
-    );
+    const projectIdsWithActiveWorkspaces = new Set<string>();
+    for (const workspace of persistedWorkspaces) {
+      if (
+        !workspace.archivedAt &&
+        (options?.includeBackground === true || !workspace.background) &&
+        !this.deps.workspaceRegistry.isPublicationDeferred?.(workspace.workspaceId)
+      ) {
+        projectIdsWithActiveWorkspaces.add(workspace.projectId);
+      }
+    }
     return persistedProjects
       .filter(
         (project) => !project.archivedAt && !projectIdsWithActiveWorkspaces.has(project.projectId),
       )
-      .map((project) => ({
-        projectId: project.projectId,
-        projectKey: project.projectKey ?? undefined,
-        projectDisplayName: resolveProjectDisplayName(project),
-        projectCustomName: project.customName ?? null,
-        projectCustomIconRevision: project.customIconRevision ?? null,
-        projectRootPath: project.rootPath,
-        projectKind: project.kind,
-      }));
+      .map((project) => this.describeProject(project));
   }
 
-  async listObservationTargets(): Promise<
-    Pick<WorkspaceDescriptorPayload, "id" | "workspaceDirectory" | "workspaceKind">[]
+  async listObservationTargets(
+    signal?: AbortSignal,
+  ): Promise<
+    Iterable<Pick<WorkspaceDescriptorPayload, "id" | "workspaceDirectory" | "workspaceKind">>
   > {
-    const [workspaces, projects] = await Promise.all([
-      this.deps.workspaceRegistry.listActive(),
-      this.deps.projectRegistry.list(),
+    const { workspaceRegistry, projectRegistry } = this.deps;
+    const [projected, projects] = await Promise.all([
+      workspaceRegistry.listColdObservationRecords?.(signal),
+      projectRegistry.list(),
     ]);
-    return activeWorkspaceRecords(workspaces, projects)
-      .filter(
-        (workspace) => !this.deps.workspaceRegistry.isPublicationDeferred?.(workspace.workspaceId),
-      )
-      .sort(compareWorkspaceObservationPriority)
-      .map((workspace) => ({
-        id: workspace.workspaceId,
-        workspaceDirectory: workspace.cwd,
-        workspaceKind: workspace.kind,
-      }));
+    const workspaces: (WorkspaceObservationRecord | PersistedWorkspaceRecord)[] =
+      projected ?? (await workspaceRegistry.listActive());
+    const archivedProjects = new Set(
+      projects.filter((project) => project.archivedAt).map((project) => project.projectId),
+    );
+    const candidates: typeof workspaces = projected ?? [];
+    let retained = 0;
+    for (let start = 0; start < workspaces.length; start += OBSERVATION_SORT_BATCH_SIZE) {
+      signal?.throwIfAborted();
+      const end = Math.min(workspaces.length, start + OBSERVATION_SORT_BATCH_SIZE);
+      for (let index = start; index < end; index++) {
+        const workspace = workspaces[index]!;
+        if (
+          ("archivedAt" in workspace && workspace.archivedAt) ||
+          archivedProjects.has(workspace.projectId) ||
+          workspaceRegistry.isPublicationDeferred?.(workspace.workspaceId)
+        )
+          continue;
+        candidates[retained++] = workspace;
+      }
+      if (end < workspaces.length) await setImmediate();
+    }
+    candidates.length = retained;
+    const ordered = await prepareWorkspaceObservationTargets(candidates, signal);
+    return (function* () {
+      for (const workspace of ordered) {
+        yield {
+          id: workspace.workspaceId,
+          workspaceDirectory: workspace.cwd,
+          workspaceKind: workspace.kind,
+        };
+      }
+    })();
   }
 
   // Every active workspace, background ones included. Callers that answer a
@@ -1083,7 +1154,7 @@ export class WorkspaceDirectory {
     const activeRecords = activeWorkspaceRecords(persistedWorkspaces, persistedProjects).filter(
       (workspace) => !this.deps.workspaceRegistry.isPublicationDeferred?.(workspace.workspaceId),
     );
-    const activeProjectsById = new Map(
+    const projectsById = new Map(
       persistedProjects
         .filter((project) => !project.archivedAt)
         .map((project) => [project.projectId, project] as const),
@@ -1094,14 +1165,13 @@ export class WorkspaceDirectory {
     for (const workspace of activeRecords) {
       const evaluation = this.evaluateRecordFilter({
         workspace,
-        project: activeProjectsById.get(workspace.projectId),
+        project: projectsById.get(workspace.projectId),
         filter,
       });
       if (evaluation.matched) {
         matched.push({ workspace, matchClass: evaluation.matchClass });
       }
     }
-
     const totalCount = matched.length;
     if (totalCount === 0) {
       return {
@@ -1174,6 +1244,113 @@ export class WorkspaceDirectory {
     };
   }
 
+  private readPageRecords(projectId: string | undefined) {
+    const { workspaceRegistry, projectRegistry } = this.deps;
+    return Promise.all([
+      projectId && workspaceRegistry.listActiveForProject
+        ? workspaceRegistry.listActiveForProject(projectId)
+        : workspaceRegistry.listActive(),
+      projectId && projectRegistry.get
+        ? projectRegistry.get(projectId).then((project) => (project ? [project] : []))
+        : projectRegistry.list(),
+    ]);
+  }
+
+  private coldProjectId(
+    request: FetchWorkspacesRequestMessage,
+    filter: FetchWorkspacesRequestFilter | undefined,
+  ) {
+    if (request.sort?.length || filter?.query?.trim() || filter?.cwd?.trim()) return undefined;
+    return filter?.projectId?.trim();
+  }
+
+  private async readColdProjectActivityPage(
+    projectId: string,
+    includeBackground: boolean,
+    limit: number,
+    cursorToken: string | undefined,
+  ) {
+    const { workspaceRegistry, projectRegistry } = this.deps;
+    if (!this.deps.workspacePagePreview || !workspaceRegistry.getMany || !projectRegistry.get) {
+      return null;
+    }
+    const projected = await workspaceRegistry.listColdProjectActivity?.(projectId, limit);
+    if (!projected) return null;
+    const project = await projectRegistry.get(projectId);
+    if (project?.archivedAt) return null;
+    const candidates = projected.filter(
+      (workspace) =>
+        (includeBackground || !workspace.background) &&
+        !workspaceRegistry.isPublicationDeferred?.(workspace.workspaceId),
+    );
+    if (!candidates.length) return null;
+    const times = await this.deps.workspaceLastUserMessageTimes(
+      candidates.map((workspace) => workspace.workspaceId),
+    );
+    const cursor = cursorToken ? decodeWorkspaceDiscoveryCursor(cursorToken, false) : null;
+    const candidatesWithRecency = candidates.map((workspace) => ({
+      workspace,
+      matchClass: null,
+      recencyMs: resolveWorkspaceRecencyMs(workspace, times.get(workspace.workspaceId)),
+    }));
+    const eligible = cursor
+      ? candidatesWithRecency.filter((row) => isAfterWorkspaceDiscoveryCursor(row, cursor))
+      : candidatesWithRecency;
+    eligible.sort(
+      (left, right) =>
+        right.recencyMs - left.recencyMs ||
+        left.workspace.workspaceId.localeCompare(right.workspace.workspaceId),
+    );
+    const hasMore = eligible.length > limit;
+    const selected = eligible.slice(0, limit);
+    const ids = selected.map(({ workspace }) => workspace.workspaceId);
+    const records = await workspaceRegistry.getMany(ids);
+    if (
+      records.length !== selected.length ||
+      records.some((record, index) => {
+        const { workspace } = selected[index]!;
+        return (
+          record.archivedAt ||
+          workspaceRegistry.isPublicationDeferred?.(record.workspaceId) ||
+          record.workspaceId !== workspace.workspaceId ||
+          record.projectId !== workspace.projectId ||
+          record.background !== workspace.background ||
+          record.createdAt !== workspace.createdAt ||
+          record.updatedAt !== workspace.updatedAt
+        );
+      })
+    ) {
+      return null;
+    }
+    const descriptors = await this.buildDescriptorsForRecords({
+      activeRecords: records,
+      persistedProjects: project ? [project] : [],
+      includeGitData: true,
+      requestedIds: new Set(ids),
+      prefetchedLastUserMessageTimes: times,
+    });
+    const last = selected.at(-1);
+    const nextCursor =
+      hasMore && last
+        ? encodeWorkspaceDiscoveryCursor({
+            hasQuery: false,
+            matchClass: null,
+            recencyMs: last.recencyMs,
+            id: last.workspace.workspaceId,
+          })
+        : null;
+    return {
+      entries: ids.map((id) => descriptors.get(id)!),
+      emptyProjects: [],
+      pageInfo: {
+        nextCursor,
+        prevCursor: cursorToken ?? null,
+        hasMore,
+        totalCount: candidates.length,
+      },
+    };
+  }
+
   async listFetchEntries(request: FetchWorkspacesRequestMessage): Promise<{
     entries: FetchWorkspacesResponseEntry[];
     emptyProjects: WorkspaceProjectDescriptor[];
@@ -1181,12 +1358,21 @@ export class WorkspaceDirectory {
   }> {
     const filter = normalizeFetchWorkspacesFilter(request);
     const sort = this.pager.normalizeSort(request.sort);
-    const [persistedWorkspaces, persistedProjects] = await Promise.all([
-      this.deps.workspaceRegistry.listActive(),
-      this.deps.projectRegistry.list(),
-    ]);
     const limit = request.page?.limit ?? 200;
     const cursorToken = request.page?.cursor;
+    const projectId = this.coldProjectId(request, filter);
+    if (projectId) {
+      const projected = await this.readColdProjectActivityPage(
+        projectId,
+        filter?.includeBackground === true,
+        limit,
+        cursorToken,
+      );
+      if (projected) return projected;
+    }
+    const [persistedWorkspaces, persistedProjects] = await this.readPageRecords(
+      filter?.projectId?.trim(),
+    );
     const emptyProjects = this.resolveFetchEmptyProjects({
       persistedWorkspaces,
       persistedProjects,
@@ -1283,7 +1469,7 @@ export class WorkspaceDirectory {
     const activeRecords = activeWorkspaceRecords(persistedWorkspaces, persistedProjects).filter(
       (workspace) => !this.deps.workspaceRegistry.isPublicationDeferred?.(workspace.workspaceId),
     );
-    const activeProjectsById = new Map(
+    const projectsById = new Map(
       persistedProjects
         .filter((project) => !project.archivedAt)
         .map((project) => [project.projectId, project] as const),
@@ -1292,7 +1478,7 @@ export class WorkspaceDirectory {
       (workspace) =>
         this.evaluateRecordFilter({
           workspace,
-          project: activeProjectsById.get(workspace.projectId),
+          project: projectsById.get(workspace.projectId),
           filter,
         }).matched,
     );
@@ -1342,6 +1528,7 @@ export class WorkspaceDirectory {
 
     const needsActivity = sort.some((spec) => spec.key === "activity_at");
     const needsStatus = sort.some((spec) => spec.key === "status_priority");
+    const needsName = sort.some((spec) => spec.key === "name");
     const [lastUserMessageTimes, statusByWorkspaceId] = await Promise.all([
       needsActivity
         ? this.deps.workspaceLastUserMessageTimes(
@@ -1356,7 +1543,9 @@ export class WorkspaceDirectory {
     const sortableItems = candidateRecords.map((workspace) => ({
       workspace,
       status: statusByWorkspaceId.get(workspace.workspaceId) ?? ("done" as WorkspaceStateBucket),
-      name: this.deps.resolveWorkspaceName(workspace, { includeGitData: true }).toLocaleLowerCase(),
+      name: needsName
+        ? this.deps.resolveWorkspaceName(workspace, { includeGitData: true }).toLocaleLowerCase()
+        : "",
       recencyMs: lastUserMessageTimes
         ? resolveWorkspaceRecencyMs(workspace, lastUserMessageTimes.get(workspace.workspaceId))
         : 0,
@@ -1414,14 +1603,21 @@ export class WorkspaceDirectory {
   }
 }
 
+function activeProjectsById(projects: PersistedProjectRecord[]) {
+  return new Map(
+    projects
+      .filter((project) => !project.archivedAt)
+      .map((project) => [project.projectId, project]),
+  );
+}
+
 function groupAgentsByWorkspaceId(
   agents: AgentSnapshotPayload[],
-  activeWorkspaceIds: ReadonlySet<string>,
 ): Map<string, AgentSnapshotPayload[]> {
   const byWorkspaceId = new Map<string, AgentSnapshotPayload[]>();
   for (const agent of agents) {
     const workspaceId = agent.workspaceId;
-    if (!workspaceId || !activeWorkspaceIds.has(workspaceId)) {
+    if (!workspaceId) {
       continue;
     }
     const entries = byWorkspaceId.get(workspaceId) ?? [];
@@ -1579,31 +1775,47 @@ export function projectWorkspaceDescriptorRecord(input: {
 export function resolveWorkspaceRootAgent(
   agent: AgentSnapshotPayload,
   activeAgentsById: ReadonlyMap<string, AgentSnapshotPayload>,
+  roots?: Map<string, AgentSnapshotPayload | null>,
 ): AgentSnapshotPayload | null {
-  const seen = new Set<string>([agent.id]);
+  let seen: Set<string> | undefined;
   let current = agent;
+  let root: AgentSnapshotPayload | null;
 
   while (true) {
+    const cached = roots?.get(current.id);
+    if (cached !== undefined) {
+      root = cached;
+      break;
+    }
     const parentAgentId = getParentAgentIdFromLabels(current.labels);
     if (!parentAgentId) {
-      return current;
+      root = current;
+      break;
     }
-    if (seen.has(parentAgentId)) {
-      return null;
+    if (parentAgentId === current.id || seen?.has(parentAgentId)) {
+      root = null;
+      break;
     }
     const parent = activeAgentsById.get(parentAgentId);
     // A parent this daemon does not have, such as one on another host, leaves `current` as the root.
     if (!parent || parent.workspaceId !== current.workspaceId) {
-      return current;
+      root = current;
+      break;
     }
-    seen.add(parentAgentId);
+    (seen ??= new Set()).add(current.id);
     current = parent;
   }
+  if (roots && seen) {
+    for (const id of seen) roots.set(id, root);
+  }
+  return root;
 }
 
 export interface WorkspaceObservationPriorityInput {
   background?: boolean;
   pinnedAt?: string | null;
+  pinned?: boolean;
+  observationActivityMs?: number;
   status?: WorkspaceStateBucket;
   lastUserMessageAt?: string | null;
   activityAt?: string | null;
@@ -1614,19 +1826,16 @@ export interface WorkspaceObservationPriorityInput {
 
 const DONE_BUCKET_PRIORITY = getWorkspaceStateBucketPriority("done");
 
-function parseTimestampMs(value: string | null | undefined): number {
-  if (!value) return Number.NEGATIVE_INFINITY;
-  const parsed = Date.parse(value);
-  return Number.isFinite(parsed) ? parsed : Number.NEGATIVE_INFINITY;
-}
-
 function latestWorkspaceActivityMs(workspace: WorkspaceObservationPriorityInput): number {
-  return Math.max(
-    parseTimestampMs(workspace.lastUserMessageAt),
-    parseTimestampMs(workspace.activityAt),
-    parseTimestampMs(workspace.statusEnteredAt),
-    parseTimestampMs(workspace.updatedAt),
-    parseTimestampMs(workspace.createdAt),
+  return (
+    workspace.observationActivityMs ??
+    Math.max(
+      parseWorkspaceObservationTimestamp(workspace.lastUserMessageAt),
+      parseWorkspaceObservationTimestamp(workspace.activityAt),
+      parseWorkspaceObservationTimestamp(workspace.statusEnteredAt),
+      parseWorkspaceObservationTimestamp(workspace.updatedAt),
+      parseWorkspaceObservationTimestamp(workspace.createdAt),
+    )
   );
 }
 
@@ -1641,7 +1850,8 @@ export function compareWorkspaceObservationPriority(
   const backgroundOrder = Number(Boolean(left.background)) - Number(Boolean(right.background));
   if (backgroundOrder !== 0) return backgroundOrder;
 
-  const pinnedOrder = Number(!left.pinnedAt) - Number(!right.pinnedAt);
+  const pinnedOrder =
+    Number(!(left.pinned ?? left.pinnedAt)) - Number(!(right.pinned ?? right.pinnedAt));
   if (pinnedOrder !== 0) return pinnedOrder;
 
   const leftBucket = left.status
@@ -1656,4 +1866,134 @@ export function compareWorkspaceObservationPriority(
   const rightActivity = latestWorkspaceActivityMs(right);
   if (leftActivity !== rightActivity) return rightActivity - leftActivity;
   return 0;
+}
+
+export function sortWorkspaceObservationTargets<T extends WorkspaceObservationPriorityInput>(
+  targets: T[],
+): T[] {
+  if (targets.length < 256) return targets.sort(compareWorkspaceObservationPriority);
+  const visibility = new Uint8Array(targets.length);
+  const status = new Uint8Array(targets.length);
+  const activity = new Float64Array(targets.length);
+  const order = new Uint32Array(targets.length);
+  for (let index = 0; index < targets.length; index++) {
+    const target = targets[index]!;
+    visibility[index] =
+      Number(Boolean(target.background)) * 2 + Number(!(target.pinned ?? target.pinnedAt));
+    status[index] = target.status
+      ? getWorkspaceStateBucketPriority(target.status)
+      : DONE_BUCKET_PRIORITY;
+    activity[index] = latestWorkspaceActivityMs(target);
+    order[index] = index;
+  }
+  order.sort(
+    (left, right) =>
+      visibility[left]! - visibility[right]! ||
+      status[left]! - status[right]! ||
+      activity[right]! - activity[left]! ||
+      0,
+  );
+  return Array.from(order, (index) => targets[index]!);
+}
+
+const OBSERVATION_SORT_BATCH_SIZE = 32_768;
+
+async function sortObservationPass(
+  order: Uint32Array,
+  next: Uint32Array,
+  keys: Uint32Array | Uint16Array,
+  shift: number,
+  counts: Uint32Array,
+  signal?: AbortSignal,
+): Promise<void> {
+  counts.fill(0);
+  for (let start = 0; start < order.length; start += OBSERVATION_SORT_BATCH_SIZE) {
+    const end = Math.min(order.length, start + OBSERVATION_SORT_BATCH_SIZE);
+    for (let index = start; index < end; index++) {
+      const digit = (keys[index]! >>> shift) & 0xffff;
+      counts[digit]!++;
+    }
+    await setImmediate();
+    signal?.throwIfAborted();
+  }
+
+  let offset = 0;
+  for (let digit = 0; digit < counts.length; digit++) {
+    const size = counts[digit]!;
+    counts[digit] = offset;
+    offset += size;
+  }
+  for (let start = 0; start < order.length; start += OBSERVATION_SORT_BATCH_SIZE) {
+    const end = Math.min(order.length, start + OBSERVATION_SORT_BATCH_SIZE);
+    for (let index = start; index < end; index++) {
+      const position = order[index]!;
+      const digit = (keys[position]! >>> shift) & 0xffff;
+      next[counts[digit]!++] = position;
+    }
+    await setImmediate();
+    signal?.throwIfAborted();
+  }
+}
+
+/** Stable radix passes keep large observer priorities off the synchronous sort path. */
+export async function prepareWorkspaceObservationTargets<
+  T extends WorkspaceObservationPriorityInput,
+>(targets: T[], signal?: AbortSignal): Promise<T[]> {
+  signal?.throwIfAborted();
+  const length = targets.length;
+  if (length < OBSERVATION_SORT_BATCH_SIZE) return sortWorkspaceObservationTargets(targets);
+
+  const highWord = new Uint32Array(length);
+  const lowWord = new Uint32Array(length);
+  const priority = new Uint16Array(length);
+  let order = new Uint32Array(length);
+  let next = new Uint32Array(length);
+  let variedHigh = 0;
+  let variedLow = 0;
+  let variedPriority = 0;
+  for (let start = 0; start < length; start += OBSERVATION_SORT_BATCH_SIZE) {
+    const end = Math.min(length, start + OBSERVATION_SORT_BATCH_SIZE);
+    for (let index = start; index < end; index++) {
+      const target = targets[index]!;
+      const timestamp = latestWorkspaceActivityMs(target);
+      // Invert both words for descending timestamps. Missing dates sort last.
+      const hasTimestamp = Number.isFinite(timestamp);
+      highWord[index] = hasTimestamp ? ~(Math.floor(timestamp / 2 ** 32) ^ 0x80000000) : 0xffffffff;
+      lowWord[index] = hasTimestamp ? ~(timestamp >>> 0) : 0xffffffff;
+      const bucket = target.status
+        ? getWorkspaceStateBucketPriority(target.status)
+        : DONE_BUCKET_PRIORITY;
+      priority[index] =
+        (Number(Boolean(target.background)) * 2 + Number(!(target.pinned ?? target.pinnedAt))) *
+          256 +
+        bucket;
+      variedHigh |= highWord[index]! ^ highWord[0]!;
+      variedLow |= lowWord[index]! ^ lowWord[0]!;
+      variedPriority |= priority[index]! ^ priority[0]!;
+      order[index] = index;
+    }
+    await setImmediate();
+    signal?.throwIfAborted();
+  }
+
+  const counts = new Uint32Array(1 << 16);
+  for (const [keys, varied, shift] of [
+    [lowWord, variedLow, 0],
+    [lowWord, variedLow, 16],
+    [highWord, variedHigh, 0],
+    [highWord, variedHigh, 16],
+    [priority, variedPriority, 0],
+  ] as const) {
+    if (((varied >>> shift) & 0xffff) === 0) continue;
+    await sortObservationPass(order, next, keys, shift, counts, signal);
+    [order, next] = [next, order];
+  }
+  const result: T[] = [];
+  for (let start = 0; start < length; start += OBSERVATION_SORT_BATCH_SIZE) {
+    const end = Math.min(length, start + OBSERVATION_SORT_BATCH_SIZE);
+    for (let index = start; index < end; index++) result.push(targets[order[index]!]!);
+    await setImmediate();
+    signal?.throwIfAborted();
+  }
+  return result;
 }
