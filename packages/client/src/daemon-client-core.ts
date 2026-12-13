@@ -1768,6 +1768,8 @@ export class DaemonClientCore {
   > = new Map();
   private eventListeners: Set<DaemonEventHandler> = new Set();
   private waiters: Set<Waiter<unknown>> = new Set();
+  private waitersByRequestId = new Map<string, Waiter<unknown> | Set<Waiter<unknown>>>();
+  private generalWaiters: Set<Waiter<unknown>> = new Set();
   private checkoutStatusInFlight: Map<string, Promise<CheckoutStatusPayload>> = new Map();
   private connectionListeners: Set<(status: ConnectionState) => void> = new Set();
   private reconnectTimeout: ReturnType<typeof setTimeout> | null = null;
@@ -1814,7 +1816,7 @@ export class DaemonClientCore {
   private pluginClientBundlesWrite: PluginClientBundle[] | undefined;
   private pluginClientBundlesWriting = false;
   private logger: Logger;
-  private pendingSendQueue: PendingSend[] = [];
+  private pendingSendQueue: Set<PendingSend> = new Set();
   /**
    * Lowest relay endpoint security this client accepts on its next attempt.
    * Starts at the configured minimum and rises to "protected" once a daemon
@@ -2603,8 +2605,14 @@ export class DaemonClientCore {
     const wire = this.legacyProviderOptions()?.prepare(payload) ?? payload;
     return this.sendJsonMessage("session", payload.type, { type: "session", message: wire }, () => {
       if (!("requestId" in payload) || typeof payload.requestId !== "string") return;
-      for (const waiter of this.waiters) {
-        if (waiter.requestId === payload.requestId) waiter.submitted = true;
+      const entry = this.waitersByRequestId.get(payload.requestId);
+      if (entry === undefined) return;
+      if (entry instanceof Set) {
+        for (const waiter of entry) {
+          waiter.submitted = true;
+        }
+      } else {
+        entry.submitted = true;
       }
     });
   }
@@ -2618,11 +2626,13 @@ export class DaemonClientCore {
     }
     // The daemon closes the connection on an oversized message, and creations resubmit on reconnect.
     assertTransportFrameFits(frame);
-    const isOpen = this.beginTraceSection("paseo.ws.frame.outbound", {
-      kind: typeof frame === "string" ? "text" : "binary",
-      size: String(getTransportFrameSize(frame)),
-      sizeUnit: typeof frame === "string" ? "utf16-code-units" : "bytes",
-    });
+    const isOpen =
+      this.config.trace?.isEnabled() === true &&
+      this.beginTraceSection("paseo.ws.frame.outbound", {
+        kind: typeof frame === "string" ? "text" : "binary",
+        size: String(getTransportFrameSize(frame)),
+        sizeUnit: typeof frame === "string" ? "utf16-code-units" : "bytes",
+      });
     try {
       submitted?.();
       const payload = typeof frame === "string" ? frame : asUint8Array(frame)!;
@@ -2663,10 +2673,12 @@ export class DaemonClientCore {
       throw new Error(`Transport not connected (status: ${this.connectionState.status})`);
     }
     try {
-      this.traceInstant("paseo.ws.message.outbound", {
-        envelopeType: "binary",
-        messageType: "binary",
-      });
+      if (this.config.trace?.isEnabled() === true) {
+        this.traceInstant("paseo.ws.message.outbound", {
+          envelopeType: "binary",
+          messageType: "binary",
+        });
+      }
       return this.sendTransportFrame(frame);
     } catch (error) {
       if (this.config.suppressSendErrors) {
@@ -2705,21 +2717,22 @@ export class DaemonClientCore {
     // If connecting, queue the message to be sent once connected
     if (status === "connecting") {
       return new Promise((resolve, reject) => {
-        const timeoutHandle = setTimeout(() => {
-          // Remove from queue
-          const idx = this.pendingSendQueue.findIndex((p) => p.resolve === resolve);
-          if (idx !== -1) {
-            this.pendingSendQueue.splice(idx, 1);
-          }
-          reject(
-            new DaemonConnectionError(
-              "Timed out waiting for connection to send message",
-              "DAEMON_REQUEST_TIMEOUT",
-            ),
-          );
-        }, DEFAULT_SEND_QUEUE_TIMEOUT_MS);
+        const pending: PendingSend = {
+          send,
+          resolve,
+          reject,
+          timeoutHandle: setTimeout(() => {
+            this.pendingSendQueue.delete(pending);
+            reject(
+              new DaemonConnectionError(
+                "Timed out waiting for connection to send message",
+                "DAEMON_REQUEST_TIMEOUT",
+              ),
+            );
+          }, DEFAULT_SEND_QUEUE_TIMEOUT_MS),
+        };
 
-        this.pendingSendQueue.push({ send, resolve, reject, timeoutHandle });
+        this.pendingSendQueue.add(pending);
       });
     }
 
@@ -2732,7 +2745,7 @@ export class DaemonClientCore {
    */
   private flushPendingSendQueue(): void {
     const queue = this.pendingSendQueue;
-    this.pendingSendQueue = [];
+    this.pendingSendQueue = new Set();
 
     for (const pending of queue) {
       clearTimeout(pending.timeoutHandle);
@@ -2753,7 +2766,7 @@ export class DaemonClientCore {
    */
   private rejectPendingSendQueue(error: Error): void {
     const queue = this.pendingSendQueue;
-    this.pendingSendQueue = [];
+    this.pendingSendQueue = new Set();
 
     for (const pending of queue) {
       clearTimeout(pending.timeoutHandle);
@@ -8539,10 +8552,9 @@ export class DaemonClientCore {
       return;
     }
 
-    const isOpen = this.beginTraceSection(
-      "paseo.ws.frame.inbound",
-      describeInboundTransportFrame(rawData),
-    );
+    const isOpen =
+      this.config.trace?.isEnabled() === true &&
+      this.beginTraceSection("paseo.ws.frame.inbound", describeInboundTransportFrame(rawData));
     try {
       // Record arrival before conversion: encoding a large text frame is JS work too.
       const rawBytes = asUint8Array(rawData);
@@ -8574,10 +8586,12 @@ export class DaemonClientCore {
     const bytes = rawBytesLength ?? payload.length;
     const startMs = perfNow();
     let parsedJson: unknown;
-    const parseTraceOpen = this.beginTraceSection("paseo.ws.json.parse", {
-      size: String(bytes),
-      sizeUnit: rawBytesLength === undefined ? "utf16-code-units" : "bytes",
-    });
+    const parseTraceOpen =
+      this.config.trace?.isEnabled() === true &&
+      this.beginTraceSection("paseo.ws.json.parse", {
+        size: String(bytes),
+        sizeUnit: rawBytesLength === undefined ? "utf16-code-units" : "bytes",
+      });
     try {
       parsedJson = JSON.parse(payload);
     } catch {
@@ -8688,12 +8702,14 @@ export class DaemonClientCore {
     }
     const fileFrame = decodeFileTransferFrame(rawBytes);
     if (fileFrame) {
-      this.traceInstant("paseo.ws.message.inbound", {
-        envelopeType: "binary",
-        messageType: "file",
-        opcode: String(fileFrame.opcode),
-        requestId: fileFrame.requestId,
-      });
+      if (this.config.trace?.isEnabled() === true) {
+        this.traceInstant("paseo.ws.message.inbound", {
+          envelopeType: "binary",
+          messageType: "file",
+          opcode: String(fileFrame.opcode),
+          requestId: fileFrame.requestId,
+        });
+      }
       this.consecutiveLivenessFailures = 0;
       this.handleFileTransferFrame(fileFrame);
       this.runtimeMetrics?.recordBinaryFrame("other", rawBytes.byteLength, 0);
@@ -8706,12 +8722,14 @@ export class DaemonClientCore {
     }
     emitTerminalStage("daemon-client-binary-received");
     emitTerminalStage("daemon-client-frame-decoded");
-    this.traceInstant("paseo.ws.message.inbound", {
-      envelopeType: "binary",
-      messageType: "terminal",
-      opcode: String(frame.opcode),
-      slot: String(frame.slot),
-    });
+    if (this.config.trace?.isEnabled() === true) {
+      this.traceInstant("paseo.ws.message.inbound", {
+        envelopeType: "binary",
+        messageType: "terminal",
+        opcode: String(frame.opcode),
+        slot: String(frame.slot),
+      });
+    }
     this.consecutiveLivenessFailures = 0;
     const binaryStartMs = perfNow();
     this.terminalStreams.handleFrame(frame);
@@ -9148,37 +9166,131 @@ export class DaemonClientCore {
     this.owned.receive(consumerMessage);
   }
 
+  private addWaiter(waiter: Waiter<unknown>): void {
+    this.waiters.add(waiter);
+    const requestId = waiter.requestId;
+    if (requestId === undefined) {
+      this.generalWaiters.add(waiter);
+      return;
+    }
+    const existing = this.waitersByRequestId.get(requestId);
+    if (existing === undefined) {
+      this.waitersByRequestId.set(requestId, waiter);
+    } else if (existing instanceof Set) {
+      existing.add(waiter);
+    } else {
+      const bucket = new Set<Waiter<unknown>>();
+      bucket.add(existing);
+      bucket.add(waiter);
+      this.waitersByRequestId.set(requestId, bucket);
+    }
+  }
+
+  private removeWaiter(waiter: Waiter<unknown>): void {
+    if (!this.waiters.delete(waiter)) {
+      return;
+    }
+    const requestId = waiter.requestId;
+    if (requestId === undefined) {
+      this.generalWaiters.delete(waiter);
+      return;
+    }
+    const existing = this.waitersByRequestId.get(requestId);
+    if (existing === waiter) {
+      this.waitersByRequestId.delete(requestId);
+    } else if (existing instanceof Set) {
+      existing.delete(waiter);
+      if (existing.size === 0) {
+        this.waitersByRequestId.delete(requestId);
+      } else if (existing.size === 1) {
+        const remaining = existing.values().next().value;
+        if (remaining !== undefined) {
+          this.waitersByRequestId.set(requestId, remaining);
+        }
+      }
+    }
+  }
+
+  private settleWaiter(waiter: Waiter<unknown>, msg: SessionOutboundMessage): void {
+    try {
+      const result = waiter.predicate(msg);
+      if (result === null) return;
+      this.removeWaiter(waiter);
+      if (waiter.timeoutHandle) clearTimeout(waiter.timeoutHandle);
+      waiter.resolve(result);
+    } catch (error) {
+      this.removeWaiter(waiter);
+      if (waiter.timeoutHandle) clearTimeout(waiter.timeoutHandle);
+      waiter.reject(error instanceof Error ? error : new Error(String(error)));
+    }
+  }
+
   private resolveWaiters(msg: SessionOutboundMessage): void {
-    for (const waiter of Array.from(this.waiters)) {
-      try {
-        const result = waiter.predicate(msg);
-        if (result === null) continue;
-        this.waiters.delete(waiter);
-        if (waiter.timeoutHandle) clearTimeout(waiter.timeoutHandle);
-        waiter.resolve(result);
-      } catch (error) {
-        this.waiters.delete(waiter);
-        if (waiter.timeoutHandle) clearTimeout(waiter.timeoutHandle);
-        waiter.reject(error instanceof Error ? error : new Error(String(error)));
+    let requestId: string | undefined;
+    if ("payload" in msg) {
+      const payload = msg.payload;
+      if (
+        payload !== null &&
+        typeof payload === "object" &&
+        "requestId" in payload &&
+        typeof payload.requestId === "string"
+      ) {
+        requestId = payload.requestId;
+      }
+    } else if ("requestId" in msg && typeof msg.requestId === "string") {
+      requestId = msg.requestId;
+    }
+
+    const matched = requestId !== undefined ? this.waitersByRequestId.get(requestId) : undefined;
+    if (matched === undefined && this.generalWaiters.size === 0) {
+      return;
+    }
+
+    if (matched !== undefined) {
+      if (matched instanceof Set) {
+        for (const waiter of Array.from(matched)) {
+          this.settleWaiter(waiter, msg);
+        }
+      } else {
+        this.settleWaiter(matched, msg);
+      }
+    }
+
+    if (this.generalWaiters.size > 0) {
+      for (const waiter of Array.from(this.generalWaiters)) {
+        this.settleWaiter(waiter, msg);
       }
     }
   }
 
   private rejectWaitersForRequestId(requestId: string, error: Error): void {
-    for (const waiter of Array.from(this.waiters)) {
-      if (waiter.requestId !== requestId) {
-        continue;
-      }
-      this.waiters.delete(waiter);
-      if (waiter.timeoutHandle) {
-        clearTimeout(waiter.timeoutHandle);
-      }
-      waiter.reject(error);
+    const entry = this.waitersByRequestId.get(requestId);
+    if (entry === undefined) {
+      return;
     }
+    if (entry instanceof Set) {
+      for (const waiter of Array.from(entry)) {
+        this.removeWaiter(waiter);
+        if (waiter.timeoutHandle) {
+          clearTimeout(waiter.timeoutHandle);
+        }
+        waiter.reject(error);
+      }
+      return;
+    }
+    this.removeWaiter(entry);
+    if (entry.timeoutHandle) {
+      clearTimeout(entry.timeoutHandle);
+    }
+    entry.reject(error);
   }
 
   private clearWaiters(error: Error, connectionLost = false): void {
-    for (const waiter of Array.from(this.waiters)) {
+    const waiters = Array.from(this.waiters);
+    this.waiters.clear();
+    this.waitersByRequestId.clear();
+    this.generalWaiters.clear();
+    for (const waiter of waiters) {
       if (waiter.timeoutHandle) {
         clearTimeout(waiter.timeoutHandle);
       }
@@ -9192,7 +9304,6 @@ export class DaemonClientCore {
           : error,
       );
     }
-    this.waiters.clear();
   }
 
   private toEvent(msg: SessionOutboundMessage): DaemonEvent | null {
@@ -9287,7 +9398,7 @@ export class DaemonClientCore {
         timeout > 0
           ? setTimeout(() => {
               if (waiter) {
-                this.waiters.delete(waiter);
+                this.removeWaiter(waiter);
               }
               wrappedReject(timeoutError);
             }, timeout)
@@ -9301,7 +9412,7 @@ export class DaemonClientCore {
         requestId: options?.requestId,
         submitted: false,
       };
-      this.waiters.add(waiter);
+      this.addWaiter(waiter);
     });
 
     const cancel = (error: Error) => {
@@ -9310,7 +9421,7 @@ export class DaemonClientCore {
       }
 
       if (waiter) {
-        this.waiters.delete(waiter);
+        this.removeWaiter(waiter);
         if (waiter.timeoutHandle) {
           clearTimeout(waiter.timeoutHandle);
         }
