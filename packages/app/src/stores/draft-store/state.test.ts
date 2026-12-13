@@ -3,6 +3,8 @@ import {
   applyClearDraftRecord,
   CanonicalDraftInputSchema,
   collectReferencedAttachmentIdsFromState,
+  DRAFT_STORE_VERSION,
+  DraftStoreStateSchema,
   editDraftRecordText,
   FINALIZED_DRAFT_TTL_MS,
   isAttachmentMetadata,
@@ -10,8 +12,11 @@ import {
   isCanonicalDraftRecord,
   isUserComposerAttachment,
   mergeDraftStoreStates,
+  parseDraftStoreState,
+  parsePersistedDraftEnvelope,
   pruneFinalizedDraftRecords,
   toDraftInputIfReady,
+  UserComposerAttachmentSchema,
   type DraftRecord,
   type DraftStoreState,
 } from "./state";
@@ -497,5 +502,313 @@ describe("draft-store fast validation and caching", () => {
 
     // Subsequent calls on pruned (all active) return the same reference.
     expect(pruneFinalizedDraftRecords({ drafts: pruned, nowMs: atTtl + 1_000_000 })).toBe(pruned);
+  });
+
+  it("matches UserComposerAttachmentSchema and DraftStoreStateSchema across plugin_resource, agent_attachment, stripping, defaults, and invalid cases", () => {
+    const validPluginResource = {
+      kind: "plugin_resource",
+      pluginId: "linear",
+      sourceId: "issues",
+      sourceTitle: "Linear",
+      sourceIcon: { svg: "<svg/>" },
+      item: {
+        id: "1",
+        identifier: "ENG-1",
+        title: "Title",
+        subtitle: "Sub",
+        url: "https://linear.app/issue/ENG-1",
+        text: "Issue text",
+        resourceType: "issue",
+      },
+    };
+    const pluginResourceWithUnknownKeys = {
+      ...validPluginResource,
+      extraTop: 1,
+      sourceIcon: { svg: "<svg/>", extraIcon: true },
+      item: { ...validPluginResource.item, extraItem: "drop-me" },
+    };
+    const agentAttachments: unknown[] = [
+      {
+        kind: "agent_attachment",
+        attachment: {
+          type: "forge_change_request",
+          mimeType: "application/paseo-forge-change-request",
+          number: 42,
+          title: "PR",
+          url: "https://example.com/pr/42",
+          body: null,
+          baseRefName: "main",
+          headRefName: "feat",
+          extraField: "strip-me",
+        },
+      },
+      {
+        kind: "agent_attachment",
+        attachment: {
+          type: "forge_change_request",
+          mimeType: "application/paseo-forge-change-request",
+          forge: "gitlab",
+          number: 43,
+          title: "MR",
+          url: "https://gitlab.example.com/mr/43",
+          projectPath: "org/repo",
+        },
+      },
+      {
+        kind: "agent_attachment",
+        attachment: {
+          type: "forge_issue",
+          mimeType: "application/paseo-forge-issue",
+          number: 7,
+          title: "Bug",
+          url: "https://example.com/issues/7",
+          extra: true,
+        },
+      },
+      {
+        kind: "agent_attachment",
+        attachment: {
+          type: "github_pr",
+          mimeType: "application/github-pr",
+          number: 10,
+          title: "Legacy PR",
+          url: "https://github.com/org/repo/pull/10",
+          body: "desc",
+          extra: 123,
+        },
+      },
+      {
+        kind: "agent_attachment",
+        attachment: {
+          type: "github_issue",
+          mimeType: "application/github-issue",
+          number: 11,
+          title: "Legacy Issue",
+          url: "https://github.com/org/repo/issues/11",
+          extra: 456,
+        },
+      },
+      {
+        kind: "agent_attachment",
+        attachment: {
+          type: "text",
+          mimeType: "text/plain",
+          contextKind: "chat_history",
+          title: "History",
+          text: "hello",
+          externalResource: {
+            provider: "linear",
+            providerLabel: "Linear",
+            resourceType: "issue",
+            id: "id-1",
+            identifier: "ENG-1",
+            title: "T",
+            url: "https://linear.app/1",
+            extraMeta: true,
+          },
+          extraText: "strip",
+        },
+      },
+      {
+        kind: "agent_attachment",
+        attachment: {
+          type: "text",
+          mimeType: "text/plain",
+          contextKind: "other_kind",
+          title: null,
+          text: "dropped contextKind",
+        },
+      },
+      {
+        kind: "agent_attachment",
+        attachment: {
+          type: "review",
+          mimeType: "application/paseo-review",
+          cwd: "/repo",
+          mode: "base",
+          baseRef: "main",
+          extraReview: true,
+          comments: [
+            {
+              filePath: "src/a.ts",
+              side: "new",
+              lineNumber: 12,
+              body: "nit",
+              extraComment: 1,
+              context: {
+                hunkHeader: "@@ -1,2 +1,2 @@",
+                extraContext: 2,
+                targetLine: {
+                  oldLineNumber: null,
+                  newLineNumber: 12,
+                  type: "add",
+                  content: "+const x = 1;",
+                  extraLine: 3,
+                },
+                lines: [
+                  {
+                    oldLineNumber: 11,
+                    newLineNumber: 11,
+                    type: "context",
+                    content: " const y = 0;",
+                    extraLine: 4,
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      },
+      {
+        kind: "agent_attachment",
+        attachment: {
+          type: "uploaded_file",
+          id: "u1",
+          fileName: "a.png",
+          mimeType: "image/png",
+          size: 0,
+          path: "/tmp/a.png",
+          role: "image",
+          extraUpload: "strip",
+        },
+      },
+    ];
+
+    const invalidAttachments: unknown[] = [
+      { ...validPluginResource, pluginId: "" },
+      { ...validPluginResource, sourceIcon: { svg: "" } },
+      { ...validPluginResource, item: { ...validPluginResource.item, url: "not-a-url" } },
+      {
+        kind: "agent_attachment",
+        attachment: {
+          type: "uploaded_file",
+          id: "u1",
+          fileName: "a.png",
+          mimeType: "image/png",
+          size: 10,
+          path: "/tmp/a.png",
+        },
+        extraWrapperKey: true,
+      },
+      {
+        kind: "agent_attachment",
+        attachment: {
+          type: "forge_issue",
+          mimeType: "application/paseo-forge-issue",
+          number: 0,
+          title: "bad",
+          url: "https://example.com",
+        },
+      },
+      {
+        kind: "agent_attachment",
+        attachment: {
+          type: "uploaded_file",
+          id: "u1",
+          fileName: "a.png",
+          mimeType: "image/png",
+          size: -1,
+          path: "/tmp/a.png",
+        },
+      },
+      {
+        kind: "agent_attachment",
+        attachment: {
+          type: "uploaded_file",
+          id: "u1",
+          fileName: "a.png",
+          mimeType: "image/png",
+          size: 1,
+          path: "/tmp/a.png",
+          role: "video",
+        },
+      },
+      {
+        kind: "agent_attachment",
+        attachment: {
+          type: "review",
+          mimeType: "application/paseo-review",
+          cwd: "/repo",
+          mode: "invalid-mode",
+          comments: [],
+        },
+      },
+      {
+        kind: "agent_attachment",
+        attachment: {
+          type: "text",
+          mimeType: "text/plain",
+          text: "hi",
+          externalResource: { provider: "p" },
+        },
+      },
+    ];
+
+    const allAttachmentCandidates: unknown[] = [
+      validPluginResource,
+      pluginResourceWithUnknownKeys,
+      ...agentAttachments,
+      ...invalidAttachments,
+    ];
+
+    for (const candidate of allAttachmentCandidates) {
+      expect(isUserComposerAttachment(candidate)).toBe(
+        UserComposerAttachmentSchema.safeParse(candidate).success,
+      );
+    }
+
+    const makeRecord = (attachments: unknown[], extra: Record<string, unknown> = {}) => ({
+      input: { text: "draft", attachments },
+      lifecycle: "active",
+      updatedAt: 1000,
+      version: 1,
+      ...extra,
+    });
+
+    const stateCandidates: unknown[] = [
+      {
+        drafts: {
+          pluginClean: makeRecord([validPluginResource]),
+          pluginStrip: makeRecord([pluginResourceWithUnknownKeys]),
+          agentAll: makeRecord(agentAttachments),
+        },
+        createModalDraft: makeRecord([pluginResourceWithUnknownKeys]),
+      },
+      { drafts: {}, createModalDraft: null },
+      { drafts: {}, createModalDraft: null, unknownTop: 1 },
+      { drafts: [], createModalDraft: null },
+      { drafts: { bad: makeRecord(invalidAttachments.slice(0, 1)) }, createModalDraft: null },
+      { drafts: { bad: makeRecord([], { extraRecordKey: true }) }, createModalDraft: null },
+      { drafts: {}, createModalDraft: makeRecord([], { version: 0 }) },
+      { drafts: {} },
+      null,
+    ];
+
+    for (const candidate of stateCandidates) {
+      const zodResult = DraftStoreStateSchema.safeParse(candidate);
+      const fastResult = parseDraftStoreState(candidate);
+      if (zodResult.success) {
+        expect(fastResult).toEqual(zodResult.data);
+      } else {
+        expect(fastResult).toBeNull();
+      }
+    }
+
+    // Envelope parsing parity
+    const validEnvelopeState = stateCandidates[0];
+    const validEnvelopeJson = JSON.stringify({
+      version: DRAFT_STORE_VERSION,
+      state: validEnvelopeState,
+    });
+    const zodExpected = DraftStoreStateSchema.parse(validEnvelopeState);
+    expect(parsePersistedDraftEnvelope(validEnvelopeJson)).toEqual(zodExpected);
+    expect(parsePersistedDraftEnvelope(null)).toBeNull();
+    expect(parsePersistedDraftEnvelope("")).toBeNull();
+    expect(parsePersistedDraftEnvelope("{bad-json")).toBeNull();
+    expect(
+      parsePersistedDraftEnvelope(
+        JSON.stringify({ version: DRAFT_STORE_VERSION - 1, state: validEnvelopeState }),
+      ),
+    ).toBeNull();
   });
 });
