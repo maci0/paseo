@@ -580,11 +580,11 @@ function mergeRetainedLifecycleItem(tail: StreamItem[], retained: StreamItem): S
     return null;
   }
   if (isAgentToolCallItem(retained)) {
-    const identity = agentToolCallIdentity({
-      callId: retained.payload.data.callId,
-      turnId: retained.turnId,
-    });
-    const tailIndex = findExistingTimelineIdentityIndex(tail, identity);
+    const tailIndex = findExistingAgentToolCallIndex(
+      tail,
+      retained.payload.data.callId,
+      retained.turnId,
+    );
     const existing = tail[tailIndex];
     if (tailIndex < 0 || !existing || !isAgentToolCallItem(existing)) {
       return null;
@@ -638,9 +638,7 @@ function replaceTimelineIdentityItem(
   items: StreamItem[],
   retained: PluginTimelineStreamItem,
 ): StreamItem[] | null {
-  const identity = streamTimelineItemIdentity(retained);
-  if (identity === null) return null;
-  const index = findExistingTimelineIdentityIndex(items, identity);
+  const index = findExistingPluginTimelineIndex(items, retained.pluginId, retained.pluginItemId);
   const existing = items[index];
   if (index < 0 || !existing || existing.kind !== "plugin") return null;
   const next = [...items];
@@ -1366,8 +1364,41 @@ function agentToolCallIdentity(input: AgentToolCallIdentityInput): string {
   return `turn:${encodeURIComponent(input.turnId)}/${encodeURIComponent(input.callId)}`;
 }
 
-function findExistingTimelineIdentityIndex(state: StreamItem[], identity: string): number {
-  return state.findIndex((entry) => streamTimelineItemIdentity(entry) === identity);
+function findExistingAgentToolCallIndex(
+  state: StreamItem[],
+  callId: string,
+  turnId: string | undefined,
+): number {
+  const normalizedTurnId = turnId || undefined;
+  for (let i = 0; i < state.length; i += 1) {
+    const entry = state[i]!;
+    if (
+      isAgentToolCallItem(entry) &&
+      entry.payload.data.callId === callId &&
+      (entry.turnId || undefined) === normalizedTurnId
+    ) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+function findExistingPluginTimelineIndex(
+  state: StreamItem[],
+  pluginId: string,
+  pluginItemId: string,
+): number {
+  for (let i = 0; i < state.length; i += 1) {
+    const entry = state[i]!;
+    if (
+      entry.kind === "plugin" &&
+      entry.pluginId === pluginId &&
+      entry.pluginItemId === pluginItemId
+    ) {
+      return i;
+    }
+  }
+  return -1;
 }
 
 function hasNonEmptyObject(value: unknown): boolean {
@@ -1539,10 +1570,14 @@ interface AppendAgentToolCallInput {
 
 function appendAgentToolCall(input: AppendAgentToolCallInput): StreamItem[] {
   const { state, data, timestamp, turnId, timelineCursor, hydrationIndex } = input;
-  const identity = agentToolCallIdentity({ callId: data.callId, turnId });
-  const existingIndex = hydrationIndex
-    ? (hydrationIndex.toolPositions.get(identity) ?? -1)
-    : findExistingTimelineIdentityIndex(state, identity);
+  let identity: string | undefined;
+  let existingIndex: number;
+  if (hydrationIndex) {
+    identity = agentToolCallIdentity({ callId: data.callId, turnId });
+    existingIndex = hydrationIndex.toolPositions.get(identity) ?? -1;
+  } else {
+    existingIndex = findExistingAgentToolCallIndex(state, data.callId, turnId);
+  }
 
   if (existingIndex >= 0) {
     const existing = state[existingIndex];
@@ -1560,6 +1595,7 @@ function appendAgentToolCall(input: AppendAgentToolCallInput): StreamItem[] {
     return next;
   }
 
+  identity ??= agentToolCallIdentity({ callId: data.callId, turnId });
   const item: ToolCallItem = {
     kind: "tool_call",
     id: `agent_tool_${identity}`,
@@ -1613,7 +1649,7 @@ function appendPluginTimelineItem(
     timestamp,
     ...(timelineCursor ? { timelineCursor } : {}),
   };
-  const existingIndex = findExistingTimelineIdentityIndex(state, identity);
+  const existingIndex = findExistingPluginTimelineIndex(state, item.pluginId, item.id);
   if (existingIndex < 0) return [...state, nextItem];
   const existing = state[existingIndex];
   if (!existing || existing.kind !== "plugin") return state;
@@ -2064,14 +2100,21 @@ function applyTimelineTurnId(
     return reconcileCanonicalUserTurnMembership(items, clientMessageId, event.turnId);
   }
 
-  if (!event.turnId || items === previous) return items;
+  const turnId = event.turnId;
+  if (!turnId || items === previous) return items;
   // Assign membership only to rows written by this event, before finalizing
   // unrelated reasoning rows. Late lifecycle updates can replace an earlier row.
-  return items.map((item, index) =>
-    item === previous[index] || item.turnId === event.turnId
-      ? item
-      : ({ ...item, turnId: event.turnId } as StreamItem),
-  );
+  let next: StreamItem[] | null = null;
+  for (let index = 0; index < items.length; index += 1) {
+    const item = items[index]!;
+    if (item !== previous[index] && item.turnId !== turnId) {
+      if (next === null) {
+        next = items.slice();
+      }
+      next[index] = { ...item, turnId } as StreamItem;
+    }
+  }
+  return next ?? items;
 }
 
 function reconcileCanonicalUserTurnMembership(
@@ -2335,12 +2378,17 @@ function getIncomingAssistantMessageId(event: AgentStreamEventPayload): string |
  * Marks thoughts as "ready" since they're no longer being streamed.
  */
 function finalizeHeadItems(head: StreamItem[]): StreamItem[] {
-  return head.map((item) => {
+  let next: StreamItem[] | null = null;
+  for (let i = 0; i < head.length; i += 1) {
+    const item = head[i]!;
     if (item.kind === "thought" && item.status !== "ready") {
-      return markThoughtReady(item);
+      if (next === null) {
+        next = head.slice();
+      }
+      next[i] = markThoughtReady(item);
     }
-    return item;
-  });
+  }
+  return next ?? head;
 }
 
 function getActiveAssistantHeadIndex(head: StreamItem[]): number {
@@ -2375,6 +2423,8 @@ function getTailAssistantResumeIndex(params: {
     : -1;
 }
 
+const SMALL_FLUSH_THRESHOLD = 4;
+
 /**
  * Flush head items to tail, avoiding duplicates.
  */
@@ -2384,7 +2434,47 @@ export function flushHeadToTail(tail: StreamItem[], head: StreamItem[]): StreamI
   }
 
   const finalized = finalizeHeadItems(head);
-  const tailIds = new Set(tail.map((item) => item.id));
+  if (finalized.length === 1) {
+    const only = finalized[0]!;
+    const onlyId = only.id;
+    for (let i = 0; i < tail.length; i += 1) {
+      if (tail[i]!.id === onlyId) {
+        return tail;
+      }
+    }
+    return [...tail, only];
+  }
+
+  if (finalized.length <= SMALL_FLUSH_THRESHOLD) {
+    let duplicateMask = 0;
+    const allDuplicateMask = (1 << finalized.length) - 1;
+    for (let i = 0; i < tail.length; i += 1) {
+      const tailId = tail[i]!.id;
+      for (let j = 0; j < finalized.length; j += 1) {
+        if ((duplicateMask & (1 << j)) === 0 && finalized[j]!.id === tailId) {
+          duplicateMask |= 1 << j;
+        }
+      }
+      if (duplicateMask === allDuplicateMask) {
+        return tail;
+      }
+    }
+    if (duplicateMask === 0) {
+      return [...tail, ...finalized];
+    }
+    const newItems: StreamItem[] = [];
+    for (let j = 0; j < finalized.length; j += 1) {
+      if ((duplicateMask & (1 << j)) === 0) {
+        newItems.push(finalized[j]!);
+      }
+    }
+    return [...tail, ...newItems];
+  }
+
+  const tailIds = new Set<string>();
+  for (let i = 0; i < tail.length; i += 1) {
+    tailIds.add(tail[i]!.id);
+  }
   const newItems = finalized.filter((item) => !tailIds.has(item.id));
 
   if (newItems.length === 0) {

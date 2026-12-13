@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import {
   applyStreamEvent,
   createUserMessage,
+  flushHeadToTail,
   replaceWithCanonicalStream,
   handoffCreatedAgentUserMessageToStream,
   hydrateStreamState,
@@ -2897,5 +2898,291 @@ describe("batched tool-call history hydration", () => {
     expect(live).not.toBe(first);
     expect((first[0] as AgentToolCallItem).payload.data.status).toBe("running");
     expect(live[1]).toBe(first[1]);
+  });
+});
+
+describe("live stream reducer optimizations equivalence", () => {
+  it("matches live tool-call updates across special-character ids, empty vs undefined turnId, and mixed plugin rows", () => {
+    let state: StreamItem[] = [];
+    const specialTurn = "turn:a/b%20c";
+    const specialCall = "call/1:foo%bar baz";
+
+    // Add a plugin row and tool calls with URI-sensitive characters and without turnId
+    state = reduceStreamUpdate(
+      state,
+      {
+        type: "timeline",
+        provider: "claude",
+        turnId: specialTurn,
+        item: {
+          type: "plugin",
+          id: "row/1",
+          pluginId: "review:v1",
+          kind: "review",
+          version: 1,
+          data: { step: 1 },
+        },
+      },
+      new Date(100),
+    );
+    state = reduceStreamUpdate(
+      state,
+      canonicalToolTimeline({
+        provider: "claude",
+        callId: specialCall,
+        turnId: specialTurn,
+        name: "shell",
+        status: "running",
+      }),
+      new Date(101),
+    );
+    state = reduceStreamUpdate(
+      state,
+      canonicalToolTimeline({
+        provider: "claude",
+        callId: specialCall,
+        name: "shell",
+        status: "running",
+      }),
+      new Date(102),
+    );
+
+    expect(state).toHaveLength(3);
+    const snapshot = state;
+
+    // Update the turn-scoped tool call
+    const updatedTurnTool = reduceStreamUpdate(
+      state,
+      canonicalToolTimeline({
+        provider: "claude",
+        callId: specialCall,
+        turnId: specialTurn,
+        name: "shell",
+        status: "completed",
+      }),
+      new Date(103),
+    );
+    expect(updatedTurnTool).toHaveLength(3);
+    expect(updatedTurnTool).not.toBe(snapshot);
+    expect((snapshot[1] as AgentToolCallItem).payload.data.status).toBe("running");
+    expect((updatedTurnTool[1] as AgentToolCallItem).payload.data.status).toBe("completed");
+    expect((updatedTurnTool[2] as AgentToolCallItem).payload.data.status).toBe("running");
+    expect(updatedTurnTool[0]).toBe(snapshot[0]);
+    expect(updatedTurnTool[2]).toBe(snapshot[2]);
+
+    // Update the turnless tool call using empty-string turnId (must match undefined turnId)
+    const updatedTurnlessTool = reduceStreamUpdate(
+      updatedTurnTool,
+      {
+        type: "timeline",
+        provider: "claude",
+        turnId: "",
+        item: {
+          type: "tool_call",
+          callId: specialCall,
+          name: "shell",
+          status: "completed",
+          error: null,
+          detail: { type: "unknown", input: null, output: null },
+        },
+      },
+      new Date(104),
+    );
+    expect(updatedTurnlessTool).toHaveLength(3);
+    expect((updatedTurnlessTool[2] as AgentToolCallItem).payload.data.status).toBe("completed");
+    expect(updatedTurnlessTool[1]).toBe(updatedTurnTool[1]);
+
+    // Update the plugin row in-place without disturbing tool calls
+    const updatedPlugin = reduceStreamUpdate(
+      updatedTurnlessTool,
+      {
+        type: "timeline",
+        provider: "claude",
+        turnId: specialTurn,
+        item: {
+          type: "plugin",
+          id: "row/1",
+          pluginId: "review:v1",
+          kind: "review",
+          version: 1,
+          data: { step: 2 },
+        },
+      },
+      new Date(105),
+    );
+    expect(updatedPlugin).toHaveLength(3);
+    expect(updatedPlugin[0]).toMatchObject({
+      kind: "plugin",
+      pluginId: "review:v1",
+      pluginItemId: "row/1",
+      turnId: specialTurn,
+      data: { step: 2 },
+    });
+    expect(updatedPlugin[1]).toBe(updatedTurnlessTool[1]);
+    expect(updatedPlugin[2]).toBe(updatedTurnlessTool[2]);
+  });
+
+  it("stamps turnId via copy-on-write only on newly written rows without mutating prior state", () => {
+    const initial = reduceStreamUpdate(
+      [],
+      canonicalToolTimeline({
+        provider: "codex",
+        callId: "call-1",
+        turnId: "turn-1",
+        name: "shell",
+        status: "running",
+      }),
+      new Date(10),
+    );
+    expect(initial[0]?.turnId).toBe("turn-1");
+
+    // A compaction item does not set turnId in its sub-reducer; applyTimelineTurnId must stamp it.
+    const withCompaction = reduceStreamUpdate(
+      initial,
+      {
+        type: "timeline",
+        provider: "pi",
+        turnId: "turn-2",
+        item: { type: "compaction", status: "loading", trigger: "auto" },
+      },
+      new Date(20),
+    );
+    expect(withCompaction).toHaveLength(2);
+    expect(withCompaction[0]).toBe(initial[0]);
+    expect(withCompaction[0]?.turnId).toBe("turn-1");
+    expect(withCompaction[1]).toMatchObject({
+      kind: "compaction",
+      status: "loading",
+      turnId: "turn-2",
+    });
+
+    // Updating the earlier turn-1 tool call must keep turn-2 compaction untouched and stamp turn-1
+    const afterUpdate = reduceStreamUpdate(
+      withCompaction,
+      canonicalToolTimeline({
+        provider: "codex",
+        callId: "call-1",
+        turnId: "turn-1",
+        name: "shell",
+        status: "completed",
+      }),
+      new Date(30),
+    );
+    expect(afterUpdate).not.toBe(withCompaction);
+    expect((withCompaction[0] as AgentToolCallItem).payload.data.status).toBe("running");
+    expect((afterUpdate[0] as AgentToolCallItem).payload.data.status).toBe("completed");
+    expect(afterUpdate[0]?.turnId).toBe("turn-1");
+    expect(afterUpdate[1]).toBe(withCompaction[1]);
+    expect(afterUpdate[1]?.turnId).toBe("turn-2");
+  });
+
+  it("matches baseline flushHeadToTail across empty, small (1..4), and large (>4) heads", () => {
+    const baselineFlushHeadToTail = (tail: StreamItem[], head: StreamItem[]): StreamItem[] => {
+      if (head.length === 0) return tail;
+      const finalized = head.map((item) =>
+        item.kind === "thought" && item.status !== "ready"
+          ? { ...item, status: "ready" as const }
+          : item,
+      );
+      const tailIds = new Set(tail.map((item) => item.id));
+      const newItems = finalized.filter((item) => !tailIds.has(item.id));
+      if (newItems.length === 0) return tail;
+      return [...tail, ...newItems];
+    };
+
+    const makeAssistant = (id: string, text = id): StreamItem => ({
+      kind: "assistant_message",
+      id,
+      text,
+      timestamp: new Date(1000),
+    });
+    const makeThought = (id: string, status: "loading" | "ready"): StreamItem => ({
+      kind: "thought",
+      id,
+      text: id,
+      status,
+      timestamp: new Date(1000),
+    });
+
+    const tail: StreamItem[] = Array.from({ length: 20 }, (_, i) => makeAssistant(`t-${i}`));
+
+    const cases: Array<{ label: string; head: StreamItem[]; expectSameRef: boolean }> = [
+      { label: "empty head", head: [], expectSameRef: true },
+      { label: "1 item unique", head: [makeAssistant("h-1")], expectSameRef: false },
+      { label: "1 item duplicate", head: [makeAssistant("t-5")], expectSameRef: true },
+      {
+        label: "1 item loading thought",
+        head: [makeThought("ht-1", "loading")],
+        expectSameRef: false,
+      },
+      {
+        label: "3 items all unique",
+        head: [makeThought("ht-1", "loading"), makeAssistant("h-2"), makeThought("ht-3", "ready")],
+        expectSameRef: false,
+      },
+      {
+        label: "4 items partial duplicates",
+        head: [
+          makeAssistant("t-0"),
+          makeThought("ht-2", "loading"),
+          makeAssistant("t-19"),
+          makeAssistant("h-4"),
+        ],
+        expectSameRef: false,
+      },
+      {
+        label: "4 items all duplicates",
+        head: [
+          makeAssistant("t-1"),
+          makeAssistant("t-2"),
+          makeAssistant("t-3"),
+          makeAssistant("t-4"),
+        ],
+        expectSameRef: true,
+      },
+      {
+        label: "2 items duplicate ids within head not in tail",
+        head: [makeAssistant("dup-h", "first"), makeAssistant("dup-h", "second")],
+        expectSameRef: false,
+      },
+      {
+        label: "6 items (>4) partial duplicates with loading thought",
+        head: [
+          makeAssistant("t-2"),
+          makeThought("ht-a", "loading"),
+          makeAssistant("h-b"),
+          makeAssistant("t-10"),
+          makeAssistant("h-c"),
+          makeThought("ht-d", "ready"),
+        ],
+        expectSameRef: false,
+      },
+      {
+        label: "5 items (>4) all duplicates",
+        head: [
+          makeAssistant("t-0"),
+          makeAssistant("t-1"),
+          makeAssistant("t-2"),
+          makeAssistant("t-3"),
+          makeAssistant("t-4"),
+        ],
+        expectSameRef: true,
+      },
+    ];
+
+    for (const testCase of cases) {
+      const headSnapshot = testCase.head.map((item) => ({ ...item }));
+      const expected = baselineFlushHeadToTail(tail, testCase.head);
+      const actual = flushHeadToTail(tail, testCase.head);
+
+      assert.deepStrictEqual(actual, expected, `Mismatch for ${testCase.label}`);
+      if (testCase.expectSameRef) {
+        assert.strictEqual(actual, tail, `Expected same tail ref for ${testCase.label}`);
+      } else {
+        assert.notStrictEqual(actual, tail, `Expected new tail array for ${testCase.label}`);
+      }
+      // Verify input head items were not mutated (e.g. loading thought stayed loading)
+      assert.deepStrictEqual(testCase.head, headSnapshot, `Head mutated for ${testCase.label}`);
+    }
   });
 });
