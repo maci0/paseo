@@ -113,4 +113,19 @@ describe("terminal binary frames", () => {
     );
     expect(snapshot?.grid[0]?.[0]).toEqual({ char: "A" });
   });
+
+  it("encodes and decodes empty payloads and masks slot to u8", () => {
+    const encoded = encodeTerminalStreamFrame({
+      opcode: TerminalStreamOpcode.ReplayEnd,
+      slot: 0x1ff,
+    });
+    expect([...encoded]).toEqual([TerminalStreamOpcode.ReplayEnd, 0xff]);
+    expect(decodeTerminalStreamFrame(encoded)).toEqual({
+      opcode: TerminalStreamOpcode.ReplayEnd,
+      slot: 0xff,
+      payload: new Uint8Array(0),
+    });
+    expect(decodeTerminalStreamFrame(new Uint8Array([0x00, 0x01]))).toBeNull();
+    expect(decodeTerminalStreamFrame(new Uint8Array([0x09, 0x01]))).toBeNull();
+  });
 });

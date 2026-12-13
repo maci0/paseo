@@ -50,13 +50,16 @@ export function decodeTerminalResizePayload(
   return result.success ? result.data : null;
 }
 
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
+
 function encodeJsonPayload(value: unknown): Uint8Array {
-  return new TextEncoder().encode(JSON.stringify(value));
+  return textEncoder.encode(JSON.stringify(value));
 }
 
 function decodeJsonPayload(bytes: Uint8Array): unknown {
   try {
-    const text = new TextDecoder().decode(bytes);
+    const text = textDecoder.decode(bytes);
     return JSON.parse(text);
   } catch {
     return null;
