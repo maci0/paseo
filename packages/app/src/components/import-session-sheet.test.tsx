@@ -364,6 +364,13 @@ describe("ImportSessionSheet", () => {
     vi.clearAllMocks();
   });
 
+  it("does not mount import data consumers before the sheet opens", () => {
+    const { container } = render(
+      <ImportSessionSheet visible={false} client={null} serverId={null} onClose={vi.fn()} />,
+    );
+    expect(container.childElementCount).toBe(0);
+  });
+
   it("shows an update-host message when the daemon does not support provider snapshots", async () => {
     const fetchRecentProviderSessions = vi.fn();
     const importAgent = vi.fn();
@@ -556,7 +563,9 @@ describe("ImportSessionSheet", () => {
       );
     }
 
-    const { rerender } = render(<TestSheet visible />);
+    const { rerender } = render(<TestSheet visible={false} />);
+    expect(fetchRecentProviderSessions).not.toHaveBeenCalled();
+    rerender(<TestSheet visible />);
 
     await screen.findByText("Cached importable session");
     expect(fetchRecentProviderSessions).toHaveBeenCalledTimes(1);

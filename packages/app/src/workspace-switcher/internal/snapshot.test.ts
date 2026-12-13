@@ -90,4 +90,15 @@ describe("readWorkspaceSwitcherCandidates", () => {
       ["main", "Paseo"],
     ]);
   });
+
+  it("reuses candidates until the workspace map changes", () => {
+    const item = workspace({ id: "cached" });
+    seedSessionWorkspaces(SERVER_ID, new Map([[item.id, item]]));
+    const read = () => readWorkspaceSwitcherCandidates({ mru: [], currentWorkspace: null });
+    const [initial] = read();
+    expect(initial?.project?.name).toBe("Paseo");
+    expect(read()[0]).toBe(initial);
+    seedSessionWorkspaces(SERVER_ID, new Map([[item.id, { ...item, background: true }]]));
+    expect(read()).toEqual([]);
+  });
 });

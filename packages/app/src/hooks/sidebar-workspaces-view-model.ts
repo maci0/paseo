@@ -204,39 +204,391 @@ export function deriveProjectStatusBucket(input: {
   sessions: Record<string, ProjectStatusSession | undefined>;
   pendingCreateAttempts?: Record<string, PendingCreateAttempt>;
 }): SidebarStateBucket {
-  const workspaceIdsByServer = new Map<string, string[]>();
-  for (const placement of input.workspaces) {
-    const existing = workspaceIdsByServer.get(placement.serverId);
-    if (existing) {
-      existing.push(placement.workspaceId);
-    } else {
-      workspaceIdsByServer.set(placement.serverId, [placement.workspaceId]);
-    }
-  }
-
-  const buckets: SidebarStateBucket[] = [];
-  for (const [serverId, workspaceIds] of workspaceIdsByServer) {
-    const session = input.sessions[serverId];
-    if (!session) continue;
-    for (const workspaceId of workspaceIds) {
+  function* workspaceStatuses(): Iterable<SidebarStateBucket> {
+    for (const { serverId, workspaceId } of input.workspaces) {
+      const session = input.sessions[serverId];
+      if (!session) continue;
       const workspaceKey = resolveWorkspaceMapKeyByIdentity({
         workspaces: session.workspaces,
         workspaceId,
       });
       const workspace = workspaceKey ? session.workspaces.get(workspaceKey) : undefined;
       if (!workspace) continue;
-      buckets.push(
-        deriveEffectiveWorkspaceStatus({
-          serverId,
-          workspace,
-          pendingCreateAttempts: input.pendingCreateAttempts,
-          workspaceAgentActivity: session.workspaceAgentActivity,
-        }).status,
+      yield deriveEffectiveWorkspaceStatus({
+        serverId,
+        workspace,
+        pendingCreateAttempts: input.pendingCreateAttempts,
+        workspaceAgentActivity: session.workspaceAgentActivity,
+      }).status;
+    }
+  }
+  return aggregateSidebarStateBuckets(workspaceStatuses());
+}
+
+export function createSidebarProjectStatusSelector(
+  workspaces: readonly SidebarWorkspacePlacement[],
+  pendingCreateAttempts?: Record<string, PendingCreateAttempt>,
+) {
+  const serverIds = new Set<string>();
+  for (const { serverId } of workspaces) serverIds.add(serverId);
+  let previous: Map<string, ProjectStatusSession | undefined> | undefined;
+  let status: SidebarStateBucket = "done";
+  return (state: { sessions: Record<string, ProjectStatusSession | undefined> }) => {
+    let changed = previous === undefined;
+    if (previous) {
+      for (const serverId of serverIds) {
+        const old = previous.get(serverId);
+        const current = state.sessions[serverId];
+        if (
+          old?.workspaces !== current?.workspaces ||
+          old?.workspaceAgentActivity !== current?.workspaceAgentActivity
+        ) {
+          changed = true;
+          break;
+        }
+      }
+    }
+    if (changed) {
+      status = deriveProjectStatusBucket({
+        workspaces,
+        sessions: state.sessions,
+        pendingCreateAttempts,
+      });
+      previous = new Map();
+      for (const serverId of serverIds) {
+        const session = state.sessions[serverId];
+        if (session) {
+          previous.set(serverId, {
+            workspaces: session.workspaces,
+            workspaceAgentActivity: session.workspaceAgentActivity,
+          });
+        }
+      }
+    }
+    return status;
+  };
+}
+
+interface HostPrefixEntry {
+  serverId: string;
+  prefix: string;
+}
+
+function buildHostsByLongestPrefix(
+  hosts: readonly WorkspaceStructureHostPlacement[],
+): HostPrefixEntry[] {
+  const entries: HostPrefixEntry[] = [];
+  let alreadySorted = true;
+  let prevLength = Infinity;
+  for (let i = 0; i < hosts.length; i += 1) {
+    const serverId = hosts[i]!.serverId;
+    if (serverId.length > prevLength) {
+      alreadySorted = false;
+    }
+    prevLength = serverId.length;
+    entries.push({ serverId, prefix: `${serverId}:` });
+  }
+  if (!alreadySorted) {
+    entries.sort((left, right) => right.serverId.length - left.serverId.length);
+  }
+  return entries;
+}
+
+function makeStructuralWorkspacePlacement(
+  project: HostProjectListItem,
+  workspaceKey: string,
+  serverId: string,
+  workspaceId: string,
+): SidebarWorkspacePlacement {
+  return {
+    workspaceKey,
+    serverId,
+    workspaceId,
+    projectViewKey: project.viewKey,
+    projectName: project.projectName,
+    projectRootPath: project.iconWorkingDir,
+    workspaceDirectory: undefined,
+    projectKind: project.projectKind,
+    workspaceKind: "checkout",
+    name: workspaceId,
+  };
+}
+
+function buildFallbackWorkspacePlacement(
+  project: HostProjectListItem,
+  rawKey: string,
+  fallbackServerId: string | undefined,
+): SidebarWorkspacePlacement {
+  const separatorIndex = rawKey.indexOf(":");
+  if (separatorIndex > 0) {
+    const serverId = rawKey.slice(0, separatorIndex);
+    const workspaceId = rawKey.slice(separatorIndex + 1);
+    return makeStructuralWorkspacePlacement(project, rawKey, serverId, workspaceId);
+  }
+  const serverId = fallbackServerId ?? rawKey;
+  return makeStructuralWorkspacePlacement(project, `${serverId}:${rawKey}`, serverId, rawKey);
+}
+
+function buildSingleHostWorkspaces(
+  project: HostProjectListItem,
+  singleServerId: string,
+): SidebarWorkspacePlacement[] {
+  const workspaceKeys = project.workspaceKeys;
+  const workspaces: SidebarWorkspacePlacement[] = [];
+  const singlePrefix = `${singleServerId}:`;
+  const singlePrefixLength = singlePrefix.length;
+
+  for (let i = 0; i < workspaceKeys.length; i += 1) {
+    const rawKey = workspaceKeys[i]!;
+    if (rawKey.length > singlePrefixLength && rawKey.startsWith(singlePrefix)) {
+      const workspaceId = rawKey.slice(singlePrefixLength);
+      workspaces.push(
+        makeStructuralWorkspacePlacement(project, rawKey, singleServerId, workspaceId),
       );
+    } else {
+      workspaces.push(buildFallbackWorkspacePlacement(project, rawKey, singleServerId));
+    }
+  }
+  return workspaces;
+}
+
+function matchHostPrefix(
+  rawKey: string,
+  hostsByLongestPrefix: readonly HostPrefixEntry[],
+): HostPrefixEntry | undefined {
+  for (let h = 0; h < hostsByLongestPrefix.length; h += 1) {
+    const entry = hostsByLongestPrefix[h]!;
+    if (rawKey.length > entry.prefix.length && rawKey.startsWith(entry.prefix)) {
+      return entry;
+    }
+  }
+  return undefined;
+}
+
+function buildMultiHostWorkspaces(
+  project: HostProjectListItem,
+  fallbackServerId: string | undefined,
+): SidebarWorkspacePlacement[] {
+  const workspaceKeys = project.workspaceKeys;
+  const workspaces: SidebarWorkspacePlacement[] = [];
+  const hostsByLongestPrefix = buildHostsByLongestPrefix(project.hosts);
+
+  for (let i = 0; i < workspaceKeys.length; i += 1) {
+    const rawKey = workspaceKeys[i]!;
+    const matched = matchHostPrefix(rawKey, hostsByLongestPrefix);
+    if (matched) {
+      const workspaceId = rawKey.slice(matched.prefix.length);
+      workspaces.push(
+        makeStructuralWorkspacePlacement(project, rawKey, matched.serverId, workspaceId),
+      );
+    } else {
+      workspaces.push(buildFallbackWorkspacePlacement(project, rawKey, fallbackServerId));
+    }
+  }
+  return workspaces;
+}
+
+function buildSidebarProjectFromHostProject(project: HostProjectListItem): SidebarProjectEntry {
+  const workspaceCount = project.workspaceKeys.length;
+  let workspaces: SidebarWorkspacePlacement[];
+
+  if (workspaceCount === 0) {
+    workspaces = [];
+  } else if (project.hosts.length === 0) {
+    workspaces = [];
+    for (let i = 0; i < workspaceCount; i += 1) {
+      workspaces.push(
+        buildFallbackWorkspacePlacement(project, project.workspaceKeys[i]!, undefined),
+      );
+    }
+  } else if (project.hosts.length === 1) {
+    workspaces = buildSingleHostWorkspaces(project, project.hosts[0]!.serverId);
+  } else {
+    workspaces = buildMultiHostWorkspaces(project, project.hosts[0]?.serverId);
+  }
+
+  return {
+    viewKey: project.viewKey,
+    projectName: project.projectName,
+    projectKind: project.projectKind,
+    iconWorkingDir: project.iconWorkingDir,
+    hosts: project.hosts,
+    workspaces,
+  };
+}
+
+function areSidebarWorkspacePlacementsEqual(
+  left: SidebarWorkspacePlacement,
+  right: SidebarWorkspacePlacement,
+): boolean {
+  return (
+    left.workspaceKey === right.workspaceKey &&
+    left.serverId === right.serverId &&
+    left.workspaceId === right.workspaceId &&
+    left.projectViewKey === right.projectViewKey &&
+    left.projectName === right.projectName &&
+    left.projectRootPath === right.projectRootPath &&
+    left.workspaceDirectory === right.workspaceDirectory &&
+    left.projectKind === right.projectKind &&
+    left.workspaceKind === right.workspaceKind &&
+    left.background === right.background &&
+    left.name === right.name
+  );
+}
+
+function indexWorkspacesByKey(
+  workspaces: readonly SidebarWorkspacePlacement[],
+): Map<string, SidebarWorkspacePlacement> {
+  const map = new Map<string, SidebarWorkspacePlacement>();
+  for (let i = 0; i < workspaces.length; i += 1) {
+    const entry = workspaces[i]!;
+    map.set(entry.workspaceKey, entry);
+  }
+  return map;
+}
+
+function reconcileSidebarProjectEntry(
+  prior: SidebarProjectEntry,
+  built: SidebarProjectEntry,
+): SidebarProjectEntry {
+  const priorWorkspaces = prior.workspaces;
+  const builtWorkspaces = built.workspaces;
+  const builtLength = builtWorkspaces.length;
+  let allWorkspacesSameOrderAndRef = priorWorkspaces.length === builtLength;
+  let priorWorkspaceByKey: Map<string, SidebarWorkspacePlacement> | null = null;
+
+  for (let i = 0; i < builtLength; i += 1) {
+    const workspace = builtWorkspaces[i]!;
+    const sameIndexPrior = priorWorkspaces[i];
+    if (sameIndexPrior && areSidebarWorkspacePlacementsEqual(sameIndexPrior, workspace)) {
+      builtWorkspaces[i] = sameIndexPrior;
+      continue;
+    }
+
+    allWorkspacesSameOrderAndRef = false;
+    priorWorkspaceByKey ??= indexWorkspacesByKey(priorWorkspaces);
+    const keyedPrior = priorWorkspaceByKey.get(workspace.workspaceKey);
+    if (keyedPrior && areSidebarWorkspacePlacementsEqual(keyedPrior, workspace)) {
+      builtWorkspaces[i] = keyedPrior;
     }
   }
 
-  return aggregateSidebarStateBuckets(buckets);
+  if (
+    allWorkspacesSameOrderAndRef &&
+    prior.viewKey === built.viewKey &&
+    prior.projectName === built.projectName &&
+    prior.projectKind === built.projectKind &&
+    prior.iconWorkingDir === built.iconWorkingDir &&
+    (prior.hosts === built.hosts || equal(prior.hosts, built.hosts))
+  ) {
+    return prior;
+  }
+
+  return built;
+}
+
+function indexProjectsByViewKey(
+  projects: readonly SidebarProjectEntry[],
+): Map<string, SidebarProjectEntry> {
+  const map = new Map<string, SidebarProjectEntry>();
+  for (let i = 0; i < projects.length; i += 1) {
+    const project = projects[i]!;
+    map.set(project.viewKey, project);
+  }
+  return map;
+}
+
+function flattenProjectWorkspaces(
+  projects: readonly SidebarProjectEntry[],
+  unownedWorkspaces: readonly SidebarWorkspacePlacement[],
+): SidebarWorkspacePlacement[] {
+  const workspaces: SidebarWorkspacePlacement[] = [];
+  for (let i = 0; i < projects.length; i += 1) {
+    const projectWorkspaces = projects[i]!.workspaces;
+    for (let j = 0; j < projectWorkspaces.length; j += 1) {
+      workspaces.push(projectWorkspaces[j]!);
+    }
+  }
+  for (let i = 0; i < unownedWorkspaces.length; i += 1) {
+    workspaces.push(unownedWorkspaces[i]!);
+  }
+  return workspaces;
+}
+
+function buildProjectNamesByViewKey(projects: readonly SidebarProjectEntry[]): Map<string, string> {
+  const map = new Map<string, string>();
+  for (let i = 0; i < projects.length; i += 1) {
+    const project = projects[i]!;
+    map.set(project.viewKey, project.projectName);
+  }
+  return map;
+}
+
+function hasSameProjectNameEntry(
+  resolved: SidebarProjectEntry,
+  prevAtIndex: SidebarProjectEntry | undefined,
+): boolean {
+  return (
+    prevAtIndex !== undefined &&
+    resolved.viewKey === prevAtIndex.viewKey &&
+    resolved.projectName === prevAtIndex.projectName
+  );
+}
+
+function resolveSidebarProjectsIncremental(input: {
+  projects: readonly HostProjectListItem[];
+  prevProjects: readonly SidebarProjectEntry[] | null;
+  prevInputs: readonly HostProjectListItem[] | null;
+  cachedByInputRef: WeakMap<HostProjectListItem, SidebarProjectEntry>;
+}): {
+  nextProjects: SidebarProjectEntry[];
+  allProjectsIdenticalInOrder: boolean;
+  sameProjectNamesInOrder: boolean;
+} {
+  const { projects, prevProjects, prevInputs, cachedByInputRef } = input;
+  const projectCount = projects.length;
+  const prevCount = prevProjects?.length ?? 0;
+
+  let previousProjectsByViewKey: Map<string, SidebarProjectEntry> | null = null;
+  const nextProjects: SidebarProjectEntry[] = [];
+  let allProjectsIdenticalInOrder = prevProjects !== null && prevCount === projectCount;
+  let sameProjectNamesInOrder = allProjectsIdenticalInOrder;
+
+  const findPriorProject = (index: number, viewKey: string): SidebarProjectEntry | undefined => {
+    if (prevProjects === null) return undefined;
+    const sameIndexPrev = prevProjects[index];
+    if (sameIndexPrev && sameIndexPrev.viewKey === viewKey) {
+      return sameIndexPrev;
+    }
+    previousProjectsByViewKey ??= indexProjectsByViewKey(prevProjects);
+    return previousProjectsByViewKey.get(viewKey);
+  };
+
+  for (let i = 0; i < projectCount; i += 1) {
+    const inputProject = projects[i]!;
+    let resolved =
+      prevInputs !== null && i < prevCount && inputProject === prevInputs[i]
+        ? prevProjects![i]
+        : cachedByInputRef.get(inputProject);
+
+    if (resolved === undefined) {
+      const built = buildSidebarProjectFromHostProject(inputProject);
+      const prior = findPriorProject(i, built.viewKey);
+      resolved = prior ? reconcileSidebarProjectEntry(prior, built) : built;
+      cachedByInputRef.set(inputProject, resolved);
+    }
+
+    nextProjects.push(resolved);
+    const prevAtIndex = prevProjects?.[i];
+    if (resolved !== prevAtIndex) {
+      allProjectsIdenticalInOrder = false;
+      if (sameProjectNamesInOrder && !hasSameProjectNameEntry(resolved, prevAtIndex)) {
+        sameProjectNamesInOrder = false;
+      }
+    }
+  }
+
+  return { nextProjects, allProjectsIdenticalInOrder, sameProjectNamesInOrder };
 }
 
 /** One bounded projection per sidebar; unchanged placements survive project reordering. */
@@ -244,35 +596,71 @@ export function createSidebarWorkspacePlacementSelector(): (
   structure: SidebarPlacementStructure,
 ) => SidebarWorkspacePlacementModel {
   let previous: SidebarWorkspacePlacementModel | null = null;
+  let previousInputProjects: readonly HostProjectListItem[] | null = null;
+  let previousUnownedWorkspaceKeys: readonly string[] | null = null;
+  let previousServerIds: readonly string[] | null = null;
+  const cachedByInputRef = new WeakMap<HostProjectListItem, SidebarProjectEntry>();
+
   return (structure) => {
-    const next = buildSidebarWorkspacePlacementModel(structure);
-    const previousProjects = new Map(
-      previous?.projects.map((project) => [project.viewKey, project]),
-    );
-    const previousWorkspaces = new Map(
-      previous?.workspaces.map((workspace) => [workspace.workspaceKey, workspace]),
-    );
-    next.projects = next.projects.map((project) => {
-      const prior = previousProjects.get(project.viewKey);
-      if (prior && equal(prior, project)) return prior;
-      project.workspaces = project.workspaces.map((workspace) => {
-        const priorWorkspace = previousWorkspaces.get(workspace.workspaceKey);
+    const { projects } = structure;
+    const sameUnownedInputs =
+      previous !== null &&
+      structure.unownedWorkspaceKeys === previousUnownedWorkspaceKeys &&
+      structure.serverIds === previousServerIds;
+    if (sameUnownedInputs && projects === previousInputProjects) {
+      return previous!;
+    }
+
+    let unownedWorkspaces: SidebarWorkspacePlacement[];
+    if (sameUnownedInputs) {
+      unownedWorkspaces = previous!.unownedWorkspaces;
+    } else {
+      const previousUnowned = new Map(
+        previous?.unownedWorkspaces.map((workspace) => [workspace.workspaceKey, workspace]),
+      );
+      const nextUnowned = structure.unownedWorkspaceKeys.map((workspaceKey) => {
+        const workspace = createUnownedWorkspacePlacement({
+          workspaceKey,
+          serverIds: structure.serverIds,
+        });
+        const priorWorkspace = previousUnowned.get(workspace.workspaceKey);
         return priorWorkspace && equal(priorWorkspace, workspace) ? priorWorkspace : workspace;
       });
-      return project;
-    });
-    const unownedWorkspaces = next.unownedWorkspaces.map((workspace) => {
-      const priorWorkspace = previousWorkspaces.get(workspace.workspaceKey);
-      return priorWorkspace && equal(priorWorkspace, workspace) ? priorWorkspace : workspace;
-    });
-    next.unownedWorkspaces =
-      previous && equal(previous.unownedWorkspaces, unownedWorkspaces)
-        ? previous.unownedWorkspaces
-        : unownedWorkspaces;
-    next.workspaces = [
-      ...next.projects.flatMap((project) => project.workspaces),
-      ...next.unownedWorkspaces,
-    ];
+      unownedWorkspaces =
+        previous && equal(previous.unownedWorkspaces, nextUnowned)
+          ? previous.unownedWorkspaces
+          : nextUnowned;
+    }
+    previousUnownedWorkspaceKeys = structure.unownedWorkspaceKeys;
+    previousServerIds = structure.serverIds;
+
+    const { nextProjects, allProjectsIdenticalInOrder, sameProjectNamesInOrder } =
+      resolveSidebarProjectsIncremental({
+        projects,
+        prevProjects: previous?.projects ?? null,
+        prevInputs: previousInputProjects,
+        cachedByInputRef,
+      });
+
+    previousInputProjects = projects;
+    if (
+      allProjectsIdenticalInOrder &&
+      previous !== null &&
+      unownedWorkspaces === previous.unownedWorkspaces
+    ) {
+      return previous;
+    }
+
+    const resolvedProjects = nextProjects.length === 0 ? EMPTY_PROJECTS : nextProjects;
+    const next: SidebarWorkspacePlacementModel = {
+      projects: resolvedProjects,
+      unownedWorkspaces,
+      workspaces: flattenProjectWorkspaces(resolvedProjects, unownedWorkspaces),
+      projectNamesByViewKey:
+        sameProjectNamesInOrder && previous !== null
+          ? previous.projectNamesByViewKey
+          : buildProjectNamesByViewKey(resolvedProjects),
+    };
     previous = next;
     return next;
   };
@@ -295,10 +683,8 @@ export function buildSidebarWorkspacePlacementModel(
   return {
     projects,
     unownedWorkspaces,
-    workspaces: [...projects.flatMap((project) => project.workspaces), ...unownedWorkspaces],
-    projectNamesByViewKey: new Map(
-      projects.map((project) => [project.viewKey, project.projectName]),
-    ),
+    workspaces: flattenProjectWorkspaces(projects, unownedWorkspaces),
+    projectNamesByViewKey: buildProjectNamesByViewKey(projects),
   };
 }
 
@@ -464,23 +850,16 @@ export function buildSidebarProjectsFromStructure(input: {
 export function buildSidebarProjectsFromHostProjects(input: {
   projects: readonly HostProjectListItem[];
 }): SidebarProjectEntry[] {
-  if (input.projects.length === 0) {
+  const count = input.projects.length;
+  if (count === 0) {
     return EMPTY_PROJECTS;
   }
 
-  return input.projects.map((project) => ({
-    viewKey: project.viewKey,
-    projectName: project.projectName,
-    projectKind: project.projectKind,
-    iconWorkingDir: project.iconWorkingDir,
-    hosts: project.hosts,
-    workspaces: project.workspaceKeys.map((workspaceKey) =>
-      createStructuralWorkspaceEntry({
-        project,
-        workspaceKey,
-      }),
-    ),
-  }));
+  const result: SidebarProjectEntry[] = [];
+  for (let i = 0; i < count; i += 1) {
+    result.push(buildSidebarProjectFromHostProject(input.projects[i]!));
+  }
+  return result;
 }
 
 // Host labels disambiguate which machine a workspace lives on; they only earn their
@@ -491,16 +870,18 @@ export function shouldShowSidebarHostLabels(input: {
   projects: readonly { hosts: readonly { serverId: string }[] }[];
   unownedWorkspaces: readonly { serverId: string }[];
 }): boolean {
-  const serverIds = new Set<string>();
+  let firstServerId: string | undefined;
   for (const project of input.projects) {
     for (const host of project.hosts) {
-      serverIds.add(host.serverId);
+      firstServerId ??= host.serverId;
+      if (host.serverId !== firstServerId) return true;
     }
   }
   for (const workspace of input.unownedWorkspaces) {
-    serverIds.add(workspace.serverId);
+    firstServerId ??= workspace.serverId;
+    if (workspace.serverId !== firstServerId) return true;
   }
-  return serverIds.size >= 2;
+  return false;
 }
 
 export function applyStoredOrdering<T>(input: {

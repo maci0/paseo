@@ -65,7 +65,6 @@ import {
   ensureUnarchivedAgentLoaded,
   loadAgentHistory,
 } from "../agent-loading.js";
-import { isStoredAgentProviderAvailable } from "../../persistence-hooks.js";
 import {
   killTerminalsForWorkspace,
   requireActiveWorkspaceForArchive,
@@ -1866,11 +1865,7 @@ function createToolCatalog(
         projectStored: (record) =>
           projectStoredAgentSnapshot({ agentManager, providerSnapshotManager }, record),
         isProviderVisible: () => true,
-        isStoredProviderAvailable: (record) =>
-          isStoredAgentProviderAvailable(
-            record,
-            new Set(providerSnapshotManager.listRegisteredProviderIds()),
-          ),
+        registeredProviders: () => providerSnapshotManager.listRegisteredProviderIds(),
       });
     }
     return cachedAgentDirectory;

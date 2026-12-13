@@ -76,6 +76,7 @@ import {
   resolveManagedWorkspaceScopeAsync,
 } from "./managed-workspace.js";
 import { parseGitRevParsePath, resolveGitRevParsePath } from "./git-rev-parse-path.js";
+import { createGitOutputFields } from "./git-output-fields.js";
 import {
   type GitStatusPorcelainV2,
   type GitWorktreeDirtyState,
@@ -325,7 +326,7 @@ function normalizeBranchSuggestionName(raw: string): string | null {
   return normalized;
 }
 
-interface GitRef {
+export interface GitRef {
   name: string;
   committerDate: number;
   oid: string;
@@ -350,19 +351,24 @@ async function listGitRefs(cwd: string, refPrefix: string): Promise<GitRef[]> {
     ],
     { cwd, envOverlay: READ_ONLY_GIT_ENV },
   );
-  return stdout
-    .split("\n")
-    .map((line) => {
-      const trimmed = line.trim();
-      if (!trimmed) return null;
-      const [name, dateStr, oid] = trimmed.split("\t");
-      if (!name || !oid) return null;
-      return { name, committerDate: Number(dateStr) || 0, oid };
-    })
-    .filter((ref): ref is GitRef => ref !== null);
+  const refs: GitRef[] = [];
+  for (const line of stdout.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const firstTab = trimmed.indexOf("\t");
+    if (firstTab <= 0) continue;
+    const secondTab = trimmed.indexOf("\t", firstTab + 1);
+    if (secondTab === -1) continue;
+    const name = trimmed.slice(0, firstTab);
+    const oid = trimmed.slice(secondTab + 1);
+    if (!oid) continue;
+    const dateStr = trimmed.slice(firstTab + 1, secondTab);
+    refs.push({ name, committerDate: Number(dateStr) || 0, oid });
+  }
+  return refs;
 }
 
-interface BranchSuggestionMeta {
+export interface BranchSuggestionMeta {
   committerDate: number;
   hasLocal: boolean;
   hasRemote: boolean;
@@ -370,31 +376,326 @@ interface BranchSuggestionMeta {
   remoteOid?: string;
 }
 
-function sortBranchSuggestions(
-  branchNames: string[],
-  branchMeta: Map<string, BranchSuggestionMeta>,
-  query: string,
-): string[] {
-  const normalizedQuery = query.trim().toLowerCase();
-  const hasQuery = normalizedQuery.length > 0;
-  return branchNames.sort((a, b) => {
-    if (hasQuery) {
-      const aPrefix = a.toLowerCase().startsWith(normalizedQuery);
-      const bPrefix = b.toLowerCase().startsWith(normalizedQuery);
-      if (aPrefix !== bPrefix) {
-        return aPrefix ? -1 : 1;
+const BRANCH_NAME_COLLATOR = new Intl.Collator();
+
+interface BranchSuggestionCandidate {
+  name: string;
+  isPrefix: boolean;
+  committerDate: number;
+  index: number;
+}
+
+function compareBranchSuggestionCandidates(
+  a: BranchSuggestionCandidate,
+  b: BranchSuggestionCandidate,
+): number {
+  if (a.isPrefix !== b.isPrefix) {
+    return a.isPrefix ? -1 : 1;
+  }
+  if (a.committerDate !== b.committerDate) {
+    return b.committerDate - a.committerDate;
+  }
+  const nameOrder = BRANCH_NAME_COLLATOR.compare(a.name, b.name);
+  if (nameOrder !== 0) {
+    return nameOrder;
+  }
+  return a.index - b.index;
+}
+
+function isBranchCandidateBetterThan(
+  name: string,
+  isPrefix: boolean,
+  committerDate: number,
+  worst: BranchSuggestionCandidate,
+): boolean {
+  if (isPrefix !== worst.isPrefix) {
+    return isPrefix;
+  }
+  if (committerDate !== worst.committerDate) {
+    return committerDate > worst.committerDate;
+  }
+  return BRANCH_NAME_COLLATOR.compare(name, worst.name) < 0;
+}
+
+function siftDownWorstCandidate(
+  heap: BranchSuggestionCandidate[],
+  startIndex: number,
+  size: number,
+): void {
+  let idx = startIndex;
+  const item = heap[idx]!;
+  const half = size >> 1;
+  while (idx < half) {
+    let worstChildIdx = (idx << 1) + 1;
+    let worstChild = heap[worstChildIdx]!;
+    const rightIdx = worstChildIdx + 1;
+    if (rightIdx < size) {
+      const rightChild = heap[rightIdx]!;
+      if (compareBranchSuggestionCandidates(rightChild, worstChild) > 0) {
+        worstChildIdx = rightIdx;
+        worstChild = rightChild;
       }
     }
+    if (compareBranchSuggestionCandidates(item, worstChild) >= 0) {
+      break;
+    }
+    heap[idx] = worstChild;
+    idx = worstChildIdx;
+  }
+  heap[idx] = item;
+}
 
-    const aMeta = branchMeta.get(a);
-    const bMeta = branchMeta.get(b);
-    const aDate = aMeta?.committerDate ?? 0;
-    const bDate = bMeta?.committerDate ?? 0;
-    if (aDate !== bDate) {
-      return bDate - aDate;
+function buildWorstCandidateHeap(heap: BranchSuggestionCandidate[]): void {
+  const size = heap.length;
+  for (let i = (size >> 1) - 1; i >= 0; i -= 1) {
+    siftDownWorstCandidate(heap, i, size);
+  }
+}
+
+function extractSortedBranchNames(candidates: BranchSuggestionCandidate[]): string[] {
+  candidates.sort(compareBranchSuggestionCandidates);
+  return candidates.map((candidate) => candidate.name);
+}
+
+function sortAllBranchSuggestions(
+  branchNames: readonly string[],
+  branchMeta: ReadonlyMap<string, BranchSuggestionMeta>,
+  normalizedQuery: string,
+  hasQuery: boolean,
+): string[] {
+  const candidates: BranchSuggestionCandidate[] = [];
+  for (let i = 0; i < branchNames.length; i += 1) {
+    const name = branchNames[i]!;
+    candidates.push({
+      name,
+      isPrefix: hasQuery && name.toLowerCase().startsWith(normalizedQuery),
+      committerDate: branchMeta.get(name)?.committerDate ?? 0,
+      index: i,
+    });
+  }
+  return extractSortedBranchNames(candidates);
+}
+
+function isExactBranchRefName(name: string): boolean {
+  const isBranch = name.startsWith("refs/heads/") || name.startsWith("refs/remotes/");
+  return isBranch && !name.endsWith("/HEAD");
+}
+
+function replaceWorstCandidate(
+  heap: BranchSuggestionCandidate[],
+  worst: BranchSuggestionCandidate,
+  name: string,
+  isPrefix: boolean,
+  committerDate: number,
+  index: number,
+  size: number,
+): void {
+  worst.name = name;
+  worst.isPrefix = isPrefix;
+  worst.committerDate = committerDate;
+  worst.index = index;
+  siftDownWorstCandidate(heap, 0, size);
+}
+
+export function sortBranchSuggestions(
+  branchNames: readonly string[],
+  branchMeta: ReadonlyMap<string, BranchSuggestionMeta>,
+  query: string,
+  limit?: number,
+): string[] {
+  const count = branchNames.length;
+  if (count === 0) {
+    return [];
+  }
+  const maxResults = limit === undefined ? count : Math.floor(limit);
+  if (maxResults <= 0) {
+    return [];
+  }
+
+  const normalizedQuery = query.trim().toLowerCase();
+  const hasQuery = normalizedQuery.length > 0;
+  if (maxResults >= count) {
+    return sortAllBranchSuggestions(branchNames, branchMeta, normalizedQuery, hasQuery);
+  }
+
+  const heap: BranchSuggestionCandidate[] = [];
+  let heapBuilt = false;
+
+  for (let i = 0; i < count; i += 1) {
+    const name = branchNames[i]!;
+    const committerDate = branchMeta.get(name)?.committerDate ?? 0;
+
+    if (heap.length < maxResults) {
+      heap.push({
+        name,
+        isPrefix: hasQuery && name.toLowerCase().startsWith(normalizedQuery),
+        committerDate,
+        index: i,
+      });
+      continue;
     }
 
-    return a.localeCompare(b);
+    if (!heapBuilt) {
+      buildWorstCandidateHeap(heap);
+      heapBuilt = true;
+    }
+
+    const worst = heap[0]!;
+    if ((!hasQuery || worst.isPrefix) && committerDate < worst.committerDate) {
+      continue;
+    }
+
+    const isPrefix = hasQuery && name.toLowerCase().startsWith(normalizedQuery);
+    if (isBranchCandidateBetterThan(name, isPrefix, committerDate, worst)) {
+      replaceWorstCandidate(heap, worst, name, isPrefix, committerDate, i, maxResults);
+    }
+  }
+
+  return extractSortedBranchNames(heap);
+}
+
+export function selectBranchSuggestionNames(
+  branchMeta: ReadonlyMap<string, BranchSuggestionMeta>,
+  query: string,
+  limit: number,
+): string[] {
+  const maxResults = Math.floor(limit);
+  if (maxResults <= 0 || branchMeta.size === 0) {
+    return [];
+  }
+
+  const normalizedQuery = query.trim().toLowerCase();
+  const hasQuery = normalizedQuery.length > 0;
+  const heap: BranchSuggestionCandidate[] = [];
+  let heapBuilt = false;
+  let index = 0;
+
+  branchMeta.forEach((meta, name) => {
+    const candidateIndex = index;
+    index += 1;
+    const committerDate = meta.committerDate;
+
+    if (heap.length === maxResults) {
+      if (!heapBuilt) {
+        buildWorstCandidateHeap(heap);
+        heapBuilt = true;
+      }
+      const worst = heap[0]!;
+      if ((!hasQuery || worst.isPrefix) && committerDate < worst.committerDate) {
+        return;
+      }
+      let isPrefix = false;
+      if (hasQuery) {
+        const matchIndex = name.toLowerCase().indexOf(normalizedQuery);
+        if (matchIndex === -1) {
+          return;
+        }
+        isPrefix = matchIndex === 0;
+      }
+      if (isBranchCandidateBetterThan(name, isPrefix, committerDate, worst)) {
+        replaceWorstCandidate(
+          heap,
+          worst,
+          name,
+          isPrefix,
+          committerDate,
+          candidateIndex,
+          maxResults,
+        );
+      }
+    } else {
+      let isPrefix = false;
+      if (hasQuery) {
+        const matchIndex = name.toLowerCase().indexOf(normalizedQuery);
+        if (matchIndex === -1) {
+          return;
+        }
+        isPrefix = matchIndex === 0;
+      }
+      heap.push({
+        name,
+        isPrefix,
+        committerDate,
+        index: candidateIndex,
+      });
+    }
+  });
+
+  if (heap.length === 0) {
+    return [];
+  }
+  return extractSortedBranchNames(heap);
+}
+
+export function selectExactBranchSuggestions(
+  refs: readonly GitRef[],
+  query: string,
+  limit: number,
+): BranchSuggestion[] {
+  const maxResults = Math.floor(limit);
+  if (maxResults <= 0 || refs.length === 0) {
+    return [];
+  }
+
+  const normalizedQuery = query.trim().toLowerCase();
+  const hasQuery = normalizedQuery.length > 0;
+  const heap: BranchSuggestionCandidate[] = [];
+  let heapBuilt = false;
+
+  for (let i = 0; i < refs.length; i += 1) {
+    const ref = refs[i]!;
+    const name = ref.name;
+    const committerDate = ref.committerDate;
+
+    if (heap.length === maxResults) {
+      if (!heapBuilt) {
+        buildWorstCandidateHeap(heap);
+        heapBuilt = true;
+      }
+      const worst = heap[0]!;
+      if (committerDate < worst.committerDate) {
+        continue;
+      }
+      if (!isExactBranchRefName(name)) {
+        continue;
+      }
+      if (hasQuery && !name.toLowerCase().includes(normalizedQuery)) {
+        continue;
+      }
+      if (
+        committerDate > worst.committerDate ||
+        BRANCH_NAME_COLLATOR.compare(name, worst.name) < 0
+      ) {
+        replaceWorstCandidate(heap, worst, name, false, committerDate, i, maxResults);
+      }
+    } else {
+      if (!isExactBranchRefName(name)) {
+        continue;
+      }
+      if (hasQuery && !name.toLowerCase().includes(normalizedQuery)) {
+        continue;
+      }
+      heap.push({
+        name,
+        isPrefix: false,
+        committerDate,
+        index: i,
+      });
+    }
+  }
+
+  if (heap.length === 0) {
+    return [];
+  }
+  heap.sort(compareBranchSuggestionCandidates);
+  return heap.map((candidate) => {
+    const hasLocal = candidate.name.startsWith("refs/heads/");
+    return {
+      name: candidate.name,
+      committerDate: candidate.committerDate,
+      hasLocal,
+      hasRemote: !hasLocal && candidate.name.startsWith("refs/remotes/"),
+    };
   });
 }
 
@@ -411,17 +712,7 @@ export async function listBranchSuggestions(
 
   if (options.refMode === "exact") {
     const refs = await listGitRefs(cwd, "refs");
-    const branches = refs.filter((ref) => {
-      const isBranch = ref.name.startsWith("refs/heads/") || ref.name.startsWith("refs/remotes/");
-      return isBranch && !ref.name.endsWith("/HEAD") && ref.name.toLowerCase().includes(rawQuery);
-    });
-    branches.sort((a, b) => b.committerDate - a.committerDate || a.name.localeCompare(b.name));
-    return branches.slice(0, limit).map((ref) => ({
-      name: ref.name,
-      committerDate: ref.committerDate,
-      hasLocal: ref.name.startsWith("refs/heads/"),
-      hasRemote: ref.name.startsWith("refs/remotes/"),
-    }));
+    return selectExactBranchSuggestions(refs, rawQuery, limit);
   }
 
   const [localRefs, remoteRefs] = await Promise.all([
@@ -435,13 +726,20 @@ export async function listBranchSuggestions(
     const normalized = normalizeBranchSuggestionName(ref.name);
     if (!normalized) continue;
     const existing = branchMeta.get(normalized);
-    branchMeta.set(normalized, {
-      hasLocal: true,
-      hasRemote: existing?.hasRemote ?? false,
-      localOid: ref.oid,
-      ...(existing?.remoteOid ? { remoteOid: existing.remoteOid } : {}),
-      committerDate: Math.max(ref.committerDate, existing?.committerDate ?? 0),
-    });
+    if (!existing) {
+      branchMeta.set(normalized, {
+        hasLocal: true,
+        hasRemote: false,
+        localOid: ref.oid,
+        committerDate: Math.max(ref.committerDate, 0),
+      });
+    } else {
+      existing.hasLocal = true;
+      existing.localOid = ref.oid;
+      if (ref.committerDate > existing.committerDate) {
+        existing.committerDate = ref.committerDate;
+      }
+    }
   }
 
   for (const ref of remoteRefs) {
@@ -456,25 +754,21 @@ export async function listBranchSuggestions(
         committerDate: ref.committerDate,
       });
     } else {
-      branchMeta.set(normalized, {
-        ...existing,
-        hasRemote: true,
-        remoteOid: ref.oid,
-        committerDate: Math.max(ref.committerDate, existing.committerDate),
-      });
+      existing.hasRemote = true;
+      existing.remoteOid = ref.oid;
+      if (ref.committerDate > existing.committerDate) {
+        existing.committerDate = ref.committerDate;
+      }
     }
   }
 
-  const filteredNames = Array.from(branchMeta.keys()).filter((name) =>
-    query ? name.toLowerCase().includes(query) : true,
-  );
-  if (filteredNames.length === 0) {
+  const ordered = selectBranchSuggestionNames(branchMeta, query, limit);
+  if (ordered.length === 0) {
     return [];
   }
 
-  const ordered = sortBranchSuggestions(filteredNames, branchMeta, query);
   return Promise.all(
-    ordered.slice(0, limit).map(async (name): Promise<BranchSuggestion> => {
+    ordered.map(async (name): Promise<BranchSuggestion> => {
       const meta = branchMeta.get(name);
       const suggestion: BranchSuggestion = {
         name,
@@ -618,77 +912,90 @@ async function listCheckoutFileChanges(
   ignoreWhitespace = false,
 ): Promise<CheckoutFileChange[]> {
   const changes: CheckoutFileChange[] = [];
-
-  const { stdout: nameStatusOut } = await runGitCommand(
+  const tracked = createTrackedCheckoutFields(changes);
+  const options = {
+    cwd,
+    envOverlay: { ...READ_ONLY_GIT_ENV, ...refs.indexEnv },
+    maxOutputBytes: Infinity,
+  };
+  const trackedResult = await runGitCommand(
     buildGitDiffArgs({
       ignoreWhitespace,
       extra: ["-z", "--name-status", ...getCheckoutDiffRefArgs(refs)],
     }),
-    { cwd, envOverlay: { ...READ_ONLY_GIT_ENV, ...refs.indexEnv } },
+    { ...options, onStdout: tracked.write },
   );
-  const nameStatusFields = nameStatusOut.split("\0");
-  for (let index = 0; index < nameStatusFields.length; ) {
-    const rawStatus = nameStatusFields[index++];
-    if (!rawStatus) continue;
-
-    if (rawStatus.startsWith("R") || rawStatus.startsWith("C")) {
-      const oldPath = nameStatusFields[index++];
-      const newPath = nameStatusFields[index++];
-      if (newPath) {
-        changes.push({
-          path: newPath,
-          ...(oldPath ? { oldPath } : {}),
-          status: rawStatus,
-          isNew: false,
-          isDeleted: false,
-        });
-      }
-      continue;
-    }
-
-    const path = nameStatusFields[index++];
-    if (!path) continue;
-    const code = rawStatus[0];
-    changes.push({
-      path,
-      status: rawStatus,
-      isNew: code === "A",
-      isDeleted: code === "D",
-    });
-  }
-
+  if (trackedResult.truncated) throw new Error("Tracked change listing was truncated");
+  tracked.finish(trackedResult.stdout);
   if (refs.includeUntracked) {
-    const { stdout: untrackedOut } = await runGitCommand(
-      ["ls-files", "-z", "--others", "--exclude-standard"],
-      {
-        cwd,
-        envOverlay: { ...READ_ONLY_GIT_ENV, ...refs.indexEnv },
-      },
-    );
-    for (const file of untrackedOut.split("\0").filter(Boolean)) {
+    const untracked = createUntrackedCheckoutFields(changes);
+    const result = await runGitCommand(["ls-files", "-z", "--others", "--exclude-standard"], {
+      ...options,
+      onStdout: untracked.write,
+    });
+    if (result.truncated) throw new Error("Untracked change listing was truncated");
+    untracked.finish(result.stdout);
+  }
+  return sortAndDeduplicateCheckoutChanges(changes);
+}
+
+export function createTrackedCheckoutFields(changes: CheckoutFileChange[]) {
+  let status = "";
+  let oldPath: string | undefined;
+  return createGitOutputFields("\0", (field) => {
+    if (!status) {
+      status = field;
+      return;
+    }
+    const code = status[0];
+    if ((code === "R" || code === "C") && oldPath === undefined) {
+      oldPath = field;
+      return;
+    }
+    if (field) {
       changes.push({
-        path: file,
-        status: "U",
-        isNew: true,
-        isDeleted: false,
-        isUntracked: true,
+        path: field,
+        ...(oldPath ? { oldPath } : {}),
+        status,
+        isNew: code === "A",
+        isDeleted: code === "D",
       });
     }
-  }
+    status = "";
+    oldPath = undefined;
+  });
+}
 
-  // Deduplicate by path (prefer tracked status over untracked marker if both appear).
-  const byPath = new Map<string, CheckoutFileChange>();
+export function createUntrackedCheckoutFields(changes: CheckoutFileChange[]) {
+  return createGitOutputFields("\0", (path) => {
+    if (path) changes.push({ path, status: "U", isNew: true, isDeleted: false, isUntracked: true });
+  });
+}
+
+export function parseCheckoutFileChanges(nameStatus: string): CheckoutFileChange[] {
+  const changes: CheckoutFileChange[] = [];
+  createTrackedCheckoutFields(changes).finish(nameStatus);
+  return changes;
+}
+
+export function addUntrackedCheckoutFiles(changes: CheckoutFileChange[], output: string): void {
+  createUntrackedCheckoutFields(changes).finish(output);
+}
+
+export function sortAndDeduplicateCheckoutChanges(
+  changes: CheckoutFileChange[],
+): CheckoutFileChange[] {
+  changes.sort((a, b) => {
+    if (a.path === b.path) return 0;
+    return a.path < b.path ? -1 : 1;
+  });
+  // Git's tracked changes were appended first, and the stable sort keeps them first on ties.
+  let unique = 0;
   for (const change of changes) {
-    const existing = byPath.get(change.path);
-    if (!existing) {
-      byPath.set(change.path, change);
-      continue;
-    }
-    if (existing.isUntracked && !change.isUntracked) {
-      byPath.set(change.path, change);
-    }
+    if (unique === 0 || changes[unique - 1]!.path !== change.path) changes[unique++] = change;
   }
-  return Array.from(byPath.values());
+  changes.length = unique;
+  return changes;
 }
 
 async function tryResolveMergeBase(cwd: string, baseRef: string): Promise<string | null> {
@@ -856,11 +1163,12 @@ async function getTrackedDiffTexts(input: {
   );
   const files = new Map<string, { path: string; text: string; truncated: boolean }>();
   if (!result.truncated) {
+    const requestedPaths = new Set(input.paths);
     for (const text of result.stdout.split(/(?=^diff --git )/m).filter(Boolean)) {
       // Only identify the file here. Oversized bodies must not reach the parser.
       const hunkStart = text.indexOf("\n@@ ");
       const file = parseDiff(hunkStart < 0 ? text : text.slice(0, hunkStart))[0];
-      if (!file || !input.paths.includes(file.path)) break;
+      if (!file || !requestedPaths.has(file.path)) break;
       files.set(file.path, {
         path: file.path,
         text,
@@ -3041,61 +3349,50 @@ function appendStructuredFile(
 }
 const UNTRACKED_BINARY_SNIFF_BYTES = 16 * 1024;
 
-async function isLikelyBinaryFile(absolutePath: string): Promise<boolean> {
+async function readUntrackedPrefix(absolutePath: string): Promise<Buffer> {
   const handle = await openFile(absolutePath, "r");
   try {
     const buffer = Buffer.allocUnsafe(UNTRACKED_BINARY_SNIFF_BYTES);
     const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
-    if (bytesRead === 0) {
-      return false;
-    }
-
-    let suspicious = 0;
-    for (let i = 0; i < bytesRead; i += 1) {
-      const byte = buffer[i];
-      if (byte === 0) {
-        return true;
-      }
-      // Treat control bytes as suspicious while allowing common whitespace.
-      if (byte < 7 || (byte > 14 && byte < 32) || byte === 127) {
-        suspicious += 1;
-      }
-    }
-
-    return suspicious / bytesRead > 0.3;
+    return buffer.subarray(0, bytesRead);
   } finally {
     await handle.close();
   }
 }
 
+function isLikelyBinaryPrefix(prefix: Buffer): boolean {
+  let suspicious = 0;
+  for (const byte of prefix) {
+    if (byte === 0) return true;
+    // Treat control bytes as suspicious while allowing common whitespace.
+    if (byte < 7 || (byte > 14 && byte < 32) || byte === 127) suspicious++;
+  }
+  return suspicious > prefix.length * 0.3;
+}
+
 export async function inspectUntrackedFile(
   cwd: string,
   relativePath: string,
-): Promise<{ stat: FileStat; truncated: boolean }> {
+  knownFileSize?: number,
+): Promise<{ stat: FileStat; truncated: boolean; content?: Buffer }> {
   const absolutePath = resolve(cwd, relativePath);
-  const metadata = await statFile(absolutePath);
-
-  if (!metadata.isFile()) {
-    return { stat: null, truncated: false };
+  let size = knownFileSize;
+  if (size === undefined) {
+    const metadata = await statFile(absolutePath);
+    if (!metadata.isFile()) return { stat: null, truncated: false };
+    size = metadata.size;
   }
-
-  if (await isLikelyBinaryFile(absolutePath)) {
-    return {
-      stat: { additions: 0, deletions: 0, isBinary: true },
-      truncated: false,
-    };
-  }
-
-  if (metadata.size > PER_FILE_DIFF_MAX_BYTES) {
-    return {
-      stat: { additions: 0, deletions: 0, isBinary: false },
-      truncated: true,
-    };
-  }
-
+  const prefix = await readUntrackedPrefix(absolutePath);
+  const isBinary = isLikelyBinaryPrefix(prefix);
+  const truncated = !isBinary && size > PER_FILE_DIFF_MAX_BYTES;
   return {
-    stat: { additions: 0, deletions: 0, isBinary: false },
-    truncated: false,
+    stat: { additions: 0, deletions: 0, isBinary },
+    truncated,
+    // A short prefix matching the stat size reached EOF and can serve as the full text.
+    ...(knownFileSize !== undefined &&
+      !isBinary &&
+      prefix.length === size &&
+      size < UNTRACKED_BINARY_SNIFF_BYTES && { content: prefix }),
   };
 }
 
@@ -3723,7 +4020,11 @@ function parseCheckoutShortstat(text: string): CheckoutShortstat | null {
     deletions = Number.parseInt(delMatch[1], 10);
   }
 
-  if (additions === 0 && deletions === 0) {
+  if (
+    !Number.isSafeInteger(additions) ||
+    !Number.isSafeInteger(deletions) ||
+    (additions === 0 && deletions === 0)
+  ) {
     return null;
   }
 
@@ -3731,6 +4032,9 @@ function parseCheckoutShortstat(text: string): CheckoutShortstat | null {
 }
 
 const UNTRACKED_SHORTSTAT_MAX_FILES = 500;
+// 500 files run stat+sniff+read sequentially before; bound concurrency so a
+// large untracked tree cannot open hundreds of handles at once.
+const UNTRACKED_ADDITIONS_CONCURRENCY = 16;
 
 async function countUntrackedAdditions(
   cwd: string,
@@ -3745,23 +4049,30 @@ async function countUntrackedAdditions(
         envOverlay: READ_ONLY_GIT_ENV,
       },
     );
-    const files = stdout.split("\0").filter(Boolean);
+    const files = stdout.split("\0").filter(Boolean).slice(0, UNTRACKED_SHORTSTAT_MAX_FILES);
 
     let additions = 0;
-    for (const file of files.slice(0, UNTRACKED_SHORTSTAT_MAX_FILES)) {
-      const absolutePath = resolve(cwd, file);
-      try {
-        const metadata = await statFile(absolutePath);
-        if (metadata.size > PER_FILE_DIFF_MAX_BYTES) continue;
-        if (await isLikelyBinaryFile(absolutePath)) continue;
-        const content = await readFile(absolutePath, "utf-8");
-        if (content.length === 0) continue;
-        const normalized = content.replace(/\r\n/g, "\n");
-        const lineCount = normalized.split("\n").length;
-        additions += normalized.endsWith("\n") ? lineCount - 1 : lineCount;
-      } catch {
-        // Skip unreadable files.
-      }
+    for (let start = 0; start < files.length; start += UNTRACKED_ADDITIONS_CONCURRENCY) {
+      const batch = files.slice(start, start + UNTRACKED_ADDITIONS_CONCURRENCY);
+      const counts = await Promise.all(
+        batch.map(async (file) => {
+          const absolutePath = resolve(cwd, file);
+          try {
+            const metadata = await statFile(absolutePath);
+            if (metadata.size > PER_FILE_DIFF_MAX_BYTES) return 0;
+            if (isLikelyBinaryPrefix(await readUntrackedPrefix(absolutePath))) return 0;
+            const content = await readFile(absolutePath, "utf-8");
+            if (content.length === 0) return 0;
+            const normalized = content.replace(/\r\n/g, "\n");
+            const lineCount = normalized.split("\n").length;
+            return normalized.endsWith("\n") ? lineCount - 1 : lineCount;
+          } catch {
+            // Skip unreadable files.
+            return 0;
+          }
+        }),
+      );
+      for (const count of counts) additions += count;
     }
     return { additions, complete: true };
   } catch (error) {
@@ -4032,7 +4343,10 @@ function getOrLoadCheckoutShortstat(
       return entry;
     })
     .finally(() => {
-      shortstatInFlight.delete(cacheKey);
+      // A force reload may have replaced this entry while this load ran.
+      if (shortstatInFlight.get(cacheKey) === load) {
+        shortstatInFlight.delete(cacheKey);
+      }
     });
 
   shortstatInFlight.set(cacheKey, load);
@@ -4725,21 +5039,36 @@ export async function prepareAllChangesIndex(cwd: string, baseRef: string) {
   });
   const paths = untracked.stdout.split("\0").filter(Boolean);
   if (paths.length === 0) return null;
-  let entries = "";
-  for (let start = 0; start < paths.length; start += TRACKED_DIFF_BATCH_SIZE) {
-    const result = await runGitWithLiteralPaths(
-      ["ls-tree", "-r", "-z", baseRef],
-      paths.slice(start, start + TRACKED_DIFF_BATCH_SIZE),
-      { cwd, envOverlay: READ_ONLY_GIT_ENV },
-    );
-    entries += result.stdout;
+  const entries: string[] = [];
+  let batch: string[] = [];
+  let argumentBytes = 0;
+  const readBatch = async () => {
+    const result = await runGitWithLiteralPaths(["ls-tree", "-r", "-z", baseRef], batch, {
+      cwd,
+      envOverlay: READ_ONLY_GIT_ENV,
+    });
+    if (result.truncated) throw new Error("Git tree lookup exceeded the output budget");
+    entries.push(result.stdout);
+    batch = [];
+    argumentBytes = 0;
+  };
+  // Leave room for the executable, fixed arguments and Windows command-line quoting.
+  const maxArgumentBytes = 24 * 1024;
+  for (const path of paths) {
+    const pathspec = `:(literal)${path}`;
+    const bytes = 2 * Buffer.byteLength(pathspec) + 3;
+    if (batch.length && argumentBytes + bytes > maxArgumentBytes) await readBatch();
+    batch.push(path);
+    argumentBytes += bytes;
   }
-  if (!entries) return null;
+  if (batch.length) await readBatch();
+  const indexEntries = entries.join("");
+  if (!indexEntries) return null;
   const snapshot = await snapshotComparisonIndex(cwd);
   try {
     await runGitCommand(["update-index", "-z", "--index-info"], {
       cwd,
-      input: entries,
+      input: indexEntries,
       envOverlay: { ...READ_ONLY_GIT_ENV, GIT_INDEX_FILE: snapshot.indexFile },
     });
     return snapshot;
@@ -4833,11 +5162,6 @@ async function readCheckoutDiff(
     effectiveRefsForDiff = { ...refsForDiff, baseRef: EMPTY_TREE_OBJECT_ID };
     changes = await listCheckoutFileChanges(cwd, effectiveRefsForDiff, ignoreWhitespace);
   }
-  changes.sort((a, b) => {
-    if (a.path === b.path) return 0;
-    return a.path < b.path ? -1 : 1;
-  });
-
   const structured = createStructuredDiffAccumulator();
   let diffText = "";
   let diffBytes = 0;
@@ -5750,7 +6074,10 @@ export async function getPullRequestStatus(
       throw error;
     })
     .finally(() => {
-      pullRequestStatusInFlight.delete(cacheKey);
+      // A force reload may have replaced this entry while this lookup ran.
+      if (pullRequestStatusInFlight.get(cacheKey) === lookup) {
+        pullRequestStatusInFlight.delete(cacheKey);
+      }
     });
 
   pullRequestStatusInFlight.set(cacheKey, lookup);

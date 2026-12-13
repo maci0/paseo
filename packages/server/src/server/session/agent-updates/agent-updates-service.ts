@@ -17,7 +17,7 @@ import { resolveEffectiveThinkingOptionId, toAgentPayload } from "../../agent/ag
 import type { PersistedWorkspaceRecord } from "../../workspace-registry.js";
 
 type AgentUpdatePayload = Extract<SessionOutboundMessage, { type: "agent_update" }>["payload"];
-type AgentUpdatesFilter = NonNullable<
+export type AgentUpdatesFilter = NonNullable<
   Extract<SessionInboundMessage, { type: "fetch_agents_request" }>["filter"]
 >;
 
@@ -106,8 +106,28 @@ export interface AgentUpdatesServiceDeps {
   logger: pino.Logger;
 }
 
+type AgentFilterFields = Pick<
+  AgentSnapshotPayload,
+  "labels" | "internal" | "archivedAt" | "status"
+> &
+  Partial<
+    Pick<
+      AgentSnapshotPayload,
+      | "effectiveThinkingOptionId"
+      | "runtimeInfo"
+      | "thinkingOptionId"
+      | "requiresAttention"
+      | "workspaceId"
+      | "cwd"
+      | "id"
+      | "provider"
+      | "title"
+      | "model"
+    >
+  >;
+
 function agentThinkingOptionMatchesFilter(
-  agent: AgentSnapshotPayload,
+  agent: AgentFilterFields,
   filter: AgentUpdatesFilter,
 ): boolean {
   if (filter.thinkingOptionId === undefined) {
@@ -126,15 +146,12 @@ function agentThinkingOptionMatchesFilter(
 }
 
 function matchesAgentStructuralFilter(
-  agent: AgentSnapshotPayload,
+  agent: AgentFilterFields,
   project: ProjectPlacementPayload | null,
   filter: AgentUpdatesFilter,
 ): boolean {
-  if (filter.statuses && filter.statuses.length > 0) {
-    const statuses = new Set(filter.statuses);
-    if (!statuses.has(agent.status)) {
-      return false;
-    }
+  if (filter.statuses?.length && !filter.statuses.includes(agent.status)) {
+    return false;
   }
 
   if (typeof filter.requiresAttention === "boolean") {
@@ -144,17 +161,19 @@ function matchesAgentStructuralFilter(
     }
   }
 
-  if (filter.projectKeys && filter.projectKeys.length > 0) {
-    const projectKeys = new Set(filter.projectKeys.filter((item) => item.trim().length > 0));
-    if (projectKeys.size > 0 && (!project || !projectKeys.has(project.projectKey))) {
-      return false;
-    }
+  const { projectKeys } = filter;
+  if (!projectKeys?.length) return true;
+  let hasProjectConstraint = false;
+  for (const key of projectKeys) {
+    if (!key.trim()) continue;
+    if (project && key === project.projectKey) return true;
+    hasProjectConstraint = true;
   }
-  return true;
+  return !hasProjectConstraint;
 }
 
 function matchesAgentDiscoveryFilter(
-  agent: AgentSnapshotPayload,
+  agent: AgentFilterFields,
   project: ProjectPlacementPayload | null,
   filter: AgentUpdatesFilter,
   workspace?: PersistedWorkspaceRecord | null,
@@ -162,12 +181,17 @@ function matchesAgentDiscoveryFilter(
   if (filter.workspaceId?.trim() && agent.workspaceId !== filter.workspaceId.trim()) {
     return false;
   }
-  if (filter.cwd?.trim() && !matchesAgentCwd(filter.cwd, agent.cwd)) {
+  if (filter.cwd?.trim() && (!agent.cwd || !matchesAgentCwd(filter.cwd, agent.cwd))) {
     return false;
   }
   if (
     filter.query?.trim() &&
-    !agentQueryMatchClass(filter.query, agent, project, workspace ?? undefined)
+    !agentQueryMatchClass(
+      filter.query,
+      agent as AgentSnapshotPayload,
+      project,
+      workspace ?? undefined,
+    )
   ) {
     return false;
   }
@@ -175,18 +199,20 @@ function matchesAgentDiscoveryFilter(
     return false;
   }
   if (filter.labels) {
-    const matchesLabels = Object.entries(filter.labels).every(
-      ([key, value]) => agent.labels[key] === value,
-    );
-    if (!matchesLabels) {
-      return false;
+    for (const key in filter.labels) {
+      if (Object.hasOwn(filter.labels, key) && agent.labels[key] !== filter.labels[key]) {
+        return false;
+      }
     }
   }
   return true;
 }
 
 /** `archivedOnly` implies `includeArchived`, for subscriptions as for listings. */
-function matchesArchiveState(agent: AgentSnapshotPayload, filter?: AgentUpdatesFilter): boolean {
+function matchesArchiveState(
+  agent: Pick<AgentFilterFields, "archivedAt">,
+  filter?: AgentUpdatesFilter,
+): boolean {
   if (filter?.archivedOnly) {
     return Boolean(agent.archivedAt);
   }
@@ -199,7 +225,7 @@ function matchesArchiveState(agent: AgentSnapshotPayload, filter?: AgentUpdatesF
  * `fetch_agents` filter?
  */
 export function matchesAgentUpdatesFilter(input: {
-  agent: AgentSnapshotPayload;
+  agent: AgentFilterFields;
   project: ProjectPlacementPayload | null;
   workspace?: PersistedWorkspaceRecord | null;
   filter?: AgentUpdatesFilter;

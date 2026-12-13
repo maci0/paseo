@@ -69,6 +69,10 @@ class LRUCache<K, V> {
   }
 }
 
+function tokenizationCacheKey(code: string, filename: string): string {
+  return `${filename.length}:${filename}${code}`;
+}
+
 function toKeyedLine(tokens: HighlightToken[], lineIndex: number): KeyedLine {
   return {
     key: `line-${lineIndex}`,
@@ -91,6 +95,7 @@ export function createHighlightEngineLoader(
   let pendingLoad: Promise<HighlightEngine | null> | null = null;
   const listeners = new Set<() => void>();
   const tokenizationCache = new LRUCache<string, HighlightToken[][]>(MAX_CACHE_ENTRIES);
+  const keyedLinesCache = new LRUCache<string, KeyedLine[]>(MAX_CACHE_ENTRIES);
 
   function isReady(): boolean {
     return engine !== null;
@@ -134,7 +139,7 @@ export function createHighlightEngineLoader(
   function tokenizeToLines(code: string, filename: string | null): HighlightToken[][] | null {
     if (!engine || !filename) return null;
     if (code.length > MAX_HIGHLIGHT_CHARS) return null;
-    const cacheKey = `${filename.length}:${filename}${code}`;
+    const cacheKey = tokenizationCacheKey(code, filename);
     const cached = tokenizationCache.get(cacheKey);
     if (cached) return cached;
     const lines = engine.highlightCode(code, filename);
@@ -143,8 +148,15 @@ export function createHighlightEngineLoader(
   }
 
   function highlightToKeyedLines(code: string, filename: string | null): KeyedLine[] | null {
+    if (!engine || !filename || code.length > MAX_HIGHLIGHT_CHARS) return null;
+    const cacheKey = tokenizationCacheKey(code, filename);
+    const cached = keyedLinesCache.get(cacheKey);
+    if (cached) return cached;
     const lines = tokenizeToLines(code, filename);
-    return lines ? lines.map(toKeyedLine) : null;
+    if (!lines) return null;
+    const keyed = lines.map(toKeyedLine);
+    keyedLinesCache.set(cacheKey, keyed);
+    return keyed;
   }
 
   return {
@@ -210,3 +222,4 @@ export function useKeyedHighlightedLines(
 export const getHighlightEngine = defaultHighlightLoader.getEngine;
 export const ensureHighlightEngineLoaded = defaultHighlightLoader.ensureLoaded;
 export const tokenizeToLines = defaultHighlightLoader.tokenizeToLines;
+export const highlightToKeyedLines = defaultHighlightLoader.highlightToKeyedLines;

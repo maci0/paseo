@@ -1,5 +1,5 @@
 import type { AgentAddress } from "@getpaseo/protocol/addresses";
-import { getParentAddressFromLabels } from "@getpaseo/protocol/agent-labels";
+import { managedSubagentIds } from "./managed-index";
 import { useEffect, useMemo } from "react";
 import { usePendingArchiveAgentKeys } from "@/hooks/use-archive-agent";
 import equal from "fast-deep-equal";
@@ -85,17 +85,10 @@ export function selectSubagentsForParent(
 ): SubagentRow[] {
   const rows: SubagentRow[] = [];
   for (const [serverId, session] of Object.entries(state.sessions)) {
-    for (const agent of session.agents.values()) {
-      const parent = getParentAddressFromLabels(agent.labels, serverId);
-      if (
-        agent.archivedAt ||
-        agent.background ||
-        pendingArchiveIds.has(`${serverId}:${agent.id}`) ||
-        parent?.serverId !== params.serverId ||
-        parent.agentId !== params.parentAgentId
-      )
-        continue;
-      rows.push(toSubagentRow(agent));
+    const ids = managedSubagentIds(session.agents, serverId, params.serverId, params.parentAgentId);
+    for (const id of ids ?? []) {
+      const agent = session.agents.get(id)!;
+      if (!pendingArchiveIds.has(`${serverId}:${agent.id}`)) rows.push(toSubagentRow(agent));
     }
   }
 
@@ -151,13 +144,11 @@ export function selectProviderSubagentsForParent(
   if (params.providerParentSubagentId && !nestingSupported) return EMPTY_PROVIDER_SUBAGENT_ROWS;
   const rows: ProviderSubagentRow[] = [];
   const prefix = `${params.serverId}\0${params.parentAgentId}\0`;
-  for (const [key, subagent] of state.descriptors) {
-    if (
-      !key.startsWith(prefix) ||
-      subagent.archivedAt != null ||
-      state.pendingArchivedIds.has(key) ||
-      state.hiddenFromTrack.has(key)
-    ) {
+  const bucket = state.descriptors.get(prefix);
+  if (!bucket) return EMPTY_PROVIDER_SUBAGENT_ROWS;
+  const hidden = state.hiddenFromTrack.get(prefix);
+  for (const [key, subagent] of bucket) {
+    if (subagent.archivedAt != null || state.pendingArchivedIds.has(key) || hidden?.has(key)) {
       continue;
     }
     if (

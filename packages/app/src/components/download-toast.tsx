@@ -15,7 +15,8 @@ const AUTO_DISMISS_DELAY = 3000;
 function getDownloadStatusText(download: Download, t: TFunction): string {
   if (download.status === "downloading") {
     if (download.progress) {
-      return `${Math.round(download.progress.percent * 100)}% · ${formatSpeed(download.progress.speed)} · ${formatEta(download.progress.eta)}`;
+      const percent = Math.max(0, Math.min(100, Math.round(download.progress.percent * 100)));
+      return `${Number.isFinite(percent) ? percent : 0}% · ${formatSpeed(download.progress.speed)} · ${formatEta(download.progress.eta)}`;
     }
     return t("common.states.starting");
   }
@@ -102,7 +103,8 @@ export function DownloadToast() {
 }
 
 function ProgressFill({ percent }: { percent: number }) {
-  const width: `${number}%` = `${Math.round(percent * 100)}%`;
+  const clamped = Number.isNaN(percent) ? 0 : Math.max(0, Math.min(100, percent));
+  const width: `${number}%` = `${Math.round(clamped * 100)}%`;
   const fillStyle = useMemo(() => [styles.progressFill, { width }], [width]);
   return <View style={fillStyle} />;
 }

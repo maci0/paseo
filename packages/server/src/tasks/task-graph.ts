@@ -9,7 +9,13 @@ export interface TaskGraph {
   doneTaskIds: Set<string>;
 }
 
-type TaskGraphStore = Pick<TaskStore, "list" | "get" | "getDescendants">;
+type TaskGraphStore = Pick<TaskStore, "list" | "get">;
+
+const createdCollator = new Intl.Collator();
+
+export function compareCreated(a: string, b: string): number {
+  return a === b ? 0 : createdCollator.compare(a, b);
+}
 
 export function sortByPriorityThenCreated(a: Task, b: Task): number {
   if (a.priority !== undefined && b.priority === undefined) return -1;
@@ -17,7 +23,7 @@ export function sortByPriorityThenCreated(a: Task, b: Task): number {
   if (a.priority !== undefined && b.priority !== undefined) {
     if (a.priority !== b.priority) return a.priority - b.priority;
   }
-  return a.created.localeCompare(b.created);
+  return compareCreated(a.created, b.created);
 }
 
 export function buildTaskMap(tasks: Task[]): Map<string, Task> {
@@ -82,16 +88,39 @@ export async function loadScopedTaskGraph(
   scopeId?: string,
 ): Promise<TaskGraph> {
   const allTasks = await store.list();
-  const candidates = await loadScopedCandidates(store, allTasks, scopeId);
+  const taskMap = buildTaskMap(allTasks);
+  const childrenMap = buildChildrenMap(allTasks);
+  const candidates = scopeId ? scopedCandidates(taskMap, childrenMap, scopeId) : allTasks;
 
   return {
     allTasks,
     candidates,
-    taskMap: buildTaskMap(allTasks),
-    childrenMap: buildChildrenMap(allTasks),
+    taskMap,
+    childrenMap,
     candidateIds: new Set(candidates.map((task) => task.id)),
     doneTaskIds: new Set(allTasks.filter((task) => task.status === "done").map((task) => task.id)),
   };
+}
+
+function scopedCandidates(
+  taskMap: Map<string, Task>,
+  childrenMap: Map<string, Task[]>,
+  scopeId: string,
+): Task[] {
+  const scopeTask = taskMap.get(scopeId);
+  if (!scopeTask) return [];
+  const candidates = [scopeTask];
+  const visited = new Set<string>([scopeId]);
+  const traverse = (parentId: string): void => {
+    for (const child of childrenMap.get(parentId) ?? []) {
+      if (visited.has(child.id)) continue;
+      visited.add(child.id);
+      candidates.push(child);
+      traverse(child.id);
+    }
+  };
+  traverse(scopeId);
+  return candidates;
 }
 
 function areTaskDepsDone(graph: TaskGraph, task: Task, completedTaskIds: Set<string>): boolean {
@@ -114,18 +143,4 @@ function areTaskChildrenDone(
     }
     return completedTaskIds.has(child.id);
   });
-}
-
-async function loadScopedCandidates(
-  store: TaskGraphStore,
-  allTasks: Task[],
-  scopeId?: string,
-): Promise<Task[]> {
-  if (!scopeId) {
-    return allTasks;
-  }
-
-  const scopeTask = await store.get(scopeId);
-  const descendants = await store.getDescendants(scopeId);
-  return scopeTask ? [scopeTask, ...descendants] : descendants;
 }

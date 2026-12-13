@@ -241,7 +241,6 @@ function WorkspaceTabRail({ label, isActive }: { label: string; isActive: boolea
         ownsKeyboardShortcuts={false}
         tabs={items}
         workspace={workspace}
-        setHoveredCloseTabKey={setHoveredCloseTabKey}
         onNavigateTab={commands.tabs.reveal}
         onCloseTab={commands.tabs.close}
         onCopyResumeCommand={NOOP}

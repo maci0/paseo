@@ -1,11 +1,11 @@
 import { pluginOverviewUrl } from "@getpaseo/protocol/plugin-overview";
-import { classifyAssistantFileLink } from "@/assistant-file-links";
+import { classifyAssistantFileLink } from "@/assistant-file-links/parse";
 import { ASSISTANT_FILE_EXTENSIONS } from "@/assistant-file-links/extensions";
 import { CELL_LINE_BREAK, normalizeMarkdownHtml } from "./html";
 import { adaptMarkdownMath, isOffsetInRanges } from "./math";
 import { gfmTable } from "micromark-extension-gfm-table";
 import { gfmTableFromMarkdown } from "mdast-util-gfm-table";
-import type { AssistantFileLinkSource } from "@/assistant-file-links";
+import type { AssistantFileLinkSource } from "@/assistant-file-links/resolver";
 import { decodeString } from "micromark-util-decode-string";
 import { fromMarkdown } from "mdast-util-from-markdown";
 import type { Link, Nodes, Paragraph, PhrasingContent, Root } from "mdast";
@@ -97,6 +97,7 @@ const URL_GROUP = String.raw`\(${URL_CHARACTER}*\)`;
 const BARE_URL = String.raw`https?://(?:${URL_CHARACTER}|${URL_GROUP})*(?:[^\s<>()"'\x60.,;:!?${URL_BOUNDARY}]|${URL_GROUP})`;
 
 const TEXT_PATTERN = createTextPattern(PROSE_PATH);
+const FORGE_REFERENCE_PATTERN_CACHE_MAX = 128;
 // One entry per distinct workspace forge remote; reuse keeps the engine's regex identity stable.
 const textPatternsByForgeReference = new Map<string, RegExp>();
 function textPattern(forgeReferencePattern?: string): RegExp {
@@ -104,6 +105,9 @@ function textPattern(forgeReferencePattern?: string): RegExp {
   let pattern = textPatternsByForgeReference.get(forgeReferencePattern);
   if (!pattern) {
     pattern = createTextPattern(PROSE_PATH, forgeReferencePattern);
+    if (textPatternsByForgeReference.size >= FORGE_REFERENCE_PATTERN_CACHE_MAX) {
+      textPatternsByForgeReference.clear();
+    }
     textPatternsByForgeReference.set(forgeReferencePattern, pattern);
   }
   return pattern;
@@ -121,6 +125,9 @@ function httpsTextPattern(forgeReferencePattern?: string): RegExp {
   let pattern = httpsTextPatternsByForgeReference.get(forgeReferencePattern);
   if (!pattern) {
     pattern = new RegExp(String.raw`(?:${HTTPS_BARE_URL}|${forgeReferencePattern})`, "g");
+    if (httpsTextPatternsByForgeReference.size >= FORGE_REFERENCE_PATTERN_CACHE_MAX) {
+      httpsTextPatternsByForgeReference.clear();
+    }
     httpsTextPatternsByForgeReference.set(forgeReferencePattern, pattern);
   }
   return pattern;
@@ -128,18 +135,35 @@ function httpsTextPattern(forgeReferencePattern?: string): RegExp {
 
 export type MarkdownDestinations = "host" | "https";
 
+const INLINE_CODE_PATTERN_CACHE_MAX = 128;
+const inlineCodePatterns = new Map<string, RegExp>();
+const EMPTY_INLINE_CODE_PATTERN = /^(?:https?:\/\/[^\s<>]+)$/;
+
+function inlineCodePattern(inlineCodePaths: ReadonlySet<string>): RegExp {
+  if (inlineCodePaths.size === 0) return EMPTY_INLINE_CODE_PATTERN;
+  // Sorted join: same path set from a growing streaming source hits one entry.
+  const key = [...inlineCodePaths].sort().join("\u0000");
+  let pattern = inlineCodePatterns.get(key);
+  if (!pattern) {
+    const alternatives = key
+      .split("\u0000")
+      .map((path) => path.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+    pattern = new RegExp(String.raw`^(?:https?://[^\s<>]+|${alternatives.join("|")})$`);
+    if (inlineCodePatterns.size >= INLINE_CODE_PATTERN_CACHE_MAX) {
+      inlineCodePatterns.clear();
+    }
+    inlineCodePatterns.set(key, pattern);
+  }
+  return pattern;
+}
+
 function linkMetadata(inlineCodePaths: ReadonlySet<string>, forgeReferencePattern?: string) {
   // The engine accepts regexes on both platforms. Classify complete code spans
   // first, then pass literal matches rather than maintaining a second path grammar.
-  const alternatives = [...inlineCodePaths].map((path) =>
-    path.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"),
-  );
   return {
     linkRecognition: {
       text: textPattern(forgeReferencePattern),
-      inlineCode: new RegExp(
-        String.raw`^(?:https?://[^\s<>]+${alternatives.length ? `|${alternatives.join("|")}` : ""})$`,
-      ),
+      inlineCode: inlineCodePattern(inlineCodePaths),
     },
     linkSource: markdownLinkSource,
   };
@@ -263,7 +287,7 @@ export function prepareMarkdownSource(
         collectInlineCodePaths(source, workspaceRoot, options.commandNames),
         options.forgeReferencePattern,
       );
-  const edits: { start: number; end: number; text: string }[] = [];
+  const edits: MarkdownSourceEdit[] = [];
   if (
     !source.includes("![") &&
     !source.includes("||") &&
@@ -276,6 +300,27 @@ export function prepareMarkdownSource(
     !(httpsOnly && /\]|<[a-z]+:/i.test(source))
   ) {
     return { images, ...metadata, render: () => source };
+  }
+
+  let mathCursor = 0;
+  function isInMath(offset: number): boolean {
+    if (mathRanges.length === 0) return false;
+    if (mathCursor < mathRanges.length) {
+      const range = mathRanges[mathCursor];
+      if (offset >= range.start) {
+        if (offset < range.end) return true;
+        while (mathCursor < mathRanges.length && offset >= mathRanges[mathCursor].end) {
+          mathCursor++;
+        }
+        return mathCursor < mathRanges.length && offset >= mathRanges[mathCursor].start;
+      }
+      if (mathCursor === 0 || offset >= mathRanges[mathCursor - 1].end) {
+        return false;
+      }
+    } else if (offset >= mathRanges[mathRanges.length - 1].end) {
+      return false;
+    }
+    return isOffsetInRanges(offset, mathRanges);
   }
 
   const definitions = new Map<string, { url: string; title?: string | null }>();
@@ -378,7 +423,7 @@ export function prepareMarkdownSource(
     // delimiters. Spaces keep empty GFM cells empty without producing spoilers.
     const row = source.slice(start, end);
     for (const match of row.matchAll(/(?<!\\)\|(?=\|)/g)) {
-      if (isOffsetInRanges(start + match.index, mathRanges)) continue;
+      if (isInMath(start + match.index)) continue;
       edits.push({ start: start + match.index + 1, end: start + match.index + 1, text: " " });
     }
   }
@@ -387,7 +432,7 @@ export function prepareMarkdownSource(
     const text = slice.replace(
       /(?<!\\)(?:((?:&(?:#(?:[xX][\da-fA-F]+|\d+)|[a-zA-Z][a-zA-Z\d]+);)+)|\|\|)/g,
       (match, entities: string | undefined, offset: number) => {
-        if (isOffsetInRanges(start + offset, mathRanges)) return match;
+        if (isInMath(start + offset)) return match;
         if (entities) {
           const decoded = escapeMarkdownText(decodeString(entities));
           return inTableCell ? decoded.replace(/\r\n?|\n/g, CELL_LINE_BREAK) : decoded;
@@ -402,23 +447,25 @@ export function prepareMarkdownSource(
     if (position?.start.offset !== undefined && position.end.offset !== undefined) {
       const start = position.start.offset;
       const end = position.end.offset;
-      if (node.type === "paragraph") splitStandaloneImages(node, start, end);
-      if (node.type === "table") adaptTableHeaderGap(start, previous, position.start.line);
-      if (!isOffsetInRanges(start, mathRanges)) {
-        if (httpsOnly) {
-          dropUnsafeDestination(node, start, end);
-        } else if (node.type === "link") {
-          const title = workspaceHoverTitle(node, source.slice(start, end), workspaceRoot);
-          if (title !== null)
-            edits.push({ start: end - 1, end: end - 1, text: ` ${JSON.stringify(title)}` });
+      if (node.type === "paragraph") {
+        splitStandaloneImages(node, start, end);
+      } else if (node.type === "table") {
+        adaptTableHeaderGap(start, previous, position.start.line);
+      } else if (node.type === "tableRow") {
+        adaptTableRow(start, end);
+      } else if (node.type === "image" || node.type === "imageReference") {
+        if (!isInMath(start)) collectImage(node, start, end);
+        return;
+      } else if (node.type === "text") {
+        adaptTextNode(start, end, inTableCell);
+      } else if (httpsOnly && (node.type === "link" || node.type === "linkReference")) {
+        if (!isInMath(start)) dropUnsafeDestination(node, start, end);
+      } else if (!httpsOnly && node.type === "link" && !isInMath(start)) {
+        const title = workspaceHoverTitle(node, source.slice(start, end), workspaceRoot);
+        if (title !== null) {
+          edits.push({ start: end - 1, end: end - 1, text: ` ${JSON.stringify(title)}` });
         }
       }
-      if (node.type === "tableRow") adaptTableRow(start, end);
-      if (node.type === "image" || node.type === "imageReference") {
-        if (!isOffsetInRanges(start, mathRanges)) collectImage(node, start, end);
-        return;
-      }
-      if (node.type === "text") adaptTextNode(start, end, inTableCell);
     }
     if ("children" in node)
       node.children.forEach((child, index) =>
@@ -434,13 +481,14 @@ export function prepareMarkdownSource(
       unavailableImages: ReadonlySet<string> = new Set(),
       pendingImages: ReadonlySet<string> = new Set(),
     ) {
-      const replacements = [...edits];
+      let replacements: MarkdownSourceEdit[] | null = null;
       for (const image of images) {
         const unavailable = unavailableImages.has(image.source);
         const pending = pendingImages.has(image.source);
         if (!unavailable && !pending && /^(https?:|data:|blob:)/i.test(image.source)) continue;
         let url = unavailable ? undefined : urls.get(image.source);
         if (pending && !unavailable) url = PENDING_MARKDOWN_IMAGE;
+        replacements ??= edits.slice();
         replacements.push({
           start: image.start,
           end: image.end,
@@ -449,13 +497,80 @@ export function prepareMarkdownSource(
             : escapeMarkdownText(image.alt),
         });
       }
-      let result = source;
-      for (const edit of replacements.sort((a, b) => b.start - a.start)) {
-        result = result.slice(0, edit.start) + edit.text + result.slice(edit.end);
-      }
-      return result;
+      return applyMarkdownEdits(source, replacements ?? edits);
     },
   };
+}
+
+export interface MarkdownSourceEdit {
+  start: number;
+  end: number;
+  text: string;
+}
+
+/**
+ * Apply source edits in O(L + E) when already sorted or O(L + E log E) when unsorted,
+ * falling back to exact descending application only if edits overlap or share a start offset.
+ */
+export function applyMarkdownEdits(source: string, edits: readonly MarkdownSourceEdit[]): string {
+  const count = edits.length;
+  if (count === 0) return source;
+  if (count === 1) {
+    const edit = edits[0];
+    return source.slice(0, edit.start) + edit.text + source.slice(edit.end);
+  }
+
+  let ordered: readonly MarkdownSourceEdit[] = edits;
+  let sorted = true;
+  let hasOverlap = false;
+  for (let i = 1; i < count; i++) {
+    const prev = edits[i - 1];
+    const curr = edits[i];
+    if (curr.start < prev.start) {
+      sorted = false;
+      break;
+    }
+    if (curr.start < prev.end || curr.start === prev.start) {
+      hasOverlap = true;
+    }
+  }
+
+  if (!sorted) {
+    const copy = edits.slice();
+    copy.sort((a, b) => a.start - b.start);
+    ordered = copy;
+    hasOverlap = false;
+    for (let i = 1; i < count; i++) {
+      const prev = copy[i - 1];
+      const curr = copy[i];
+      if (curr.start < prev.end || curr.start === prev.start) {
+        hasOverlap = true;
+        break;
+      }
+    }
+  }
+
+  if (hasOverlap) {
+    const descending = ordered === edits ? edits.slice() : (ordered as MarkdownSourceEdit[]);
+    descending.sort((a, b) => b.start - a.start);
+    let result = source;
+    for (let i = 0; i < count; i++) {
+      const edit = descending[i];
+      result = result.slice(0, edit.start) + edit.text + result.slice(edit.end);
+    }
+    return result;
+  }
+
+  const parts: string[] = [];
+  let cursor = 0;
+  for (let i = 0; i < count; i++) {
+    const edit = ordered[i];
+    if (edit.start > cursor) parts.push(source.slice(cursor, edit.start));
+    if (edit.text.length > 0) parts.push(edit.text);
+    cursor = edit.end;
+  }
+  if (cursor < source.length) parts.push(source.slice(cursor));
+  return parts.join("");
 }
 
 function escapeMarkdownText(text: string): string {

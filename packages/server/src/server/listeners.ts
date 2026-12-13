@@ -41,7 +41,10 @@ export function parseListenString(listen: string): ListenTarget {
   // Pure numeric — TCP port on 127.0.0.1
   const trimmed = listen.trim();
   if (/^\d+$/.test(trimmed)) {
-    const port = parseInt(trimmed, 10);
+    const port = Number(trimmed);
+    if (!Number.isSafeInteger(port) || port > 65535) {
+      throw new Error(`Invalid port in listen string: ${listen}`);
+    }
     return { type: "tcp", host: "127.0.0.1", port };
   }
   // host:port — TCP
@@ -49,8 +52,11 @@ export function parseListenString(listen: string): ListenTarget {
     const lastColonIdx = listen.lastIndexOf(":");
     const host = listen.slice(0, lastColonIdx);
     const portStr = listen.slice(lastColonIdx + 1);
-    const parsedPort = parseInt(portStr, 10);
-    if (!Number.isFinite(parsedPort)) {
+    if (!/^\d+$/.test(portStr)) {
+      throw new Error(`Invalid port in listen string: ${listen}`);
+    }
+    const parsedPort = Number(portStr);
+    if (!Number.isSafeInteger(parsedPort) || parsedPort > 65535) {
       throw new Error(`Invalid port in listen string: ${listen}`);
     }
     const cleanHost = host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;

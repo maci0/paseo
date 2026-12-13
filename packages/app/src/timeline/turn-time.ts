@@ -56,7 +56,10 @@ function walkTurns(
 ): OpenTurn {
   let userAt = from.userAt;
   let lastItemAt = from.lastItemAt;
-  let itemIds = [...from.itemIds];
+  // The carried ids are copied only once this walk extends them, so a walk that adds no
+  // item to the open turn returns it without allocating.
+  let itemIds: readonly string[] = from.itemIds;
+  let ownIds: string[] | null = null;
   let previousItem = from.previousItem;
   for (const item of items) {
     const trigger = isTurnTrigger(item);
@@ -64,10 +67,17 @@ function walkTurns(
       closeTurn({ userAt, lastItemAt, itemIds, previousItem }, into);
       userAt = trigger ? item.timestamp : null;
       lastItemAt = null;
-      itemIds = [];
+      ownIds = [];
+      itemIds = ownIds;
     }
     lastItemAt = item.timestamp;
-    if (!trigger) itemIds.push(item.id);
+    if (!trigger) {
+      if (ownIds === null) {
+        ownIds = [...itemIds];
+        itemIds = ownIds;
+      }
+      ownIds.push(item.id);
+    }
     previousItem = item;
   }
   return { userAt, lastItemAt, itemIds, previousItem };

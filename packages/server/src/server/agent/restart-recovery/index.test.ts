@@ -1,4 +1,4 @@
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import { mkdtemp, rm, mkdir, writeFile, readdir, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { execFileSync, spawnSync } from "node:child_process";
@@ -44,7 +44,14 @@ test("recovery saves intent before normalization, clears before dispatch, and re
       },
       report: () => {},
     });
+    const writes = vi.spyOn(storage, "upsert");
     await recovery.prepareStartup();
+    expect(writes.mock.calls.map(([agent]) => agent.id).sort()).toEqual([
+      "broken",
+      "initializing",
+      "stuck",
+      "working",
+    ]);
     expect((await storage.get("working"))?.resumeOnStartup).toBe(true);
     expect((await storage.get("working"))?.lastStatus).toBe("closed");
     recovery.resumePending();

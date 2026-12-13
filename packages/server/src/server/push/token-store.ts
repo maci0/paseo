@@ -76,6 +76,12 @@ function parsePersistedSubscription(value: unknown): [string, StoredSubscription
 export class PushTokenStore {
   private readonly logger: pino.Logger;
   private subscriptions = new Map<string, StoredSubscriptionEntry>();
+  // Bumped on every committed mutation. Persistence is a synchronous write
+  // that can reenter this store (a write observer renewing or revoking);
+  // the version lets an outer mutation detect that a nested commit landed
+  // mid-write and rebase onto it instead of overwriting it with its stale
+  // snapshot.
+  private mutationVersion = 0;
   private readonly filePath: string;
   private readonly now: () => number;
   private readonly leaseMs: number;
@@ -115,13 +121,28 @@ export class PushTokenStore {
     ) {
       return;
     }
-    const next = new Map(this.subscriptions);
-    next.set(normalized, {
-      expiresAt: now + this.leaseMs,
-      ...(nextPreferences !== undefined ? { preferences: nextPreferences } : {}),
-    });
+    const version = this.mutationVersion;
+    const apply = (base: Map<string, StoredSubscriptionEntry>) => {
+      const next = new Map(base);
+      next.set(normalized, {
+        expiresAt: now + this.leaseMs,
+        ...(nextPreferences !== undefined ? { preferences: nextPreferences } : {}),
+      });
+      return next;
+    };
+    const next = apply(this.subscriptions);
     this.persist(next);
-    this.subscriptions = next;
+    if (this.mutationVersion !== version) {
+      // A nested mutation committed while this write was in flight and
+      // already persisted its state. Rebase this renewal onto it and
+      // persist again so the nested commit is not lost.
+      const rebased = apply(this.subscriptions);
+      this.persist(rebased);
+      this.subscriptions = rebased;
+    } else {
+      this.subscriptions = next;
+    }
+    this.mutationVersion += 1;
     this.logger.debug({ total: this.subscriptions.size }, "Renewed token");
   }
 
@@ -129,10 +150,22 @@ export class PushTokenStore {
     const normalized = token.trim();
     if (!normalized) return;
     if (!this.subscriptions.has(normalized)) return;
-    const next = new Map(this.subscriptions);
-    next.delete(normalized);
+    const version = this.mutationVersion;
+    const apply = (base: Map<string, StoredSubscriptionEntry>) => {
+      const next = new Map(base);
+      next.delete(normalized);
+      return next;
+    };
+    const next = apply(this.subscriptions);
     this.persist(next);
-    this.subscriptions = next;
+    if (this.mutationVersion !== version) {
+      const rebased = apply(this.subscriptions);
+      this.persist(rebased);
+      this.subscriptions = rebased;
+    } else {
+      this.subscriptions = next;
+    }
+    this.mutationVersion += 1;
     this.logger.debug({ total: this.subscriptions.size }, "Revoked token");
   }
 
@@ -146,8 +179,19 @@ export class PushTokenStore {
     }
     if (active.size !== this.subscriptions.size) {
       try {
+        const version = this.mutationVersion;
         this.persist(active);
+        if (this.mutationVersion !== version) {
+          // A nested mutation committed during the prune write; its state
+          // wins. Expired tokens were still excluded from this delivery.
+          return Array.from(active, ([token, entry]) => ({
+            token,
+            expiresAt: entry.expiresAt,
+            ...(entry.preferences !== undefined ? { preferences: entry.preferences } : {}),
+          }));
+        }
         this.subscriptions = active;
+        this.mutationVersion += 1;
       } catch {
         // Keep the previous state so a later send retries pruning. Expired tokens
         // are still excluded from this delivery.

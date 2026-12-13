@@ -371,6 +371,8 @@ export const zhCN: TranslationResources = {
   agentStream: {
     empty: "开始和这个 Agent 对话...",
     scrollToBottom: "滚动到底部",
+    outlineOlder: "较早的提示",
+    outlineNewer: "较新的提示",
     historyLoadFailed: "无法加载智能体历史记录",
     messageCapped: "此消息已被截断（{{bytes}} 字节）。",
     permission: {
@@ -752,6 +754,7 @@ export const zhCN: TranslationResources = {
         subtitle: "在 Electron 中打开此 workspace 以使用内置浏览器。",
       },
       session: "浏览器会话 {{browserId}}",
+      localOnly: "输入 localhost 网址即可在此预览。其他网站会在浏览器中打开。",
       profiles: {
         default: "默认",
         label: "浏览器配置文件：{{profile}}",

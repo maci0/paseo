@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { PlacedRow } from "@/search";
 import type { CommandCenterContribution, CommandCenterSublist } from "./contributions";
 import type {
@@ -39,7 +39,7 @@ function workspace(
     workspaceId: id,
     title: options.title ?? id,
     subtitle: "project · main",
-    project: { viewKey: "project", name: "project", iconDataUri: null },
+    project: { viewKey: "project", name: "project", iconTarget: null },
     changeRequestNumber: null,
     activityAt: new Date(Date.UTC(2026, 9, 30) - (options.daysAgo ?? 0) * 86_400_000),
     agents,

@@ -183,6 +183,8 @@ import type { WorkspaceRecoveryModel } from "@/workspace-recovery/model";
 import {
   buildWorkspaceTabSnapshot,
   createWorkspaceAgentVisibilitySelector,
+  createWorkspacePendingDraftSelector,
+  hasForeignWorkspaceOwner,
   workspaceAgentVisibilityEqual,
 } from "@/workspace-tabs/agent-visibility";
 import { deriveWorkspacePaneState } from "@/screens/workspace/workspace-pane-state";
@@ -1299,13 +1301,18 @@ function WorkspaceScreenContent({
     }),
   });
 
+  const pinnedAgentIds = useWorkspaceLayoutStore(
+    (state) => state.pinnedAgentIdsByWorkspace[workspaceKey] ?? EMPTY_PINNED_AGENT_IDS,
+  );
+
   const selectWorkspaceAgentVisibility = useMemo(
     () =>
       createWorkspaceAgentVisibilitySelector({
         serverId: normalizedServerId,
         workspaceId: normalizedWorkspaceId,
+        foreignAgentCandidates: pinnedAgentIds,
       }),
-    [normalizedServerId, normalizedWorkspaceId],
+    [normalizedServerId, normalizedWorkspaceId, pinnedAgentIds],
   );
   const workspaceAgentVisibility = useStoreWithEqualityFn(
     useSessionStore,
@@ -1497,13 +1504,14 @@ function WorkspaceScreenContent({
       workspaceKey,
     });
   }, [isMobile, workspaceKey]);
-  const _pinnedAgentIds = useWorkspaceLayoutStore(
-    (state) => state.pinnedAgentIdsByWorkspace[workspaceKey] ?? EMPTY_PINNED_AGENT_IDS,
-  );
   const hiddenAgentIds = useWorkspaceLayoutStore(
     (state) => state.hiddenAgentIdsByWorkspace[workspaceKey] ?? EMPTY_SET,
   );
-  const pendingByDraftId = useCreateFlowStore((state) => state.pendingByDraftId);
+  const selectPendingWorkspaceDraft = useMemo(
+    () => createWorkspacePendingDraftSelector(uiTabs, normalizedServerId),
+    [uiTabs, normalizedServerId],
+  );
+  const hasActivePendingDraftCreateInWorkspace = useCreateFlowStore(selectPendingWorkspaceDraft);
 
   const focusedPaneTabState = useMemo(
     () =>
@@ -1646,17 +1654,9 @@ function WorkspaceScreenContent({
       return;
     }
 
-    const hasActivePendingDraftCreateInWorkspace = uiTabs.some((tab) => {
-      if (tab.target.kind !== "draft") {
-        return false;
-      }
-      const pending = pendingByDraftId[tab.target.draftId];
-      return pending?.serverId === normalizedServerId && pending.lifecycle === "active";
-    });
-
-    reconcileWorkspaceTabs(
-      workspaceKey,
-      buildWorkspaceTabSnapshot({
+    const session = useSessionStore.getState().sessions[normalizedServerId];
+    reconcileWorkspaceTabs(workspaceKey, {
+      ...buildWorkspaceTabSnapshot({
         agentVisibility: workspaceAgentVisibility,
         agentsHydrated: agentsHydratedForTabs,
         terminalsHydrated: terminalsQuery.isSuccess,
@@ -1667,7 +1667,9 @@ function WorkspaceScreenContent({
           createTerminalMutation.isPending || pendingTerminalCreateInput !== null,
         hasActivePendingDraftCreate: hasActivePendingDraftCreateInWorkspace,
       }),
-    );
+      isForeignAgent: (agentId) =>
+        hasForeignWorkspaceOwner(session, normalizedWorkspaceId, agentId),
+    });
   }, [
     agentsHydratedForTabs,
     hasHydratedWorkspaceLayoutStore,
@@ -1675,7 +1677,8 @@ function WorkspaceScreenContent({
     createTerminalMutation.isPending,
     isRouteFocused,
     normalizedServerId,
-    pendingByDraftId,
+    normalizedWorkspaceId,
+    hasActivePendingDraftCreateInWorkspace,
     workspaceKey,
     reconcileWorkspaceTabs,
     knownTerminalIds,
@@ -1839,7 +1842,7 @@ function WorkspaceScreenContent({
     handleOpenFileFromChat(request.location, parentTabId);
   });
 
-  const [effectiveHoveredCloseTabKey, setHoveredCloseTabKey] = useHoveredCloseTabKey(uiTabs);
+  const [effectiveHoveredCloseTabKey] = useHoveredCloseTabKey(uiTabs);
   const { handleRenameTab, renamingTab, handleRenameModalSubmit, handleRenameModalClose } =
     useWorkspaceTabRename({
       client,
@@ -2787,7 +2790,7 @@ function WorkspaceScreenContent({
     () => createTerminalMutation.isPending || pendingTerminalCreateInput !== null,
     [createTerminalMutation.isPending, pendingTerminalCreateInput],
   );
-  const showCreateBrowserTab = getIsElectron();
+  const showCreateBrowserTab = isWeb;
   const newTabLauncher = useMemo<NewTabLauncher>(
     () => ({
       showChanges: isGitCheckout,
@@ -3016,7 +3019,6 @@ function WorkspaceScreenContent({
         isWorkspaceFocused={isPaneRouteFocused}
         uiTabs={uiTabs}
         hoveredCloseTabKey={effectiveHoveredCloseTabKey}
-        setHoveredCloseTabKey={setHoveredCloseTabKey}
         closingTabIds={closingTabIds}
         onCopyResumeCommand={handleCopyResumeCommand}
         onCopyAgentId={handleCopyAgentId}
@@ -3040,7 +3042,6 @@ function WorkspaceScreenContent({
     isPaneRouteFocused,
     uiTabs,
     effectiveHoveredCloseTabKey,
-    setHoveredCloseTabKey,
     closingTabIds,
     handleCopyResumeCommand,
     handleCopyAgentId,
@@ -3093,7 +3094,6 @@ function WorkspaceScreenContent({
               isFocused={isRouteFocused}
               tabs={desktopTabRowItems}
               workspace={workspace}
-              setHoveredCloseTabKey={setHoveredCloseTabKey}
               onNavigateTab={commands.tabs.reveal}
               onCloseTab={commands.tabs.close}
               onCopyResumeCommand={handleCopyResumeCommand}
@@ -3126,7 +3126,6 @@ function WorkspaceScreenContent({
     isRouteFocused,
     desktopTabRowItems,
     workspace,
-    setHoveredCloseTabKey,
     commands,
     handleCopyResumeCommand,
     handleCopyAgentId,
@@ -3171,8 +3170,6 @@ function WorkspaceScreenContent({
         isWorkspaceFocused={isPaneRouteFocused}
         paneFocusSuspended={effectivePaneFocusSuspended}
         closingTabIds={closingTabIds}
-        hoveredCloseTabKey={effectiveHoveredCloseTabKey}
-        setHoveredCloseTabKey={setHoveredCloseTabKey}
         onCopyResumeCommand={handleCopyResumeCommand}
         onCopyAgentId={handleCopyAgentId}
         onCopyTerminalId={handleCopyTerminalId}
@@ -3198,7 +3195,6 @@ function WorkspaceScreenContent({
     effectivePaneFocusSuspended,
     closingTabIds,
     effectiveHoveredCloseTabKey,
-    setHoveredCloseTabKey,
     handleCopyResumeCommand,
     handleCopyAgentId,
     handleCopyTerminalId,

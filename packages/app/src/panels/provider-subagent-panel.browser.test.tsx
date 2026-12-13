@@ -1,3 +1,4 @@
+import { ProviderChildIndex } from "@/subagents/provider-index";
 import React, { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { DaemonClient } from "@getpaseo/client/internal/daemon-client";
@@ -127,12 +128,12 @@ afterEach(() => {
   }
   useSessionStore.getState().clearSession(SERVER_ID);
   useProviderSubagentStore.setState({
-    descriptors: new Map(),
-    timelines: new Map(),
-    hiddenFromTrack: new Set(),
+    descriptors: new ProviderChildIndex(),
+    timelines: new ProviderChildIndex(),
+    hiddenFromTrack: new ProviderChildIndex(),
     pendingArchivedIds: new Set(),
     archiveFenceByParent: new Map(),
-    trackedParents: new Set(),
+    trackedParents: new Map(),
   });
   vi.restoreAllMocks();
 });

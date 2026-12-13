@@ -4,12 +4,15 @@ import type {
   ParsedDiffFile,
   SubscribeCheckoutDiffRequest,
 } from "@getpaseo/protocol/messages";
+const EMPTY_FILES: ParsedDiffFile[] = [];
+
 export type DiffFileHeader = Omit<ParsedDiffFile, "hunks">;
 export interface CheckoutDiffSnapshot {
   requestId: string;
   cwd: string;
   files: ParsedDiffFile[];
   entries?: DiffEntry[];
+  treeFiles?: DiffFileHeader[];
   error: DiffError | null;
   diffTooLarge?: boolean;
 }
@@ -31,9 +34,20 @@ export function diffEntryHeaders(entries: DiffEntry[]): DiffFileHeader[] {
     status: entry.content === "binary" ? "binary" : "ok",
   }));
 }
+export function sumDiffHeaders(files: readonly DiffFileHeader[]) {
+  let additions = 0;
+  let deletions = 0;
+  for (const file of files) {
+    additions += file.additions;
+    deletions += file.deletions;
+  }
+  return { additions, deletions };
+}
+
 export interface CheckoutDiffResult {
   files: ParsedDiffFile[];
   entries: DiffEntry[] | null;
+  treeFiles: DiffFileHeader[];
   payloadError: CheckoutDiffSnapshot["error"];
   diffTooLarge: boolean;
   isLoading: boolean;
@@ -51,8 +65,10 @@ export interface CheckoutDiffResult {
  */
 export function deriveCheckoutDiffResult(payload: CheckoutDiffSnapshot | null): CheckoutDiffResult {
   const payloadError = payload?.error ?? null;
+  const files = payload?.files ?? EMPTY_FILES;
   return {
-    files: payload?.files ?? [],
+    files,
+    treeFiles: payload?.treeFiles ?? (payload?.entries ? diffEntryHeaders(payload.entries) : files),
     entries: payload?.entries ?? null,
     payloadError,
     diffTooLarge: payload?.diffTooLarge === true,

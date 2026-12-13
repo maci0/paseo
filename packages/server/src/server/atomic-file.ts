@@ -29,10 +29,14 @@ const runtime: AtomicFileRuntime = {
 
 async function writeHandlePayload(
   handle: AtomicFileHandle,
-  data: string | NodeJS.ArrayBufferView,
+  data: string | NodeJS.ArrayBufferView | Iterable<string>,
 ): Promise<void> {
   if (typeof data === "string") {
     await handle.writeFile(data, "utf8");
+    return;
+  }
+  if (!ArrayBuffer.isView(data)) {
+    for (const chunk of data) await handle.writeFile(chunk, "utf8");
     return;
   }
   const bytes =
@@ -44,7 +48,7 @@ async function writeHandlePayload(
 
 export async function writeFileAtomic(
   filePath: string,
-  data: string | NodeJS.ArrayBufferView,
+  data: string | NodeJS.ArrayBufferView | Iterable<string>,
   operations: Partial<AtomicFileRuntime> = runtime,
 ): Promise<void> {
   const resolved: AtomicFileRuntime =
@@ -127,4 +131,25 @@ export async function writeJsonFileAtomic(
   operations: Partial<AtomicFileRuntime> = runtime,
 ): Promise<void> {
   await writeFileAtomic(filePath, JSON.stringify(value, null, 2), operations);
+}
+
+/** Writes a JSON array without constructing a string the size of the registry. */
+export async function writeJsonArrayFileAtomic(
+  filePath: string,
+  records: readonly unknown[],
+): Promise<void> {
+  function* chunks(): Iterable<string> {
+    let buffered = "[";
+    for (let i = 0; i < records.length; i++) {
+      const record = JSON.stringify(records[i], null, 2) ?? "null";
+      buffered += `${i === 0 ? "\n" : ",\n"}  ${record.replaceAll("\n", "\n  ")}`;
+      if (buffered.length >= 64 * 1024) {
+        yield buffered;
+        buffered = "";
+      }
+    }
+    yield buffered + (records.length ? "\n]" : "]");
+  }
+
+  await writeFileAtomic(filePath, chunks());
 }

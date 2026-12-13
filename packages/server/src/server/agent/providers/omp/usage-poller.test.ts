@@ -169,6 +169,41 @@ describe("OMP usage poller", () => {
     poller.stopTurn();
   });
 
+  test("drops non-finite or negative counts instead of publishing them", async () => {
+    const scheduler = new ManualPollScheduler();
+    const updates: AgentUsage[] = [];
+    const poller = new OmpUsagePoller({
+      scheduler,
+      readStats: async () => ({
+        tokens: { input: Number.NaN, cacheRead: -1, output: Number.POSITIVE_INFINITY },
+        cost: Number.NaN,
+        contextUsage: { contextWindow: 200_000, tokens: 150 },
+      }),
+      onUsage: (update) => updates.push(update),
+      onPollError: (error) => {
+        throw error;
+      },
+    });
+
+    poller.startTurn();
+    scheduler.poll();
+    await waitForImmediate();
+    scheduler.poll();
+    await waitForImmediate();
+
+    expect(updates).toEqual([
+      {
+        inputTokens: 0,
+        cachedInputTokens: 0,
+        outputTokens: 0,
+        totalCostUsd: 0,
+        contextWindowMaxTokens: 200_000,
+        contextWindowUsedTokens: 150,
+      },
+    ]);
+    poller.stopTurn();
+  });
+
   test("close permanently suppresses pending usage", async () => {
     const scheduler = new ManualPollScheduler();
     const finalStats = deferred<OmpSessionStats>();

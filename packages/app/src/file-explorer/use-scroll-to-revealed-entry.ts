@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState, type RefObject } from "react";
-import type { FlatList, LayoutChangeEvent } from "react-native";
+import { useCallback, useEffect, useMemo, useState, type RefObject } from "react";
+import type { VirtualizedList, LayoutChangeEvent } from "react-native";
 import type { WorkspaceRef } from "@/workspace/ref";
 import { selectRevealedExplorerPath, useExplorerRevealStore } from "./reveal-request";
 
@@ -9,21 +9,24 @@ const CENTERED = 0.5;
  * Scrolls a tree to the entry a reveal asked for, once the tree is on screen and holds the row.
  * Returns the layout and scroll-failure handlers the tree's list must use.
  */
-export function useScrollToRevealedEntry<Row>({
+export function useScrollToRevealedEntry({
   workspace,
   listRef,
-  rowPaths,
+  indexOfPath,
   onLayout,
 }: {
   workspace: WorkspaceRef;
-  listRef: RefObject<FlatList<Row> | null>;
-  rowPaths: readonly (string | null)[];
+  listRef: RefObject<Pick<VirtualizedList<unknown>, "scrollToIndex" | "scrollToOffset"> | null>;
+  indexOfPath: (path: string) => number;
   onLayout: (event: LayoutChangeEvent) => void;
 }) {
   const requestedPath = useExplorerRevealStore((state) =>
     selectRevealedExplorerPath(state, workspace),
   );
-  const index = requestedPath === null ? -1 : rowPaths.indexOf(requestedPath);
+  const index = useMemo(
+    () => (requestedPath === null ? -1 : indexOfPath(requestedPath)),
+    [requestedPath, indexOfPath],
+  );
   // A tree behind another tab has no height, and scrolling it does nothing.
   const [height, setHeight] = useState(0);
 

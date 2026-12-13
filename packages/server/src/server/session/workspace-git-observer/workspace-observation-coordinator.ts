@@ -612,7 +612,7 @@ export function createWorkspaceObservationCoordinator(
       clearTimers();
       refreshQueue.clear();
       resetCwdTracking();
-      deps.observer.reconcileObservers([], { forgePoll: [] });
+      await deps.observer.reconcileObservers([], { forgePoll: [] });
       return;
     }
 
@@ -648,7 +648,7 @@ export function createWorkspaceObservationCoordinator(
 
     const nextLiveGitCwds = syncObservedCwdTracking(plan.liveWatch, plan.forgePoll);
 
-    deps.observer.reconcileObservers(plan.liveWatch, {
+    await deps.observer.reconcileObservers(plan.liveWatch, {
       forgePoll: plan.forgePoll,
     });
     if (deps.hasWorkspaceSubscriptions()) {

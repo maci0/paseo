@@ -40,6 +40,7 @@ import {
   forgetUnreadableHost,
   pinRelayProtectedSecurityInProfiles,
   readHostRegistry,
+  selectHostProfiles,
   upsertHostConnectionInProfiles,
   registryHasConnection,
   relayConnectionFromOffer,
@@ -292,6 +293,7 @@ const PROBE_MAX_BACKOFF_MS = 30_000;
 const PROBE_INACTIVE_WHILE_ONLINE_INITIAL_MS = 120_000;
 const PROBE_INACTIVE_WHILE_ONLINE_MAX_MS = 30 * 60_000;
 const ACTIVE_RTT_WINDOW_MS = 60_000;
+const NO_LATENCY_REFRESH = Promise.resolve();
 const ADAPTIVE_SWITCH_THRESHOLD_MS = 40;
 const ADAPTIVE_SWITCH_MIN_IMPROVEMENT_RATIO = 0.35;
 const MAX_STALE_TIMELINE_PAGE_ATTEMPTS = 3;
@@ -835,6 +837,7 @@ export class HostRuntimeController {
   private switchCandidateHitCount = 0;
   private inactiveOnlineProbeBackoffStep = 0;
   private activeRttSamples: Array<{ at: number; rttMs: number }> = [];
+  private pendingActiveLatency: Promise<void> | null = null;
   private clientIdPromise: Promise<string> | null = null;
   private clientIdHash: string | null = null;
   private hostUpdateVersion = 0;
@@ -1089,7 +1092,7 @@ export class HostRuntimeController {
    * Measures the active connection's round-trip time when the host is online and no sample has
    * landed yet (for example right after connecting, before the first heartbeat interval fires).
    */
-  async refreshActiveLatency(): Promise<void> {
+  refreshActiveLatency(): Promise<void> {
     const activeConnectionId = this.snapshot.activeConnectionId;
     const activeClient = this.snapshot.client;
     if (
@@ -1098,30 +1101,40 @@ export class HostRuntimeController {
       !activeClient ||
       activeClient.getConnectionState().status !== "connected"
     ) {
-      return;
+      return NO_LATENCY_REFRESH;
     }
     const existing = this.snapshot.probeByConnectionId.get(activeConnectionId);
     if (existing?.status === "available") {
-      return;
+      return NO_LATENCY_REFRESH;
     }
     const existingRtt = activeClient.getLastLivenessRttMs();
     if (existingRtt !== null) {
       this.recordActiveLatencySample(activeConnectionId, existingRtt);
-      return;
+      return NO_LATENCY_REFRESH;
     }
-    try {
-      const rttMs = await activeClient.measureLatency({ timeoutMs: 3_000 });
-      if (
-        this.snapshot.activeConnectionId !== activeConnectionId ||
-        this.snapshot.client !== activeClient ||
-        this.snapshot.connectionStatus !== "online"
-      ) {
-        return;
-      }
-      this.recordActiveLatencySample(activeConnectionId, rttMs);
-    } catch {
-      // A latency probe never drives teardown; the heartbeat owns liveness.
-    }
+    if (this.pendingActiveLatency) return this.pendingActiveLatency;
+    const pending = activeClient
+      .measureLatency({ timeoutMs: 3_000 })
+      .then((rttMs) => {
+        if (
+          this.pendingActiveLatency === pending &&
+          this.snapshot.activeConnectionId === activeConnectionId &&
+          this.snapshot.client === activeClient &&
+          this.snapshot.connectionStatus === "online" &&
+          this.snapshot.probeByConnectionId.get(activeConnectionId)?.status !== "available"
+        ) {
+          this.recordActiveLatencySample(activeConnectionId, rttMs);
+        }
+        return undefined;
+      })
+      .catch(() => {
+        // A latency probe never drives teardown; the heartbeat owns liveness.
+      })
+      .finally(() => {
+        if (this.pendingActiveLatency === pending) this.pendingActiveLatency = null;
+      });
+    this.pendingActiveLatency = pending;
+    return pending;
   }
 
   private setConnectionProbe(connectionId: string, probe: ConnectionProbeState): void {
@@ -1528,6 +1541,7 @@ export class HostRuntimeController {
 
   private clearActiveRttSamples(): void {
     this.activeRttSamples = [];
+    this.pendingActiveLatency = null;
   }
 
   private currentActiveSocketBaselineRttMs(now: number): number | null {
@@ -2140,6 +2154,7 @@ export class HostRuntimeStore {
   private hostListVersion = 0;
   private hostRegistryLoaded = false;
   private hosts: HostProfile[] = [];
+  private hostsByServerId = new Map<string, HostProfile>();
   private unreadableHosts: UnreadableHostEntries = { hosts: [], connectionsByServerId: new Map() };
   private hostAppearanceMutationTail: Promise<void> = Promise.resolve();
   private hostRegistryStatus: HostRegistryStatus = "loading";
@@ -2204,6 +2219,14 @@ export class HostRuntimeStore {
 
   getHosts(): HostProfile[] {
     return this.hosts;
+  }
+
+  getHost(serverId: string): HostProfile | undefined {
+    return this.hostsByServerId.get(serverId);
+  }
+
+  getScopedHosts(serverIds: ReadonlySet<string>): HostProfile[] {
+    return selectHostProfiles(this.hostsByServerId, serverIds);
   }
 
   getHostRegistryStatus(): HostRegistryStatus {
@@ -2486,10 +2509,12 @@ export class HostRuntimeStore {
       this.serverListeners.set(newServerId, merged);
     }
 
-    this.hosts = this.hosts.map((host) =>
-      host.serverId === oldServerId
-        ? { ...host, serverId: newServerId, updatedAt: new Date().toISOString() }
-        : host,
+    this.replaceHostProfiles(
+      this.hosts.map((host) =>
+        host.serverId === oldServerId
+          ? { ...host, serverId: newServerId, updatedAt: new Date().toISOString() }
+          : host,
+      ),
     );
     this.emitHostList();
     this.emit(newServerId);
@@ -2671,7 +2696,7 @@ export class HostRuntimeStore {
     });
     if (password) {
       await this.setHostPassword(profile.serverId, password);
-      return this.hosts.find((host) => host.serverId === profile.serverId) ?? profile;
+      return this.getHost(profile.serverId) ?? profile;
     }
     return profile;
   }
@@ -2773,7 +2798,7 @@ export class HostRuntimeStore {
     password: string,
     options?: { timeoutMs?: number },
   ): Promise<HostPasswordSubmissionResult> {
-    const existingHost = this.hosts.find((host) => host.serverId === serverId);
+    const existingHost = this.getHost(serverId);
     if (!existingHost) {
       return { status: "failed", message: "Host not found" };
     }
@@ -2866,7 +2891,7 @@ export class HostRuntimeStore {
   }
 
   async removeConnection(serverId: string, connectionId: string): Promise<void> {
-    const host = this.hosts.find((candidate) => candidate.serverId === serverId);
+    const host = this.getHost(serverId);
     if (host?.connections.length === 1 && host.connections[0]?.id === connectionId) {
       await this.removeHost(serverId);
       return;
@@ -2948,9 +2973,18 @@ export class HostRuntimeStore {
       >;
     },
   ): void {
-    this.hosts = hosts;
+    this.replaceHostProfiles(hosts);
     this.syncHosts(hosts, options);
     this.emitHostList();
+  }
+
+  private replaceHostProfiles(hosts: HostProfile[]): void {
+    const byServerId = new Map<string, HostProfile>();
+    for (const host of hosts) {
+      if (!byServerId.has(host.serverId)) byServerId.set(host.serverId, host);
+    }
+    this.hosts = hosts;
+    this.hostsByServerId = byServerId;
   }
 
   private async persistHosts(hosts = this.hosts): Promise<void> {

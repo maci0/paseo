@@ -1260,6 +1260,7 @@ it("lists subdirectory terminals when querying the workspace root", async () => 
   const rootTerminals = await manager.getTerminals(rootCwd);
 
   expect(rootTerminals.map((terminal) => terminal.id)).toEqual([created.id]);
+  expect(manager.listTerminalSessions()).toEqual([created]);
 });
 
 it("lists terminals locally without waiting on the worker", async () => {
@@ -1351,6 +1352,18 @@ it("includes only stamped terminals in workspace-scoped local reads", async () =
   expect(unscoped.map((terminal) => terminal.id)).toEqual([
     "terminal-legacy",
     "terminal-owned",
+    "terminal-sibling",
+  ]);
+  expect(manager.listTerminalSessions("ws-owned").map((terminal) => terminal.id)).toEqual([
+    "terminal-owned",
+  ]);
+  worker.emitWorkerMessage({
+    type: "terminalExit",
+    terminalId: "terminal-owned",
+    info: { exitCode: 0, signal: null, lastOutputLines: [] },
+  });
+  expect(manager.listTerminalSessions("ws-owned")).toEqual([]);
+  expect(manager.listTerminalSessions("ws-sibling").map((terminal) => terminal.id)).toEqual([
     "terminal-sibling",
   ]);
 });
@@ -1831,6 +1844,63 @@ it("rejects createTerminal and registers nothing when the worker cannot start th
   expect(manager.getTerminal("terminal-a")).toBeUndefined();
   expect(await manager.getTerminals("/workspace")).toEqual([]);
   expect(snapshots).toEqual([]);
+});
+
+it("queues a concurrent create for the same id behind the in-flight one", async () => {
+  const worker = new FakeTerminalWorker();
+  manager = createWorkerTerminalManager({
+    requestTimeoutMs: 50,
+    worker,
+  });
+
+  const terminal = {
+    id: "terminal-a",
+    name: "Shell",
+    cwd: "/workspace",
+    workspaceId: "ws-test",
+    activity: null,
+  };
+  const state = createTerminalState();
+
+  const first = manager.createTerminal({
+    id: "terminal-a",
+    cwd: "/workspace",
+    workspaceId: "ws-test",
+  });
+  const second = manager.createTerminal({
+    id: "terminal-a",
+    cwd: "/workspace",
+    workspaceId: "ws-test",
+  });
+
+  // Both calls issued; only the first may be in flight. The second waits for
+  // the first to settle instead of clobbering its pending record and token.
+  await new Promise((resolve) => setImmediate(resolve));
+  const createRequests = () =>
+    worker.sentMessages.filter((message) => message.type === "createTerminal");
+  expect(createRequests()).toHaveLength(1);
+
+  const firstRequest = createRequests()[0]!;
+  worker.emitWorkerMessage({ type: "terminalCreated", terminal, state });
+  worker.emitWorkerMessage({
+    type: "response",
+    requestId: firstRequest.requestId,
+    ok: true,
+    result: { terminal, state },
+  });
+  const firstSession = await first;
+  expect(firstSession.id).toBe("terminal-a");
+
+  const secondRequest = createRequests()[1]!;
+  worker.emitWorkerMessage({ type: "terminalCreated", terminal, state });
+  worker.emitWorkerMessage({
+    type: "response",
+    requestId: secondRequest.requestId,
+    ok: true,
+    result: { terminal, state },
+  });
+  const secondSession = await second;
+  expect(secondSession.id).toBe("terminal-a");
 });
 
 // The live worker records in a home, by worker pid.

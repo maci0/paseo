@@ -6,6 +6,7 @@ import Archive from "lucide-react-native/icons/archive";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { i18n } from "@/i18n/i18next";
 import { HardwareKeyboardPresenceProvider } from "@/keyboard";
+import { useProjectIcons } from "@/projects/icons";
 import { CommandCenterResultRow } from "./command-center";
 import { getCommandCenterIcon } from "./icon";
 import type {
@@ -13,6 +14,8 @@ import type {
   CommandCenterShowAllResult,
   CommandCenterWorkspaceResult,
 } from "./results";
+
+vi.mock("@/projects/icons", () => ({ useProjectIcons: vi.fn(() => new Map()) }));
 
 const WIDE_CONTAINER_STYLE = { width: 640 };
 const NARROW_CONTAINER_STYLE = { width: 320 };
@@ -23,7 +26,7 @@ const ARCHIVED_WORKSPACE_RESULT: CommandCenterWorkspaceResult = {
   workspaceId: "ws-archived",
   title: "Billing cleanup",
   subtitle: "paseo · main",
-  project: { viewKey: "srv-1:prj-1", name: "paseo", iconDataUri: null },
+  project: { viewKey: "srv-1:prj-1", name: "paseo", iconTarget: null },
   changeRequestNumber: null,
   activityAt: new Date("2026-12-01T10:00:00.000Z"),
   agents: [],
@@ -99,7 +102,36 @@ function makeActionResult(overrides: {
   };
 }
 
+const iconTarget = {
+  projectViewKey: "project",
+  serverId: "server",
+  projectId: "project",
+  iconWorkingDir: "/repo",
+};
+const workspaceResult: CommandCenterResult = {
+  kind: "workspace",
+  id: "workspace:server:example",
+  serverId: "server",
+  workspaceId: "example",
+  title: "Example",
+  subtitle: "Project",
+  project: { viewKey: "project", name: "Project", iconTarget },
+  changeRequestNumber: null,
+  activityAt: null,
+  agents: [],
+  matchedAgent: null,
+  archived: true,
+  background: false,
+  run: () => {},
+  openAgent: () => {},
+};
+
 describe("CommandCenterResultRow", () => {
+  it("requests the icon for a mounted workspace result", () => {
+    render(<CommandCenterResultRow result={workspaceResult} height={48} onSelect={vi.fn()} />);
+    expect(useProjectIcons).toHaveBeenCalledWith({ projects: [iconTarget] });
+  });
+
   it("places the sub-list chevron next to the title so shortcuts and trailing values stay right-aligned", () => {
     const onSelect = vi.fn();
     const searchFiles = makeActionResult({

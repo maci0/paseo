@@ -6,8 +6,11 @@ import type { AgentMessageBehavior, AgentMessageDelivery } from "./agent/agent-m
 import {
   AgentDirectory,
   agentQueryMatchClass,
-  createFetchAgentsPager,
   matchesAgentSnapshotFilters,
+  FETCH_AGENTS_SORT_KEYS,
+  candidateStatusPriority,
+  candidateUpdatedAtMs,
+  type AgentDirectoryCandidate,
   type BackgroundVisibility,
 } from "./agent/directory.js";
 import { ConnectedHostSession } from "./connected-hosts/index.js";
@@ -25,7 +28,6 @@ import {
 } from "./session/workspace-base-branch/service.js";
 import type { WorkspaceBaseBranchSetRequest } from "@getpaseo/protocol/messages";
 
-import { searchTimeline } from "./agent/chat-search/index.js";
 import type { BrowserToolsBroker } from "./browser-tools/broker.js";
 import { BrowserAutomationHostCapabilitySchema } from "@getpaseo/protocol/browser-automation/capabilities";
 import type {
@@ -88,12 +90,13 @@ import {
   type WorkspaceSetupSnapshot,
   type WorkspaceDescriptorPayload,
 } from "./messages.js";
-import type {
-  TerminalManager,
-  TerminalWorkspaceContributionChangedEvent,
+import {
+  listAllTerminalSessions,
+  type TerminalManager,
+  type TerminalWorkspaceContributionChangedEvent,
 } from "../terminal/terminal-manager.js";
-import type { TerminalSession } from "../terminal/terminal.js";
 import { TerminalSessionController } from "../terminal/terminal-session-controller.js";
+import type { TerminalSession } from "../terminal/terminal.js";
 import type { TerminalActivity } from "@getpaseo/protocol/terminal-activity";
 import {
   type BinaryFrame,
@@ -101,14 +104,14 @@ import {
   encodePluginOutputFrame,
 } from "@getpaseo/protocol/binary-frames/index";
 import { CursorError } from "./pagination/cursor.js";
-import { type SortSpec } from "./pagination/sortable-pager.js";
+import { SortablePager, type SortSpec } from "./pagination/sortable-pager.js";
 import { prepareAgentHistoryQuery } from "./agent-history-search.js";
 import type { SpeechToTextProvider, TextToSpeechProvider } from "./speech/speech-provider.js";
 import type { TurnDetectionProvider } from "./speech/turn-detection-provider.js";
 import {
   buildConfigOverrides,
   isStoredAgentProviderAvailable,
-  resolveStoredAgentUpdatedAt,
+  resolveStoredAgentUpdatedAtMs,
   toAgentPersistenceHandle,
   withStoredClaudePromptSnapshot,
 } from "./persistence-hooks.js";
@@ -176,7 +179,10 @@ import {
   AgentProviderSwitchStartError,
   AgentRunCancellationError,
 } from "./agent/agent-manager.js";
-import { buildTimelinePromptIndex } from "./agent/timeline-prompt-index.js";
+import {
+  buildTimelinePromptIndex,
+  TIMELINE_PROMPT_PAGE_SIZE,
+} from "./agent/timeline-prompt-index.js";
 import { ProviderSnapshotManager } from "./agent/provider-snapshot-manager.js";
 import type {
   AgentManagerEvent,
@@ -234,8 +240,9 @@ import { resolvePaseoWorktreesBaseRoot } from "../utils/worktree.js";
 import { listProjectSuggestions, ProjectSuggestionsRequestError } from "./project-suggestions.js";
 import { DaemonStateGuard } from "./daemon-state-guard.js";
 import { checkoutFromPersistedWorkspacePlacement } from "./workspace-registry-model.js";
-import { resolveWorkspaceIdForPath } from "./resolve-workspace-id-for-path.js";
+import { resolveRegisteredWorkspaceIdForPath } from "./resolve-workspace-id-for-path.js";
 import {
+  listActiveWorkspacesForProject,
   resolveProjectDisplayName,
   resolveWorkspaceDisplayName,
   resolveWorkspaceName,
@@ -309,6 +316,7 @@ import {
   createAgentUpdatesService,
   matchesAgentUpdatesFilter,
   type AgentUpdatesService,
+  type AgentUpdatesFilter,
 } from "./session/agent-updates/agent-updates-service.js";
 import { createRealpathAwarePathMatcher, expandTilde, isPathInsideRoot } from "../utils/path.js";
 import {
@@ -332,11 +340,11 @@ import {
   projectWorkspaceDescriptorRecord,
   resolveWorkspaceDescriptorName,
   resolveWorkspaceRootAgent,
-  summarizeFetchWorkspacesEntries,
-  workspaceIdsOnCheckout,
+  registeredWorkspaceIdsOnCheckout,
   WorkspaceDirectory,
   type WorkspaceUpdatesFilter,
 } from "./workspace-directory.js";
+import { groupClearableAgentIds } from "./agent-attention-policy.js";
 import {
   shouldEmitPendingBootstrapUpdate,
   type BootstrapUpdateSnapshot,
@@ -491,7 +499,6 @@ function agentDirectorySearchQuery(request: AgentDirectoryRequestMessage): strin
   if (request.type !== "fetch_agent_history_request") return "";
   return request.search?.trim() ?? "";
 }
-type FetchAgentsRequestFilter = NonNullable<FetchAgentsRequestMessage["filter"]>;
 type FetchAgentsRequestSort = NonNullable<FetchAgentsRequestMessage["sort"]>[number];
 type FetchAgentsResponsePayload = Extract<
   SessionOutboundMessage,
@@ -499,7 +506,6 @@ type FetchAgentsResponsePayload = Extract<
 >["payload"];
 type FetchAgentsResponseEntry = FetchAgentsResponsePayload["entries"][number];
 type FetchAgentsResponsePageInfo = FetchAgentsResponsePayload["pageInfo"];
-type AgentUpdatesFilter = FetchAgentsRequestFilter;
 type CreateAgentRequestMessage = Extract<SessionInboundMessage, { type: "create_agent_request" }>;
 
 interface ResolvedSessionCreateAgentIntent {
@@ -965,6 +971,7 @@ export class Session {
   private readonly worktreesRoot: string | undefined;
   private readonly daemonState: DaemonStateGuard;
   private readonly rewindInitiators = new Map<string, object | undefined>();
+  private readonly historySearches = new WeakMap<object, Map<string, AbortController>>();
 
   private agentManager: AgentManager;
   private readonly agentStorage: AgentStorage;
@@ -1592,13 +1599,9 @@ export class Session {
       resolveProjectPlacement: (workspaceId) =>
         this.buildProjectPlacementForWorkspaceId(workspaceId),
       projectLive: (agent) => this.buildAgentPayload(agent),
-      projectStored: (record) => this.buildStoredAgentPayload(record),
+      projectStored: (record, providers) => this.buildStoredAgentPayload(record, providers),
       isProviderVisible: (provider) => this.isProviderVisibleToClient(provider),
-      isStoredProviderAvailable: (record) =>
-        isStoredAgentProviderAvailable(
-          record,
-          new Set(this.providerSnapshotManager.listRegisteredProviderIds()),
-        ),
+      registeredProviders: () => this.providerSnapshotManager.listRegisteredProviderIds(),
     });
     this.agentUpdates = createAgentUpdatesService({
       includesWorkspace: (agent, backgroundVisibility) =>
@@ -1693,11 +1696,18 @@ export class Session {
       projectRegistry: this.projectRegistry,
       workspaceRegistry: this.workspaceRegistry,
       listAgentPayloads: (workspaceIds) =>
-        this.listAgentPayloads({ workspaceIds, includeBackground: true, includeAncestors: true }),
+        this.listAgentPayloads({
+          workspaceIds,
+          workspaceOrder: "storage",
+          includeBackground: true,
+          includeAncestors: true,
+        }),
       workspaceLastUserMessageTimes: (workspaceIds) =>
         this.agentDirectory.workspaceLastUserMessageTimes(workspaceIds),
-      listProviderSubagentActivity: async () => this.agentManager.listProviderSubagentActivity(),
-      listTerminalActivityContributions: () => this.listTerminalActivityContributions(),
+      listProviderSubagentActivity: (parentIds) =>
+        this.agentManager.listProviderSubagentActivity(parentIds),
+      listTerminalActivityContributions: (workspaceIds) =>
+        this.listTerminalActivityContributions(workspaceIds),
       isProviderVisibleToClient: (provider) => this.isProviderVisibleToClient(provider),
       resolveWorkspaceName: (workspace, nameOptions) =>
         this.resolveWorkspaceDescriptorName(workspace, nameOptions),
@@ -1705,7 +1715,9 @@ export class Session {
         this.workspaceRuntimeStore.get(workspace.cwd)?.git.currentBranch ??
         workspace.branch ??
         null,
+      workspacePagePreview: true,
       buildWorkspaceDescriptor: (input) => this.buildWorkspaceDescriptor(input),
+      workspaceScriptsSnapshot: (workspace) => this.workspaceScripts.buildSnapshot(workspace),
     });
 
     this.voiceSessions = new VoiceSessions(
@@ -1813,10 +1825,16 @@ export class Session {
     source?: object,
   ): Promise<Record<string, "current" | "behind">> {
     const timelines: Record<string, "current" | "behind"> = {};
-    for (const agentId of agentIds) {
+    // Heads are independent per-agent reads; fetch concurrently, then compare.
+    const heads = await Promise.all(
+      agentIds.map((agentId) =>
+        cursors[agentId] ? this.agentManager.getLoadedTimelineHead(agentId) : Promise.resolve(null),
+      ),
+    );
+    for (const [index, agentId] of agentIds.entries()) {
       const cursor = cursors[agentId];
       if (!cursor) continue;
-      const head = await this.agentManager.getLoadedTimelineHead(agentId);
+      const head = heads[index] ?? null;
       // The client holds the epoch it was sent, which for a client that cannot apply rewinds
       // changes with every retirement.
       const epoch = head ? this.wireEpoch(head.epoch, head.retirementCount, source) : null;
@@ -2484,12 +2502,10 @@ export class Session {
       if (this.isCleanedUp) {
         return;
       }
-      const projectWorkspaceIds = (await this.workspaceRegistry.listActive())
-        .filter(
-          (workspace) =>
-            workspace.projectId === mutation.projectId &&
-            !this.workspaceRegistry.isBroadcastDeferred?.(workspace.workspaceId),
-        )
+      const projectWorkspaceIds = (
+        await listActiveWorkspacesForProject(this.workspaceRegistry, mutation.projectId)
+      )
+        .filter((workspace) => !this.workspaceRegistry.isBroadcastDeferred?.(workspace.workspaceId))
         .map((workspace) => workspace.workspaceId);
 
       if (mutation.kind === "remove") {
@@ -2977,7 +2993,9 @@ export class Session {
 
   private buildStoredAgentPayload(
     record: StoredAgentRecord,
-    registeredProviderIds = new Set(this.providerSnapshotManager.listRegisteredProviderIds()),
+    registeredProviderIds: ReadonlySet<string> = new Set(
+      this.providerSnapshotManager.listRegisteredProviderIds(),
+    ),
   ): AgentSnapshotPayload {
     return buildStoredAgentPayload(
       record,
@@ -4542,7 +4560,7 @@ export class Session {
     const preClosure = this.agentManager.capturePreClosureActiveState(agentId);
     const releaseTeardownGuard = this.agentManager.beginAgentArchive(agentId);
 
-    // File-backed storage still needs an early delete fence before closeAgent().
+    // Fence persistence before closeAgent() queues its final state.
     beginAgentDeleteIfSupported(this.agentStorage, agentId);
 
     try {
@@ -4831,8 +4849,7 @@ export class Session {
         return candidate;
       }
       const updatedDelta =
-        Date.parse(resolveStoredAgentUpdatedAt(candidate)) -
-        Date.parse(resolveStoredAgentUpdatedAt(latest));
+        resolveStoredAgentUpdatedAtMs(candidate) - resolveStoredAgentUpdatedAtMs(latest);
       if (updatedDelta !== 0) {
         return updatedDelta > 0 ? candidate : latest;
       }
@@ -4971,10 +4988,11 @@ export class Session {
 
       // Re-emit descriptors for every workspace under this project so the new
       // resolved name lands in the UI immediately.
-      const workspaces = await this.workspaceRegistry.listActive();
-      const affectedWorkspaceIds = workspaces
-        .filter((workspace) => workspace.projectId === existing.projectId)
-        .map((workspace) => workspace.workspaceId);
+      const workspaces = await listActiveWorkspacesForProject(
+        this.workspaceRegistry,
+        existing.projectId,
+      );
+      const affectedWorkspaceIds = workspaces.map((workspace) => workspace.workspaceId);
       if (affectedWorkspaceIds.length > 0) {
         await this.emitWorkspaceUpdatesForWorkspaceIds(affectedWorkspaceIds);
       }
@@ -5022,9 +5040,9 @@ export class Session {
       });
       await this.emitProjectUpdate({ kind: "upsert", project: updated });
 
-      const affectedWorkspaceIds = (await this.workspaceRegistry.listActive())
-        .filter((workspace) => workspace.projectId === projectId)
-        .map((workspace) => workspace.workspaceId);
+      const affectedWorkspaceIds = (
+        await listActiveWorkspacesForProject(this.workspaceRegistry, projectId)
+      ).map((workspace) => workspace.workspaceId);
       if (affectedWorkspaceIds.length > 0) {
         await this.emitWorkspaceUpdatesForWorkspaceIds(affectedWorkspaceIds);
       }
@@ -5070,8 +5088,9 @@ export class Session {
     try {
       const project = await this.projectRegistry.get(projectId);
       const resolvedProjectId = project?.projectId ?? projectId;
-      const projectWorkspaces = (await this.workspaceRegistry.listActive()).filter(
-        (workspace) => workspace.projectId === resolvedProjectId,
+      const projectWorkspaces = await listActiveWorkspacesForProject(
+        this.workspaceRegistry,
+        resolvedProjectId,
       );
       const activeWorkspaces = projectWorkspaces.filter((workspace) => !workspace.archivedAt);
 
@@ -6951,49 +6970,43 @@ export class Session {
     );
   }
 
-  private async listAllTerminals(): Promise<TerminalSession[]> {
-    const terminalManager = this.terminalManager;
-    if (!terminalManager) {
-      return [];
-    }
-    const directories = terminalManager.listDirectories();
-    const terminalsByDirectory = await Promise.all(
-      directories.map((cwd) => terminalManager.getTerminals(cwd)),
-    );
-    return terminalsByDirectory.flat();
-  }
-
-  // A terminal belongs to the workspace it carries, whatever its cwd. Needs-input stays: the
-  // terminal is still waiting on the user, like an agent's pending permission.
-  private async clearWorkspaceTerminalAttention(workspaceId: string): Promise<void> {
-    const terminalManager = this.terminalManager;
-    if (!terminalManager) {
-      return;
-    }
-    const finishedTerminals = (await this.listAllTerminals()).filter(
-      (terminal) =>
-        terminal.workspaceId === workspaceId &&
-        terminal.getActivity()?.attentionReason === "finished",
-    );
-    for (const terminal of finishedTerminals) {
-      await terminalManager.clearTerminalAttention(terminal.id);
-    }
-  }
-
-  private async listTerminalActivityContributions(): Promise<
-    Array<{ cwd: string; workspaceId?: string; activity: TerminalActivity | null }>
-  > {
-    return (await this.listAllTerminals()).map((session) => {
-      const contribution: { cwd: string; workspaceId?: string; activity: TerminalActivity | null } =
-        {
-          cwd: session.cwd,
-          activity: session.getActivity(),
-        };
-      if (session.workspaceId) {
-        contribution.workspaceId = session.workspaceId;
+  private async clearFinishedTerminalAttention(
+    manager: TerminalManager,
+    workspaceId: string,
+  ): Promise<void> {
+    for (const terminal of await listAllTerminalSessions(manager, workspaceId)) {
+      // A terminal waiting on the user still needs attention.
+      if (terminal.getActivity()?.attentionReason === "finished") {
+        await manager.clearTerminalAttention(terminal.id);
       }
-      return contribution;
-    });
+    }
+  }
+
+  private async listTerminalActivityContributions(workspaceIds?: ReadonlySet<string>) {
+    const manager = this.terminalManager;
+    if (!manager) return [];
+    const contributions: Array<{ cwd: string; workspaceId: string; activity: TerminalActivity }> =
+      [];
+    const append = (session: TerminalSession) => {
+      const workspaceId = session.workspaceId;
+      if (!workspaceId || (workspaceIds && !workspaceIds.has(workspaceId))) return;
+      const activity = session.getActivity();
+      if (activity) contributions.push({ cwd: session.cwd, workspaceId, activity });
+    };
+    const terminalCount = manager.terminalSessionCount?.();
+    if (terminalCount === 0) return contributions;
+    if (
+      workspaceIds &&
+      manager.listTerminalSessions &&
+      workspaceIds.size <= (terminalCount ?? Infinity)
+    ) {
+      for (const id of workspaceIds) {
+        for (const session of manager.listTerminalSessions(id)) append(session);
+      }
+    } else {
+      for (const session of await listAllTerminalSessions(manager)) append(session);
+    }
+    return contributions;
   }
 
   /**
@@ -7185,8 +7198,9 @@ export class Session {
     filter: AgentUpdatesFilter | undefined;
     includeProjectless: boolean;
     search?: string;
+    signal?: AbortSignal;
   }): Promise<FetchAgentsResponseEntry[]> {
-    const { candidates, limit, getPlacement, filter, includeProjectless, search } = params;
+    const { candidates, limit, getPlacement, filter, includeProjectless, search, signal } = params;
     const matchesSearch = search
       ? prepareAgentHistoryQuery(search, { oneWorkspace: Boolean(filter?.workspaceId) })
       : null;
@@ -7197,6 +7211,7 @@ export class Session {
       start < candidates.length && matchedEntries.length <= limit;
       start += batchSize
     ) {
+      signal?.throwIfAborted();
       const batch = candidates.slice(start, start + batchSize);
       const batchEntries = await Promise.all(
         batch.map(async (agent) => {
@@ -7245,7 +7260,7 @@ export class Session {
   private async listFetchAgentsEntries(
     request: AgentDirectoryRequestMessage,
     backgroundVisibility: BackgroundVisibility,
-    options?: { includeProjectless?: boolean },
+    options?: { includeProjectless?: boolean; signal?: AbortSignal },
   ): Promise<{
     entries: FetchAgentsResponseEntry[];
     pageInfo: FetchAgentsResponsePageInfo;
@@ -7284,6 +7299,7 @@ export class Session {
       sort,
       limit,
       cursorToken,
+      signal: options?.signal,
     });
   }
 
@@ -7529,6 +7545,7 @@ export class Session {
     sort: SortSpec<FetchAgentsRequestSort["key"]>[];
     limit: number;
     cursorToken: string | undefined;
+    signal?: AbortSignal;
   }): Promise<{ entries: FetchAgentsResponseEntry[]; pageInfo: FetchAgentsResponsePageInfo }> {
     const {
       request,
@@ -7539,7 +7556,9 @@ export class Session {
       sort,
       limit,
       cursorToken,
+      signal,
     } = input;
+    signal?.throwIfAborted();
     const decodedCursor = cursorToken ? this.decodeAgentCursor(cursorToken, sort) : null;
     let candidates = await this.loadSortedAgentCandidates({
       request,
@@ -7583,6 +7602,7 @@ export class Session {
       filter,
       includeProjectless,
       search: agentDirectorySearchQuery(request),
+      signal,
     });
     const pagedEntries = matchedEntries.slice(0, limit);
     const hasMore = matchedEntries.length > limit;
@@ -7600,7 +7620,30 @@ export class Session {
     };
   }
 
-  private readonly agentsPager = createFetchAgentsPager();
+  private readonly agentsPager = new SortablePager<
+    AgentDirectoryCandidate,
+    FetchAgentsRequestSort["key"]
+  >({
+    validKeys: FETCH_AGENTS_SORT_KEYS,
+    defaultSort: [{ key: "updated_at", direction: "desc" }],
+    label: "fetch_agents",
+    getId: (candidate) => ("stored" in candidate ? candidate.stored : candidate).id,
+    getSortValue: (candidate, key): number | string => {
+      const row = "stored" in candidate ? candidate.stored : candidate;
+      switch (key) {
+        case "status_priority":
+          return candidateStatusPriority(candidate);
+        case "created_at":
+          return Date.parse(row.createdAt);
+        case "updated_at":
+          return candidateUpdatedAtMs(candidate);
+        case "title":
+          return row.title?.toLocaleLowerCase() ?? "";
+        case "archived_at":
+          return row.archivedAt ? Date.parse(row.archivedAt) : 0;
+      }
+    },
+  });
 
   private decodeAgentCursor(token: string, sort: SortSpec<FetchAgentsRequestSort["key"]>[]) {
     try {
@@ -7626,6 +7669,7 @@ export class Session {
     workspace: PersistedWorkspaceRecord,
     projectRecord?: PersistedProjectRecord | null,
     includeGitData = false,
+    includeScripts = true,
   ): Promise<WorkspaceDescriptorPayload> {
     const resolvedProjectRecord = await this.resolveWorkspaceProjectRecord(
       workspace,
@@ -7642,7 +7686,11 @@ export class Session {
       snapshot,
       includeGitData,
       setupStatus: this.workspaceSetupObservation.status(workspace),
-      scripts: await this.buildWorkspaceScriptPayloadSnapshot(workspace, resolvedProjectRecord),
+      scripts: await this.buildWorkspaceScriptPayloadSnapshot(
+        workspace,
+        resolvedProjectRecord,
+        includeScripts,
+      ),
       project,
     });
   }
@@ -7650,8 +7698,9 @@ export class Session {
   private describeWorkspaceRecordWithGitData(
     workspace: PersistedWorkspaceRecord,
     projectRecord?: PersistedProjectRecord | null,
+    includeScripts = true,
   ): Promise<WorkspaceDescriptorPayload> {
-    return this.describeWorkspaceRecord(workspace, projectRecord, true);
+    return this.describeWorkspaceRecord(workspace, projectRecord, true, includeScripts);
   }
 
   private async describeCreatedWorktreeWorkspace(
@@ -7726,11 +7775,16 @@ export class Session {
     workspace: PersistedWorkspaceRecord;
     projectRecord?: PersistedProjectRecord | null;
     includeGitData: boolean;
+    includeScripts?: boolean;
   }): Promise<WorkspaceDescriptorPayload> {
     if (input.includeGitData && input.workspace.kind !== "directory") {
-      return this.describeWorkspaceRecordWithGitData(input.workspace, input.projectRecord);
+      return this.describeWorkspaceRecordWithGitData(
+        input.workspace,
+        input.projectRecord,
+        input.includeScripts,
+      );
     }
-    return this.describeWorkspaceRecord(input.workspace, input.projectRecord);
+    return this.describeWorkspaceRecord(input.workspace, input.projectRecord, input.includeScripts);
   }
 
   markWorkspaceArchiving(workspaceIds: Iterable<string>, archivingAt: string): void {
@@ -7754,8 +7808,7 @@ export class Session {
   // status/ownership attribution.
   private async findWorkspaceIdForCwd(cwd: string): Promise<string | null> {
     // Explicit archive administration must prefer an archived exact match to an active ancestor.
-    const workspaces = await this.workspaceRegistry.listAll();
-    return resolveWorkspaceIdForPath(cwd, workspaces);
+    return resolveRegisteredWorkspaceIdForPath(this.workspaceRegistry, cwd);
   }
 
   private matchesWorkspaceFilter(input: {
@@ -8094,12 +8147,14 @@ export class Session {
 
     if (!existingWorkspace.archivedAt) {
       const activeSiblings =
-        existingWorkspace.projectId !== null
-          ? (await this.workspaceRegistry.listActive()).filter(
-              (workspace) =>
-                workspace.projectId === existingWorkspace.projectId && !workspace.archivedAt,
-            )
-          : [];
+        existingWorkspace.projectId === null
+          ? []
+          : (
+              await listActiveWorkspacesForProject(
+                this.workspaceRegistry,
+                existingWorkspace.projectId,
+              )
+            ).filter((workspace) => !workspace.archivedAt);
       this.sessionLogger.info(
         {
           workspaceId,
@@ -8429,8 +8484,8 @@ export class Session {
     if (!archivedWorkspace || archivedWorkspace.projectId === null) {
       return null;
     }
-    const projectWithoutActiveWorkspaces = (await this.workspaceDirectory.listEmptyProjects()).find(
-      (project) => project.projectId === archivedWorkspace.projectId,
+    const projectWithoutActiveWorkspaces = await this.workspaceDirectory.getEmptyProject(
+      archivedWorkspace.projectId,
     );
     return projectWithoutActiveWorkspaces ? { emptyProject: projectWithoutActiveWorkspaces } : null;
   }
@@ -8450,10 +8505,10 @@ export class Session {
   // OWN cwd is this folder re-derives its git facts from that folder (id → cwd)
   // and emits its own per-id descriptor. This is a deliberate same-folder fan,
   // not a cwd → id ownership lookup: git never resolves which workspace owns a
-  // path. See `workspaceIdsOnCheckout`.
+  // path.
   private async emitWorkspaceUpdateForCwd(cwd: string, options?: {}): Promise<void> {
     if (this.workspaceUpdatesSubscriptions.size === 0) return;
-    const workspaceIds = workspaceIdsOnCheckout(await this.workspaceRegistry.listActive(), cwd);
+    const workspaceIds = await registeredWorkspaceIdsOnCheckout(this.workspaceRegistry, cwd);
     if (workspaceIds.length === 0) {
       return;
     }
@@ -8541,11 +8596,30 @@ export class Session {
   private async handleFetchAgentHistory(
     request: Extract<SessionInboundMessage, { type: "fetch_agent_history_request" }>,
   ): Promise<void> {
+    const source = this.delivery.currentSource;
+    const sourceSignal = this.delivery.requestSignal;
+    const { searchGroup } = request;
+    let searches = source && this.historySearches.get(source);
+    let cancellation: AbortController | undefined;
+    if (source && searchGroup) {
+      if (!searches) {
+        searches = new Map();
+        this.historySearches.set(source, searches);
+      }
+      searches.get(searchGroup)?.abort();
+      cancellation = new AbortController();
+      searches.set(searchGroup, cancellation);
+    }
+    const signal = cancellation
+      ? AbortSignal.any([sourceSignal, cancellation.signal])
+      : sourceSignal;
     try {
       const payload = await this.listFetchAgentsEntries(
         request,
         this.resolveBackgroundVisibility(request.filter?.includeBackground),
+        { signal },
       );
+      signal.throwIfAborted();
       this.emit({
         type: "fetch_agent_history_response",
         payload: {
@@ -8554,18 +8628,22 @@ export class Session {
         },
       });
     } catch (error) {
+      if (sourceSignal.aborted) return;
       const code = error instanceof SessionRequestError ? error.code : "fetch_agent_history_failed";
       const message = error instanceof Error ? error.message : "Failed to fetch agent history";
-      this.sessionLogger.error({ err: error }, "Failed to handle fetch_agent_history_request");
+      if (!signal.aborted)
+        this.sessionLogger.error({ err: error }, "Failed to handle fetch_agent_history_request");
       this.emit({
         type: "rpc_error",
         payload: {
           requestId: request.requestId,
           requestType: request.type,
           error: message,
-          code,
+          code: signal.aborted ? "fetch_agent_history_cancelled" : code,
         },
       });
+    } finally {
+      if (searchGroup && searches?.get(searchGroup) === cancellation) searches?.delete(searchGroup);
     }
   }
 
@@ -8671,11 +8749,11 @@ export class Session {
           requestId: request.requestId,
           subscriptionId,
           pageInfo: payload.pageInfo,
-          payload: summarizeFetchWorkspacesEntries(payload.entries),
+          entryCount: payload.entries.length,
+          emptyProjectCount: payload.emptyProjects.length,
         },
         "fetch_workspaces_response_ready",
       );
-      const snapshot = this.buildBootstrapSnapshot(clientWorkspaces);
       if (subscription) {
         this.seedWorkspaceSubscriptionSnapshot(
           subscription,
@@ -8695,6 +8773,9 @@ export class Session {
 
       if (subscription) {
         await this.workspaceObservation.reconcileNow();
+        const snapshot = subscription.pendingUpdatesByWorkspaceId.size
+          ? this.buildBootstrapSnapshot(clientWorkspaces, subscription.pendingUpdatesByWorkspaceId)
+          : undefined;
         this.flushBootstrappedWorkspaceUpdates(subscription, snapshot);
       }
     } catch (error) {
@@ -9027,7 +9108,7 @@ export class Session {
         ...result,
         entries: result.entries.filter(matchesVisibility),
       },
-      clientWorkspaces: allWorkspaces.filter(matchesVisibility),
+      clientWorkspaces: request.subscribe ? allWorkspaces.filter(matchesVisibility) : [],
     };
   }
 
@@ -9037,11 +9118,15 @@ export class Session {
   // so a status-only change (e.g. the unmask case), a statusEnteredAt-only
   // change (e.g. a fresh unmask time), AND a fresher activity all still
   // ship to the client.
-  private buildBootstrapSnapshot(entries: FetchWorkspacesResponseEntry[]): {
+  private buildBootstrapSnapshot(
+    entries: FetchWorkspacesResponseEntry[],
+    pending: ReadonlyMap<string, WorkspaceUpdatePayload>,
+  ): {
     snapshotByWorkspaceId: Map<string, BootstrapUpdateSnapshot>;
   } {
     const snapshotByWorkspaceId = new Map<string, BootstrapUpdateSnapshot>();
     for (const entry of entries) {
+      if (pending.get(entry.id)?.kind !== "upsert") continue;
       const parsedActivity = entry.activityAt ? Date.parse(entry.activityAt) : null;
       snapshotByWorkspaceId.set(entry.id, {
         status: entry.status,
@@ -9714,8 +9799,11 @@ export class Session {
   private buildWorkspaceScriptPayloadSnapshot(
     workspace: PersistedWorkspaceRecord,
     project: PersistedProjectRecord | null,
+    includeScripts = true,
   ): Promise<WorkspaceDescriptorPayload["scripts"]> {
-    return this.workspaceScripts.buildSnapshot(workspace, project);
+    return includeScripts
+      ? this.workspaceScripts.buildSnapshot(workspace, project)
+      : Promise.resolve([]);
   }
 
   private handleStartWorkspaceScriptRequest(request: StartWorkspaceScriptRequest): Promise<void> {
@@ -10237,6 +10325,8 @@ export class Session {
       });
       return;
     }
+    const clearableAgentIdsByWorkspace = groupClearableAgentIds(agents);
+    const terminalManager = this.terminalManager;
     const results: Array<{
       workspaceId: string;
       clearedAgentIds: string[];
@@ -10252,18 +10342,7 @@ export class Session {
           throw new Error(`Workspace not found: ${requestedWorkspaceId}`);
         }
 
-        // Clearing attention is scoped to the workspace that OWNS the agent, by
-        // workspaceId — never by comparing cwd strings. A sibling workspace
-        // sharing the same directory keeps its own agents' attention.
-        const clearableAgentIds = agents
-          .filter((agent) => !agent.archivedAt)
-          .filter((agent) => agent.workspaceId === workspace.workspaceId)
-          .filter((agent) => agent.requiresAttention === true)
-          .filter((agent) => (agent.pendingPermissions?.length ?? 0) === 0)
-          .filter((agent) => agent.attentionReason !== "permission")
-          .map((agent) => agent.id);
-
-        for (const agentId of clearableAgentIds) {
+        for (const agentId of clearableAgentIdsByWorkspace.get(workspace.workspaceId) ?? []) {
           const liveAgent = this.agentManager.getAgent(agentId);
           if (liveAgent) {
             await this.agentManager.clearAgentAttention(agentId);
@@ -10283,7 +10362,9 @@ export class Session {
           await this.agentManager.clearAgentAttention(agentId);
           clearedAgentIds.push(agentId);
         }
-        await this.clearWorkspaceTerminalAttention(workspace.workspaceId);
+        if (terminalManager) {
+          await this.clearFinishedTerminalAttention(terminalManager, workspace.workspaceId);
+        }
 
         await this.emitWorkspaceUpdateForWorkspaceId(workspace.workspaceId);
         results.push({
@@ -10597,29 +10678,24 @@ export class Session {
     msg: Extract<SessionInboundMessage, { type: "agent.timeline.search.request" }>,
     source?: object,
   ): Promise<void> {
+    const signal = this.delivery.requestSignal;
     try {
+      signal.throwIfAborted();
       await this.loadAgentHistoryPayload(msg.agentId);
-      const rows = await this.agentManager.getTimelineRows(msg.agentId);
-      const before = await this.agentManager.fetchTimeline(msg.agentId, {
-        direction: "tail",
-        limit: 1,
-      });
-      const result = await searchTimeline({ rows, query: msg.query, cursor: msg.cursor });
-      const after = await this.agentManager.fetchTimeline(msg.agentId, {
-        direction: "tail",
-        limit: 1,
-      });
-      if (after.epoch !== before.epoch || after.retirementCount !== before.retirementCount) {
-        throw new Error("History changed; search again");
-      }
-      const epoch = this.wireEpoch(before.epoch, before.retirementCount, source);
+      const { epoch, retirementCount, ...result } = await this.agentManager.searchAgentTimeline(
+        msg.agentId,
+        msg.query,
+        msg.cursor,
+        signal,
+        msg.pageSize,
+      );
       this.emitForSource(
         {
           type: "agent.timeline.search.response",
           payload: {
             requestId: msg.requestId,
             agentId: msg.agentId,
-            epoch,
+            epoch: this.wireEpoch(epoch, retirementCount, source),
             ...result,
             error: null,
           },
@@ -10627,6 +10703,7 @@ export class Session {
         source,
       );
     } catch (error) {
+      if (signal.aborted) return;
       this.emitForSource(
         {
           type: "agent.timeline.search.response",
@@ -10650,7 +10727,15 @@ export class Session {
   ): Promise<void> {
     try {
       await this.loadAgentHistoryPayload(msg.agentId);
-      const { head, rows } = await this.agentManager.getTimelinePrompts(msg.agentId);
+      const { head, rows } = await this.agentManager.getTimelinePrompts(
+        msg.agentId,
+        msg.page && { ...msg.page, limit: TIMELINE_PROMPT_PAGE_SIZE + 1 },
+      );
+      const more = msg.page && rows.length > TIMELINE_PROMPT_PAGE_SIZE;
+      if (more) {
+        if (msg.page?.direction === "before") rows.shift();
+        else rows.pop();
+      }
       const index = buildTimelinePromptIndex(
         this.wireEpoch(head.epoch, head.retirementCount, source),
         rows,
@@ -10662,6 +10747,7 @@ export class Session {
             requestId: msg.requestId,
             agentId: msg.agentId,
             ...index,
+            ...(more === undefined ? {} : { more }),
             error: null,
           },
         },

@@ -1,6 +1,8 @@
 import { test, expect } from "../support/fixtures";
 import { TerminalE2EHarness } from "../support/helpers/terminal-dsl";
 import {
+  getTerminalBufferText,
+  hasStandaloneLine,
   waitForTerminalContent,
   measureKeystrokeLatency,
   computePercentile,
@@ -40,13 +42,31 @@ terminalPerfDescribe("Terminal wire performance", () => {
 
       await terminal.pressSequentially(`seq 1 ${LINE_COUNT}; echo ${sentinel}\n`, { delay: 0 });
 
+      // Standalone line, not a substring: the typed command echoes
+      // `echo <sentinel>` immediately, so includes() passed before seq ran
+      // and measured typing speed instead of terminal throughput.
       await waitForTerminalContent(
         page,
-        (text) => text.includes(sentinel),
+        (text) => hasStandaloneLine(text, sentinel),
         THROUGHPUT_BUDGET_MS + 15_000,
       );
 
       const elapsedMs = Date.now() - startMs;
+
+      // The buffer has bounded scrollback. Verify the ordered suffix reaching
+      // the renderer after the shell completed the full workload.
+      const finalText = await getTerminalBufferText(page);
+      const suffixLines = 1_024;
+      const completedSuffix = finalText
+        .split("\n")
+        .map((line) => line.trim())
+        .filter((line) => /^\d+$/.test(line))
+        .slice(-suffixLines);
+      expect(completedSuffix).toEqual(
+        Array.from({ length: suffixLines }, (_, index) =>
+          String(LINE_COUNT - suffixLines + 1 + index),
+        ),
+      );
 
       // seq 1 N outputs each number on its own line
       const estimatedBytes = Array.from(
@@ -135,6 +155,12 @@ terminalPerfDescribe("Terminal wire performance", () => {
         `[perf] Keystroke latency — p50: ${report.p50Ms}ms, p95: ${report.p95Ms}ms, max: ${report.maxMs}ms`,
       );
 
+      // A p95 over zero surviving samples must refuse, not compare undefined
+      // against the budget and read as a pass.
+      expect(
+        samples.length,
+        "keystroke latency needs samples before a p95 verdict means anything",
+      ).toBeGreaterThan(0);
       expect(
         p95,
         `Keystroke p95 latency should be under ${KEYSTROKE_P95_BUDGET_MS}ms`,

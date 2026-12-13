@@ -46,6 +46,7 @@ interface NewWorkspaceProjectPickerInput {
   lastActiveProject: HostProjectListItem | null;
   allowAllProjects: boolean;
   noProject: NoProjectInput;
+  pickerOpen?: boolean;
 }
 
 interface NewWorkspaceProjectPickerState {
@@ -63,18 +64,27 @@ function projectOptionId(projectId: string): string {
   return `${PROJECT_OPTION_PREFIX}${projectId}`;
 }
 
-function computeProjectOptionData(
-  projects: readonly HostProjectListItem[],
-  noProjectOption: ComboboxOptionType | null,
-) {
+const EMPTY_PROJECT_OPTIONS = {
+  options: [] as ComboboxOptionType[],
+  projectByOptionId: new Map<string, HostProjectListItem>(),
+};
+const projectOptionData = new WeakMap<
+  readonly HostProjectListItem[],
+  typeof EMPTY_PROJECT_OPTIONS
+>();
+
+function getProjectOptionData(projects: readonly HostProjectListItem[]) {
+  const cached = projectOptionData.get(projects);
+  if (cached) return cached;
   const projectByOptionId = new Map<string, HostProjectListItem>();
   const projectOptions = projects.map((project) => {
     const id = projectOptionId(project.viewKey);
     projectByOptionId.set(id, project);
     return { id, label: project.projectName };
   });
-  const options = noProjectOption ? [noProjectOption, ...projectOptions] : projectOptions;
-  return { options, projectByOptionId };
+  const data = { options: projectOptions, projectByOptionId };
+  projectOptionData.set(projects, data);
+  return data;
 }
 
 /**
@@ -126,6 +136,7 @@ export function useNewWorkspaceProjectPicker({
   lastActiveProject,
   allowAllProjects,
   noProject,
+  pickerOpen = true,
 }: NewWorkspaceProjectPickerInput): NewWorkspaceProjectPickerState {
   const selectableProjects = useMemo(
     () =>
@@ -219,10 +230,11 @@ export function useNewWorkspaceProjectPicker({
         : null,
     [noProject.label, noProject.supported],
   );
-  const { options: projectPickerOptions, projectByOptionId } = useMemo(
-    () => computeProjectOptionData(selectableProjects, noProjectOption),
-    [noProjectOption, selectableProjects],
-  );
+  const { options: projectPickerOptions, projectByOptionId } = useMemo(() => {
+    if (!pickerOpen) return EMPTY_PROJECT_OPTIONS;
+    const data = getProjectOptionData(selectableProjects);
+    return noProjectOption ? { ...data, options: [noProjectOption, ...data.options] } : data;
+  }, [noProjectOption, pickerOpen, selectableProjects]);
   const handleSelectProjectOption = useCallback(
     (id: string) => {
       if (id === NO_PROJECT_OPTION_ID) {

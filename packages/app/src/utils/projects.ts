@@ -6,6 +6,7 @@ import {
 import type { HostProjectListItem } from "@/projects/host-project-model";
 import { buildWorkspaceStructure } from "@/projects/workspace-structure";
 import { selectPrHintFromStatus } from "@/git/pr-hint";
+import { compareText } from "@/utils/collation";
 
 export interface WorkspaceSummary {
   id: string;
@@ -112,26 +113,17 @@ interface HostGroup {
   projectRoot: string;
 }
 
+interface HostProjectPlacement {
+  project: HostProjectListItem;
+  placement: HostProjectListItem["hosts"][number];
+}
+
 interface ProjectGroup {
   viewKey: string;
   projectName: string;
   projectCustomName: string | null;
-  hostsByServerId: Map<string, HostGroup>;
-}
-
-function findProjectMetadata(
-  host: ProjectHost,
-  projectId: string,
-): { customName: string | null; displayName: string } | null {
-  for (const project of host.projects) {
-    if (project.projectId === projectId) {
-      return {
-        customName: project.projectCustomName ?? null,
-        displayName: project.projectDisplayName,
-      };
-    }
-  }
-  return null;
+  firstHost: HostGroup;
+  hostsByServerId: Map<string, HostGroup> | null;
 }
 
 function buildHostProjectEntries(hosts: ProjectHost[]): HostProjectListItem[] {
@@ -139,7 +131,8 @@ function buildHostProjectEntries(hosts: ProjectHost[]): HostProjectListItem[] {
     sessions: hosts.map((host) => ({
       serverId: host.serverId,
       projects: host.projects,
-      workspaces: host.workspaces,
+      // Workspace membership is attached below in descriptor order.
+      workspaces: [],
     })),
   }).projects;
 }
@@ -181,10 +174,17 @@ function toWorkspaceSummary(workspace: WorkspaceDescriptor): WorkspaceSummary {
 }
 
 function toHostEntry(group: HostGroup): ProjectHostEntry {
+  const workspaces = group.workspaces;
   const repoRoot = resolveHostRepoRoot(group);
-  const canonical =
-    group.workspaces.find((workspace) => workspace.projectRootPath === repoRoot) ??
-    group.workspaces[0];
+  let canonical: WorkspaceDescriptor | undefined;
+  const workspaceSummaries: WorkspaceSummary[] = [];
+  for (const workspace of workspaces) {
+    if (!canonical && workspace.projectRootPath === repoRoot) {
+      canonical = workspace;
+    }
+    workspaceSummaries.push(toWorkspaceSummary(workspace));
+  }
+  canonical ??= workspaces[0];
   return {
     serverId: group.serverId,
     projectId: group.projectId,
@@ -193,8 +193,8 @@ function toHostEntry(group: HostGroup): ProjectHostEntry {
     serverName: group.serverName,
     isOnline: group.isOnline,
     repoRoot,
-    workspaceCount: group.workspaces.length,
-    workspaces: group.workspaces.map(toWorkspaceSummary),
+    workspaceCount: workspaces.length,
+    workspaces: workspaceSummaries,
     gitRuntime: canonical?.gitRuntime,
     githubRuntime: canonical?.githubRuntime,
     customIconRevision: canonical?.projectCustomIconRevision ?? group.customIconRevision,
@@ -202,18 +202,191 @@ function toHostEntry(group: HostGroup): ProjectHostEntry {
   };
 }
 
-function compareHosts(left: ProjectHostEntry, right: ProjectHostEntry): number {
-  const name = left.serverName.localeCompare(right.serverName);
-  if (name !== 0) {
-    return name;
+export function compareHosts(left: ProjectHostEntry, right: ProjectHostEntry): number {
+  if (left.serverName !== right.serverName) {
+    const name = compareText(left.serverName, right.serverName);
+    if (name !== 0) {
+      return name;
+    }
   }
-  return left.serverId.localeCompare(right.serverId);
+  if (left.serverId === right.serverId) {
+    return 0;
+  }
+  return compareText(left.serverId, right.serverId);
 }
 
-function toProjectSummary(draft: ProjectGroup): ProjectSummary {
-  const hosts = Array.from(draft.hostsByServerId.values()).map(toHostEntry).sort(compareHosts);
-  const totalWorkspaceCount = hosts.reduce((sum, host) => sum + host.workspaceCount, 0);
-  const onlineHostCount = hosts.filter((host) => host.isOnline).length;
+export function compareProjects(left: ProjectSummary, right: ProjectSummary): number {
+  if (left.projectName !== right.projectName) {
+    const name = compareText(left.projectName, right.projectName);
+    if (name !== 0) {
+      return name;
+    }
+  }
+  if (left.viewKey === right.viewKey) {
+    return 0;
+  }
+  return compareText(left.viewKey, right.viewKey);
+}
+
+function buildHostRankMap(hosts: readonly ProjectHost[]): Map<string, number> | undefined {
+  if (hosts.length <= 1) {
+    return undefined;
+  }
+  const seen = new Set<string>();
+  const uniqueHosts: Array<{ serverId: string; serverName: string }> = [];
+  for (const host of hosts) {
+    if (!seen.has(host.serverId)) {
+      seen.add(host.serverId);
+      uniqueHosts.push({ serverId: host.serverId, serverName: host.serverName });
+    }
+  }
+  if (uniqueHosts.length <= 1) {
+    return undefined;
+  }
+  uniqueHosts.sort((left, right) => {
+    if (left.serverName !== right.serverName) {
+      const name = compareText(left.serverName, right.serverName);
+      if (name !== 0) {
+        return name;
+      }
+    }
+    if (left.serverId === right.serverId) {
+      return 0;
+    }
+    return compareText(left.serverId, right.serverId);
+  });
+  const rankByServerId = new Map<string, number>();
+  for (let i = 0; i < uniqueHosts.length; i += 1) {
+    rankByServerId.set(uniqueHosts[i]!.serverId, i);
+  }
+  return rankByServerId;
+}
+
+function buildProjectNameRankMap(
+  projects: readonly ProjectSummary[],
+): Map<string, number> | undefined {
+  const len = projects.length;
+  if (len < 128) {
+    return undefined;
+  }
+  const sampleSize = Math.min(len, 256);
+  const sampleNames = new Set<string>();
+  for (let i = 0; i < sampleSize; i += 1) {
+    sampleNames.add(projects[i]!.projectName);
+  }
+  if (sampleNames.size > sampleSize * 0.85) {
+    return undefined;
+  }
+  for (let i = sampleSize; i < len; i += 1) {
+    sampleNames.add(projects[i]!.projectName);
+  }
+  if (sampleNames.size > len * 0.75) {
+    return undefined;
+  }
+
+  const sortedNames = Array.from(sampleNames);
+  if (sortedNames.length > 1) {
+    sortedNames.sort(compareText);
+  }
+  const rankByName = new Map<string, number>();
+  let rank = 0;
+  let prev = sortedNames[0]!;
+  rankByName.set(prev, 0);
+  for (let i = 1; i < sortedNames.length; i += 1) {
+    const curr = sortedNames[i]!;
+    if (compareText(prev, curr) !== 0) {
+      rank += 1;
+      prev = curr;
+    }
+    rankByName.set(curr, rank);
+  }
+  return rankByName;
+}
+
+export function sortProjects(projects: ProjectSummary[]): ProjectSummary[] {
+  if (projects.length <= 1) {
+    return projects;
+  }
+  const rankByName = buildProjectNameRankMap(projects);
+  if (!rankByName) {
+    projects.sort(compareProjects);
+    return projects;
+  }
+
+  const len = projects.length;
+  const ranks = new Int32Array(len);
+  const indices = new Int32Array(len);
+  for (let i = 0; i < len; i += 1) {
+    ranks[i] = rankByName.get(projects[i]!.projectName)!;
+    indices[i] = i;
+  }
+  indices.sort((leftIdx, rightIdx) => {
+    const rankDelta = ranks[leftIdx]! - ranks[rightIdx]!;
+    if (rankDelta !== 0) {
+      return rankDelta;
+    }
+    const leftKey = projects[leftIdx]!.viewKey;
+    const rightKey = projects[rightIdx]!.viewKey;
+    if (leftKey === rightKey) {
+      return 0;
+    }
+    return compareText(leftKey, rightKey);
+  });
+
+  const sorted: ProjectSummary[] = [];
+  for (let i = 0; i < len; i += 1) {
+    sorted.push(projects[indices[i]!]!);
+  }
+  return sorted;
+}
+
+function toProjectSummary(
+  draft: ProjectGroup,
+  hostRankByServerId: Map<string, number> | undefined,
+): ProjectSummary {
+  if (draft.hostsByServerId === null) {
+    const entry = toHostEntry(draft.firstHost);
+    return {
+      viewKey: draft.viewKey,
+      projectName: draft.projectName,
+      projectCustomName: draft.projectCustomName,
+      hosts: [entry],
+      totalWorkspaceCount: entry.workspaceCount,
+      hostCount: 1,
+      onlineHostCount: entry.isOnline ? 1 : 0,
+    };
+  }
+
+  const hosts: ProjectHostEntry[] = [];
+  let totalWorkspaceCount = 0;
+  let onlineHostCount = 0;
+  let hostsSorted = true;
+  let prevRank = -1;
+  for (const hostGroup of draft.hostsByServerId.values()) {
+    const entry = toHostEntry(hostGroup);
+    hosts.push(entry);
+    totalWorkspaceCount += entry.workspaceCount;
+    if (entry.isOnline) {
+      onlineHostCount += 1;
+    }
+    if (hostRankByServerId) {
+      const rank = hostRankByServerId.get(entry.serverId)!;
+      if (rank < prevRank) {
+        hostsSorted = false;
+      }
+      prevRank = rank;
+    }
+  }
+  if (hosts.length > 1 && !hostsSorted) {
+    if (hostRankByServerId) {
+      hosts.sort(
+        (left, right) =>
+          hostRankByServerId.get(left.serverId)! - hostRankByServerId.get(right.serverId)!,
+      );
+    } else {
+      hosts.sort(compareHosts);
+    }
+  }
   return {
     viewKey: draft.viewKey,
     projectName: draft.projectName,
@@ -225,91 +398,129 @@ function toProjectSummary(draft: ProjectGroup): ProjectSummary {
   };
 }
 
+function indexHostProjects(projects: readonly ProjectDescriptor[]): {
+  firstProjectById: Map<string, ProjectDescriptor>;
+  repoRootOverrideByProjectId: Map<string, string> | undefined;
+} {
+  const firstProjectById = new Map<string, ProjectDescriptor>();
+  let repoRootOverrideByProjectId: Map<string, string> | undefined;
+  for (const project of projects) {
+    if (!firstProjectById.has(project.projectId)) {
+      firstProjectById.set(project.projectId, project);
+    } else {
+      repoRootOverrideByProjectId ??= new Map();
+      repoRootOverrideByProjectId.set(project.projectId, project.projectRootPath);
+    }
+  }
+  return { firstProjectById, repoRootOverrideByProjectId };
+}
+
+function getOrCreateHostGroup(
+  group: ProjectGroup,
+  host: ProjectHost,
+  create: () => HostGroup,
+): HostGroup {
+  if (group.hostsByServerId === null) {
+    if (group.firstHost.serverId === host.serverId) {
+      return group.firstHost;
+    }
+    const hostGroup = create();
+    group.hostsByServerId = new Map([
+      [group.firstHost.serverId, group.firstHost],
+      [host.serverId, hostGroup],
+    ]);
+    return hostGroup;
+  }
+  let hostGroup = group.hostsByServerId.get(host.serverId);
+  if (!hostGroup) {
+    hostGroup = create();
+    group.hostsByServerId.set(host.serverId, hostGroup);
+  }
+  return hostGroup;
+}
+
 function addHostProjects(
   groups: Map<string, ProjectGroup>,
   host: ProjectHost,
-  hostProjects: HostProjectListItem[],
+  hostProjects: readonly HostProjectPlacement[],
 ): void {
-  const repoRootByProjectId = new Map(
-    host.projects.map((project) => [project.projectId, project.projectRootPath]),
-  );
+  const { firstProjectById, repoRootOverrideByProjectId } = indexHostProjects(host.projects);
 
-  for (const hostProject of hostProjects) {
-    const placement = hostProject.hosts.find((entry) => entry.serverId === host.serverId);
-    if (!placement) continue;
+  const groupByProjectId = new Map<string, HostGroup>();
+  for (const { project: hostProject, placement } of hostProjects) {
     const projectId = placement.projectId;
-    const customName = findProjectMetadata(host, projectId);
-    let group = groups.get(hostProject.viewKey);
+    const metadata = firstProjectById.get(projectId);
+    const customName = metadata?.projectCustomName;
+    const displayName = metadata?.projectDisplayName ?? hostProject.projectName;
+    const makeHostGroup = (): HostGroup => ({
+      serverId: host.serverId,
+      projectId,
+      projectName: displayName,
+      projectCustomName: customName ?? null,
+      serverName: host.serverName,
+      isOnline: host.isOnline,
+      workspaces: [],
+      customIconRevision: placement.customIconRevision,
+      iconRevision: placement.iconRevision,
+      projectRoot: repoRootOverrideByProjectId?.get(projectId) ?? metadata?.projectRootPath ?? "",
+    });
+
+    let hostGroup: HostGroup;
+    const group = groups.get(hostProject.viewKey);
     if (!group) {
-      group = {
+      hostGroup = makeHostGroup();
+      groups.set(hostProject.viewKey, {
         viewKey: hostProject.viewKey,
-        projectName: customName?.displayName ?? hostProject.projectName,
-        projectCustomName: customName?.customName ?? null,
-        hostsByServerId: new Map(),
-      };
-      groups.set(hostProject.viewKey, group);
-    } else if (customName?.customName && !group.projectCustomName) {
-      group.projectCustomName = customName.customName;
-      group.projectName = customName.displayName;
-    }
-
-    if (!group.hostsByServerId.has(host.serverId)) {
-      group.hostsByServerId.set(host.serverId, {
-        serverId: host.serverId,
-        projectId,
-        projectName: customName?.displayName ?? hostProject.projectName,
-        projectCustomName: customName?.customName ?? null,
-        serverName: host.serverName,
-        isOnline: host.isOnline,
-        workspaces: [],
-        customIconRevision: placement.customIconRevision,
-        iconRevision: placement.iconRevision,
-        projectRoot: repoRootByProjectId.get(projectId) ?? "",
+        projectName: displayName,
+        projectCustomName: customName ?? null,
+        firstHost: hostGroup,
+        hostsByServerId: null,
       });
+    } else {
+      if (customName && !group.projectCustomName) {
+        group.projectCustomName = customName;
+        group.projectName = displayName;
+      }
+      hostGroup = getOrCreateHostGroup(group, host, makeHostGroup);
     }
+    if (projectId) groupByProjectId.set(projectId, hostGroup);
   }
-}
 
-function attachHostWorkspaces(
-  groups: Map<string, ProjectGroup>,
-  host: ProjectHost,
-  hostProjects: HostProjectListItem[],
-): void {
-  const projectViewKeyByProjectId = new Map(
-    hostProjects.flatMap((project) =>
-      project.hosts
-        .filter((placement) => placement.serverId === host.serverId && placement.projectId)
-        .map((placement) => [placement.projectId!, project.viewKey] as const),
-    ),
-  );
+  if (groupByProjectId.size === 0 || host.workspaces.length === 0) {
+    return;
+  }
 
   for (const workspace of host.workspaces) {
     if (workspace.projectId === null) continue;
-    const key = projectViewKeyByProjectId.get(workspace.projectId);
-    if (key) groups.get(key)?.hostsByServerId.get(host.serverId)?.workspaces.push(workspace);
+    groupByProjectId.get(workspace.projectId)?.workspaces.push(workspace);
   }
 }
 
 export function buildProjects(input: BuildProjectsInput): BuildProjectsResult {
   const groups = new Map<string, ProjectGroup>();
-  const projectEntries = buildHostProjectEntries(input.hosts);
-
+  const placementsByHost = new Map<string, HostProjectPlacement[]>();
+  for (const project of buildHostProjectEntries(input.hosts)) {
+    for (const placement of project.hosts) {
+      let placements = placementsByHost.get(placement.serverId);
+      if (!placements) {
+        placements = [];
+        placementsByHost.set(placement.serverId, placements);
+      }
+      placements.push({ project, placement });
+    }
+  }
   for (const host of input.hosts) {
-    const hostProjects = projectEntries.filter((project) =>
-      project.hosts.some((placement) => placement.serverId === host.serverId),
-    );
-    addHostProjects(groups, host, hostProjects);
-    attachHostWorkspaces(groups, host, hostProjects);
+    const hostProjects = placementsByHost.get(host.serverId);
+    if (hostProjects && hostProjects.length > 0) {
+      addHostProjects(groups, host, hostProjects);
+    }
   }
 
-  const projects = Array.from(groups.values()).map(toProjectSummary);
-  projects.sort((left, right) => {
-    const name = left.projectName.localeCompare(right.projectName);
-    if (name !== 0) {
-      return name;
-    }
-    return left.viewKey.localeCompare(right.viewKey);
-  });
+  const hostRankByServerId = buildHostRankMap(input.hosts);
+  const projects: ProjectSummary[] = [];
+  for (const group of groups.values()) {
+    projects.push(toProjectSummary(group, hostRankByServerId));
+  }
 
   const unownedWorkspaces = input.hosts.flatMap((host) =>
     host.workspaces
@@ -321,5 +532,5 @@ export function buildProjects(input: BuildProjectsInput): BuildProjectsResult {
       })),
   );
 
-  return { projects, unownedWorkspaces };
+  return { projects: sortProjects(projects), unownedWorkspaces };
 }

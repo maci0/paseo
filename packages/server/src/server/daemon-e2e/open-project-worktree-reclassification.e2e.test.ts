@@ -58,9 +58,8 @@ test("openProject preserves a worktree's exact-root project without rehoming it"
 
     const paseoHome = path.join(paseoHomeRoot, ".paseo");
     const projectsPath = path.join(paseoHome, "projects", "projects.json");
-    // Seeded as the previous registry file; the daemon migrates it and then only writes v2.
+    // Seeded as the previous registry file; the daemon migrates it.
     const workspacesPath = path.join(paseoHome, "projects", "workspaces.json");
-    const persistedWorkspacesPath = path.join(paseoHome, "projects", "workspaces.v2.json");
     const timestamp = "2026-04-24T09:46:43.146Z";
 
     await mkdir(path.dirname(projectsPath), { recursive: true });
@@ -112,8 +111,7 @@ test("openProject preserves a worktree's exact-root project without rehoming it"
 
     const response = await client.openProject(worktreeRoot);
     const persistedProjects = await readRegistry<PersistedProjectRecord>(projectsPath);
-    const persistedWorkspaces =
-      await readRegistry<PersistedWorkspaceRecord>(persistedWorkspacesPath);
+    const persistedWorkspaces = await daemon.daemon.workspaceRegistry.listAll();
 
     expect(response.error).toBeNull();
     expect(response.workspace?.projectId).toBe(worktreeRoot);

@@ -1,11 +1,17 @@
 /** One workspace's file tree state, driven from inside and outside React. */
 import {
   loadExplorerDirectory,
+  reloadExplorerDirectoryBatch,
+  updateExplorerWorkspaceEntry,
   type DirectoryListingResult,
 } from "@/file-explorer/directory-listings";
 import { clearFileFilter } from "@/file-explorer/filter";
 import { useExplorerRevealStore } from "@/file-explorer/reveal-request";
-import { revealExplorerDirectory, revealExplorerEntry } from "@/file-explorer/tree";
+import {
+  EXPLORER_NAME_SORT_LOCALE,
+  revealExplorerDirectory,
+  revealExplorerEntry,
+} from "@/file-explorer/tree";
 import { i18n } from "@/i18n/i18next";
 import { usePanelStore } from "@/stores/panel-store";
 import { useSessionStore, type AgentFileExplorerState } from "@/stores/session-store";
@@ -21,30 +27,14 @@ export interface WorkspaceFileTree {
   workspaceRoot: string | null;
 }
 
-function createExplorerState(): AgentFileExplorerState {
-  return {
-    listingGeneration: 0,
-    directories: new Map(),
-    isLoading: false,
-    lastError: null,
-    pendingRequest: null,
-    currentPath: ".",
-    history: ["."],
-    lastVisitedPath: ".",
-    selectedEntryPath: null,
-  };
-}
-
 export function updateWorkspaceExplorerState(
   workspace: WorkspaceRef,
   updater: (prev: AgentFileExplorerState) => AgentFileExplorerState,
 ): AgentFileExplorerState | null {
   let updated: AgentFileExplorerState | null = null;
   useSessionStore.getState().setFileExplorer(workspace.serverId, (prev) => {
-    const next = new Map(prev);
-    const current = next.get(workspace.key) ?? createExplorerState();
-    updated = updater(current);
-    next.set(workspace.key, updated);
+    const next = updateExplorerWorkspaceEntry(prev, workspace.key, updater);
+    updated = next.get(workspace.key)!;
     return next;
   });
   return updated;
@@ -61,21 +51,49 @@ export function listWorkspaceExplorerDirectory(
     options,
     updateState: (updater) => updateWorkspaceExplorerState(tree.workspace, updater),
     fallbackError: i18n.t("workspace.fileExplorer.errors.failedToListDirectory"),
-    listDirectory: async () => {
-      const workspaceRoot = tree.workspaceRoot?.trim();
-      if (!workspaceRoot) {
-        throw new Error(i18n.t("workspace.fileExplorer.states.unavailable"));
-      }
-      const client = useSessionStore.getState().sessions[tree.workspace.serverId]?.client;
-      if (!client) throw new Error(i18n.t("workspace.terminal.hostDisconnected"));
-      return client.listDirectory(workspaceRoot, normalizedPath);
-    },
+    listDirectory: () => fetchWorkspaceDirectory(tree, normalizedPath),
+  });
+}
+
+async function fetchWorkspaceDirectory(tree: WorkspaceFileTree, path: string) {
+  const workspaceRoot = tree.workspaceRoot?.trim();
+  if (!workspaceRoot) {
+    throw new Error(i18n.t("workspace.fileExplorer.states.unavailable"));
+  }
+  const client = useSessionStore.getState().sessions[tree.workspace.serverId]?.client;
+  if (!client) throw new Error(i18n.t("workspace.terminal.hostDisconnected"));
+  const by = usePanelStore.getState().explorerSortOption;
+  return client.listDirectory(workspaceRoot, path, undefined, {
+    sort: { by, ...(by === "name" ? { locale: EXPLORER_NAME_SORT_LOCALE } : {}) },
+  });
+}
+
+export function reloadWorkspaceExplorerDirectoryBatch(
+  tree: WorkspaceFileTree,
+  paths: readonly string[],
+): Promise<void> {
+  return reloadExplorerDirectoryBatch({
+    paths,
+    getState: () =>
+      useSessionStore
+        .getState()
+        .sessions[tree.workspace.serverId]?.fileExplorer.get(tree.workspace.key),
+    updateState: (updater) => updateWorkspaceExplorerState(tree.workspace, updater),
+    listDirectory: (path) => fetchWorkspaceDirectory(tree, path),
+    fallbackError: i18n.t("workspace.fileExplorer.errors.failedToListDirectory"),
   });
 }
 
 export function showWorkspaceExplorerHiddenFiles(): void {
   const panel = usePanelStore.getState();
   if (!panel.explorerShowHiddenFiles) panel.toggleExplorerShowHiddenFiles();
+}
+
+function getCachedWorkspaceExplorerDirectory(tree: WorkspaceFileTree, path: string) {
+  return useSessionStore
+    .getState()
+    .sessions[tree.workspace.serverId]?.fileExplorer.get(tree.workspace.key)
+    ?.directories.get(path);
 }
 
 export function expandWorkspaceExplorerPaths(workspace: WorkspaceRef, paths: string[]): void {
@@ -120,6 +138,7 @@ export async function revealWorkspaceExplorerEntry(
     entryPath,
     requestDirectoryListing: (path) =>
       listWorkspaceExplorerDirectory(tree, path, { recordHistory: false, setCurrentPath: false }),
+    getCachedDirectory: (path) => getCachedWorkspaceExplorerDirectory(tree, path),
     showHiddenFiles: showWorkspaceExplorerHiddenFiles,
     expandPaths: (paths) => expandWorkspaceExplorerPaths(tree.workspace, paths),
   });

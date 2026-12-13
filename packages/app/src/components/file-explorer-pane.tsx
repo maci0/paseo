@@ -4,6 +4,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type CSSProperties,
   type ReactElement,
   type ReactNode,
   type RefObject,
@@ -11,7 +12,7 @@ import {
 import { useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import {
-  FlatList,
+  VirtualizedList,
   Keyboard,
   type LayoutChangeEvent,
   ListRenderItemInfo,
@@ -82,13 +83,14 @@ import {
   type ExpandedPathsUpdate,
   type SortOption,
 } from "@/stores/panel-store";
+import { PanelPathCatalog } from "@/stores/panel-store/path-catalog";
 import {
   DIRECTORY_LISTING_INVALIDATED,
   type DirectoryListingResult,
 } from "@/file-explorer/directory-listings";
 import { isHiddenExplorerPath } from "@/file-explorer/visibility";
 import {
-  flattenExplorerTree,
+  indexExplorerTree,
   reconcileRestoredExpandedPaths,
   refreshExplorerDirectories,
   restoreExpandedDirectories,
@@ -203,10 +205,15 @@ type ExplorerPendingEdit =
   | { type: "create"; parentPath: string; kind: "file" | "directory" }
   | { type: "rename"; entry: ExplorerEntryRef };
 
-function listRowPath(row: ExplorerListRow): string | null {
-  if (row.type === "entry") return row.row.entry.path;
-  return row.type === "rename" ? row.entry.path : null;
+interface ExplorerListRows {
+  length: number;
+  at(index: number): ExplorerListRow;
+  indexOfPath(path: string): number;
 }
+
+const listEntryRows = new WeakMap<ExplorerTreeRow, ExplorerListRow>();
+const getExplorerListRow = (rows: ExplorerListRows, index: number) => rows.at(index);
+const getExplorerListRowCount = (rows: ExplorerListRows) => rows.length;
 
 function listRowKeyExtractor(row: ExplorerListRow) {
   if (row.type === "entry") {
@@ -292,6 +299,10 @@ function EntryNameInputRow({
   );
 }
 
+function nativeNameHoverHandlers(onHoverIn: () => void, onHoverOut: () => void) {
+  return isWeb ? undefined : { onHoverIn, onHoverOut };
+}
+
 function TreeRowItem({
   serverId,
   workspaceId,
@@ -349,7 +360,8 @@ function TreeRowItem({
     ({ hovered, pressed }: PressableStateCallbackType & { hovered?: boolean }) => [
       workspaceTreeRowStyles.row,
       { paddingLeft: treeRowPaddingLeft(depth) },
-      (Boolean(hovered) || pressed || isSelected) && workspaceTreeRowStyles.active,
+      isWeb && styles.webRowHover,
+      ((!isWeb && Boolean(hovered)) || pressed || isSelected) && workspaceTreeRowStyles.active,
     ],
     [depth, isSelected],
   );
@@ -417,8 +429,7 @@ function TreeRowItem({
         onLongPress={handleSelect}
         onContextMenu={handleSelect}
         style={pressableStyle}
-        onHoverIn={showNameHover}
-        onHoverOut={hideNameHover}
+        {...nativeNameHoverHandlers(showNameHover, hideNameHover)}
         accessibilityState={accessibilityState}
         aria-selected={isSelected}
         testID={testID}
@@ -432,7 +443,7 @@ function TreeRowItem({
             style={[
               isMatch ? styles.matchName : styles.entryName,
               workspaceTreeRowStyles.name,
-              isHovered && workspaceTreeRowStyles.nameHovered,
+              isWeb ? styles.webNameHover : isHovered && workspaceTreeRowStyles.nameHovered,
             ]}
             numberOfLines={1}
             testID={testID ? `${testID}-name` : undefined}
@@ -499,6 +510,7 @@ export function FileExplorerPane({
     revealDirectory,
     requestDirectoryListing,
     invalidateDirectoryListings,
+    reloadDirectoryBatch,
     createEntry,
     renameEntry,
     duplicateEntry,
@@ -536,9 +548,26 @@ export function FileExplorerPane({
   const toggleExplorerShowHiddenFiles = usePanelStore(
     (state) => state.toggleExplorerShowHiddenFiles,
   );
-  const expandedPathsArray = usePanelStore((state) =>
-    selectExpandedPathsForWorkspace(state, workspace),
-  );
+  const savedPaths = usePanelStore((state) => {
+    const catalog = state.expandedPathsByWorkspace;
+    return catalog.needsLoad(workspace.key)
+      ? catalog
+      : selectExpandedPathsForWorkspace(state, workspace);
+  });
+  const [, setPathGroupVersion] = useState(0);
+  const pendingSavedPaths = savedPaths instanceof PanelPathCatalog;
+  useEffect(() => {
+    if (!(savedPaths instanceof PanelPathCatalog)) return;
+    let mounted = true;
+    void savedPaths
+      .load(workspace.key)
+      ?.then(() => (mounted ? setPathGroupVersion((version) => version + 1) : undefined))
+      .catch((error: unknown) => console.warn("Failed to read saved explorer paths", error));
+    return () => {
+      mounted = false;
+    };
+  }, [savedPaths, workspace.key]);
+  const expandedPathsArray = pendingSavedPaths ? undefined : savedPaths;
   const setExpandedPathsForWorkspace = usePanelStore((state) => state.setExpandedPathsForWorkspace);
   const expandedPaths = useMemo(
     () => new Set(expandedPathsArray && expandedPathsArray.length > 0 ? expandedPathsArray : ["."]),
@@ -554,7 +583,7 @@ export function FileExplorerPane({
     [isExplorerLoading, pendingRequest],
   );
 
-  const treeListRef = useRef<FlatList<ExplorerListRow>>(null);
+  const treeListRef = useRef<VirtualizedList<ExplorerListRow>>(null);
   const scrollbar = useOverlayFlatListScrollbar(treeListRef, { enabled: !isCompact });
 
   const client = useHostRuntimeClient(serverId);
@@ -574,7 +603,8 @@ export function FileExplorerPane({
   useEffect(() => {
     const reconnected = !wasCanFetchRef.current && canFetch;
     wasCanFetchRef.current = canFetch;
-    if (!canFetch) {
+    if (pendingSavedPaths) hasInitializedRef.current = false;
+    if (!canFetch || pendingSavedPaths) {
       return;
     }
     if (
@@ -594,6 +624,7 @@ export function FileExplorerPane({
     });
   }, [
     canFetch,
+    pendingSavedPaths,
     client,
     expandedPaths,
     hasWorkspaceScope,
@@ -941,8 +972,15 @@ export function FileExplorerPane({
         showHiddenFiles: usePanelStore.getState().explorerShowHiddenFiles,
         requestDirectoryListing,
         invalidateDirectoryListings,
+        reloadDirectoryBatch,
       }),
-    [invalidateDirectoryListings, expandedPaths, hasWorkspaceScope, requestDirectoryListing],
+    [
+      invalidateDirectoryListings,
+      expandedPaths,
+      hasWorkspaceScope,
+      requestDirectoryListing,
+      reloadDirectoryBatch,
+    ],
   );
   const { refetch: refetchExplorer, isFetching: isRefreshFetching } = useQuery({
     queryKey: ["fileExplorerRefresh", workspace.key],
@@ -966,41 +1004,51 @@ export function FileExplorerPane({
   const currentSortLabel = resolveCurrentSortLabel(sortOption, sortLabels);
 
   const treeRows = useMemo(
-    () => flattenExplorerTree({ directories, expandedPaths, sortOption, showHiddenFiles }),
+    () => indexExplorerTree({ directories, expandedPaths, sortOption, showHiddenFiles }),
     [directories, expandedPaths, showHiddenFiles, sortOption],
   );
 
-  const listRows = useMemo<ExplorerListRow[]>(() => {
-    const rows: ExplorerListRow[] = treeRows.map((row) =>
-      pendingEdit?.type === "rename" && pendingEdit.entry.path === row.entry.path
-        ? { type: "rename", entry: row.entry, depth: row.depth }
-        : { type: "entry", row },
-    );
-    if (pendingEdit?.type !== "create") {
-      return rows;
-    }
-    let insertionIndex = 0;
-    let depth = 0;
-    if (pendingEdit.parentPath !== ".") {
-      const parentIndex = treeRows.findIndex((row) => row.entry.path === pendingEdit.parentPath);
-      if (parentIndex >= 0) {
-        insertionIndex = parentIndex + 1;
-        depth = treeRows[parentIndex].depth + 1;
-      }
-    }
-    rows.splice(insertionIndex, 0, {
-      type: "draft",
-      parentPath: pendingEdit.parentPath,
-      kind: pendingEdit.kind,
-      depth,
-    });
-    return rows;
+  const listRows = useMemo<ExplorerListRows>(() => {
+    const parentIndex =
+      pendingEdit?.type === "create" && pendingEdit.parentPath !== "."
+        ? treeRows.indexOfPath(pendingEdit.parentPath)
+        : -1;
+    const insertionIndex = parentIndex + 1;
+    const draft: ExplorerListRow | null =
+      pendingEdit?.type === "create"
+        ? {
+            type: "draft",
+            parentPath: pendingEdit.parentPath,
+            kind: pendingEdit.kind,
+            depth: parentIndex < 0 ? 0 : treeRows.at(parentIndex).depth + 1,
+          }
+        : null;
+    return {
+      length: treeRows.length + Number(draft !== null),
+      at(index) {
+        if (draft && index === insertionIndex) return draft;
+        const row = treeRows.at(draft && index > insertionIndex ? index - 1 : index);
+        if (pendingEdit?.type === "rename" && pendingEdit.entry.path === row.entry.path) {
+          return { type: "rename", entry: row.entry, depth: row.depth };
+        }
+        let entryRow = listEntryRows.get(row);
+        if (!entryRow) {
+          entryRow = { type: "entry", row };
+          listEntryRows.set(row, entryRow);
+        }
+        return entryRow;
+      },
+      indexOfPath(path) {
+        const index = treeRows.indexOfPath(path);
+        return draft && index >= insertionIndex ? index + 1 : index;
+      },
+    };
   }, [pendingEdit, treeRows]);
 
   const revealScroll = useScrollToRevealedEntry({
     workspace,
     listRef: treeListRef,
-    rowPaths: useMemo(() => listRows.map(listRowPath), [listRows]),
+    indexOfPath: listRows.indexOfPath,
     onLayout: scrollbar.onLayout,
   });
 
@@ -1274,11 +1322,11 @@ interface FileExplorerPaneContentProps {
   renderMatch: (match: FileFilterMatch, index: number) => ReactElement;
   showInitialLoading: boolean;
   showBackFromError: boolean;
-  listRows: ExplorerListRow[];
+  listRows: ExplorerListRows;
   onNewEntryAtRoot?: (parentPath: string, kind: "file" | "directory") => void;
   currentSortLabel: string;
   isRefreshFetching: boolean;
-  treeListRef: RefObject<FlatList<ExplorerListRow> | null>;
+  treeListRef: RefObject<VirtualizedList<ExplorerListRow> | null>;
   scrollbar: OverlayFlatListScrollbar;
   onListLayout: (event: LayoutChangeEvent) => void;
   onScrollToIndexFailed: (info: { index: number; averageItemLength: number }) => void;
@@ -1480,10 +1528,12 @@ function FileExplorerPaneContent(props: FileExplorerPaneContentProps) {
                 <Text style={styles.emptyText}>{emptyLabel}</Text>
               </View>
             ) : (
-              <FlatList
+              <VirtualizedList<ExplorerListRow>
                 ref={treeListRef}
                 style={styles.treeList}
                 data={listRows}
+                getItem={getExplorerListRow}
+                getItemCount={getExplorerListRowCount}
                 renderItem={renderTreeRow}
                 keyExtractor={listRowKeyExtractor}
                 testID="file-explorer-tree-scroll"
@@ -1775,6 +1825,17 @@ const styles = StyleSheet.create((theme) => ({
     alignItems: "center",
     justifyContent: "space-between",
     backgroundColor: theme.colors.surfaceSidebar,
+  },
+  webRowHover: {
+    _web: {
+      _hover: {
+        backgroundColor: theme.colors.surfaceSidebarHover,
+        "--explorer-name-opacity": "1",
+      } as CSSProperties & { "--explorer-name-opacity": string },
+    },
+  },
+  webNameHover: {
+    _web: { opacity: "var(--explorer-name-opacity, 0.76)" },
   },
   sortTrigger: {
     flexDirection: "row",

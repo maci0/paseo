@@ -1,0 +1,13 @@
+{
+  "name": "@getpaseo/desktop-bun",
+  "version": "0.22.0",
+  "private": true,
+  "description": "Paseo Bun AOT + Elysia + Tauri v2 desktop",
+  "type": "module",
+  "dependencies": {
+    "@getpaseo/protocol": "0.22.0",
+    "@getpaseo/server": "0.22.0",
+    "elysia": "1.4.32",
+    "ws": "^8.20.0"
+  }
+}
