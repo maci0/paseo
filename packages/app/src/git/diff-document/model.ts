@@ -1788,6 +1788,7 @@ export function visibleFileRange(
   viewportTop: number,
   viewportHeight: number,
 ): { start: number; end: number } {
+  "worklet";
   const viewportBottom = viewportTop + viewportHeight;
   let low = 0;
   let high = files.length;
