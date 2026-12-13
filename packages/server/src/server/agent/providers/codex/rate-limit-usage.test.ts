@@ -135,3 +135,37 @@ test("clamps percents, drops an out-of-range reset epoch, and rejects non-decima
     }),
   );
 });
+
+test("rejects malformed snapshots, non-finite numbers, and invalid nested fields", () => {
+  expect(readCodexRateLimitUsage([])).toBeNull();
+  expect(readCodexRateLimitUsage({ limitId: 42 })).toBeNull();
+  expect(readCodexRateLimitUsage({ limitName: 42 })).toBeNull();
+  expect(readCodexRateLimitUsage({ planType: true })).toBeNull();
+  expect(
+    readCodexRateLimitUsage({
+      primary: { usedPercent: Number.NaN, windowDurationMins: 300 },
+      secondary: { usedPercent: 50, windowDurationMins: Number.POSITIVE_INFINITY },
+      individualLimit: { usedPercent: 10, resetsAt: "bad" },
+      credits: { balance: Number.POSITIVE_INFINITY },
+    }),
+  ).toEqual({
+    windows: [],
+    balances: [],
+  });
+  expect(
+    readCodexRateLimitUsage({
+      credits: { balance: 12.5 },
+    }),
+  ).toEqual({
+    windows: [],
+    balances: [
+      {
+        id: "credits",
+        label: "Credits",
+        remaining: 12.5,
+        unit: "credits",
+        tone: "ok",
+      },
+    ],
+  });
+});
