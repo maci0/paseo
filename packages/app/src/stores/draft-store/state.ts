@@ -200,12 +200,29 @@ function isWorkspaceFileSelection(value: unknown): boolean {
   return false;
 }
 
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0;
+}
+
 function isOptionalString(value: unknown): boolean {
   return value === undefined || typeof value === "string";
 }
 
 function isOptionalNullableString(value: unknown): boolean {
   return value === undefined || value === null || typeof value === "string";
+}
+
+const hasUrlCanParse = typeof URL === "function" && typeof URL.canParse === "function";
+
+function isValidUrl(value: string): boolean {
+  if (hasUrlCanParse) {
+    return URL.canParse(value);
+  }
+  try {
+    return Boolean(new URL(value));
+  } catch {
+    return false;
+  }
 }
 
 function isStringArray(value: unknown): boolean {
@@ -313,8 +330,482 @@ function isGithubPrAttachment(value: Record<string, unknown>): boolean {
   return countOwnKeys(value) === expectedKeys;
 }
 
-export function isUserComposerAttachment(value: unknown): value is UserComposerAttachment {
-  if (!isPlainObject(value)) return false;
+function parsePluginSourceIcon(value: unknown): string | { svg: string } | null {
+  if (isNonEmptyString(value)) {
+    return value;
+  }
+  if (!isPlainObject(value) || !isNonEmptyString(value.svg)) {
+    return null;
+  }
+  if (countOwnKeys(value) === 1) {
+    return value as { svg: string };
+  }
+  return { svg: value.svg };
+}
+
+function parsePluginAttachmentItem(value: unknown): Record<string, unknown> | null {
+  if (!isPlainObject(value)) return null;
+  if (
+    typeof value.id !== "string" ||
+    typeof value.identifier !== "string" ||
+    typeof value.title !== "string" ||
+    typeof value.url !== "string" ||
+    typeof value.text !== "string" ||
+    typeof value.resourceType !== "string" ||
+    !isValidUrl(value.url)
+  ) {
+    return null;
+  }
+  const hasSubtitle = hasOwn(value, "subtitle");
+  if (hasSubtitle && !isOptionalString(value.subtitle)) {
+    return null;
+  }
+  const expectedKeys = hasSubtitle ? 7 : 6;
+  if (countOwnKeys(value) === expectedKeys) {
+    return value;
+  }
+  return hasSubtitle
+    ? {
+        id: value.id,
+        identifier: value.identifier,
+        title: value.title,
+        subtitle: value.subtitle,
+        url: value.url,
+        text: value.text,
+        resourceType: value.resourceType,
+      }
+    : {
+        id: value.id,
+        identifier: value.identifier,
+        title: value.title,
+        url: value.url,
+        text: value.text,
+        resourceType: value.resourceType,
+      };
+}
+
+function parsePluginResourceAttachment(
+  value: Record<string, unknown>,
+): UserComposerAttachment | null {
+  if (
+    !isNonEmptyString(value.pluginId) ||
+    !isNonEmptyString(value.sourceId) ||
+    !isNonEmptyString(value.sourceTitle)
+  ) {
+    return null;
+  }
+  const sourceIcon = parsePluginSourceIcon(value.sourceIcon);
+  if (sourceIcon === null) {
+    return null;
+  }
+  const item = parsePluginAttachmentItem(value.item);
+  if (item === null) {
+    return null;
+  }
+  if (countOwnKeys(value) === 6 && sourceIcon === value.sourceIcon && item === value.item) {
+    return value as unknown as UserComposerAttachment;
+  }
+  return {
+    kind: "plugin_resource",
+    pluginId: value.pluginId,
+    sourceId: value.sourceId,
+    sourceTitle: value.sourceTitle,
+    sourceIcon,
+    item,
+  } as unknown as UserComposerAttachment;
+}
+
+function parseExternalResourceAttachmentMetadata(value: unknown): Record<string, unknown> | null {
+  if (!isPlainObject(value)) return null;
+  if (
+    typeof value.provider !== "string" ||
+    typeof value.providerLabel !== "string" ||
+    typeof value.resourceType !== "string" ||
+    typeof value.id !== "string" ||
+    typeof value.identifier !== "string" ||
+    typeof value.title !== "string" ||
+    typeof value.url !== "string"
+  ) {
+    return null;
+  }
+  if (countOwnKeys(value) === 7) {
+    return value;
+  }
+  return {
+    provider: value.provider,
+    providerLabel: value.providerLabel,
+    resourceType: value.resourceType,
+    id: value.id,
+    identifier: value.identifier,
+    title: value.title,
+    url: value.url,
+  };
+}
+
+function parseReviewContextLine(value: unknown): Record<string, unknown> | null {
+  if (!isPlainObject(value)) return null;
+  if (
+    (value.oldLineNumber !== null && !isPositiveSafeInt(value.oldLineNumber)) ||
+    (value.newLineNumber !== null && !isPositiveSafeInt(value.newLineNumber)) ||
+    (value.type !== "add" && value.type !== "remove" && value.type !== "context") ||
+    typeof value.content !== "string"
+  ) {
+    return null;
+  }
+  if (countOwnKeys(value) === 4) {
+    return value;
+  }
+  return {
+    oldLineNumber: value.oldLineNumber,
+    newLineNumber: value.newLineNumber,
+    type: value.type,
+    content: value.content,
+  };
+}
+
+function parseReviewComment(value: unknown): Record<string, unknown> | null {
+  if (!isPlainObject(value)) return null;
+  if (
+    typeof value.filePath !== "string" ||
+    (value.side !== "old" && value.side !== "new") ||
+    !isPositiveSafeInt(value.lineNumber) ||
+    typeof value.body !== "string" ||
+    !isPlainObject(value.context)
+  ) {
+    return null;
+  }
+  const ctx = value.context;
+  if (typeof ctx.hunkHeader !== "string" || !Array.isArray(ctx.lines)) {
+    return null;
+  }
+  const targetLine = parseReviewContextLine(ctx.targetLine);
+  if (targetLine === null) {
+    return null;
+  }
+
+  let linesChanged = false;
+  let parsedLines: unknown[] = ctx.lines;
+  for (let i = 0; i < ctx.lines.length; i += 1) {
+    const line = parseReviewContextLine(ctx.lines[i]);
+    if (line === null) {
+      return null;
+    }
+    if (line !== ctx.lines[i]) {
+      if (!linesChanged) {
+        parsedLines = ctx.lines.slice();
+        linesChanged = true;
+      }
+      parsedLines[i] = line;
+    }
+  }
+
+  const parsedContext =
+    !linesChanged && targetLine === ctx.targetLine && countOwnKeys(ctx) === 3
+      ? ctx
+      : {
+          hunkHeader: ctx.hunkHeader,
+          targetLine,
+          lines: parsedLines,
+        };
+
+  if (parsedContext === ctx && countOwnKeys(value) === 5) {
+    return value;
+  }
+  return {
+    filePath: value.filePath,
+    side: value.side,
+    lineNumber: value.lineNumber,
+    body: value.body,
+    context: parsedContext,
+  };
+}
+
+function hasValidForgeAgentAttachmentCore(
+  value: Record<string, unknown>,
+  expectedMimeType: string,
+): boolean {
+  return (
+    value.mimeType === expectedMimeType &&
+    isPositiveSafeInt(value.number) &&
+    typeof value.title === "string" &&
+    typeof value.url === "string"
+  );
+}
+
+function parseForgeChangeRequestAgentAttachment(
+  value: Record<string, unknown>,
+): Record<string, unknown> | null {
+  if (!hasValidForgeAgentAttachmentCore(value, "application/paseo-forge-change-request")) {
+    return null;
+  }
+  const hasForge = hasOwn(value, "forge");
+  if (hasForge && !isOptionalString(value.forge)) return null;
+  const hasBody = hasOwn(value, "body");
+  if (hasBody && !isOptionalNullableString(value.body)) return null;
+  const hasProjectPath = hasOwn(value, "projectPath");
+  if (hasProjectPath && !isOptionalString(value.projectPath)) return null;
+  const hasBaseRefName = hasOwn(value, "baseRefName");
+  if (hasBaseRefName && !isOptionalNullableString(value.baseRefName)) return null;
+  const hasHeadRefName = hasOwn(value, "headRefName");
+  if (hasHeadRefName && !isOptionalNullableString(value.headRefName)) return null;
+
+  const expectedKeys =
+    5 +
+    Number(hasForge) +
+    Number(hasBody) +
+    Number(hasProjectPath) +
+    Number(hasBaseRefName) +
+    Number(hasHeadRefName);
+  if (hasForge && value.forge !== undefined && countOwnKeys(value) === expectedKeys) {
+    return value;
+  }
+  const out: Record<string, unknown> = {
+    type: "forge_change_request",
+    mimeType: "application/paseo-forge-change-request",
+    forge: value.forge === undefined ? "github" : value.forge,
+    number: value.number,
+    title: value.title,
+    url: value.url,
+  };
+  if (hasBody) out.body = value.body;
+  if (hasProjectPath) out.projectPath = value.projectPath;
+  if (hasBaseRefName) out.baseRefName = value.baseRefName;
+  if (hasHeadRefName) out.headRefName = value.headRefName;
+  return out;
+}
+
+function parseForgeIssueAgentAttachment(
+  value: Record<string, unknown>,
+): Record<string, unknown> | null {
+  if (!hasValidForgeAgentAttachmentCore(value, "application/paseo-forge-issue")) {
+    return null;
+  }
+  const hasForge = hasOwn(value, "forge");
+  if (hasForge && !isOptionalString(value.forge)) return null;
+  const hasBody = hasOwn(value, "body");
+  if (hasBody && !isOptionalNullableString(value.body)) return null;
+  const hasProjectPath = hasOwn(value, "projectPath");
+  if (hasProjectPath && !isOptionalString(value.projectPath)) return null;
+
+  const expectedKeys = 5 + Number(hasForge) + Number(hasBody) + Number(hasProjectPath);
+  if (hasForge && value.forge !== undefined && countOwnKeys(value) === expectedKeys) {
+    return value;
+  }
+  const out: Record<string, unknown> = {
+    type: "forge_issue",
+    mimeType: "application/paseo-forge-issue",
+    forge: value.forge === undefined ? "github" : value.forge,
+    number: value.number,
+    title: value.title,
+    url: value.url,
+  };
+  if (hasBody) out.body = value.body;
+  if (hasProjectPath) out.projectPath = value.projectPath;
+  return out;
+}
+
+function parseGitHubPrAgentAttachment(
+  value: Record<string, unknown>,
+): Record<string, unknown> | null {
+  if (!hasValidForgeAgentAttachmentCore(value, "application/github-pr")) {
+    return null;
+  }
+  const hasBody = hasOwn(value, "body");
+  if (hasBody && !isOptionalNullableString(value.body)) return null;
+  const hasBaseRefName = hasOwn(value, "baseRefName");
+  if (hasBaseRefName && !isOptionalNullableString(value.baseRefName)) return null;
+  const hasHeadRefName = hasOwn(value, "headRefName");
+  if (hasHeadRefName && !isOptionalNullableString(value.headRefName)) return null;
+
+  const expectedKeys = 5 + Number(hasBody) + Number(hasBaseRefName) + Number(hasHeadRefName);
+  if (countOwnKeys(value) === expectedKeys) {
+    return value;
+  }
+  const out: Record<string, unknown> = {
+    type: "github_pr",
+    mimeType: "application/github-pr",
+    number: value.number,
+    title: value.title,
+    url: value.url,
+  };
+  if (hasBody) out.body = value.body;
+  if (hasBaseRefName) out.baseRefName = value.baseRefName;
+  if (hasHeadRefName) out.headRefName = value.headRefName;
+  return out;
+}
+
+function parseGitHubIssueAgentAttachment(
+  value: Record<string, unknown>,
+): Record<string, unknown> | null {
+  if (!hasValidForgeAgentAttachmentCore(value, "application/github-issue")) {
+    return null;
+  }
+  const hasBody = hasOwn(value, "body");
+  if (hasBody && !isOptionalNullableString(value.body)) return null;
+
+  const expectedKeys = 5 + Number(hasBody);
+  if (countOwnKeys(value) === expectedKeys) {
+    return value;
+  }
+  const out: Record<string, unknown> = {
+    type: "github_issue",
+    mimeType: "application/github-issue",
+    number: value.number,
+    title: value.title,
+    url: value.url,
+  };
+  if (hasBody) out.body = value.body;
+  return out;
+}
+
+function parseTextAgentAttachment(value: Record<string, unknown>): Record<string, unknown> | null {
+  if (value.mimeType !== "text/plain" || typeof value.text !== "string") {
+    return null;
+  }
+  const hasContextKind = hasOwn(value, "contextKind");
+  if (hasContextKind && !isOptionalString(value.contextKind)) return null;
+  const hasTitle = hasOwn(value, "title");
+  if (hasTitle && !isOptionalNullableString(value.title)) return null;
+  const hasExternalResource = hasOwn(value, "externalResource");
+  let parsedExternalResource: unknown = value.externalResource;
+  if (hasExternalResource && value.externalResource !== undefined) {
+    parsedExternalResource = parseExternalResourceAttachmentMetadata(value.externalResource);
+    if (parsedExternalResource === null) return null;
+  }
+
+  const keepContextKind = value.contextKind === "chat_history";
+  const dropContextKind = hasContextKind && !keepContextKind;
+  const expectedKeys = 3 + Number(hasContextKind) + Number(hasTitle) + Number(hasExternalResource);
+  if (
+    !dropContextKind &&
+    parsedExternalResource === value.externalResource &&
+    countOwnKeys(value) === expectedKeys
+  ) {
+    return value;
+  }
+  const out: Record<string, unknown> = {
+    type: "text",
+    mimeType: "text/plain",
+    text: value.text,
+  };
+  if (hasTitle) out.title = value.title;
+  if (hasExternalResource) out.externalResource = parsedExternalResource;
+  if (keepContextKind) out.contextKind = "chat_history";
+  return out;
+}
+
+function parseReviewAgentAttachment(
+  value: Record<string, unknown>,
+): Record<string, unknown> | null {
+  if (
+    value.mimeType !== "application/paseo-review" ||
+    typeof value.cwd !== "string" ||
+    (value.mode !== "uncommitted" && value.mode !== "base" && value.mode !== "all") ||
+    !Array.isArray(value.comments)
+  ) {
+    return null;
+  }
+  const hasBaseRef = hasOwn(value, "baseRef");
+  if (hasBaseRef && !isOptionalNullableString(value.baseRef)) return null;
+
+  let commentsChanged = false;
+  let parsedComments: unknown[] = value.comments;
+  for (let i = 0; i < value.comments.length; i += 1) {
+    const comment = parseReviewComment(value.comments[i]);
+    if (comment === null) return null;
+    if (comment !== value.comments[i]) {
+      if (!commentsChanged) {
+        parsedComments = value.comments.slice();
+        commentsChanged = true;
+      }
+      parsedComments[i] = comment;
+    }
+  }
+
+  const expectedKeys = 5 + Number(hasBaseRef);
+  if (!commentsChanged && countOwnKeys(value) === expectedKeys) {
+    return value;
+  }
+  const out: Record<string, unknown> = {
+    type: "review",
+    mimeType: "application/paseo-review",
+    cwd: value.cwd,
+    mode: value.mode,
+    comments: parsedComments,
+  };
+  if (hasBaseRef) out.baseRef = value.baseRef;
+  return out;
+}
+
+function parseUploadedFileAgentAttachment(
+  value: Record<string, unknown>,
+): Record<string, unknown> | null {
+  if (
+    typeof value.id !== "string" ||
+    typeof value.fileName !== "string" ||
+    typeof value.mimeType !== "string" ||
+    !isNonNegativeSafeInt(value.size) ||
+    typeof value.path !== "string"
+  ) {
+    return null;
+  }
+  const hasRole = hasOwn(value, "role");
+  if (hasRole && value.role !== undefined && value.role !== "image") return null;
+
+  const expectedKeys = 6 + Number(hasRole);
+  if (countOwnKeys(value) === expectedKeys) {
+    return value;
+  }
+  const out: Record<string, unknown> = {
+    type: "uploaded_file",
+    id: value.id,
+    fileName: value.fileName,
+    mimeType: value.mimeType,
+    size: value.size,
+    path: value.path,
+  };
+  if (hasRole) out.role = value.role;
+  return out;
+}
+
+function parseAgentAttachment(value: unknown): Record<string, unknown> | null {
+  if (!isPlainObject(value)) return null;
+  switch (value.type) {
+    case "forge_change_request":
+      return parseForgeChangeRequestAgentAttachment(value);
+    case "forge_issue":
+      return parseForgeIssueAgentAttachment(value);
+    case "github_pr":
+      return parseGitHubPrAgentAttachment(value);
+    case "github_issue":
+      return parseGitHubIssueAgentAttachment(value);
+    case "text":
+      return parseTextAgentAttachment(value);
+    case "review":
+      return parseReviewAgentAttachment(value);
+    case "uploaded_file":
+      return parseUploadedFileAgentAttachment(value);
+    default:
+      return null;
+  }
+}
+
+function parseAgentAttachmentWrapper(
+  value: Record<string, unknown>,
+): UserComposerAttachment | null {
+  if (countOwnKeys(value) !== 2) return null;
+  const parsedAttachment = parseAgentAttachment(value.attachment);
+  if (parsedAttachment === null) return null;
+  if (parsedAttachment === value.attachment) {
+    return value as unknown as UserComposerAttachment;
+  }
+  return {
+    kind: "agent_attachment",
+    attachment: parsedAttachment,
+  } as unknown as UserComposerAttachment;
+}
+
+function isStrictUserComposerAttachment(value: Record<string, unknown>): boolean {
   switch (value.kind) {
     case "image":
       return countOwnKeys(value) === 2 && isAttachmentMetadata(value.metadata);
@@ -333,13 +824,26 @@ export function isUserComposerAttachment(value: unknown): value is UserComposerA
       return countOwnKeys(value) === 2 && isForgeItem(value.item, "change_request");
     case "github_pr":
       return isGithubPrAttachment(value);
-    case "plugin_resource":
-      return PluginResourceComposerAttachmentSchema.safeParse(value).success;
-    case "agent_attachment":
-      return countOwnKeys(value) === 2 && AgentAttachmentSchema.safeParse(value.attachment).success;
     default:
       return false;
   }
+}
+
+function parseUserComposerAttachment(value: unknown): UserComposerAttachment | null {
+  if (!isPlainObject(value)) return null;
+  if (value.kind === "plugin_resource") {
+    return parsePluginResourceAttachment(value);
+  }
+  if (value.kind === "agent_attachment") {
+    return parseAgentAttachmentWrapper(value);
+  }
+  return isStrictUserComposerAttachment(value)
+    ? (value as unknown as UserComposerAttachment)
+    : null;
+}
+
+export function isUserComposerAttachment(value: unknown): value is UserComposerAttachment {
+  return parseUserComposerAttachment(value) !== null;
 }
 
 export function normalizeComposerAttachment(
@@ -361,42 +865,153 @@ export function normalizeComposerAttachment(
   return attachment;
 }
 
-export function isCanonicalDraftInput(value: unknown): value is CanonicalDraftInput {
-  if (!isPlainObject(value)) return false;
+function parseCanonicalDraftInput(value: unknown): CanonicalDraftInput | null {
+  if (!isPlainObject(value)) return null;
   if (typeof value.text !== "string" || !Array.isArray(value.attachments)) {
-    return false;
+    return null;
   }
+  const hasCwd = hasOwn(value, "cwd");
   let expectedKeys = 2;
-  if (hasOwn(value, "cwd")) {
+  if (hasCwd) {
     if (value.cwd !== undefined && typeof value.cwd !== "string") {
-      return false;
+      return null;
     }
     expectedKeys += 1;
   }
   if (countOwnKeys(value) !== expectedKeys) {
-    return false;
+    return null;
   }
   const attachments = value.attachments;
+  let attachmentsChanged = false;
+  let parsedAttachments: UserComposerAttachment[] = attachments as UserComposerAttachment[];
   for (let i = 0; i < attachments.length; i += 1) {
-    if (!isUserComposerAttachment(attachments[i])) {
-      return false;
+    const parsed = parseUserComposerAttachment(attachments[i]);
+    if (parsed === null) {
+      return null;
+    }
+    if (parsed !== attachments[i]) {
+      if (!attachmentsChanged) {
+        parsedAttachments = (attachments as UserComposerAttachment[]).slice();
+        attachmentsChanged = true;
+      }
+      parsedAttachments[i] = parsed;
     }
   }
-  return true;
+  if (!attachmentsChanged) {
+    return value as unknown as CanonicalDraftInput;
+  }
+  return hasCwd
+    ? ({
+        text: value.text,
+        attachments: parsedAttachments,
+        cwd: value.cwd,
+      } as CanonicalDraftInput)
+    : {
+        text: value.text,
+        attachments: parsedAttachments,
+      };
 }
 
-export function isCanonicalDraftRecord(value: unknown): value is DraftRecord {
-  if (!isPlainObject(value)) return false;
+export function isCanonicalDraftInput(value: unknown): value is CanonicalDraftInput {
+  return parseCanonicalDraftInput(value) !== null;
+}
+
+function parseCanonicalDraftRecord(value: unknown): DraftRecord | null {
+  if (!isPlainObject(value)) return null;
   if (
     (value.lifecycle !== "active" &&
       value.lifecycle !== "abandoned" &&
       value.lifecycle !== "sent") ||
     !isFiniteNumber(value.updatedAt) ||
-    !isPositiveSafeInt(value.version)
+    !isPositiveSafeInt(value.version) ||
+    countOwnKeys(value) !== 4
   ) {
-    return false;
+    return null;
   }
-  return countOwnKeys(value) === 4 && isCanonicalDraftInput(value.input);
+  const parsedInput = parseCanonicalDraftInput(value.input);
+  if (parsedInput === null) {
+    return null;
+  }
+  if (parsedInput === value.input) {
+    return value as unknown as DraftRecord;
+  }
+  return {
+    input: parsedInput,
+    lifecycle: value.lifecycle,
+    updatedAt: value.updatedAt,
+    version: value.version,
+  };
+}
+
+export function isCanonicalDraftRecord(value: unknown): value is DraftRecord {
+  return parseCanonicalDraftRecord(value) !== null;
+}
+
+export function parseDraftStoreState(value: unknown): DraftStoreState | null {
+  if (!isPlainObject(value)) return null;
+  if (!hasOwn(value, "drafts") || !hasOwn(value, "createModalDraft") || countOwnKeys(value) !== 2) {
+    return null;
+  }
+  if (!isPlainObject(value.drafts)) {
+    return null;
+  }
+
+  let parsedModal: DraftRecord | null = null;
+  if (value.createModalDraft !== null) {
+    parsedModal = parseCanonicalDraftRecord(value.createModalDraft);
+    if (parsedModal === null) {
+      return null;
+    }
+  }
+
+  const rawDrafts = value.drafts;
+  let draftsChanged = false;
+  let parsedDrafts: Record<string, DraftRecord> = rawDrafts as Record<string, DraftRecord>;
+  for (const key in rawDrafts) {
+    if (!hasOwn(rawDrafts, key)) continue;
+    const rawRecord = rawDrafts[key];
+    const parsedRecord = parseCanonicalDraftRecord(rawRecord);
+    if (parsedRecord === null) {
+      return null;
+    }
+    if (parsedRecord !== rawRecord) {
+      if (!draftsChanged) {
+        parsedDrafts = { ...(rawDrafts as Record<string, DraftRecord>) };
+        draftsChanged = true;
+      }
+      parsedDrafts[key] = parsedRecord;
+    }
+  }
+
+  if (!draftsChanged && parsedModal === value.createModalDraft) {
+    return value as unknown as DraftStoreState;
+  }
+  return {
+    drafts: parsedDrafts,
+    createModalDraft: parsedModal,
+  };
+}
+
+export function parsePersistedDraftEnvelope(rawValue: string | null): DraftStoreState | null {
+  if (!rawValue) {
+    return null;
+  }
+  let parsedEnvelope: unknown;
+  try {
+    parsedEnvelope = JSON.parse(rawValue);
+  } catch {
+    return null;
+  }
+  if (
+    typeof parsedEnvelope !== "object" ||
+    parsedEnvelope === null ||
+    !("version" in parsedEnvelope) ||
+    parsedEnvelope.version !== DRAFT_STORE_VERSION ||
+    !("state" in parsedEnvelope)
+  ) {
+    return null;
+  }
+  return parseDraftStoreState(parsedEnvelope.state);
 }
 
 export function toDraftInputIfReady(
