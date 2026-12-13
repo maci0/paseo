@@ -1,4 +1,4 @@
-import { scoreTextFields } from "@getpaseo/protocol/search/text-match";
+import { prepareTextFieldsScorer, tokenizeQuery } from "@getpaseo/protocol/search/text-match";
 import type { ArchivedWorkspacePayload, WorkspaceArchiveListRequest } from "./messages.js";
 import type { AgentStorage, StoredAgentRecord } from "./agent/agent-storage.js";
 import {
@@ -10,6 +10,16 @@ import {
 
 /** Matched agents sent along with the latest one, so one busy workspace cannot swell a reply. */
 const MATCHED_AGENT_LIMIT = 4;
+
+const EMPTY_AGENTS: readonly StoredAgentRecord[] = [];
+
+const defaultCollator = new Intl.Collator();
+const compareLocaleCollated = defaultCollator.compare;
+
+function compareLocale(left: string, right: string): number {
+  if (left === right) return 0;
+  return compareLocaleCollated(left, right);
+}
 
 export interface WorkspaceArchiveListDependencies {
   listWorkspaces(): Promise<PersistedWorkspaceRecord[]>;
@@ -23,16 +33,82 @@ export type WorkspaceArchiveListQuery = Pick<
 >;
 
 type ArchivedRecord = PersistedWorkspaceRecord & { archivedAt: string };
+type TextFieldsScorer = ReturnType<typeof prepareTextFieldsScorer>;
 
-function isArchived(workspace: PersistedWorkspaceRecord): workspace is ArchivedRecord {
-  return workspace.archivedAt !== null;
+function isEligibleArchivedWorkspace(
+  workspace: PersistedWorkspaceRecord,
+  projectNames: ReadonlyMap<string, string>,
+  request: WorkspaceArchiveListQuery,
+): workspace is ArchivedRecord {
+  return (
+    workspace.archivedAt !== null &&
+    projectNames.has(workspace.projectId) &&
+    (Boolean(request.includeBackground) || !workspace.background) &&
+    (!request.workspaceId || workspace.workspaceId === request.workspaceId)
+  );
 }
 
 function latestArchiveFirst(left: ArchivedRecord, right: ArchivedRecord): number {
   return (
-    right.archivedAt.localeCompare(left.archivedAt) ||
-    left.workspaceId.localeCompare(right.workspaceId)
+    compareLocale(right.archivedAt, left.archivedAt) ||
+    compareLocale(left.workspaceId, right.workspaceId)
   );
+}
+
+function siftDownMax<T>(
+  heap: T[],
+  index: number,
+  size: number,
+  compare: (left: T, right: T) => number,
+): void {
+  const item = heap[index]!;
+  const half = size >>> 1;
+  while (index < half) {
+    let child = (index << 1) + 1;
+    const right = child + 1;
+    if (right < size && compare(heap[right]!, heap[child]!) > 0) {
+      child = right;
+    }
+    if (compare(item, heap[child]!) >= 0) {
+      break;
+    }
+    heap[index] = heap[child]!;
+    index = child;
+  }
+  heap[index] = item;
+}
+
+class TopKSelector<T> {
+  private readonly heap: T[] = [];
+  private heapified = false;
+  eligibleCount = 0;
+
+  constructor(
+    private readonly limit: number,
+    private readonly compare: (left: T, right: T) => number,
+  ) {}
+
+  add(item: T): void {
+    this.eligibleCount += 1;
+    if (this.heap.length < this.limit) {
+      this.heap.push(item);
+      return;
+    }
+    if (!this.heapified) {
+      for (let index = (this.limit >>> 1) - 1; index >= 0; index -= 1) {
+        siftDownMax(this.heap, index, this.limit, this.compare);
+      }
+      this.heapified = true;
+    }
+    if (this.compare(item, this.heap[0]!) < 0) {
+      this.heap[0] = item;
+      siftDownMax(this.heap, 0, this.limit, this.compare);
+    }
+  }
+
+  finish(): T[] {
+    return this.heap.sort(this.compare);
+  }
 }
 
 /**
@@ -43,56 +119,283 @@ function lastUsedAt(agent: StoredAgentRecord): string {
   return agent.lastUserMessageAt ?? agent.createdAt;
 }
 
-async function listWorkspaceAgents(
+async function listLatestWorkspaceAgent(
   dependencies: WorkspaceArchiveListDependencies,
   workspace: PersistedWorkspaceRecord,
-): Promise<StoredAgentRecord[]> {
+): Promise<StoredAgentRecord | undefined> {
   const records = await dependencies.agentStorage.listByWorkspaces([workspace.workspaceId], {
     includeArchived: true,
   });
   // Every agent of a background workspace is background; elsewhere those stay hidden.
-  return records
-    .filter((agent) => !agent.internal && (workspace.background || !agent.background))
-    .sort((left, right) => lastUsedAt(right).localeCompare(lastUsedAt(left)));
+  const includeBackgroundAgents = Boolean(workspace.background);
+  let latest: StoredAgentRecord | undefined;
+  let latestTime = "";
+  for (let i = 0; i < records.length; i += 1) {
+    const agent = records[i]!;
+    if (agent.internal || (!includeBackgroundAgents && agent.background)) continue;
+    const usedAt = lastUsedAt(agent);
+    if (!latest || compareLocale(usedAt, latestTime) > 0) {
+      latest = agent;
+      latestTime = usedAt;
+    }
+  }
+  return latest;
+}
+
+function matchesAllScorers(scorers: readonly TextFieldsScorer[], fields: string[]): boolean {
+  for (let i = 0; i < scorers.length; i += 1) {
+    if (scorers[i]!(fields) === null) return false;
+  }
+  return true;
 }
 
 /**
  * Matches the names people recall, as agent history search does: the workspace's own, or those
- * together with one agent's title. Null when the workspace does not match.
+ * together with one agent's title. Null when no eligible agent matches the remaining query tokens.
  */
-function matchArchivedWorkspace(input: {
-  query: string;
-  names: string[];
-  agents: readonly StoredAgentRecord[];
-}): { agents: StoredAgentRecord[] } | null {
-  const matches = (fields: string[]) =>
-    scoreTextFields(input.query, fields, { typoTolerant: true }) !== null;
-  if (matches(input.names)) return { agents: [] };
-  const agents = input.agents.filter((agent) => matches([...input.names, agent.title ?? ""]));
-  return agents.length > 0 ? { agents } : null;
+function matchWorkspaceAgents(input: {
+  records: readonly StoredAgentRecord[];
+  includeBackgroundAgents: boolean;
+  missingScorers: readonly TextFieldsScorer[];
+  titleScratch: [string];
+  stopOnFirstMatch: boolean;
+}): { latest: StoredAgentRecord | undefined; matched: StoredAgentRecord[] } | null {
+  const { records, includeBackgroundAgents, missingScorers, titleScratch, stopOnFirstMatch } =
+    input;
+  let latest: StoredAgentRecord | undefined;
+  let latestTime = "";
+  let matched: StoredAgentRecord[] | undefined;
+
+  for (let i = 0; i < records.length; i += 1) {
+    const agent = records[i]!;
+    if (agent.internal || (!includeBackgroundAgents && agent.background)) continue;
+
+    if (!stopOnFirstMatch) {
+      const usedAt = lastUsedAt(agent);
+      if (!latest || compareLocale(usedAt, latestTime) > 0) {
+        latest = agent;
+        latestTime = usedAt;
+      }
+    }
+
+    const title = agent.title;
+    if (!title) continue;
+    titleScratch[0] = title;
+    if (matchesAllScorers(missingScorers, titleScratch)) {
+      if (stopOnFirstMatch) {
+        return { latest: undefined, matched: [] };
+      }
+      if (!matched) {
+        matched = [agent];
+      } else {
+        matched.push(agent);
+      }
+    }
+  }
+
+  if (!matched) return null;
+  if (matched.length > 1) {
+    matched.sort((left, right) => compareLocale(lastUsedAt(right), lastUsedAt(left)));
+  }
+  return { latest, matched };
 }
 
 function toPayload(input: {
   workspace: ArchivedRecord;
   projectName: string;
-  agents: readonly StoredAgentRecord[];
+  name?: string;
+  latest: StoredAgentRecord | undefined;
   matched: readonly StoredAgentRecord[];
 }): ArchivedWorkspacePayload {
-  const latest = input.agents.slice(0, 1);
-  const matched = input.matched.filter((agent) => agent !== latest[0]);
+  const agents: ArchivedWorkspacePayload["agents"] = [];
+  if (input.latest) {
+    agents.push({
+      id: input.latest.id,
+      title: input.latest.title ?? null,
+      provider: input.latest.provider,
+    });
+  }
+  let addedMatched = 0;
+  for (let i = 0; i < input.matched.length && addedMatched < MATCHED_AGENT_LIMIT; i += 1) {
+    const agent = input.matched[i]!;
+    if (agent === input.latest) continue;
+    agents.push({
+      id: agent.id,
+      title: agent.title ?? null,
+      provider: agent.provider,
+    });
+    addedMatched += 1;
+  }
   return {
     workspaceId: input.workspace.workspaceId,
     projectId: input.workspace.projectId,
     projectName: input.projectName,
-    name: resolveWorkspaceDisplayName(input.workspace),
+    name: input.name ?? resolveWorkspaceDisplayName(input.workspace),
     branch: input.workspace.branch,
     archivedAt: input.workspace.archivedAt,
-    agents: [...latest, ...matched.slice(0, MATCHED_AGENT_LIMIT)].map((agent) => ({
-      id: agent.id,
-      title: agent.title ?? null,
-      provider: agent.provider,
-    })),
+    agents,
   };
+}
+
+async function listUnfilteredArchivedWorkspaces(input: {
+  dependencies: WorkspaceArchiveListDependencies;
+  allWorkspaces: readonly PersistedWorkspaceRecord[];
+  projectNames: ReadonlyMap<string, string>;
+  request: WorkspaceArchiveListQuery;
+}): Promise<{ workspaces: ArchivedWorkspacePayload[]; hasMore: boolean }> {
+  const { dependencies, allWorkspaces, projectNames, request } = input;
+  const limit = request.limit;
+  if (limit <= 0) {
+    for (let i = 0; i < allWorkspaces.length; i += 1) {
+      if (isEligibleArchivedWorkspace(allWorkspaces[i]!, projectNames, request)) {
+        return { workspaces: [], hasMore: true };
+      }
+    }
+    return { workspaces: [], hasMore: false };
+  }
+
+  const selector = new TopKSelector<ArchivedRecord>(limit, latestArchiveFirst);
+  for (let i = 0; i < allWorkspaces.length; i += 1) {
+    const workspace = allWorkspaces[i]!;
+    if (isEligibleArchivedWorkspace(workspace, projectNames, request)) {
+      selector.add(workspace);
+    }
+  }
+
+  const selected = selector.finish();
+  const workspaces: ArchivedWorkspacePayload[] = [];
+  for (let i = 0; i < selected.length; i += 1) {
+    const workspace = selected[i]!;
+    const projectName = projectNames.get(workspace.projectId)!;
+    const latest = await listLatestWorkspaceAgent(dependencies, workspace);
+    workspaces.push(
+      toPayload({
+        workspace,
+        projectName,
+        latest,
+        matched: EMPTY_AGENTS,
+      }),
+    );
+  }
+  return { workspaces, hasMore: selector.eligibleCount > limit };
+}
+
+function buildProjectMissingScorers(
+  projectNames: ReadonlyMap<string, string>,
+  tokenScorers: readonly TextFieldsScorer[],
+  singleFieldScratch: [string],
+): Map<string, readonly TextFieldsScorer[]> {
+  const projectMissingScorers = new Map<string, readonly TextFieldsScorer[]>();
+  for (const [projectId, projectName] of projectNames) {
+    singleFieldScratch[0] = projectName;
+    const missing: TextFieldsScorer[] = [];
+    for (let t = 0; t < tokenScorers.length; t += 1) {
+      const scorer = tokenScorers[t]!;
+      if (scorer(singleFieldScratch) === null) {
+        missing.push(scorer);
+      }
+    }
+    projectMissingScorers.set(projectId, missing);
+  }
+  return projectMissingScorers;
+}
+
+async function searchArchivedWorkspaces(input: {
+  dependencies: WorkspaceArchiveListDependencies;
+  allWorkspaces: readonly PersistedWorkspaceRecord[];
+  projectNames: ReadonlyMap<string, string>;
+  request: WorkspaceArchiveListQuery;
+  query: string;
+}): Promise<{ workspaces: ArchivedWorkspacePayload[]; hasMore: boolean }> {
+  const { dependencies, allWorkspaces, projectNames, request, query } = input;
+  const limit = request.limit;
+  const candidates: ArchivedRecord[] = [];
+  for (let i = 0; i < allWorkspaces.length; i += 1) {
+    const workspace = allWorkspaces[i]!;
+    if (isEligibleArchivedWorkspace(workspace, projectNames, request)) {
+      candidates.push(workspace);
+    }
+  }
+  candidates.sort(latestArchiveFirst);
+
+  const tokenScorers = tokenizeQuery(query).map((token) =>
+    prepareTextFieldsScorer(token, { typoTolerant: true }),
+  );
+  const singleFieldScratch: [string] = [""];
+  const projectMissingScorers = buildProjectMissingScorers(
+    projectNames,
+    tokenScorers,
+    singleFieldScratch,
+  );
+
+  const workspaceWithBranchScratch: [string, string] = ["", ""];
+  const workspaceOnlyScratch: [string] = [""];
+  const missingForAgents: TextFieldsScorer[] = [];
+  const workspaces: ArchivedWorkspacePayload[] = [];
+
+  for (let i = 0; i < candidates.length; i += 1) {
+    const workspace = candidates[i]!;
+    const projectName = projectNames.get(workspace.projectId)!;
+    const workspaceName = resolveWorkspaceDisplayName(workspace);
+    const remainingAfterProject = projectMissingScorers.get(workspace.projectId)!;
+
+    missingForAgents.length = 0;
+    if (remainingAfterProject.length > 0) {
+      let workspaceFields: string[];
+      if (workspace.branch) {
+        workspaceWithBranchScratch[0] = workspaceName;
+        workspaceWithBranchScratch[1] = workspace.branch;
+        workspaceFields = workspaceWithBranchScratch;
+      } else {
+        workspaceOnlyScratch[0] = workspaceName;
+        workspaceFields = workspaceOnlyScratch;
+      }
+      for (let t = 0; t < remainingAfterProject.length; t += 1) {
+        const scorer = remainingAfterProject[t]!;
+        if (scorer(workspaceFields) === null) {
+          missingForAgents.push(scorer);
+        }
+      }
+    }
+
+    if (missingForAgents.length === 0) {
+      if (workspaces.length === limit) return { workspaces, hasMore: true };
+      const latest = await listLatestWorkspaceAgent(dependencies, workspace);
+      workspaces.push(
+        toPayload({
+          workspace,
+          projectName,
+          name: workspaceName,
+          latest,
+          matched: EMPTY_AGENTS,
+        }),
+      );
+      continue;
+    }
+
+    const records = await dependencies.agentStorage.listByWorkspaces([workspace.workspaceId], {
+      includeArchived: true,
+    });
+    const match = matchWorkspaceAgents({
+      records,
+      includeBackgroundAgents: Boolean(workspace.background),
+      missingScorers: missingForAgents,
+      titleScratch: singleFieldScratch,
+      stopOnFirstMatch: workspaces.length === limit,
+    });
+    if (!match) continue;
+    if (workspaces.length === limit) return { workspaces, hasMore: true };
+    workspaces.push(
+      toPayload({
+        workspace,
+        projectName,
+        name: workspaceName,
+        latest: match.latest,
+        matched: match.matched,
+      }),
+    );
+  }
+  return { workspaces, hasMore: false };
 }
 
 /**
@@ -106,39 +409,28 @@ export async function listArchivedWorkspaces({
   dependencies: WorkspaceArchiveListDependencies;
   request: WorkspaceArchiveListQuery;
 }): Promise<{ workspaces: ArchivedWorkspacePayload[]; hasMore: boolean }> {
-  const projectNames = new Map(
-    (await dependencies.listProjects()).map((project) => [
-      project.projectId,
-      resolveProjectDisplayName(project),
-    ]),
-  );
-  const candidates = (await dependencies.listWorkspaces())
-    .filter(isArchived)
-    .filter(
-      (workspace) =>
-        projectNames.has(workspace.projectId) &&
-        (request.includeBackground || !workspace.background) &&
-        (!request.workspaceId || workspace.workspaceId === request.workspaceId),
-    )
-    .sort(latestArchiveFirst);
-
-  const query = request.query?.trim();
-  const workspaces: ArchivedWorkspacePayload[] = [];
-  for (const workspace of candidates) {
-    const projectName = projectNames.get(workspace.projectId)!;
-    // Agents are read only for rows that can be returned, or to match a query.
-    if (!query && workspaces.length === request.limit) return { workspaces, hasMore: true };
-    const agents = await listWorkspaceAgents(dependencies, workspace);
-    const match = query
-      ? matchArchivedWorkspace({
-          query,
-          names: [resolveWorkspaceDisplayName(workspace), projectName, workspace.branch ?? ""],
-          agents,
-        })
-      : { agents: [] };
-    if (!match) continue;
-    if (workspaces.length === request.limit) return { workspaces, hasMore: true };
-    workspaces.push(toPayload({ workspace, projectName, agents, matched: match.agents }));
+  const projectNames = new Map<string, string>();
+  const projects = await dependencies.listProjects();
+  for (let i = 0; i < projects.length; i += 1) {
+    const project = projects[i]!;
+    projectNames.set(project.projectId, resolveProjectDisplayName(project));
   }
-  return { workspaces, hasMore: false };
+
+  const allWorkspaces = await dependencies.listWorkspaces();
+  const query = request.query?.trim();
+  if (!query) {
+    return listUnfilteredArchivedWorkspaces({
+      dependencies,
+      allWorkspaces,
+      projectNames,
+      request,
+    });
+  }
+  return searchArchivedWorkspaces({
+    dependencies,
+    allWorkspaces,
+    projectNames,
+    request,
+    query,
+  });
 }
