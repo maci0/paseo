@@ -580,3 +580,83 @@ test("chunks oversized Begin and End frames cleanly and rejects single oversized
   };
   expect(() => [...encodeDiffFrameChunks(hugeEnd)]).toThrow(InvalidDiffFrameError);
 });
+
+test("isolates returned buffers from scratch writer reuse and recovers after errors", async () => {
+  const { DiffOpcode, InvalidDiffFrameError } = await import("./diff.js");
+  const frameA = {
+    opcode: DiffOpcode.End,
+    slot: 1,
+    revision: 10,
+    diffTooLarge: false,
+    omitted: ["a", "ab", "abc", "abcd", "a".repeat(73), "b".repeat(300)],
+    error: null,
+  };
+  const frameB = {
+    opcode: DiffOpcode.End,
+    slot: 2,
+    revision: 20,
+    diffTooLarge: true,
+    omitted: ["z".repeat(40)],
+    error: { code: "UNKNOWN" as const, message: "boom" },
+  };
+
+  const bytesA = encodeDiffFrame(frameA);
+  const snapshotA = bytesA.slice();
+  const bytesB = encodeDiffFrame(frameB);
+
+  // Encoding frameB must not overwrite bytesA
+  expect(bytesA).toEqual(snapshotA);
+  expect(decodeDiffFrame(bytesA)).toEqual(frameA);
+  expect(decodeDiffFrame(bytesB)).toEqual(frameB);
+
+  // Mutating bytesA must not affect subsequent encodings
+  bytesA.fill(0xff);
+  expect(encodeDiffFrame(frameA)).toEqual(snapshotA);
+
+  // Throwing mid-encode must leave scratch writer clean for the next call
+  expect(() =>
+    encodeDiffFrame({
+      opcode: DiffOpcode.Bodies,
+      slot: 1,
+      revision: 1,
+      files: [
+        {
+          path: "bad.ts",
+          hunks: [
+            {
+              oldStart: 1,
+              oldCount: 1,
+              newStart: 1,
+              newCount: 1,
+              lines: [{ type: "add", content: "abc", runs: [{ style: "keyword", length: 2 }] }],
+            },
+          ],
+        },
+      ],
+    }),
+  ).toThrow(InvalidDiffFrameError);
+  expect(encodeDiffFrame(frameA)).toEqual(snapshotA);
+
+  // Invalid UTF-8 bytes at short (1..4) and medium (<=256) lengths must throw InvalidDiffFrameError
+  for (const bad of [
+    Uint8Array.from([0x80]),
+    Uint8Array.from([0x61, 0xff]),
+    Uint8Array.from([0x61, 0x62, 0xc0]),
+    Uint8Array.from([0x61, 0x62, 0x63, 0xfe]),
+    Uint8Array.from([...Array.from({ length: 50 }, () => 0x61), 0xff]),
+  ]) {
+    const raw = Uint8Array.from([
+      DiffOpcode.End,
+      0,
+      1,
+      1, // revision=1
+      0, // flags=0
+      1, // omitted count=1
+      bad.length,
+      ...bad,
+      0, // error code=null
+      0, // error message=""
+    ]);
+    expect(() => decodeDiffFrame(raw)).toThrow(InvalidDiffFrameError);
+  }
+});
