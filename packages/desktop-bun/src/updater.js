@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import { chmodSync, mkdtempSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { open, rename, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -60,20 +61,68 @@ function readChecksum(text) {
   return digest;
 }
 
+async function streamBodyToFileAndHash(body, handle, hash) {
+  const reader = body.getReader();
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      hash.update(value);
+      let offset = 0;
+      while (offset < value.byteLength) {
+        const { bytesWritten } = await handle.write(value, offset, value.byteLength - offset);
+        offset += bytesWritten;
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+
 export async function downloadVerifiedArchive(update, { fetchImpl = fetch, directory }) {
   const [archiveResponse, checksumResponse] = await Promise.all([
     fetchImpl(update.archiveUrl),
     fetchImpl(update.checksumUrl),
   ]);
-  if (!archiveResponse.ok || !checksumResponse.ok) throw new Error("Update download failed");
-  const bytes = Buffer.from(await archiveResponse.arrayBuffer());
-  const digest = createHash("sha256").update(bytes).digest("hex");
-  if (digest !== readChecksum(await checksumResponse.text())) {
-    throw new Error("Update checksum does not match the archive");
+  if (!archiveResponse.ok || !checksumResponse.ok) {
+    await archiveResponse.body?.cancel().catch(() => {});
+    await checksumResponse.body?.cancel().catch(() => {});
+    throw new Error("Update download failed");
+  }
+  let expectedDigest;
+  try {
+    expectedDigest = readChecksum(await checksumResponse.text());
+  } catch (error) {
+    await archiveResponse.body?.cancel().catch(() => {});
+    throw error;
   }
   const archivePath = path.join(directory, update.name);
-  writeFileSync(archivePath, bytes);
-  return archivePath;
+  const tempPath = path.join(
+    directory,
+    `.${update.name}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}.part`,
+  );
+  const hash = createHash("sha256");
+  const handle = await open(tempPath, "w");
+  let handleClosed = false;
+  try {
+    if (archiveResponse.body) {
+      await streamBodyToFileAndHash(archiveResponse.body, handle, hash);
+    }
+    await handle.close();
+    handleClosed = true;
+    if (hash.digest("hex") !== expectedDigest) {
+      throw new Error("Update checksum does not match the archive");
+    }
+    await rename(tempPath, archivePath);
+    return archivePath;
+  } catch (error) {
+    if (!handleClosed) {
+      await handle.close().catch(() => {});
+    }
+    await rm(tempPath, { force: true }).catch(() => {});
+    throw error;
+  }
 }
 
 function shellQuote(value) {

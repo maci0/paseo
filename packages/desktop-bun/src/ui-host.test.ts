@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync, rmSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { createUiHost } from "./ui-host.js";
@@ -184,5 +184,39 @@ describe("Elysia desktop UI host", () => {
     });
     socket.send(new Uint8Array([0, 255, 3]));
     expect([...new Uint8Array(await binary)]).toEqual([0, 255, 3]);
+  });
+
+  test("invalidates cached index.html when size or mtimeMs changes", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "paseo-elysia-cache-"));
+    const indexPath = path.join(root, "index.html");
+    writeFileSync(indexPath, "<html><head><title>v1</title></head></html>");
+    cleanup.push(() => rmSync(root, { recursive: true, force: true }));
+    const host = createUiHost({
+      webRoot: root,
+      daemonUrl: "http://127.0.0.1:6768",
+      port: 0,
+      localServerId: "srv_cache",
+    });
+    cleanup.push(() => host.stop());
+
+    const first = await (await fetch(host.url + "/")).text();
+    const second = await (await fetch(host.url + "/workspaces/cached")).text();
+    expect(first).toContain("<title>v1</title>");
+    expect(first).toContain('window.__PASEO_LOCAL_DAEMON_SERVER_ID__="srv_cache"');
+    expect(second).toBe(first);
+
+    // Size change invalidates the cache.
+    writeFileSync(indexPath, "<html><head><title>v2-longer</title></head></html>");
+    const afterSizeChange = await (await fetch(host.url + "/")).text();
+    expect(afterSizeChange).toContain("<title>v2-longer</title>");
+    expect(afterSizeChange).toContain(`"listen":"127.0.0.1:${host.server.port}"`);
+
+    // Same-size edit with updated mtimeMs also invalidates the cache.
+    writeFileSync(indexPath, "<html><head><title>v3-longer</title></head></html>");
+    const bumpedTime = new Date(Date.now() + 5_000);
+    utimesSync(indexPath, bumpedTime, bumpedTime);
+    const afterMtimeChange = await (await fetch(host.url + "/index.html")).text();
+    expect(afterMtimeChange).toContain("<title>v3-longer</title>");
+    expect(afterMtimeChange).toContain("window.__PASEO_BUN_DESKTOP__=true");
   });
 });
