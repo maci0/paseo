@@ -451,36 +451,11 @@ export class TerminalEmulatorRuntime {
 
       if (this.handleFindShortcut(event)) return false;
 
-      if (
-        !this.options.isMac &&
-        event.ctrlKey &&
-        !event.altKey &&
-        !event.metaKey
-      ) {
+      if (!this.options.isMac && event.ctrlKey && !event.altKey && !event.metaKey) {
         return !this.handleCtrlClipboardShortcut(terminal, event);
       }
 
-      if (
-        this.options.isMac &&
-        isBunDesktop() &&
-        event.metaKey &&
-        !event.ctrlKey &&
-        !event.altKey &&
-        !event.shiftKey
-      ) {
-        const key = event.key.toLowerCase();
-        if (key === "c" && terminal.hasSelection()) {
-          event.preventDefault();
-          void this.clipboard.writeText(terminal.getSelection()).catch(() => undefined);
-          return false;
-        }
-        if (key === "v") {
-          event.preventDefault();
-          this.lastProgrammaticPasteAt = Date.now();
-          this.pasteClipboard(terminal);
-          return false;
-        }
-      }
+      if (this.handleBunMacClipboardShortcut(terminal, event)) return false;
 
       if (this.maybeSendMacEditingShortcut(terminal, event)) {
         return false;
@@ -529,6 +504,35 @@ export class TerminalEmulatorRuntime {
   }
 
   /** Returns true when a non-Mac Ctrl+C / Ctrl+V clipboard shortcut was handled. */
+  private handleBunMacClipboardShortcut(
+    terminal: Pick<Terminal, "hasSelection" | "getSelection" | "paste">,
+    event: KeyboardEvent,
+  ): boolean {
+    if (
+      !this.options.isMac ||
+      !isBunDesktop() ||
+      !event.metaKey ||
+      event.ctrlKey ||
+      event.altKey ||
+      event.shiftKey
+    ) {
+      return false;
+    }
+    const key = event.key.toLowerCase();
+    if (key === "c" && terminal.hasSelection()) {
+      event.preventDefault();
+      void this.clipboard.writeText(terminal.getSelection()).catch(() => undefined);
+      return true;
+    }
+    if (key === "v") {
+      event.preventDefault();
+      this.lastProgrammaticPasteAt = Date.now();
+      this.pasteClipboard(terminal);
+      return true;
+    }
+    return false;
+  }
+
   private handleCtrlClipboardShortcut(
     terminal: Pick<Terminal, "hasSelection" | "getSelection" | "paste">,
     event: KeyboardEvent,
