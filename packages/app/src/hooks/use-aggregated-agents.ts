@@ -113,6 +113,15 @@ function areDatesEqual(a: Date | null | undefined, b: Date | null | undefined): 
   return a.getTime() === b.getTime();
 }
 
+function areAggregatedAgentDatesEqual(prev: AggregatedAgent, next: AggregatedAgent): boolean {
+  return (
+    areDatesEqual(prev.lastActivityAt, next.lastActivityAt) &&
+    areDatesEqual(prev.createdAt, next.createdAt) &&
+    areDatesEqual(prev.attentionTimestamp, next.attentionTimestamp) &&
+    areDatesEqual(prev.archivedAt, next.archivedAt)
+  );
+}
+
 function areAggregatedAgentsEqual(prev: AggregatedAgent, next: AggregatedAgent): boolean {
   if (
     prev.title !== next.title ||
@@ -123,10 +132,7 @@ function areAggregatedAgentsEqual(prev: AggregatedAgent, next: AggregatedAgent):
     prev.pendingPermissionCount !== next.pendingPermissionCount ||
     prev.requiresAttention !== next.requiresAttention ||
     prev.attentionReason !== next.attentionReason ||
-    !areDatesEqual(prev.lastActivityAt, next.lastActivityAt) ||
-    !areDatesEqual(prev.createdAt, next.createdAt) ||
-    !areDatesEqual(prev.attentionTimestamp, next.attentionTimestamp) ||
-    !areDatesEqual(prev.archivedAt, next.archivedAt)
+    !areAggregatedAgentDatesEqual(prev, next)
   ) {
     return false;
   }
