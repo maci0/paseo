@@ -9,7 +9,6 @@ import {
   persistAttachmentFromFileUri,
 } from "@/attachments/service";
 import { collectRetainedAttachmentIds } from "@/attachments/gc-retention";
-import { buildDaemonUploadAttachmentId } from "@/attachments/utils";
 import { isWorkspaceTabDraftKey } from "@/stores/draft-keys";
 import { useCreateFlowStore } from "@/stores/create-flow-store";
 import { useSessionStore } from "@/stores/session-store";

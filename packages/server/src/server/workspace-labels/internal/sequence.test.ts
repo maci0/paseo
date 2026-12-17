@@ -56,23 +56,27 @@ class ReferenceWorkspaceLabelSequence {
     const changes = this.journal.filter((entry) => entry.seq > cursor.afterSeq);
     const upserts = new Map<string, WorkspaceLabelDefinition>();
     const removals = new Map<string, { name: string; seq: number }>();
+    const existedAtCursor = new Set<string>();
     for (const entry of changes) {
       if (entry.change.kind === "remove") {
         const key = entry.change.name.toLowerCase();
-        const wasCreatedDuringCatchUp = upserts.delete(key);
+        const wasCreatedDuringCatchUp = upserts.delete(key) && !existedAtCursor.has(key);
         if (!wasCreatedDuringCatchUp) {
           removals.set(key, { name: entry.change.name, seq: entry.seq });
+          existedAtCursor.add(key);
         }
         continue;
       }
       if (entry.change.previousName) {
         const previousKey = entry.change.previousName.toLowerCase();
-        const wasCreatedDuringCatchUp = upserts.delete(previousKey);
+        const wasCreatedDuringCatchUp =
+          upserts.delete(previousKey) && !existedAtCursor.has(previousKey);
         if (!wasCreatedDuringCatchUp) {
           removals.set(previousKey, {
             name: entry.change.previousName,
             seq: entry.seq,
           });
+          existedAtCursor.add(previousKey);
         }
       }
       removals.delete(entry.change.label.name.toLowerCase());
@@ -140,8 +144,9 @@ describe("WorkspaceLabelSequence", () => {
     const journalLimit = 256;
     const sequence = new WorkspaceLabelSequence(journalLimit);
     const snapshotLabels: WorkspaceLabelDefinition[] = [{ name: "Snapshot", color: "sky" }];
+    const readSnapshot = async () => structuredClone(snapshotLabels);
 
-    const initial = sequence.synchronize(snapshotLabels);
+    const initial = await sequence.synchronize(readSnapshot);
     const generation = initial.sync.generation;
     const reference = new ReferenceWorkspaceLabelSequence(generation, journalLimit);
 
@@ -173,7 +178,7 @@ describe("WorkspaceLabelSequence", () => {
 
       for (const afterSeq of testAfterSeqs) {
         const cursor: WorkspaceLabelCursor = { generation, afterSeq };
-        const actual = sequence.synchronize(snapshotLabels, cursor);
+        const actual = await sequence.synchronize(readSnapshot, cursor);
         const expected = reference.synchronize(snapshotLabels, cursor);
         expect(actual).toEqual(expected);
       }
@@ -184,26 +189,51 @@ describe("WorkspaceLabelSequence", () => {
     const journalLimit = 8;
     const sequence = new WorkspaceLabelSequence(journalLimit);
     const snapshotLabels: WorkspaceLabelDefinition[] = [{ name: "Fallback", color: "amber" }];
+    const readSnapshot = async () => structuredClone(snapshotLabels);
 
-    const initial = sequence.synchronize(snapshotLabels);
+    const initial = await sequence.synchronize(readSnapshot);
     const generation = initial.sync.generation;
     const reference = new ReferenceWorkspaceLabelSequence(generation, journalLimit);
 
     const scripted: WorkspaceLabelChange[] = [
       { kind: "upsert", label: { name: "Alpha", color: "red" } },
       { kind: "upsert", label: { name: "Beta", color: "sky" } },
-      { kind: "upsert", label: { name: "Gamma", color: "amber" }, previousName: "Alpha" },
-      { kind: "upsert", label: { name: "GAMMA", color: "emerald" }, previousName: "Gamma" },
+      {
+        kind: "upsert",
+        label: { name: "Gamma", color: "amber" },
+        previousName: "Alpha",
+      },
+      {
+        kind: "upsert",
+        label: { name: "GAMMA", color: "emerald" },
+        previousName: "Gamma",
+      },
       { kind: "remove", name: "gamma" },
       { kind: "remove", name: "External" },
       { kind: "upsert", label: { name: "External", color: "violet" } },
-      { kind: "upsert", label: { name: "Delta", color: "teal" }, previousName: "Beta" },
+      {
+        kind: "upsert",
+        label: { name: "Delta", color: "teal" },
+        previousName: "Beta",
+      },
       // Now wraps past journalLimit = 8
-      { kind: "upsert", label: { name: "Beta", color: "red" }, previousName: "Delta" },
+      {
+        kind: "upsert",
+        label: { name: "Beta", color: "red" },
+        previousName: "Delta",
+      },
       { kind: "remove", name: "BETA" },
       { kind: "upsert", label: { name: "Omega", color: "sky" } },
-      { kind: "upsert", label: { name: "OMEGA", color: "amber" }, previousName: "Omega" },
-      { kind: "upsert", label: { name: "Zeta", color: "emerald" }, previousName: "OMEGA" },
+      {
+        kind: "upsert",
+        label: { name: "OMEGA", color: "amber" },
+        previousName: "Omega",
+      },
+      {
+        kind: "upsert",
+        label: { name: "Zeta", color: "emerald" },
+        previousName: "OMEGA",
+      },
       { kind: "remove", name: "zeta" },
       { kind: "upsert", label: { name: "Alpha", color: "violet" } },
       { kind: "upsert", label: { name: "Alpha", color: "teal" } },
@@ -216,7 +246,7 @@ describe("WorkspaceLabelSequence", () => {
 
       for (let afterSeq = 0; afterSeq <= headSeq + 1; afterSeq += 1) {
         const cursor: WorkspaceLabelCursor = { generation, afterSeq };
-        const actual = sequence.synchronize(snapshotLabels, cursor);
+        const actual = await sequence.synchronize(readSnapshot, cursor);
         const expected = reference.synchronize(snapshotLabels, cursor);
         expect(actual).toEqual(expected);
       }
@@ -226,97 +256,137 @@ describe("WorkspaceLabelSequence", () => {
   test("short-circuits head cursor and single-delta cursors without calling readSnapshot", async () => {
     const sequence = new WorkspaceLabelSequence(4);
     const snapshotLabels = [{ name: "Snap", color: "red" as const }];
+    const readSnapshot = async () => structuredClone(snapshotLabels);
 
-    const initial = sequence.synchronize(snapshotLabels);
+    const initial = await sequence.synchronize(readSnapshot);
     const { generation } = initial.sync;
 
     // Head cursor at seq 0
-    expect(sequence.synchronize(snapshotLabels, { generation, afterSeq: 0 })).toEqual({
+    expect(await sequence.synchronize(readSnapshot, { generation, afterSeq: 0 })).toEqual({
       labels: [],
       sync: { mode: "changes", generation, headSeq: 0, removals: [] },
     });
 
     // Single upsert
     sequence.publish({ kind: "upsert", label: { name: "A", color: "red" } });
-    expect(sequence.synchronize(snapshotLabels, { generation, afterSeq: 0 })).toEqual({
+    expect(await sequence.synchronize(readSnapshot, { generation, afterSeq: 0 })).toEqual({
       labels: [{ name: "A", color: "red" }],
       sync: { mode: "changes", generation, headSeq: 1, removals: [] },
     });
-    expect(sequence.synchronize(snapshotLabels, { generation, afterSeq: 1 })).toEqual({
+    expect(await sequence.synchronize(readSnapshot, { generation, afterSeq: 1 })).toEqual({
       labels: [],
       sync: { mode: "changes", generation, headSeq: 1, removals: [] },
     });
 
     // Single rename (different key)
-    sequence.publish({ kind: "upsert", label: { name: "B", color: "sky" }, previousName: "A" });
-    expect(sequence.synchronize(snapshotLabels, { generation, afterSeq: 1 })).toEqual({
+    sequence.publish({
+      kind: "upsert",
+      label: { name: "B", color: "sky" },
+      previousName: "A",
+    });
+    expect(await sequence.synchronize(readSnapshot, { generation, afterSeq: 1 })).toEqual({
       labels: [{ name: "B", color: "sky" }],
-      sync: { mode: "changes", generation, headSeq: 2, removals: [{ name: "A", seq: 2 }] },
+      sync: {
+        mode: "changes",
+        generation,
+        headSeq: 2,
+        removals: [{ name: "A", seq: 2 }],
+      },
     });
 
     // Single case-only rename (same key -> no removal)
-    sequence.publish({ kind: "upsert", label: { name: "b", color: "amber" }, previousName: "B" });
-    expect(sequence.synchronize(snapshotLabels, { generation, afterSeq: 2 })).toEqual({
+    sequence.publish({
+      kind: "upsert",
+      label: { name: "b", color: "amber" },
+      previousName: "B",
+    });
+    expect(await sequence.synchronize(readSnapshot, { generation, afterSeq: 2 })).toEqual({
       labels: [{ name: "b", color: "amber" }],
       sync: { mode: "changes", generation, headSeq: 3, removals: [] },
     });
 
     // Single remove
     sequence.publish({ kind: "remove", name: "b" });
-    expect(sequence.synchronize(snapshotLabels, { generation, afterSeq: 3 })).toEqual({
+    expect(await sequence.synchronize(readSnapshot, { generation, afterSeq: 3 })).toEqual({
       labels: [],
-      sync: { mode: "changes", generation, headSeq: 4, removals: [{ name: "b", seq: 4 }] },
+      sync: {
+        mode: "changes",
+        generation,
+        headSeq: 4,
+        removals: [{ name: "b", seq: 4 }],
+      },
     });
 
     // Push one more to evict seq 1 -> afterSeq: 0 must now fall back to snapshot
-    sequence.publish({ kind: "upsert", label: { name: "C", color: "emerald" } });
-    const expired = sequence.synchronize(snapshotLabels, { generation, afterSeq: 0 });
+    sequence.publish({
+      kind: "upsert",
+      label: { name: "C", color: "emerald" },
+    });
+    const expired = await sequence.synchronize(readSnapshot, {
+      generation,
+      afterSeq: 0,
+    });
     expect(expired).toEqual({
       labels: [{ name: "Snap", color: "red" }],
       sync: { mode: "snapshot", generation, headSeq: 5, removals: [] },
     });
   });
 
-  test("supports journalLimit 0 and 1 edge cases", () => {
+  test("supports journalLimit 0 and 1 edge cases", async () => {
     const snapshotLabels = [{ name: "Snap", color: "sky" as const }];
+    const readSnapshot = async () => structuredClone(snapshotLabels);
 
     const zero = new WorkspaceLabelSequence(0);
-    const zeroInit = zero.synchronize(snapshotLabels);
+    const zeroInit = await zero.synchronize(readSnapshot);
     zero.publish({ kind: "upsert", label: { name: "A", color: "red" } });
     expect(
-      zero.synchronize(snapshotLabels, {
+      await zero.synchronize(readSnapshot, {
         generation: zeroInit.sync.generation,
         afterSeq: 1,
       }),
     ).toEqual({
       labels: [],
-      sync: { mode: "changes", generation: zeroInit.sync.generation, headSeq: 1, removals: [] },
+      sync: {
+        mode: "changes",
+        generation: zeroInit.sync.generation,
+        headSeq: 1,
+        removals: [],
+      },
     });
     expect(
-      zero.synchronize(snapshotLabels, {
-        generation: zeroInit.sync.generation,
-        afterSeq: 0,
-      }).sync.mode,
+      (
+        await zero.synchronize(readSnapshot, {
+          generation: zeroInit.sync.generation,
+          afterSeq: 0,
+        })
+      ).sync.mode,
     ).toBe("snapshot");
 
     const one = new WorkspaceLabelSequence(1);
-    const oneInit = one.synchronize(snapshotLabels);
+    const oneInit = await one.synchronize(readSnapshot);
     one.publish({ kind: "upsert", label: { name: "A", color: "red" } });
     one.publish({ kind: "upsert", label: { name: "B", color: "sky" } });
     expect(
-      one.synchronize(snapshotLabels, {
+      await one.synchronize(readSnapshot, {
         generation: oneInit.sync.generation,
         afterSeq: 1,
       }),
     ).toEqual({
       labels: [{ name: "B", color: "sky" }],
-      sync: { mode: "changes", generation: oneInit.sync.generation, headSeq: 2, removals: [] },
+      sync: {
+        mode: "changes",
+        generation: oneInit.sync.generation,
+        headSeq: 2,
+        removals: [],
+      },
     });
     expect(
-      one.synchronize(snapshotLabels, {
-        generation: oneInit.sync.generation,
-        afterSeq: 0,
-      }).sync.mode,
+      (
+        await one.synchronize(readSnapshot, {
+          generation: oneInit.sync.generation,
+          afterSeq: 0,
+        })
+      ).sync.mode,
     ).toBe("snapshot");
   });
 

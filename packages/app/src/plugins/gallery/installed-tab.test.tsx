@@ -7,7 +7,9 @@ import type { PluginListItem } from "@getpaseo/protocol/messages";
 
 vi.mock("@tanstack/react-query", () => ({ useQueryClient: () => ({}) }));
 vi.mock("expo-router", () => ({ router: { push: vi.fn() } }));
-vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
+vi.mock("react-i18next", () => ({
+  useTranslation: () => ({ t: (key: string) => key, i18n: { language: "en" } }),
+}));
 vi.mock("react-native", () => ({
   Text: ({ children }: { children?: ReactNode }) => <span>{children}</span>,
   View: ({ children, testID }: { children?: ReactNode; testID?: string }) => (
@@ -18,8 +20,10 @@ vi.mock("react-native-unistyles", () => ({
   StyleSheet: {
     create: (fn: unknown) =>
       typeof fn === "function"
-        ? (fn as (theme: { spacing: Record<number, number> }) => Record<string, unknown>)({
+        ? (fn as (theme: Record<string, unknown>) => Record<string, unknown>)({
             spacing: { 3: 12, 6: 24 },
+            colors: new Proxy({}, { get: () => "#000" }),
+            fontSize: new Proxy({}, { get: () => 14 }),
           })
         : fn,
   },
