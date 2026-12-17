@@ -652,6 +652,23 @@ async function resolveLastActivityAt(
   return stats?.mtime ?? createdAt ?? new Date(0);
 }
 
+// Pi can store the entire system prompt before the first user message, so a session that
+// filled the initial window gets a wider scan for its preview.
+async function widenPiPreviewFromHandle(
+  handle: Awaited<ReturnType<typeof open>>,
+  headInfo: PiSessionHead,
+): Promise<PiSessionHead> {
+  const extended = Buffer.allocUnsafe(PREVIEW_SCAN_BYTES);
+  const extendedRead = await handle.read(extended, 0, PREVIEW_SCAN_BYTES, 0).catch(() => null);
+  if (!extendedRead || extendedRead.bytesRead <= 0) return headInfo;
+  const preview = parseSessionHeadFromBuffer(extended.subarray(0, extendedRead.bytesRead));
+  return {
+    ...headInfo,
+    title: headInfo.title ?? preview.title,
+    firstUserMessage: preview.firstUserMessage,
+  };
+}
+
 async function readPiSessionDescriptorFromFile(
   filePath: string,
   matchesCwd?: ((cwd: string) => boolean) | null,
@@ -689,19 +706,8 @@ async function readPiSessionDescriptorFromFile(
 
     const tailInfo = parseSessionTailFromBuffer(tailSlice);
     let headInfo = resolvePiHeadInfo(headSlice, tailInfo, wholeFileInHead);
-    // Pi can store the entire system prompt before the first user message.
-    // Widen the preview only for matching sessions that filled the initial window.
     if (!headInfo.firstUserMessage && !wholeFileInHead) {
-      const extended = Buffer.allocUnsafe(PREVIEW_SCAN_BYTES);
-      const extendedRead = await handle.read(extended, 0, PREVIEW_SCAN_BYTES, 0).catch(() => null);
-      if (extendedRead && extendedRead.bytesRead > 0) {
-        const preview = parseSessionHeadFromBuffer(extended.subarray(0, extendedRead.bytesRead));
-        headInfo = {
-          ...headInfo,
-          title: headInfo.title ?? preview.title,
-          firstUserMessage: preview.firstUserMessage,
-        };
-      }
+      headInfo = await widenPiPreviewFromHandle(handle, headInfo);
     }
     const lastActivityAt = await resolveLastActivityAt(
       tailInfo.lastActivityAt,

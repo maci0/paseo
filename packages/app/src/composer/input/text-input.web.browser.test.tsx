@@ -385,7 +385,7 @@ it("reuses a tall draft measurement until the cap exceeds the measured height", 
       <textarea
         ref={textareaRef}
         style={draftStyle}
-        data-height={Number("height" in style ? style.height : undefined)}
+        data-height={"height" in style ? Number(style.height) : undefined}
       />
     );
   }
