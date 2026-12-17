@@ -247,7 +247,13 @@ it("reuses a tall draft measurement until the cap exceeds the measured height", 
   function Draft({ maxHeight }: { maxHeight: number }) {
     const textareaRef = React.useRef<HTMLTextAreaElement>(null);
     const { style } = useComposerHeight({ getText, textareaRef, minHeight: 40, maxHeight });
-    return <textarea ref={textareaRef} style={draftStyle} data-height={Number(style.height)} />;
+    return (
+      <textarea
+        ref={textareaRef}
+        style={draftStyle}
+        data-height={"height" in style ? Number(style.height) : undefined}
+      />
+    );
   }
 
   const host = document.createElement("div");

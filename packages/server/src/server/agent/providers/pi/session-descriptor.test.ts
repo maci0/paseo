@@ -488,23 +488,6 @@ test.each(["Project plan", null])(
   },
 );
 
-function baselineSelectTopRankedSessionFiles(
-  entries: readonly RankedSessionFile[],
-  limit?: number,
-): RankedSessionFile[] {
-  const sorted = entries
-    .slice()
-    .sort((left, right) => right.mtime.getTime() - left.mtime.getTime());
-  if (limit === undefined) {
-    return sorted;
-  }
-  const maxResults = Math.floor(limit);
-  if (!(maxResults > 0)) {
-    return [];
-  }
-  return sorted.slice(0, maxResults);
-}
-
 test("Pi descriptor scanner handles small files, large files with giant toolResults, CRLF, and multi-byte UTF-8", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "paseo-pi-descriptor-equiv-"));
   onTestFinished(() => rm(root, { recursive: true, force: true }));
