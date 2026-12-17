@@ -1358,14 +1358,31 @@ export class AgentStorage {
     await this.initialize();
     const includePrevious = options?.includePreviousSessions === true;
     if (this.catalogReady && this.catalog) {
-      const records: StoredAgentRecord[] = [];
-      this.catalog.readProviderSession(
-        (value) => records.push(parseStoredAgentRecord(value)),
-        provider,
-        providerHandleId,
-        includePrevious,
-      );
-      return records;
+      const catalog = this.catalog;
+      if (typeof provider === "string") {
+        const records: StoredAgentRecord[] = [];
+        catalog.readProviderSession(
+          (value) => records.push(parseStoredAgentRecord(value)),
+          provider,
+          providerHandleId,
+          includePrevious,
+        );
+        return records;
+      }
+      // A record's current and previous handles can match different aliases of one store.
+      const byId = new Map<string, StoredAgentRecord>();
+      for (const alias of new Set(provider)) {
+        catalog.readProviderSession(
+          (value) => {
+            const record = parseStoredAgentRecord(value);
+            if (!byId.has(record.id)) byId.set(record.id, record);
+          },
+          alias,
+          providerHandleId,
+          includePrevious,
+        );
+      }
+      return [...byId.values()];
     }
     const matchesHandle = (handle: StoredPersistenceHandle | null | undefined) =>
       !!handle &&
