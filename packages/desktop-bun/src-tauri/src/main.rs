@@ -6,7 +6,10 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tauri::{Manager, RunEvent, WebviewUrl, WebviewWindowBuilder};
+use tauri::{
+    webview::{PermissionKind, PermissionResponse},
+    Manager, RunEvent, WebviewUrl, WebviewWindowBuilder,
+};
 use tauri_plugin_opener::OpenerExt;
 
 fn stop_host(child: &Arc<Mutex<Option<Child>>>) {
@@ -80,9 +83,52 @@ fn is_loopback_http(url: &tauri::Url) -> bool {
     }
 }
 
+fn capture_permission(
+    kind: PermissionKind,
+    page: Option<&tauri::Url>,
+    ui_origin: &tauri::Url,
+) -> PermissionResponse {
+    match kind {
+        PermissionKind::Microphone
+            if page.is_some_and(|url| url.origin() == ui_origin.origin()) =>
+        {
+            PermissionResponse::Allow
+        }
+        PermissionKind::Microphone | PermissionKind::Camera | PermissionKind::DisplayCapture => {
+            PermissionResponse::Deny
+        }
+        _ => PermissionResponse::Default,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::is_loopback_http;
+    use super::{capture_permission, is_loopback_http, PermissionKind, PermissionResponse};
+
+    #[test]
+    fn grants_only_microphone_capture_on_the_ui_origin() {
+        let ui = "http://127.0.0.1:6769/".parse().unwrap();
+        let page = "http://127.0.0.1:6769/settings".parse().unwrap();
+        let other = "http://127.0.0.1:6770/".parse().unwrap();
+        assert!(matches!(
+            capture_permission(PermissionKind::Microphone, Some(&page), &ui),
+            PermissionResponse::Allow
+        ));
+        assert!(matches!(
+            capture_permission(PermissionKind::Microphone, Some(&other), &ui),
+            PermissionResponse::Deny
+        ));
+        assert!(matches!(
+            capture_permission(PermissionKind::Microphone, None, &ui),
+            PermissionResponse::Deny
+        ));
+        for kind in [PermissionKind::Camera, PermissionKind::DisplayCapture] {
+            assert!(matches!(
+                capture_permission(kind, Some(&page), &ui),
+                PermissionResponse::Deny
+            ));
+        }
+    }
 
     fn check(url: &str) -> bool {
         is_loopback_http(&url.parse().expect("valid url"))
@@ -196,6 +242,7 @@ fn main() {
                     return Err("UI host returned an invalid local address".into());
                 }
                 let allowed_origin = url.origin();
+                let capture_origin = url.clone();
                 let opener = app.handle().clone();
                 let popup_opener = opener.clone();
                 WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
@@ -210,6 +257,9 @@ fn main() {
                             let _ = opener.opener().open_url(target.as_str(), None::<String>);
                         }
                         false
+                    })
+                    .on_permission_request(move |webview, kind| {
+                        capture_permission(kind, webview.url().ok().as_ref(), &capture_origin)
                     })
                     .on_new_window(move |target, _| {
                         if matches!(target.scheme(), "https" | "http") {
