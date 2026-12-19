@@ -2103,7 +2103,10 @@ export function prepareMarkdownSource(
     return { images, ...metadata, render: () => source };
   }
 
-  if (!httpsOnly) {
+  if (
+    !httpsOnly &&
+    !(source.includes("|") && /&(?:NewLine|#(?:0*1[03]|[xX]0*[aAdD]));/.test(source))
+  ) {
     const fast = scanMarkdownSourceFast(source, mathRanges, workspaceRoot, options.supportsSvg);
     if (fast !== null) {
       return buildPreparedMarkdownResult(source, fast.images, fast.edits, metadata);
@@ -2258,6 +2261,20 @@ export function prepareMarkdownSource(
     );
     if (text !== slice) edits.push({ start, end, text });
   }
+  function adaptLinkNode(
+    node: Extract<Nodes, { type: "link" | "linkReference" }>,
+    start: number,
+    end: number,
+  ) {
+    if (isInMath(start)) return;
+    if (httpsOnly) {
+      dropUnsafeDestination(node, start, end);
+    } else if (node.type === "link") {
+      const title = workspaceHoverTitle(node, source.slice(start, end), workspaceRoot);
+      if (title !== null)
+        edits.push({ start: end - 1, end: end - 1, text: ` ${JSON.stringify(title)}` });
+    }
+  }
   function visit(node: Nodes, previous?: Nodes, inTableCell = false) {
     const position = node.position;
     if (position?.start.offset !== undefined && position.end.offset !== undefined) {
@@ -2274,13 +2291,8 @@ export function prepareMarkdownSource(
         return;
       } else if (node.type === "text") {
         adaptTextNode(start, end, inTableCell);
-      } else if (httpsOnly && (node.type === "link" || node.type === "linkReference")) {
-        if (!isInMath(start)) dropUnsafeDestination(node, start, end);
-      } else if (!httpsOnly && node.type === "link" && !isInMath(start)) {
-        const title = workspaceHoverTitle(node, source.slice(start, end), workspaceRoot);
-        if (title !== null) {
-          edits.push({ start: end - 1, end: end - 1, text: ` ${JSON.stringify(title)}` });
-        }
+      } else if (node.type === "link" || node.type === "linkReference") {
+        adaptLinkNode(node, start, end);
       }
     }
     if ("children" in node)

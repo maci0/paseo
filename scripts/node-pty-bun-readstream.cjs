@@ -124,6 +124,13 @@ exports.createReadStream = (masterFd, options) => {
     },
   });
 
+  const destroy = stream.destroy;
+  stream.destroy = function (error) {
+    const result = destroy.call(this, error);
+    // When polling is paused there is no in-flight fs.read to finish the stream.
+    if (timer !== null) cancelPending();
+    return result;
+  };
   stream.once("close", cancelPending);
   stream.wake = () => {
     if (stream.destroyed || closed) return;

@@ -752,10 +752,12 @@ test("OMP descriptor scanner handles small files, large files with giant toolRes
     ]);
 
     expect(await readOmpImportSessionConfig(smallFile)).toEqual({
+      title: "小さなOMPセッション 🎉",
       model: "anthropic/claude-sonnet-4-5",
       thinkingOptionId: "medium",
     });
     expect(await readOmpImportSessionConfig(largeFile)).toEqual({
+      title: "大きいセッション title 🧭",
       model: "google/gemini-2.5-pro",
       thinkingOptionId: "high",
     });
@@ -818,6 +820,7 @@ test("OMP descriptor scanner scratch buffer pool does not alias under concurrent
     const configs = await Promise.all(files.map((file) => readOmpImportSessionConfig(file)));
     for (let i = 0; i < fileCount; i += 1) {
       expect(configs[i]).toEqual({
+        title: `Title ${i}`,
         model: `prov-${i}/model-${i}`,
         thinkingOptionId: `level-${i}`,
       });

@@ -1,7 +1,7 @@
+import { createTempDir, removeTempDir } from "../../test-utils/temp-dir.js";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, test } from "vitest";
 import {
@@ -193,7 +193,7 @@ describe("attribute fingerprinting and input identity", () => {
   });
 
   test("readGitInputs hashes blob identities and detects gitattributes changes", async () => {
-    const cwd = await mkdtemp(join(tmpdir(), "diff-inputs-"));
+    const cwd = await createTempDir("diff-inputs-");
     const git = (...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
     try {
       git("init", "-b", "main");
@@ -219,7 +219,7 @@ describe("attribute fingerprinting and input identity", () => {
       await writeFile(join(cwd, ".gitattributes"), "*.ts text eol=crlf\n");
       expect(await inputs.hasInterpretationChanged()).toBe(true);
     } finally {
-      await rm(cwd, { recursive: true, force: true });
+      await removeTempDir(cwd);
     }
   });
 });

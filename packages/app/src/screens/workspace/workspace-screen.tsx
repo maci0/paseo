@@ -3194,7 +3194,6 @@ function WorkspaceScreenContent({
     isPaneRouteFocused,
     effectivePaneFocusSuspended,
     closingTabIds,
-    effectiveHoveredCloseTabKey,
     handleCopyResumeCommand,
     handleCopyAgentId,
     handleCopyTerminalId,

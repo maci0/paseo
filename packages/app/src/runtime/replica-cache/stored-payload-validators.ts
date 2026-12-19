@@ -42,6 +42,7 @@ interface StoredTimelineItemBase {
   id: string;
   timelineCursor?: StoredTimelinePosition;
   turnId?: string;
+  turnMetrics?: AgentMetric[];
   timestamp: string;
 }
 
@@ -516,7 +517,6 @@ function isValidIsoTimePart(s: string): boolean {
   const hour = readTwoDigits(s, 11);
   const minute = readTwoDigits(s, 14);
   if (hour < 0 || hour > 23 || minute < 0 || minute > 59) return false;
-  if (len === 17) return true;
   if (len < 20 || s.charCodeAt(16) !== 58) return false;
   const second = readTwoDigits(s, 17);
   if (second < 0 || second > 59) return false;
@@ -530,13 +530,13 @@ function isValidIsoTimePart(s: string): boolean {
 }
 
 /**
- * Exact equivalent of Zod v4 `z.iso.datetime()` (UTC `Z` suffix, optional seconds and fractional
+ * Exact equivalent of Zod v4 `z.iso.datetime()` (UTC `Z` suffix, seconds and optional fractional
  * seconds, exact Gregorian leap-year validation).
  */
 export function isIsoDateString(value: unknown): value is string {
   return (
     typeof value === "string" &&
-    value.length >= 17 &&
+    value.length >= 20 &&
     isValidIsoDatePart(value) &&
     isValidIsoTimePart(value)
   );
@@ -1195,22 +1195,8 @@ function validateAssistantMessageItem(
       return INVALID_STORED_PAYLOAD;
     }
   }
-  let turnMetrics: AgentMetric[] | undefined;
-  let changed = false;
-  if ("turnMetrics" in value) {
-    expected++;
-    if (value.turnMetrics !== undefined) {
-      const validated = validateArrayCopyOnWrite(value.turnMetrics, validateAgentMetric);
-      if (validated === INVALID_STORED_PAYLOAD) return INVALID_STORED_PAYLOAD;
-      if (validated !== value.turnMetrics) {
-        turnMetrics = validated;
-        changed = true;
-      }
-    }
-  }
   if (countOwnKeys(value) !== expected) return INVALID_STORED_PAYLOAD;
-  if (!changed) return value as unknown as StoredTimelineItem;
-  return { ...value, turnMetrics } as unknown as StoredTimelineItem;
+  return value as unknown as StoredTimelineItem;
 }
 
 function validateTodoListItem(
@@ -1313,30 +1299,13 @@ function validateToolCallItem(
   baseKeys: number,
 ): StoredTimelineItem | InvalidStoredPayload {
   if (typeof value.provider !== "string") return INVALID_STORED_PAYLOAD;
-  let expected = baseKeys + 2;
-  let turnMetrics: AgentMetric[] | undefined;
-  let turnMetricsChanged = false;
-  if ("turnMetrics" in value) {
-    expected++;
-    if (value.turnMetrics !== undefined) {
-      const validated = validateArrayCopyOnWrite(value.turnMetrics, validateAgentMetric);
-      if (validated === INVALID_STORED_PAYLOAD) return INVALID_STORED_PAYLOAD;
-      if (validated !== value.turnMetrics) {
-        turnMetrics = validated;
-        turnMetricsChanged = true;
-      }
-    }
-  }
   const item = validateStoredToolCall(value.item);
-  if (item === INVALID_STORED_PAYLOAD || countOwnKeys(value) !== expected) {
+  if (item === INVALID_STORED_PAYLOAD || countOwnKeys(value) !== baseKeys + 2) {
     return INVALID_STORED_PAYLOAD;
   }
-  if (!turnMetricsChanged && item === value.item) return value as unknown as StoredTimelineItem;
-  return {
-    ...value,
-    ...(turnMetricsChanged ? { turnMetrics } : {}),
-    item,
-  } as unknown as StoredTimelineItem;
+  return item === value.item
+    ? (value as unknown as StoredTimelineItem)
+    : ({ ...value, item } as unknown as StoredTimelineItem);
 }
 
 function validatePluginItem(
@@ -1368,7 +1337,21 @@ function validateStoredTimelineItem(value: unknown): StoredTimelineItem | Invali
   }
   const optCount = countValidOptionals(value, TIMELINE_ITEM_BASE_OPT_SPECS);
   if (optCount < 0) return INVALID_STORED_PAYLOAD;
-  const baseKeys = 3 + optCount;
+  const baseKeys = 3 + optCount + Number("turnMetrics" in value);
+  const metrics =
+    value.turnMetrics === undefined
+      ? undefined
+      : validateArrayCopyOnWrite(value.turnMetrics, validateAgentMetric);
+  if (metrics === INVALID_STORED_PAYLOAD) return INVALID_STORED_PAYLOAD;
+  const item = validateTimelineItemKind(value, baseKeys);
+  if (item === INVALID_STORED_PAYLOAD || metrics === value.turnMetrics) return item;
+  return { ...item, turnMetrics: metrics };
+}
+
+function validateTimelineItemKind(
+  value: Record<string, unknown>,
+  baseKeys: number,
+): StoredTimelineItem | InvalidStoredPayload {
   switch (value.kind) {
     case "user_message":
       return validateUserMessageItem(value, baseKeys);

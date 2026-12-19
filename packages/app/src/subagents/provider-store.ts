@@ -258,6 +258,28 @@ function applyTimelineDescriptor(
   return { descriptors, pendingArchivedIds, archiveFenceByParent };
 }
 
+function retainListedTimelines(
+  timelines: ProviderChildIndex<ProviderSubagentTimelineState>,
+  prefix: string,
+  descriptors: ReadonlyMap<string, ProviderSubagentDescriptorPayload>,
+  previous?: ReadonlyMap<string, ProviderSubagentDescriptorPayload>,
+): ProviderChildIndex<ProviderSubagentTimelineState> {
+  const current = timelines.get(prefix);
+  if (!current) return timelines;
+  const retained = new Map<string, ProviderSubagentTimelineState>();
+  for (const [key, timeline] of current) {
+    const descriptor = descriptors.get(key);
+    if (!descriptor) continue;
+    retained.set(
+      key,
+      previous?.get(key)?.status === descriptor.status
+        ? timeline
+        : settleTimeline(timeline, descriptor),
+    );
+  }
+  return timelines.withBucket(prefix, retained);
+}
+
 export const useProviderSubagentStore = create<ProviderSubagentState>((set, get) => ({
   descriptors: new ProviderChildIndex(),
   timelines: new ProviderChildIndex(),
@@ -376,22 +398,7 @@ export const useProviderSubagentStore = create<ProviderSubagentState>((set, get)
         }
       }
       const descriptors = state.descriptors.withBucket(prefix, bucket);
-      const currentTimelines = state.timelines.get(prefix);
-      let timelines = state.timelines;
-      if (currentTimelines) {
-        const retained = new Map<string, ProviderSubagentTimelineState>();
-        for (const [key, current] of currentTimelines) {
-          const subagent = bucket.get(key);
-          if (!subagent) continue;
-          retained.set(
-            key,
-            previousBucket?.get(key)?.status === subagent.status
-              ? current
-              : settleTimeline(current, subagent),
-          );
-        }
-        timelines = timelines.withBucket(prefix, retained);
-      }
+      const timelines = retainListedTimelines(state.timelines, prefix, bucket, previousBucket);
       return {
         descriptors,
         timelines,

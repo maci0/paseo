@@ -709,29 +709,6 @@ function createUnownedWorkspacePlacement(input: {
   };
 }
 
-function createStructuralWorkspaceEntry(input: {
-  project: HostProjectListItem;
-  workspaceKey: string;
-}): SidebarWorkspacePlacement {
-  const identity = resolveWorkspaceKeyIdentity({
-    serverIds: input.project.hosts.map((host) => host.serverId),
-    workspaceKey: input.workspaceKey,
-  });
-
-  return {
-    workspaceKey: identity.workspaceKey,
-    serverId: identity.serverId,
-    workspaceId: identity.workspaceId,
-    projectViewKey: input.project.viewKey,
-    projectName: input.project.projectName,
-    projectRootPath: input.project.iconWorkingDir,
-    workspaceDirectory: undefined,
-    projectKind: input.project.projectKind,
-    workspaceKind: "checkout",
-    name: identity.workspaceId,
-  };
-}
-
 function resolveWorkspaceKeyIdentity(input: {
   serverIds: readonly string[];
   workspaceKey: string;

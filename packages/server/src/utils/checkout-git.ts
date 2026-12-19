@@ -13,7 +13,6 @@ import { MAX_RELAY_WEBSOCKET_MESSAGE_BYTES } from "@getpaseo/protocol/websocket-
 import { resolve, dirname, basename } from "path";
 import {
   open as openFile,
-  readFile,
   stat as statFile,
   mkdtemp,
   copyFile,

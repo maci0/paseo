@@ -6081,9 +6081,7 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
       return;
     }
     target.lastEmittedSnapshot = invalidatedInFlight ? null : snapshot;
-    if (!snapshotMatches) {
-      target.snapshotRevision += 1;
-    }
+    target.snapshotRevision += Number(!snapshotMatches);
     for (const listener of this.snapshotUpdatedListeners) {
       try {
         listener(snapshot, { refreshed });

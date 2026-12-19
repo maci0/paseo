@@ -3421,7 +3421,7 @@ describe("reconcileReplacementHeadAgainstTail & replaceWithCanonicalStream equiv
       return nextTail;
     }
     if (retained.kind === "compaction" && retained.status === "completed") {
-      const index = reconciledTail.findIndex(
+      const index = reconciledTail.findLastIndex(
         (item) => item.kind === "compaction" && item.status === "loading",
       );
       const existing = reconciledTail[index];

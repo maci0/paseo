@@ -1,3 +1,4 @@
+import { normalizeChunk } from "@/types/stream";
 import { describe, expect, it } from "vitest";
 import type { AgentStreamEventPayload } from "@getpaseo/protocol/messages";
 import type { AgentTimelineItem, ToolCallDetail } from "@getpaseo/protocol/agent-types";
@@ -6051,8 +6052,8 @@ describe("mergeTimelineItemsBySeq and collectStreamItemIds", () => {
     return [...tail, ...page]
       .map((item, order) => ({ item, order }))
       .sort((left, right) => {
-        const leftSeq = left.item.timelineCursor?.seq ?? Number.POSITIVE_INFINITY;
-        const rightSeq = right.item.timelineCursor?.seq ?? Number.POSITIVE_INFINITY;
+        const leftSeq = left.item.timelineCursor?.anchorSeq ?? Number.POSITIVE_INFINITY;
+        const rightSeq = right.item.timelineCursor?.anchorSeq ?? Number.POSITIVE_INFINITY;
         return leftSeq - rightSeq || left.order - right.order;
       })
       .map(({ item }) => item);
@@ -6682,40 +6683,50 @@ describe("reconcileOverlappingProjectedStreamItems equivalence", () => {
     tail: StreamItem[];
     head: StreamItem[];
     unit: TimelineUnit;
+    epoch: string;
     currentEndSeq: number;
   }): { tail: StreamItem[]; head: StreamItem[]; reconciled: boolean } {
-    const { unit } = params;
+    const { unit, epoch, tail, head } = params;
     if (
       unit.event.type !== "timeline" ||
       unit.event.item.type !== "reasoning" ||
       !unit.sourceSeqRanges.some(
-        (range) => range.startSeq <= params.currentEndSeq && range.endSeq > params.currentEndSeq,
+        (range) => range.startSeq <= params.currentEndSeq && range.endSeq >= params.currentEndSeq,
       )
-    ) {
-      return { tail: params.tail, head: params.head, reconciled: false };
-    }
-    const projectedText = unit.event.item.text;
-    const replaceIn = (items: StreamItem[]): StreamItem[] | null => {
-      const index = items.findLastIndex(
-        (item) => item.kind === "thought" && projectedText.startsWith(item.text),
+    )
+      return { tail, head, reconciled: false };
+    const { chunk: text } = normalizeChunk(unit.event.item.text);
+    const covered = (item: StreamItem) => {
+      const cursor = item.timelineCursor;
+      return (
+        item.kind === "thought" &&
+        cursor?.epoch === epoch &&
+        unit.sourceSeqRanges.some(
+          (range) => range.startSeq <= cursor.seq && cursor.seq <= range.endSeq,
+        )
       );
-      const current = items[index];
-      if (!current || current.kind !== "thought") return null;
-      const next = [...items];
-      next[index] = {
-        ...current,
-        text: projectedText,
-        timestamp: unit.timestamp,
-        status: "loading",
-      };
-      return next;
     };
-    const nextHead = replaceIn(params.head);
-    if (nextHead) return { tail: params.tail, head: nextHead, reconciled: true };
-    const nextTail = replaceIn(params.tail);
-    return nextTail
-      ? { tail: nextTail, head: params.head, reconciled: true }
-      : { tail: params.tail, head: params.head, reconciled: false };
+    const legacy = (item: StreamItem) =>
+      item.kind === "thought" && !item.timelineCursor && text.startsWith(item.text);
+    const target =
+      tail.find(covered) ?? head.find(covered) ?? head.findLast(legacy) ?? tail.findLast(legacy);
+    if (target?.kind !== "thought") return { tail, head, reconciled: false };
+    const replace = (items: StreamItem[]): StreamItem[] => {
+      if (!items.some((item) => item === target || covered(item))) return items;
+      return items.flatMap((item): StreamItem[] => {
+        if (item !== target) return covered(item) ? [] : [item];
+        return [
+          {
+            ...target,
+            text,
+            timelineCursor: { epoch, seq: unit.seqEnd, anchorSeq: unit.seq },
+            timestamp: unit.timestamp,
+            status: items === tail ? "ready" : target.status,
+          },
+        ];
+      });
+    };
+    return { tail: replace(tail), head: replace(head), reconciled: true };
   }
 
   function baselineReconcileOverlappingProjectedStreamItems(params: {
@@ -6743,6 +6754,7 @@ describe("reconcileOverlappingProjectedStreamItems equivalence", () => {
           tail,
           head,
           unit,
+          epoch: params.epoch,
           currentEndSeq: params.currentEndSeq,
         });
       }

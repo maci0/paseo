@@ -541,7 +541,6 @@ test("Stop holds the queue and its finish notice across a restart until the next
         },
       ),
     );
-    const heldPrompt = "HELD_NOTE respond with exactly: HELD_DONE";
     await mcp.callTool({
       name: "send_agent_prompt",
       arguments: { agentId, prompt: "HELD_NOTE respond with exactly: HELD_DONE" },

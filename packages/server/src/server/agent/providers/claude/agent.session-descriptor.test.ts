@@ -1,15 +1,15 @@
+import { createTempDir, removeTempDir } from "../../../../test-utils/temp-dir.js";
 import * as fs from "node:fs/promises";
-import * as os from "node:os";
 import * as path from "node:path";
 import { describe, expect, test } from "vitest";
 import { parseClaudeSessionDescriptor, readLastClaudeCustomTitle } from "./agent.js";
 
 async function withTempDir<T>(fn: (dir: string) => Promise<T>): Promise<T> {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "paseo-claude-sess-desc-"));
+  const dir = await createTempDir("paseo-claude-sess-desc-");
   try {
     return await fn(dir);
   } finally {
-    await fs.rm(dir, { recursive: true, force: true });
+    await removeTempDir(dir);
   }
 }
 
