@@ -109,13 +109,18 @@ describe("OpenAISTT", () => {
     // typeof NaN is "number", so a guard on type alone let NaN reach the
     // average; NaN < threshold is false, so the transcript passed as confident
     // and avgLogprob serialized to null downstream.
-    transcriptionsCreateMock.mockImplementation(async () => ({
-      text: "garbled",
-      logprobs: [
-        { token: "ga", logprob: Number.NaN },
-        { token: "rbled", logprob: -12 },
-      ],
-    }));
+    transcriptionsCreateMock.mockImplementation(
+      async (request: { file: NodeJS.ReadableStream }) => {
+        await readStreamToBuffer(request.file);
+        return {
+          text: "garbled",
+          logprobs: [
+            { token: "ga", logprob: Number.NaN },
+            { token: "rbled", logprob: -12 },
+          ],
+        };
+      },
+    );
 
     const provider = new OpenAISTT(
       { apiKey: "sk-test", model: "gpt-4o-transcribe" },
