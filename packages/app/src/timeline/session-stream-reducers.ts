@@ -695,7 +695,7 @@ function shouldPreserveReplacementContinuity(input: {
 }
 
 function itemTimelineSeq(item: StreamItem): number {
-  return item.timelineCursor?.seq ?? Number.POSITIVE_INFINITY;
+  return item.timelineCursor?.anchorSeq ?? Number.POSITIVE_INFINITY;
 }
 
 function isMonotonicBySeq(items: readonly StreamItem[]): boolean {

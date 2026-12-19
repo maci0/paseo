@@ -1,6 +1,6 @@
+import { createTempDir, removeTempDir } from "../../test-utils/temp-dir.js";
 import { execFileSync } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, test } from "vitest";
 import { sortComparisonFiles, type ListedFile } from "./git.js";
@@ -238,7 +238,7 @@ describe("HighlightSources.findIndex", () => {
 
 describe("HighlightSources.read", () => {
   test("reads base and head contents across page boundaries and renamed files", async () => {
-    const cwd = await mkdtemp(join(tmpdir(), "diff-sources-"));
+    const cwd = await createTempDir("diff-sources-");
     const git = (...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
     try {
       git("init", "-b", "main");
@@ -302,7 +302,7 @@ describe("HighlightSources.read", () => {
         "Unknown comparison file",
       );
     } finally {
-      await rm(cwd, { recursive: true, force: true });
+      await removeTempDir(cwd);
     }
   }, 30000);
 });

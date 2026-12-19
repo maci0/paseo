@@ -318,7 +318,6 @@ describe("worktree base refs", () => {
 
   it("resolves fully qualified refs/tags/* inputs without listing all refs", async () => {
     git(repo, "tag", "v1.0.0");
-    const { runGitCommand } = await import("./run-git-command.js");
     const tagOnlyRunGit: typeof runGitCommand = async (args, opts) => {
       if (args[0] === "for-each-ref") {
         const res = await runGitCommand(args, opts);

@@ -35,7 +35,7 @@ function projectRegistry(projects: PersistedProjectRecord[], reads?: string[]) {
     list: async () => projects,
     get: async (id: string) => {
       reads?.push(id);
-      return projects.find((project) => project.projectId === id) ?? null;
+      return projects.find((record) => record.projectId === id) ?? null;
     },
   };
 }
@@ -1248,7 +1248,7 @@ describe("WorkspaceDirectory empty projects", () => {
         ...projectRegistry(projects),
         get: async (id) => {
           projectScopedReads.push(`project:${id}`);
-          return projects.find((project) => project.projectId === id) ?? null;
+          return projects.find((record) => record.projectId === id) ?? null;
         },
       },
       workspaceRegistry: {

@@ -267,6 +267,43 @@ export function createWorkspaceGitObserverService(deps: {
     return Boolean(target?.unsubscribeGit);
   }
 
+  function collectForgeCwds(
+    forgePoll: Iterable<ObservedWorkspaceInput>,
+    liveGitCwds: ReadonlySet<string>,
+  ): Set<string> {
+    const desiredForgeCwds = new Set<string>();
+    for (const workspace of forgePoll) {
+      if (workspace.workspaceKind === "directory") {
+        continue;
+      }
+      const normalizedCwd = resolve(workspace.workspaceDirectory);
+      if (!liveGitCwds.has(normalizedCwd)) {
+        desiredForgeCwds.add(normalizedCwd);
+      }
+    }
+    return desiredForgeCwds;
+  }
+
+  function pruneForgeObservers(desired: ReadonlySet<string>): void {
+    for (const [cwd, unsubscribe] of forgeSubscriptions) {
+      if (!desired.has(cwd)) {
+        forgeSubscriptions.delete(cwd);
+        unsubscribe();
+      }
+    }
+  }
+
+  function syncReconcileTarget(
+    workspace: ObservedWorkspaceInput,
+    touched: ReadonlySet<string>,
+  ): void {
+    if (touched.has(workspace.id)) return;
+    syncObserver(workspace.workspaceDirectory, {
+      isGit: workspace.workspaceKind !== "directory",
+      workspaceId: workspace.id,
+    });
+  }
+
   return {
     async reconcileObservers(nextWorkspaces, options) {
       const signal = options?.signal;
@@ -293,27 +330,13 @@ export function createWorkspaceGitObserverService(deps: {
           }
           if (shouldYield() && !(await yieldAndCheck())) return;
         }
-        const desiredForgeCwds = new Set<string>();
-        for (const workspace of options?.forgePoll ?? []) {
-          if (workspace.workspaceKind === "directory") {
-            continue;
-          }
-          const normalizedCwd = resolve(workspace.workspaceDirectory);
-          if (!liveGitCwds.has(normalizedCwd)) {
-            desiredForgeCwds.add(normalizedCwd);
-          }
-        }
+        const desiredForgeCwds = collectForgeCwds(options?.forgePoll ?? [], liveGitCwds);
 
         // Attach new live watches and Forge-only polls before releasing old ones so upgrades
         // (Forge-only -> full watch) and downgrades (full watch -> Forge-only) overlap briefly
         // and keep the underlying batched Forge PR poll uninterrupted.
         for (const workspace of retainedLive.values()) {
-          if (!run.touched.has(workspace.id)) {
-            syncObserver(workspace.workspaceDirectory, {
-              isGit: workspace.workspaceKind !== "directory",
-              workspaceId: workspace.id,
-            });
-          }
+          syncReconcileTarget(workspace, run.touched);
           if (shouldYield() && !(await yieldAndCheck())) return;
         }
         for (const cwd of desiredForgeCwds) {
@@ -325,12 +348,7 @@ export function createWorkspaceGitObserverService(deps: {
           }
           if (shouldYield() && !(await yieldAndCheck())) return;
         }
-        for (const [cwd, unsubscribe] of forgeSubscriptions) {
-          if (!desiredForgeCwds.has(cwd)) {
-            forgeSubscriptions.delete(cwd);
-            unsubscribe();
-          }
-        }
+        pruneForgeObservers(desiredForgeCwds);
       } finally {
         if (activeReconcile === run) activeReconcile = undefined;
       }

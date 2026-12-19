@@ -727,13 +727,12 @@ async function readOmpSessionDescriptorFromFile(
       header.createdAt,
     );
 
+    const explicitTitle = tailInfo.title ?? headInfo.title;
     return {
       cwd: header.cwd,
       title:
-        tailInfo.title ??
-        headInfo.title ??
-        readReadableSessionTitleFromPath(filePath) ??
-        headInfo.firstUserMessage,
+        explicitTitle ?? readReadableSessionTitleFromPath(filePath) ?? headInfo.firstUserMessage,
+      explicitTitle,
       firstUserMessage: headInfo.firstUserMessage,
       lastUserMessage: tailInfo.lastUserMessage,
       lastActivityAt,

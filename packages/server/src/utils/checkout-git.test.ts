@@ -5346,7 +5346,7 @@ describe("countUntrackedFileLines and countUntrackedAdditions", () => {
       const total = await countUntrackedAdditions(dir, {
         runGitCommand: async () => ({ stdout: `${files.join("\0")}\0`, stderr: "" }),
       });
-      expect(total).toBe(2000 + 2001 + 1024 + 1024 + 1500);
+      expect(total).toEqual({ additions: 2000 + 2001 + 1024 + 1024 + 1500, complete: true });
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

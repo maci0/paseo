@@ -1,6 +1,6 @@
+import { createTempDirSync, removeTempDirSync } from "../../test-utils/temp-dir.js";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect, test, vi } from "vitest";
@@ -19,7 +19,7 @@ import {
 } from "../workspace-registry-storage.js";
 
 test("snapshot import rolls back completed batches and retains the last record for duplicate IDs", () => {
-  const root = mkdtempSync(join(tmpdir(), "agent-catalog-batches-"));
+  const root = createTempDirSync("agent-catalog-batches-");
   const database = openDaemonDatabase({
     path: join(root, "paseo.db"),
     logger: createTestLogger(),
@@ -55,12 +55,12 @@ test("snapshot import rolls back completed batches and retains the last record f
     expect(catalog.importSnapshot([])).toBe(false);
   } finally {
     database.close();
-    rmSync(root, { recursive: true, force: true });
+    removeTempDirSync(root);
   }
 });
 
 test("dev-home seeding exports current catalog rows and leaves runtime state behind", async () => {
-  const root = mkdtempSync(join(tmpdir(), "agent-catalog-dev-seed-"));
+  const root = createTempDirSync("agent-catalog-dev-seed-");
   const source = join(root, "source");
   const target = join(root, "target");
   const logger = createTestLogger();
@@ -97,12 +97,12 @@ test("dev-home seeding exports current catalog rows and leaves runtime state beh
     expect(existsSync(join(target, "paseo.db"))).toBe(false);
   } finally {
     database.close();
-    rmSync(root, { recursive: true, force: true });
+    removeTempDirSync(root);
   }
 });
 
 test("keeps JSON authoritative after an incomplete legacy scan", async () => {
-  const home = mkdtempSync(join(tmpdir(), "agent-catalog-incomplete-"));
+  const home = createTempDirSync("agent-catalog-incomplete-");
   const logger = createTestLogger();
   const db = openDaemonDatabase({
     path: join(home, "paseo.db"),
@@ -133,12 +133,12 @@ test("keeps JSON authoritative after an incomplete legacy scan", async () => {
     expect(catalog.exists()).toBe(true);
   } finally {
     db.close();
-    rmSync(home, { recursive: true, force: true });
+    removeTempDirSync(home);
   }
 });
 
 test("imports legacy files, then keeps catalog updates and deletions across restarts", async () => {
-  const home = mkdtempSync(join(tmpdir(), "agent-catalog-test-"));
+  const home = createTempDirSync("agent-catalog-test-");
   const legacy = join(home, "agents");
   mkdirSync(legacy);
   const path = join(home, "paseo.db");
@@ -191,12 +191,12 @@ test("imports legacy files, then keeps catalog updates and deletions across rest
     ).toThrow(DatabaseSchemaTooNewError);
   } finally {
     db.close();
-    rmSync(home, { recursive: true, force: true });
+    removeTempDirSync(home);
   }
 });
 
 test("upgrades an existing catalog and uses indexes for cold startup and workspace reads", async () => {
-  const home = mkdtempSync(join(tmpdir(), "agent-catalog-indexed-"));
+  const home = createTempDirSync("agent-catalog-indexed-");
   const path = join(home, "paseo.db");
   const logger = createTestLogger();
   const stamp = "2026-01-01T00:00:00Z";
@@ -290,12 +290,12 @@ test("upgrades an existing catalog and uses indexes for cold startup and workspa
     expect(scan).toHaveBeenCalledTimes(1);
   } finally {
     db.close();
-    rmSync(home, { recursive: true, force: true });
+    removeTempDirSync(home);
   }
 });
 
 test("global prompt recency seeks by workspace and skips excluded, internal, and background rows", async () => {
-  const home = mkdtempSync(join(tmpdir(), "agent-catalog-prompts-"));
+  const home = createTempDirSync("agent-catalog-prompts-");
   const logger = createTestLogger();
   const db = openDaemonDatabase({
     path: join(home, "paseo.db"),
@@ -344,12 +344,12 @@ test("global prompt recency seeks by workspace and skips excluded, internal, and
     ).toEqual(cold);
   } finally {
     db.close();
-    rmSync(home, { recursive: true, force: true });
+    removeTempDirSync(home);
   }
 });
 
 test("indexes current and previous provider handles across migration and older writers", async () => {
-  const home = mkdtempSync(join(tmpdir(), "agent-catalog-handles-"));
+  const home = createTempDirSync("agent-catalog-handles-");
   const path = join(home, "paseo.db");
   const logger = createTestLogger();
   const open = (schema = agentCatalogSchema) =>
@@ -406,12 +406,12 @@ test("indexes current and previous provider handles across migration and older w
     ).toEqual([]);
   } finally {
     db.close();
-    rmSync(home, { recursive: true, force: true });
+    removeTempDirSync(home);
   }
 });
 
 test("active reads with many empty workspaces rank candidates in requested workspace order", async () => {
-  const home = mkdtempSync(join(tmpdir(), "agent-catalog-sparse-workspaces-"));
+  const home = createTempDirSync("agent-catalog-sparse-workspaces-");
   const logger = createTestLogger();
   const db = openDaemonDatabase({
     path: join(home, "paseo.db"),
@@ -480,12 +480,12 @@ test("active reads with many empty workspaces rank candidates in requested works
     ]);
   } finally {
     db.close();
-    rmSync(home, { recursive: true, force: true });
+    removeTempDirSync(home);
   }
 });
 
 test("cold daemon execution lookup reads only its indexed owner and follows writes", async () => {
-  const home = mkdtempSync(join(tmpdir(), "agent-catalog-owner-"));
+  const home = createTempDirSync("agent-catalog-owner-");
   const logger = createTestLogger();
   const db = openDaemonDatabase({
     path: join(home, "paseo.db"),
@@ -521,7 +521,7 @@ test("cold daemon execution lookup reads only its indexed owner and follows writ
     expect(scan).not.toHaveBeenCalled();
   } finally {
     db.close();
-    rmSync(home, { recursive: true, force: true });
+    removeTempDirSync(home);
   }
 });
 
@@ -605,7 +605,7 @@ test("archive search skips untitled records only when placement cannot match", a
 });
 
 test("archived listings leave subsequent scoped reads on the catalog", async () => {
-  const home = mkdtempSync(join(tmpdir(), "agent-catalog-archive-"));
+  const home = createTempDirSync("agent-catalog-archive-");
   const logger = createTestLogger();
   const db = openDaemonDatabase({
     path: join(home, "paseo.db"),
@@ -658,7 +658,7 @@ test("archived listings leave subsequent scoped reads on the catalog", async () 
     expect((await storage.archivedListingBatches({}))?.historyBoundary).toBeUndefined();
   } finally {
     db.close();
-    rmSync(home, { recursive: true, force: true });
+    removeTempDirSync(home);
   }
 });
 

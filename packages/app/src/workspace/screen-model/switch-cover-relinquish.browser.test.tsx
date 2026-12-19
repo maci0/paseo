@@ -180,7 +180,6 @@ function WorkspaceTabRail({ label, isActive }: { label: string; isActive: boolea
   const workspace = useWorkspaceRef();
   const { commands } = useWorkspaceScreenModel();
   const centerChrome = useCenterChromeLayout();
-  const [, setHoveredCloseTabKey] = useState<string | null>(null);
   const layout = useWorkspaceLayoutStore((state) => state.layoutByWorkspace[workspace.key] ?? null);
 
   const destination = useWorkspaceSwitchDestination(

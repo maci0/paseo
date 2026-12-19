@@ -613,7 +613,7 @@ function matchesWorkspaceCwd(
 
 function matchesPreparedWorkspaceFilter(input: {
   id: string;
-  projectId: string;
+  projectId: string | null;
   cwd: string;
   background: boolean;
   searchFields: () => string[];
