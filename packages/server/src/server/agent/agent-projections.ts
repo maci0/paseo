@@ -463,7 +463,8 @@ function getAgentListStatusRank(status: string): number {
 function createCwdMatcher(basePath: string): (candidatePath: string) => boolean {
   const normalizedBase = basePath.replace(/\\/g, "/").replace(/\/$/, "");
   if (WINDOWS_DRIVE_PREFIX_RE.test(normalizedBase)) {
-    return (candidatePath: string) => isSameOrDescendantPath(basePath, candidatePath);
+    return (candidatePath: string) =>
+      isSameOrDescendantPath(basePath, candidatePath, { platform: "win32" });
   }
   const basePrefix = `${normalizedBase}/`;
   const baseLower = normalizedBase.toLowerCase();

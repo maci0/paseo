@@ -156,9 +156,9 @@ function isValidIsoDatePrefix(value: string): boolean {
   return day >= 1 && day <= daysInMonth(yearHi * 100 + yearLo, month);
 }
 
-function skipOptionalSeconds(value: string, startIndex: number): number {
+function readSecondsEnd(value: string, startIndex: number): number {
   const len = value.length;
-  if (value.charCodeAt(startIndex) !== 58) return startIndex;
+  if (value.charCodeAt(startIndex) !== 58) return -1;
   if (startIndex + 3 >= len) return -1;
   const second = parseTwoDigits(value, startIndex + 1);
   if (second < 0 || second > 59) return -1;
@@ -187,7 +187,7 @@ function isValidTimezoneOffset(value: string, index: number): boolean {
 
 /**
  * Exact zero-regex validator matching Zod v4 `z.string().datetime({ offset: true })`:
- * `YYYY-MM-DDTHH:MM(:SS(.digits)?)?(Z|[+-]HH:MM)` with Gregorian leap-year validation.
+ * `YYYY-MM-DDTHH:MM:SS(.digits)?(Z|[+-]HH:MM)` with Gregorian leap-year validation.
  */
 function isIsoDateTimeWithOffset(value: string): boolean {
   if (value.length < 17 || value.charCodeAt(10) !== 84 || value.charCodeAt(13) !== 58) {
@@ -197,7 +197,7 @@ function isIsoDateTimeWithOffset(value: string): boolean {
   const hour = parseTwoDigits(value, 11);
   const minute = parseTwoDigits(value, 14);
   if (hour < 0 || hour > 23 || minute < 0 || minute > 59) return false;
-  const tzIndex = skipOptionalSeconds(value, 16);
+  const tzIndex = readSecondsEnd(value, 16);
   return tzIndex >= 0 && isValidTimezoneOffset(value, tzIndex);
 }
 

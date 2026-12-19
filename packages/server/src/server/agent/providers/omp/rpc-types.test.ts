@@ -521,7 +521,7 @@ const MALFORMED_FRAMES: ReadonlyArray<{ label: string; frame: unknown }> = [
     frame: {
       type: "message_update",
       assistantMessageEvent: { type: "text_delta", delta: "a" },
-      message: { role: "unknown" },
+      message: { role: 42 },
     },
   },
   {

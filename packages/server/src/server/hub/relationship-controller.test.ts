@@ -541,16 +541,18 @@ describe("Hub relationship", () => {
     await relationship.beginConnect("ceremony-token", "https://hub.example", false).result;
 
     relationship.holdPermissionUpdate();
-    const granting = relationship.beginGrantPermission("hub.execute");
+    const granting = relationship.grantPermission("hub.execute");
+    const rejected = expect(granting).rejects.toThrow(
+      "Hub relationship changed while updating permissions",
+    );
+    await relationship.permissionUpdateBegins();
 
     const disconnected = await relationship.disconnect();
     expect(disconnected).toMatchObject({ state: "not_connected" });
     expect(relationship.relationshipFile()).toBeNull();
 
     relationship.completePermissionUpdate();
-    await expect(granting.result).rejects.toThrow(
-      "Hub relationship changed before permissions were updated",
-    );
+    await rejected;
     expect(relationship.relationshipFile()).toBeNull();
     expect(await relationship.status()).toMatchObject({ state: "not_connected" });
   });

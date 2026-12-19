@@ -144,7 +144,7 @@ it("scans and resumes bounded SQLite pages even when history begins after seq 1"
   }
 });
 
-it("finds a merged reply once across paginated steering prompts", async () => {
+it("finds the matching reply fragment once across paginated prompts", async () => {
   const database = openTestTimelineDatabase();
   try {
     const backend = new SqliteTimelineBackend(database);
@@ -172,8 +172,8 @@ it("finds a merged reply once across paginated steering prompts", async () => {
       ),
     });
     expect(result.locations).toEqual([
+      { seq: 512, role: "assistant", count: 1 },
       { seq: 513, role: "user", count: 1 },
-      { seq: 514, role: "assistant", count: 1 },
     ]);
   } finally {
     database.close();

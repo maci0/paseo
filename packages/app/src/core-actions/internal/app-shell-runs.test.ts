@@ -225,7 +225,7 @@ describe("workspace.next and workspace.previous", () => {
 
 describe("settings.toggle", () => {
   it.each([
-    { isMobile: false, destination: "/settings/general" },
+    { isMobile: false, destination: "/settings" },
     { isMobile: true, destination: "/settings" },
   ])("opens $destination directly from a workspace", ({ isMobile, destination }) => {
     const { actions, did } = createShell({ pathname: "/h/srv/workspace/ws-2", isMobile });

@@ -34,25 +34,6 @@ function getNumberFormatter(
   return created;
 }
 
-function getDateTimeFormatter(
-  cache: LocaleCache<Intl.DateTimeFormat>,
-  locale: string | undefined,
-  options: Intl.DateTimeFormatOptions,
-): Intl.DateTimeFormat {
-  if (locale === undefined) {
-    return (cache.defaultValue ??= new Intl.DateTimeFormat(undefined, options));
-  }
-  const existing = cache.byLocale.get(locale);
-  if (existing !== undefined) return existing;
-  const created = new Intl.DateTimeFormat(locale, options);
-  if (cache.byLocale.size >= MAX_FORMATTER_CACHE_SIZE) {
-    const oldest = cache.byLocale.keys().next().value;
-    if (oldest !== undefined) cache.byLocale.delete(oldest);
-  }
-  cache.byLocale.set(locale, created);
-  return created;
-}
-
 const PCT_FORMAT_OPTIONS: Intl.NumberFormatOptions = {
   style: "percent",
   maximumFractionDigits: 0,
@@ -120,8 +101,6 @@ const shortUsdIntFormatterCache = createLocaleCache<Intl.NumberFormat>();
 const shortUsdFracFormatterCache = createLocaleCache<Intl.NumberFormat>();
 const shortIntFormatterCache = createLocaleCache<Intl.NumberFormat>();
 const shortFracFormatterCache = createLocaleCache<Intl.NumberFormat>();
-const weekdayFormatterCache = createLocaleCache<Intl.DateTimeFormat>();
-const weekdayDateFormatterCache = createLocaleCache<Intl.DateTimeFormat>();
 
 const providerUsageLabels = {
   session: { label: "Session", key: "providerUsage.labels.session" },
@@ -277,12 +256,10 @@ export function formatResetTime(
   const dayDiff = localCalendarDaysBetween(new Date(now), at);
   if (dayDiff === 0) return time;
   if (dayDiff <= 6) {
-    const weekday = getDateTimeFormatter(weekdayFormatterCache, locale, WEEKDAY_OPTIONS).format(at);
+    const weekday = at.toLocaleDateString(locale, WEEKDAY_OPTIONS);
     return t("providerUsage.timing.resetsAtWeekday", { weekday, time });
   }
-  const date = getDateTimeFormatter(weekdayDateFormatterCache, locale, WEEKDAY_DATE_OPTIONS).format(
-    at,
-  );
+  const date = at.toLocaleDateString(locale, WEEKDAY_DATE_OPTIONS);
   return t("providerUsage.timing.resetsAtDate", { date, time });
 }
 

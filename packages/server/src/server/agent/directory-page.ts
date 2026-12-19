@@ -5,6 +5,7 @@ import type {
   SessionInboundMessage,
   SessionOutboundMessage,
 } from "../messages.js";
+import type { PersistedWorkspaceRecord } from "../workspace-registry.js";
 import type { DecodedCursor } from "../pagination/cursor.js";
 import type { SortablePager, SortSpec } from "../pagination/sortable-pager.js";
 import { matchesAgentUpdatesFilter } from "../session/agent-updates/agent-updates-service.js";
@@ -20,12 +21,21 @@ type Entry = Extract<
   { type: "fetch_agents_response" }
 >["payload"]["entries"][number];
 type Placement = ProjectPlacementPayload | null;
-type PlacementLookup = (workspaceId: string | undefined) => Placement | Promise<Placement>;
+type PlacementResult =
+  | ProjectPlacementPayload
+  | {
+      project: Placement;
+      workspace: PersistedWorkspaceRecord | null;
+    }
+  | null;
+type PlacementLookup = (
+  workspaceId: string | undefined,
+) => PlacementResult | Promise<PlacementResult>;
 const CANDIDATES_PER_TURN = 8192;
 const MAX_CACHED_PLACEMENTS = 4096;
 
 export function cacheAgentPagePlacements(load: PlacementLookup): PlacementLookup {
-  const placements = new Map<string, Placement | Promise<Placement>>();
+  const placements = new Map<string, PlacementResult | Promise<PlacementResult>>();
   const insertionOrder: string[] = [];
   let nextSlot = 0;
   return (id) => {
@@ -59,10 +69,7 @@ interface CollectOptions {
   signal?: AbortSignal;
   matchesSearch?: ReturnType<typeof prepareAgentHistoryQuery> | null;
   acceptsCandidate?: (candidate: AgentDirectoryCandidate) => boolean;
-  onMatch?: (
-    candidate: AgentDirectoryCandidate,
-    project: ProjectPlacementPayload,
-  ) => boolean | void;
+  onMatch?: (candidate: AgentDirectoryCandidate, project: Placement) => boolean | void;
 }
 
 export async function collectAgentDirectorySearchPage<K extends string>({
@@ -109,7 +116,7 @@ export async function collectAgentDirectorySearchPage<K extends string>({
     prefixCounts.set(candidate, (prefixCounts.get(candidate) ?? 0) + 1);
   }
   let pending: AgentDirectoryCandidate[] = [];
-  let placements = new Map<AgentDirectoryCandidate, ProjectPlacementPayload>();
+  let placements = new Map<AgentDirectoryCandidate, Placement>();
   await collectAgentDirectoryPage({
     ...options,
     matchesSearch,
@@ -154,7 +161,7 @@ export async function collectAgentDirectoryBatches<K extends string>({
   cursor?: DecodedCursor<K>;
 }): Promise<Entry[]> {
   let ranked: AgentDirectoryCandidate[] = [];
-  let placements = new Map<AgentDirectoryCandidate, ProjectPlacementPayload>();
+  let placements = new Map<AgentDirectoryCandidate, Placement>();
   const size = options.limit + 1;
   const matchesSearch = options.search
     ? prepareAgentHistoryQuery(options.search, {
@@ -227,13 +234,16 @@ export async function collectAgentDirectoryPage({
     return "stored" in candidate ? candidate.stored : candidate;
   }
 
-  function append(candidate: AgentDirectoryCandidate, project: Placement): void {
+  function append(candidate: AgentDirectoryCandidate, placement: PlacementResult): void {
+    if (!placement) return;
+    const { project, workspace } =
+      "project" in placement ? placement : { project: placement, workspace: null };
     if (
-      !project ||
-      (matchesSearch &&
-        !matchesSearch({ agent: { title: rowFor(candidate).title ?? null }, project }))
-    )
+      matchesSearch &&
+      !matchesSearch({ agent: { title: rowFor(candidate).title ?? null }, project, workspace })
+    ) {
       return;
+    }
     if (
       onMatch &&
       "stored" in candidate &&
@@ -251,13 +261,13 @@ export async function collectAgentDirectoryPage({
         requiresAttention,
         workspaceId,
       };
-      if (matchesAgentUpdatesFilter({ agent, project, filter })) {
+      if (matchesAgentUpdatesFilter({ agent, project, workspace, filter })) {
         complete = onMatch(candidate, project) === true;
       }
       return;
     }
     const agent = candidateSnapshot(candidate);
-    if (!matchesAgentUpdatesFilter({ agent, project, filter })) return;
+    if (!matchesAgentUpdatesFilter({ agent, project, workspace, filter })) return;
     if (onMatch) complete = onMatch(candidate, project) === true;
     else {
       entries.push({ agent, project });
@@ -272,10 +282,10 @@ export async function collectAgentDirectoryPage({
 
   async function appendColdBatch(
     candidate: AgentDirectoryCandidate,
-    placement: Promise<Placement>,
+    placement: Promise<PlacementResult>,
   ) {
     const batch = [candidate];
-    const pending: (Placement | Promise<Placement>)[] = [placement];
+    const pending: (PlacementResult | Promise<PlacementResult>)[] = [placement];
     while (batch.length < 25) {
       const following = iterator.next();
       if (following.done) break;

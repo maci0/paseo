@@ -3949,16 +3949,19 @@ function parseTurnCompletedNotification(method: string, params: unknown): Parsed
     return invalidNotificationPayload(method, params);
   }
   let errorMessage: string | null = null;
+  let errorCode: string | undefined;
   if (turn.error !== undefined && turn.error !== null) {
     if (!isNotificationRecord(turn.error) || !isOptionalString(turn.error.message)) {
       return invalidNotificationPayload(method, params);
     }
     errorMessage = turn.error.message ?? null;
+    errorCode = codexTurnErrorCode(turn.error.codexErrorInfo);
   }
   return {
     kind: "turn_completed",
     status: turn.status,
     errorMessage,
+    errorCode,
     threadId: threadId ?? null,
   };
 }
