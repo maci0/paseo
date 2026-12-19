@@ -2870,6 +2870,7 @@ test("close_items_request bounds archive concurrency and emits one workspace upd
       listDirectories: () => [],
       getTerminals: () => [],
       killTerminal: vi.fn(),
+      terminalSessionCount: () => 0,
       subscribeTerminalsChanged: () => () => {},
     }),
   });
@@ -13622,6 +13623,8 @@ function setupProjectlessSessionHarness() {
     },
   });
   session.listAgentPayloads = async () => createdAgents;
+  session.agentDirectory.listCandidates = async () => createdAgents;
+  session.agentDirectory.archivedCandidateBatches = async () => null;
 
   const capableSource = { name: "capable" };
   const legacySource = { name: "legacy" };

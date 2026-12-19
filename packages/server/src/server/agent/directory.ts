@@ -689,9 +689,10 @@ export class AgentDirectory {
     byUpdatedAt?: Parameters<AgentStorage["archivedListingBatches"]>[0],
     search?: {
       query: string;
-      getPlacement: (
-        workspaceId: string | undefined,
-      ) => ProjectPlacementPayload | null | Promise<ProjectPlacementPayload | null>;
+      getPlacement: (workspaceId: string | undefined) => Promise<{
+        project: ProjectPlacementPayload | null;
+        workspace: PersistedWorkspaceRecord | null;
+      } | null>;
     },
     signal?: AbortSignal,
   ): Promise<
@@ -706,8 +707,8 @@ export class AgentDirectory {
       search && matches
         ? async (workspaceId) => {
             signal?.throwIfAborted();
-            const project = await search.getPlacement(workspaceId);
-            return project !== null && matches({ agent: { title: null }, project });
+            const placement = await search.getPlacement(workspaceId);
+            return placement !== null && matches({ agent: { title: null }, ...placement });
           }
         : undefined,
       signal,

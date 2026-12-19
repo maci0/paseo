@@ -174,7 +174,7 @@ describe("daemon web UI route module", () => {
   test.each(["/_expo/static/js/web/index-stale0000000000.js", "/missing-icon.png"])(
     "returns 404 instead of index.html for missing file %s",
     async (requestPath) => {
-      const app = createApp({ enabled: true, distDir, publicDir });
+      const app = createApp({ enabled: true, distDir });
       const res = await request(app, "GET", requestPath);
       expect(res.status).toBe(404);
       expect(res.body).toBe("");
@@ -260,7 +260,7 @@ describe("daemon web UI route module", () => {
     ["br;q=0, gzip;q=0, identity", undefined, "uncompressed"],
     ["identity;q=1, br;q=0.2", undefined, "uncompressed"],
   ])("negotiates the actual encodings in %s", async (acceptEncoding, encoding, body) => {
-    const app = createApp({ enabled: true, distDir, publicDir });
+    const app = createApp({ enabled: true, distDir });
     const res = await request(app, "GET", "/_expo/static/js/web/index-abc123def4567890.js", {
       "accept-encoding": acceptEncoding,
     });
@@ -273,7 +273,7 @@ describe("daemon web UI route module", () => {
 
   test("uses the next acceptable encoding when the preferred variant is missing", async () => {
     await rm(path.join(distDir, "_expo/static/js/web/index-abc123def4567890.js.br"));
-    const app = createApp({ enabled: true, distDir, publicDir });
+    const app = createApp({ enabled: true, distDir });
     const res = await request(app, "HEAD", "/_expo/static/js/web/index-abc123def4567890.js", {
       "accept-encoding": "br, gzip, identity;q=0",
     });
@@ -285,7 +285,7 @@ describe("daemon web UI route module", () => {
   });
 
   test("returns 406 when every representation is excluded", async () => {
-    const app = createApp({ enabled: true, distDir, publicDir });
+    const app = createApp({ enabled: true, distDir });
     const res = await request(app, "GET", "/_expo/static/js/web/index-abc123def4567890.js", {
       "accept-encoding": "br;q=0, gzip;q=0, identity;q=0",
     });
@@ -306,7 +306,7 @@ describe("daemon web UI route module", () => {
 
   test("serves index.html compressed when brotli is accepted", async () => {
     const { brotliDecompressSync } = await import("node:zlib");
-    const app = createApp({ enabled: true, distDir, publicDir });
+    const app = createApp({ enabled: true, distDir });
     const res = await request(app, "GET", "/", { "accept-encoding": "br, gzip" });
     expect(res.status).toBe(200);
     expect(res.headers["content-encoding"]).toBe("br");
@@ -317,7 +317,7 @@ describe("daemon web UI route module", () => {
   });
 
   test("serves index.html uncompressed when no encoding accepted", async () => {
-    const app = createApp({ enabled: true, distDir, publicDir });
+    const app = createApp({ enabled: true, distDir });
     const res = await request(app, "GET", "/");
     expect(res.status).toBe(200);
     expect(res.headers["content-encoding"]).toBeUndefined();
@@ -370,7 +370,7 @@ describe("daemon web UI route module", () => {
 
   test("sets immutable caching for dot-hash assets at end of stem", async () => {
     await writeFile(path.join(distDir, "main.abc123def456.css"), "body{}");
-    const app = createApp({ enabled: true, distDir, publicDir });
+    const app = createApp({ enabled: true, distDir });
 
     const res = await request(app, "GET", "/main.abc123def456.css");
 
@@ -391,7 +391,7 @@ describe("daemon web UI route module", () => {
       path.join(distDir, "mermaid-runtime-df62ba4d40af467a.html"),
       "<html>runtime</html>",
     );
-    const app = createApp({ enabled: true, distDir, publicDir });
+    const app = createApp({ enabled: true, distDir });
 
     const res = await request(app, "GET", "/mermaid-runtime-df62ba4d40af467a.html");
 
@@ -401,7 +401,7 @@ describe("daemon web UI route module", () => {
   });
 
   test("answers 304 for If-None-Match on static assets", async () => {
-    const app = createApp({ enabled: true, distDir, publicDir });
+    const app = createApp({ enabled: true, distDir });
 
     const first = await request(app, "GET", "/styles.css");
     expect(first.status).toBe(200);
@@ -417,7 +417,7 @@ describe("daemon web UI route module", () => {
   });
 
   test("answers 304 for If-Modified-Since on static assets", async () => {
-    const app = createApp({ enabled: true, distDir, publicDir });
+    const app = createApp({ enabled: true, distDir });
     const first = await request(app, "GET", "/styles.css");
 
     const res = await request(app, "GET", "/styles.css", {
@@ -428,7 +428,7 @@ describe("daemon web UI route module", () => {
   });
 
   test("re-sends the body for a stale ETag on static assets", async () => {
-    const app = createApp({ enabled: true, distDir, publicDir });
+    const app = createApp({ enabled: true, distDir });
 
     const res = await request(app, "GET", "/styles.css", {
       "if-none-match": '"stale"',
@@ -438,7 +438,7 @@ describe("daemon web UI route module", () => {
   });
 
   test("sets Content-Length on HEAD for static assets", async () => {
-    const app = createApp({ enabled: true, distDir, publicDir });
+    const app = createApp({ enabled: true, distDir });
 
     const res = await request(app, "HEAD", "/styles.css");
 

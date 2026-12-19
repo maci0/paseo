@@ -300,6 +300,17 @@ function createSessionForWorkspaceGitWatchTests(options?: {
       listActive: async () =>
         Array.from(workspaces.values()).filter((record) => !record.archivedAt),
       get: async (workspaceId: string) => workspaces.get(workspaceId) ?? null,
+      getMany: async (ids: string[]) =>
+        ids.flatMap((id) => {
+          const record = workspaces.get(id);
+          return record ? [record] : [];
+        }),
+      listAtPath: async (cwd: string) =>
+        [...workspaces.values()].filter((record) => record.cwd === cwd),
+      listActiveForProject: async (projectId: string) =>
+        [...workspaces.values()].filter(
+          (record) => record.projectId === projectId && !record.archivedAt,
+        ),
       upsert: async (record: ReturnType<typeof createPersistedWorkspaceRecord>) => {
         workspaces.set(record.workspaceId, record);
       },

@@ -940,7 +940,7 @@ function isOmpAssistantMessageEvent(value: unknown): boolean {
 function isOmpMessageUpdateBody(value: Record<string, unknown>): boolean {
   return (
     isOmpAssistantMessageEvent(value.assistantMessageEvent) &&
-    (value.message === undefined || isOmpAgentMessage(value.message))
+    (value.message === undefined || OmpMessageUpdateMessageSchema.safeParse(value.message).success)
   );
 }
 

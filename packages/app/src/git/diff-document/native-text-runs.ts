@@ -41,7 +41,7 @@ export function nativeTextRuns(cell: DiffCell, fragment: DiffFragment): NativeTe
     leftBound = start;
     const left = leftWidth;
 
-    if (graphemeCount > 0 && start <= fragmentStart && end >= fragmentEnd) {
+    if (start <= fragmentStart && end >= fragmentEnd) {
       runs.push({ color: token.color, left, text: fragment.text });
       continue;
     }

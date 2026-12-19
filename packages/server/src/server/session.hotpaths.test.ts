@@ -35,7 +35,7 @@ function createMinimalSession(options?: {
   agentManager?: Record<string, unknown>;
   agentStorage?: Record<string, unknown>;
   workspaceRegistry?: Record<string, unknown>;
-  workspaceGitObserver?: Record<string, unknown>;
+  project?: ReturnType<typeof createPersistedProjectRecord>;
 }) {
   const messages = options?.messages ?? [];
   const targetedMessages = options?.targetedMessages ?? [];
@@ -76,14 +76,14 @@ function createMinimalSession(options?: {
     providerSnapshotManager: createProviderSnapshotManagerStub().manager,
     projectRegistry: {
       list: async () => [],
-      get: async () => undefined,
+      get: async () => options?.project ?? null,
     } as unknown as SessionOptions["projectRegistry"],
     workspaceRegistry: {
       get: async () => undefined,
       list: async () => [],
       ...options?.workspaceRegistry,
     } as unknown as SessionOptions["workspaceRegistry"],
-    workspaceGitObserver: options?.workspaceGitObserver as SessionOptions["workspaceGitObserver"],
+    projectConfigStore: { onChanged: () => () => {} } as SessionOptions["projectConfigStore"],
     onMessage: (message) => {
       messages.push(message);
     },
@@ -314,6 +314,7 @@ describe("Session hot-path optimizations", () => {
     });
 
     const { session, messages } = createMinimalSession({
+      project,
       workspaceRegistry: {
         get: async (id: string) => (id === workspace.workspaceId ? workspace : undefined),
         listActive: async () => [workspace],
@@ -333,10 +334,10 @@ describe("Session hot-path optimizations", () => {
       },
     };
     const internals = session as unknown as {
-      buildProjectPlacementForWorkspaceId: () => Promise<typeof placement>;
+      buildProjectPlacementForWorkspace: () => Promise<typeof placement>;
       listAgentPayloads: () => Promise<AgentSnapshotPayload[]>;
     };
-    internals.buildProjectPlacementForWorkspaceId = async () => placement;
+    internals.buildProjectPlacementForWorkspace = async () => placement;
     internals.listAgentPayloads = async () => snapshots;
 
     // Collect all pages with limit=7 sorted by updated_at desc
@@ -350,6 +351,7 @@ describe("Session hot-path optimizations", () => {
         page: { limit: 7, ...(cursor ? { cursor } : {}) },
         sort: [{ key: "updated_at", direction: "desc" }],
       });
+      expect(messages.filter((message) => message.type === "rpc_error")).toEqual([]);
       const res = findByType(messages, "fetch_agents_response");
       expect(res.payload.pageInfo.totalCount).toBe(snapshots.length);
       for (const entry of res.payload.entries) {
@@ -425,8 +427,8 @@ describe("Session hot-path optimizations", () => {
 
     const enqueuedCalls: Array<{ ids: string[]; removedProjectId?: string }> = [];
     const internals = session as unknown as {
-      workspaceGitObserver: {
-        removeForWorkspaceId: (id: string) => void;
+      workspaceObservation: {
+        forgetWorkspace: (id: string) => void;
       };
       enqueueWorkspaceUpdates: (
         workspaceIds: Set<string>,
@@ -445,7 +447,7 @@ describe("Session hot-path optimizations", () => {
         },
       ) => Promise<void>;
     };
-    internals.workspaceGitObserver.removeForWorkspaceId = (id: string) => {
+    internals.workspaceObservation.forgetWorkspace = (id: string) => {
       removedFromGitObserver.push(id);
     };
     internals.enqueueWorkspaceUpdates = async (workspaceIds, _subscription, options) => {

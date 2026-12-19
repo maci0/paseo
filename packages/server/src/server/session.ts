@@ -1,3 +1,8 @@
+import {
+  cacheAgentPagePlacements,
+  collectAgentDirectoryBatches,
+  collectAgentDirectorySearchPage,
+} from "./agent/directory-page.js";
 import { findCheckoutMatchingWorkspace } from "./session/workspace-checkout/index.js";
 import { DiffSession } from "./diff/index.js";
 import pLimit from "p-limit";
@@ -243,6 +248,7 @@ import { checkoutFromPersistedWorkspacePlacement } from "./workspace-registry-mo
 import { resolveRegisteredWorkspaceIdForPath } from "./resolve-workspace-id-for-path.js";
 import {
   listActiveWorkspacesForProject,
+  resolveActiveProjectWorkspaces,
   resolveProjectDisplayName,
   resolveWorkspaceDisplayName,
   resolveWorkspaceName,
@@ -7326,29 +7332,18 @@ export class Session {
   private async buildActiveProjectPlacementsByWorkspaceId(
     includeProjectless = true,
   ): Promise<Map<string, ProjectPlacementPayload | null>> {
-    const [persistedWorkspaces, persistedProjects] = await Promise.all([
-      this.workspaceRegistry.listActive(),
-      this.projectRegistry.list(),
-    ]);
-    const activeProjects = new Map(
-      persistedProjects
-        .filter((project) => !project.archivedAt)
-        .map((project) => [project.projectId, project] as const),
-    );
+    const persistedWorkspaces = await this.workspaceRegistry.listActive();
     const placementsByWorkspaceId = new Map<string, ProjectPlacementPayload | null>();
-
-    const pairs = persistedWorkspaces.flatMap((workspace) => {
-      if (workspace.archivedAt) return [];
-      if (workspace.projectId === null) {
-        if (includeProjectless) {
+    const pairs = [
+      ...(await resolveActiveProjectWorkspaces(persistedWorkspaces, this.projectRegistry)).values(),
+    ];
+    if (includeProjectless) {
+      for (const workspace of persistedWorkspaces) {
+        if (!workspace.archivedAt && workspace.projectId === null) {
           placementsByWorkspaceId.set(workspace.workspaceId, null);
         }
-        return [];
       }
-      const project = activeProjects.get(workspace.projectId);
-      if (!project) return [];
-      return [{ workspace, project }];
-    });
+    }
     const placements = await Promise.all(
       pairs.map(({ workspace, project }) =>
         this.buildProjectPlacementForWorkspace(workspace, project),
@@ -7446,6 +7441,18 @@ export class Session {
     const sort = this.agentsPager.normalizeSort(request.sort);
     const limit = request.page?.limit ?? 200;
     const cursorToken = request.page?.cursor;
+    if (request.type === "fetch_agent_history_request") {
+      return this.listAgentHistoryPage({
+        filter,
+        sort,
+        limit,
+        cursorToken,
+        includeProjectless,
+        backgroundVisibility,
+        search: agentDirectorySearchQuery(request),
+        signal: options?.signal,
+      });
+    }
     const activePlacementsByWorkspaceId =
       scope === "active"
         ? await this.buildActiveProjectPlacementsByWorkspaceId(includeProjectless)
@@ -7474,6 +7481,92 @@ export class Session {
       cursorToken,
       signal: options?.signal,
     });
+  }
+
+  private async listAgentHistoryPage(input: {
+    filter: AgentUpdatesFilter | undefined;
+    sort: SortSpec<FetchAgentsRequestSort["key"]>[];
+    limit: number;
+    cursorToken: string | undefined;
+    includeProjectless: boolean;
+    backgroundVisibility: BackgroundVisibility;
+    search: string;
+    signal?: AbortSignal;
+  }): Promise<{ entries: FetchAgentsResponseEntry[]; pageInfo: FetchAgentsResponsePageInfo }> {
+    const {
+      filter,
+      sort,
+      limit,
+      cursorToken,
+      includeProjectless,
+      backgroundVisibility,
+      search,
+      signal,
+    } = input;
+    signal?.throwIfAborted();
+    const cursor = cursorToken ? this.decodeAgentCursor(cursorToken, sort) : undefined;
+    const resolvePlacement = async (workspaceId: string | undefined) => {
+      if (!workspaceId) return null;
+      const entry = await this.resolveWorkspacePlacementEntry(workspaceId);
+      return entry && (includeProjectless || entry.project) ? entry : null;
+    };
+    const getPlacement = cacheAgentPagePlacements(resolvePlacement);
+    const directoryFilter = {
+      workspaceIds: filter?.workspaceId?.trim() ? [filter.workspaceId.trim()] : undefined,
+      labels: filter?.labels,
+      includeArchived: filter?.includeArchived,
+      includeBackground: backgroundVisibility,
+      includeUnavailablePersisted: true,
+    };
+    const batches = directoryFilter.includeArchived
+      ? await this.agentDirectory.archivedCandidateBatches(
+          directoryFilter,
+          this.agentHistoryBatchBoundary(sort, cursor),
+          search && !filter?.workspaceId
+            ? { query: search, getPlacement: resolvePlacement }
+            : undefined,
+          signal,
+        )
+      : null;
+    const options = {
+      pager: this.agentsPager,
+      sort,
+      cursor,
+      filter,
+      limit,
+      getPlacement,
+      search,
+      signal,
+    };
+    const matched = batches
+      ? await collectAgentDirectoryBatches({ ...options, batches })
+      : await collectAgentDirectorySearchPage({
+          ...options,
+          candidates: await this.agentDirectory.listCandidates(directoryFilter),
+        });
+    const entries = matched.slice(0, limit);
+    const hasMore = matched.length > limit;
+    return {
+      entries,
+      pageInfo: {
+        nextCursor:
+          hasMore && entries.length ? this.agentsPager.encode(entries.at(-1)!.agent, sort) : null,
+        prevCursor: cursorToken ?? null,
+        hasMore,
+      },
+    };
+  }
+
+  private agentHistoryBatchBoundary(
+    sort: SortSpec<FetchAgentsRequestSort["key"]>[],
+    cursor?: ReturnType<Session["decodeAgentCursor"]>,
+  ): { through?: number; id?: string } | undefined {
+    const key = sort[0];
+    if (sort.length !== 1 || key?.key !== "updated_at" || key.direction !== "desc")
+      return undefined;
+    if (!cursor) return {};
+    const through = cursor.values.updated_at;
+    return typeof through === "number" ? { through, id: cursor.id } : undefined;
   }
 
   private resolveFetchAgentsFilter(

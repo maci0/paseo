@@ -4959,6 +4959,7 @@ describe("session terminal listing", () => {
       manager: () => ({
         ...createTerminalManager(),
         listDirectories: () => ["/work/repo"],
+        listTerminalSessions: undefined,
         getTerminals: async () => {
           throw new Error("worker IPC timeout");
         },

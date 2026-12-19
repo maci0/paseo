@@ -3363,6 +3363,7 @@ describe("ScheduleService", () => {
       },
     });
 
+    await service.start();
     const first = service.runOnce(created.id);
     const second = expect(service.runOnce(created.id)).rejects.toThrow("already running");
     await runner.firstRunStarted;
@@ -3371,6 +3372,7 @@ describe("ScheduleService", () => {
     } finally {
       runner.unblockFirstRun();
       await first;
+      service.stop();
     }
     const inspected = await service.inspect(created.id);
     expect(inspected.runs).toHaveLength(1);
