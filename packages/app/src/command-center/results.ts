@@ -426,12 +426,131 @@ export function scoreSearchFields(
   return scoreSearchFieldsForTokens(tokenizeQuery(query), fields.visible, fields.hidden);
 }
 
+export interface WorkspaceTextMatch {
+  matchClass: MatchClass;
+  score: CommandCenterScore;
+}
+
+function matchClassForWeakest(weakest: number): MatchClass {
+  if (weakest === INSIDE_WORD_RANK) return "inside-word";
+  if (weakest === SCATTERED_RANK) return "scattered";
+  return "word";
+}
+
+function bestLowerFieldRank(
+  token: string,
+  lowerFields: readonly string[],
+  currentBest: number | null,
+  allowSubsequence = true,
+): number | null {
+  let best = currentBest;
+  for (let i = 0; i < lowerFields.length; i += 1) {
+    const lowerField = lowerFields[i];
+    if (lowerField.length === 0) continue;
+    const rank = scoreLowerTokenInLowerField(token, lowerField, allowSubsequence, best);
+    if (rank !== null && (best === null || rank < best)) {
+      best = rank;
+      if (best === FIELD_START_RANK) return best;
+    }
+  }
+  return best;
+}
+
+function bestTwoLowerFieldRank(
+  token: string,
+  lowerTitle: string,
+  lowerSubtitle: string,
+): number | null {
+  let best: number | null = null;
+  if (lowerTitle.length > 0) {
+    best = scoreLowerTokenInLowerField(token, lowerTitle, true, null);
+    if (best === FIELD_START_RANK) return best;
+  }
+  if (lowerSubtitle.length > 0) {
+    const rank = scoreLowerTokenInLowerField(token, lowerSubtitle, true, best);
+    if (rank !== null && (best === null || rank < best)) {
+      best = rank;
+    }
+  }
+  return best;
+}
+
+/**
+ * Score a workspace's own title and subtitle once (lowercasing each field once across all tokens)
+ * and record per-token base ranks into `outBaseRanks` so agent matching can reuse them without
+ * allocating a closure or per-token wrapper objects.
+ */
+export function scoreWorkspaceBaseFields(
+  tokens: readonly string[],
+  title: string,
+  subtitle: string,
+  outBaseRanks: (number | null)[],
+): WorkspaceTextMatch | null {
+  const lowerTitle = title.length > 0 ? title.toLowerCase() : "";
+  const lowerSubtitle = subtitle.length > 0 ? subtitle.toLowerCase() : "";
+  const tokenCount = tokens.length;
+  outBaseRanks.length = tokenCount;
+  let matchRank = 0;
+  let weakest = FIELD_START_RANK;
+  let matched = true;
+  for (let i = 0; i < tokenCount; i += 1) {
+    const rank = bestTwoLowerFieldRank(tokens[i], lowerTitle, lowerSubtitle);
+    outBaseRanks[i] = rank;
+    if (rank === null) {
+      matched = false;
+    } else if (matched) {
+      matchRank += rank;
+      if (rank > weakest) weakest = rank;
+    }
+  }
+  if (!matched) return null;
+  return {
+    matchClass: matchClassForWeakest(weakest),
+    score: { fieldRank: VISIBLE_FIELD_RANK, matchRank },
+  };
+}
+
+/** Score an agent title combined with precomputed workspace base ranks. */
+export function scoreWorkspaceAgentTitle(
+  tokens: readonly string[],
+  baseRanks: readonly (number | null)[],
+  order: readonly number[],
+  agentTitle: string,
+): WorkspaceTextMatch | null {
+  const lowerTitle = agentTitle.length > 0 ? agentTitle.toLowerCase() : "";
+  let matchRank = 0;
+  let weakest = FIELD_START_RANK;
+  for (let i = 0; i < order.length; i += 1) {
+    const idx = order[i];
+    let rank = baseRanks[idx];
+    if (lowerTitle.length > 0 && rank !== FIELD_START_RANK) {
+      const titleRank = scoreLowerTokenInLowerField(tokens[idx], lowerTitle, true, rank);
+      if (titleRank !== null && (rank === null || titleRank < rank)) rank = titleRank;
+    }
+    if (rank === null) return null;
+    matchRank += rank;
+    if (rank > weakest) weakest = rank;
+  }
+  return {
+    matchClass: matchClassForWeakest(weakest),
+    score: { fieldRank: VISIBLE_FIELD_RANK, matchRank },
+  };
+}
+
 /** Reuse the common visible fields when testing an optional agent title against this workspace. */
 export function prepareWorkspaceTextMatch(tokens: readonly string[], fields: readonly string[]) {
-  const tokenRanks = tokens.map((token) => ({ token, base: bestFieldRank(token, fields, null) }));
+  const lowerFields: string[] = [];
+  for (let i = 0; i < fields.length; i += 1) {
+    lowerFields.push(fields[i].toLowerCase());
+  }
+  const tokenRanks: { token: string; base: number | null }[] = [];
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i];
+    tokenRanks.push({ token, base: bestLowerFieldRank(token, lowerFields, null) });
+  }
   // Reject titles missing a required token before checking whether they improve an existing match.
   tokenRanks.sort((left, right) => Number(left.base !== null) - Number(right.base !== null));
-  return (title?: string): { matchClass: MatchClass; score: CommandCenterScore } | null => {
+  return (title?: string): WorkspaceTextMatch | null => {
     const lowerTitle = title !== undefined ? title.toLowerCase() : undefined;
     let matchRank = 0;
     let weakest = FIELD_START_RANK;
@@ -446,10 +565,10 @@ export function prepareWorkspaceTextMatch(tokens: readonly string[], fields: rea
       matchRank += rank;
       if (rank > weakest) weakest = rank;
     }
-    let matchClass: MatchClass = "word";
-    if (weakest === INSIDE_WORD_RANK) matchClass = "inside-word";
-    if (weakest === SCATTERED_RANK) matchClass = "scattered";
-    return { matchClass, score: { fieldRank: VISIBLE_FIELD_RANK, matchRank } };
+    return {
+      matchClass: matchClassForWeakest(weakest),
+      score: { fieldRank: VISIBLE_FIELD_RANK, matchRank },
+    };
   };
 }
 

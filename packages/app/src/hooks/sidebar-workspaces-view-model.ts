@@ -13,7 +13,7 @@ import { projectNameForWorkspace } from "@/components/sidebar/workspace-meta-row
 import { aggregateSidebarStateBuckets } from "@/utils/sidebar-agent-state";
 import { shortenPath } from "@/utils/shorten-path";
 import type { WorkspaceAgentActivity } from "@/utils/workspace-agent-activity";
-import { resolveWorkspaceMapKeyByIdentity } from "@/utils/workspace-identity";
+import { createWorkspaceMapKeyResolver } from "@/utils/workspace-identity";
 
 const EMPTY_PROJECTS: SidebarProjectEntry[] = [];
 
@@ -204,14 +204,17 @@ export function deriveProjectStatusBucket(input: {
   sessions: Record<string, ProjectStatusSession | undefined>;
   pendingCreateAttempts?: Record<string, PendingCreateAttempt>;
 }): SidebarStateBucket {
+  const resolversByServerId = new Map<string, ReturnType<typeof createWorkspaceMapKeyResolver>>();
   function* workspaceStatuses(): Iterable<SidebarStateBucket> {
     for (const { serverId, workspaceId } of input.workspaces) {
       const session = input.sessions[serverId];
       if (!session) continue;
-      const workspaceKey = resolveWorkspaceMapKeyByIdentity({
-        workspaces: session.workspaces,
-        workspaceId,
-      });
+      let resolveKey = resolversByServerId.get(serverId);
+      if (!resolveKey) {
+        resolveKey = createWorkspaceMapKeyResolver(session.workspaces);
+        resolversByServerId.set(serverId, resolveKey);
+      }
+      const workspaceKey = resolveKey(workspaceId);
       const workspace = workspaceKey ? session.workspaces.get(workspaceKey) : undefined;
       if (!workspace) continue;
       yield deriveEffectiveWorkspaceStatus({
@@ -611,26 +614,13 @@ export function createSidebarWorkspacePlacementSelector(): (
       return previous!;
     }
 
-    let unownedWorkspaces: SidebarWorkspacePlacement[];
-    if (sameUnownedInputs) {
-      unownedWorkspaces = previous!.unownedWorkspaces;
-    } else {
-      const previousUnowned = new Map(
-        previous?.unownedWorkspaces.map((workspace) => [workspace.workspaceKey, workspace]),
-      );
-      const nextUnowned = structure.unownedWorkspaceKeys.map((workspaceKey) => {
-        const workspace = createUnownedWorkspacePlacement({
-          workspaceKey,
-          serverIds: structure.serverIds,
-        });
-        const priorWorkspace = previousUnowned.get(workspace.workspaceKey);
-        return priorWorkspace && equal(priorWorkspace, workspace) ? priorWorkspace : workspace;
-      });
-      unownedWorkspaces =
-        previous && equal(previous.unownedWorkspaces, nextUnowned)
-          ? previous.unownedWorkspaces
-          : nextUnowned;
-    }
+    const unownedWorkspaces = sameUnownedInputs
+      ? previous!.unownedWorkspaces
+      : reconcileUnownedWorkspaces(
+          previous?.unownedWorkspaces,
+          structure.unownedWorkspaceKeys,
+          structure.serverIds,
+        );
     previousUnownedWorkspaceKeys = structure.unownedWorkspaceKeys;
     previousServerIds = structure.serverIds;
 
@@ -677,8 +667,10 @@ export function buildSidebarWorkspacePlacementModel(
   input: SidebarPlacementStructure,
 ): SidebarWorkspacePlacementModel {
   const projects = buildSidebarProjectsFromHostProjects({ projects: input.projects });
+  const serverPrefixes = buildServerPrefixesByLongest(input.serverIds);
+  const fallbackServerId = input.serverIds[0];
   const unownedWorkspaces = input.unownedWorkspaceKeys.map((workspaceKey) =>
-    createUnownedWorkspacePlacement({ workspaceKey, serverIds: input.serverIds }),
+    createUnownedWorkspacePlacement({ workspaceKey, serverPrefixes, fallbackServerId }),
   );
   return {
     projects,
@@ -688,14 +680,66 @@ export function buildSidebarWorkspacePlacementModel(
   };
 }
 
+function reconcileUnownedWorkspaces(
+  previousUnownedList: SidebarWorkspacePlacement[] | undefined,
+  nextKeys: readonly string[],
+  serverIds: readonly string[],
+): SidebarWorkspacePlacement[] {
+  const previousUnowned = new Map<string, SidebarWorkspacePlacement>();
+  if (previousUnownedList) {
+    for (let i = 0; i < previousUnownedList.length; i += 1) {
+      const workspace = previousUnownedList[i]!;
+      previousUnowned.set(workspace.workspaceKey, workspace);
+    }
+  }
+  const serverPrefixes = buildServerPrefixesByLongest(serverIds);
+  const fallbackServerId = serverIds[0];
+  const nextUnowned: SidebarWorkspacePlacement[] = [];
+  let allUnownedSameOrderAndRef =
+    previousUnownedList !== undefined && previousUnownedList.length === nextKeys.length;
+  for (let i = 0; i < nextKeys.length; i += 1) {
+    const workspace = createUnownedWorkspacePlacement({
+      workspaceKey: nextKeys[i]!,
+      serverPrefixes,
+      fallbackServerId,
+    });
+    const priorWorkspace = previousUnowned.get(workspace.workspaceKey);
+    const resolved =
+      priorWorkspace && areSidebarWorkspacePlacementsEqual(priorWorkspace, workspace)
+        ? priorWorkspace
+        : workspace;
+    if (allUnownedSameOrderAndRef && resolved !== previousUnownedList![i]) {
+      allUnownedSameOrderAndRef = false;
+    }
+    nextUnowned.push(resolved);
+  }
+  return allUnownedSameOrderAndRef ? previousUnownedList! : nextUnowned;
+}
+
+function buildServerPrefixesByLongest(serverIds: readonly string[]): HostPrefixEntry[] {
+  const entries: HostPrefixEntry[] = [];
+  let alreadySorted = true;
+  let prevLength = Infinity;
+  for (let i = 0; i < serverIds.length; i += 1) {
+    const serverId = serverIds[i]!;
+    if (serverId.length > prevLength) {
+      alreadySorted = false;
+    }
+    prevLength = serverId.length;
+    entries.push({ serverId, prefix: `${serverId}:` });
+  }
+  if (!alreadySorted) {
+    entries.sort((left, right) => right.serverId.length - left.serverId.length);
+  }
+  return entries;
+}
+
 function createUnownedWorkspacePlacement(input: {
   workspaceKey: string;
-  serverIds: readonly string[];
+  serverPrefixes: readonly HostPrefixEntry[];
+  fallbackServerId: string | undefined;
 }): SidebarWorkspacePlacement {
-  const identity = resolveWorkspaceKeyIdentity({
-    serverIds: input.serverIds,
-    workspaceKey: input.workspaceKey,
-  });
+  const identity = resolveWorkspaceKeyIdentity(input);
   return {
     workspaceKey: identity.workspaceKey,
     serverId: identity.serverId,
@@ -710,26 +754,20 @@ function createUnownedWorkspacePlacement(input: {
 }
 
 function resolveWorkspaceKeyIdentity(input: {
-  serverIds: readonly string[];
   workspaceKey: string;
+  serverPrefixes: readonly HostPrefixEntry[];
+  fallbackServerId: string | undefined;
 }): {
   workspaceKey: string;
   serverId: string;
   workspaceId: string;
 } {
-  const serverIdsByLongestPrefix = [...input.serverIds].sort(
-    (left, right) => right.length - left.length,
-  );
-
-  for (const serverId of serverIdsByLongestPrefix) {
-    const prefix = `${serverId}:`;
-    if (!input.workspaceKey.startsWith(prefix)) continue;
-    const workspaceId = input.workspaceKey.slice(prefix.length);
-    if (!workspaceId) continue;
+  const matched = matchHostPrefix(input.workspaceKey, input.serverPrefixes);
+  if (matched) {
     return {
       workspaceKey: input.workspaceKey,
-      serverId,
-      workspaceId,
+      serverId: matched.serverId,
+      workspaceId: input.workspaceKey.slice(matched.prefix.length),
     };
   }
 
@@ -742,7 +780,7 @@ function resolveWorkspaceKeyIdentity(input: {
     };
   }
 
-  const serverId = input.serverIds[0] ?? input.workspaceKey;
+  const serverId = input.fallbackServerId ?? input.workspaceKey;
   return {
     workspaceKey: `${serverId}:${input.workspaceKey}`,
     serverId,
@@ -761,6 +799,10 @@ export function buildSidebarWorkspaceEntries(input: {
   }
 
   const sessionByServerId = new Map(input.sessions.map((session) => [session.serverId, session]));
+  const keyResolversByServerId = new Map<
+    string,
+    ReturnType<typeof createWorkspaceMapKeyResolver>
+  >();
   const entries = new Map<string, SidebarWorkspaceEntry>();
   const previousKeys = input.previousEntries?.keys();
   let unchanged = input.previousEntries !== undefined;
@@ -768,10 +810,12 @@ export function buildSidebarWorkspaceEntries(input: {
   for (const placement of input.placements) {
     const session = sessionByServerId.get(placement.serverId);
     if (!session) continue;
-    const workspaceKey = resolveWorkspaceMapKeyByIdentity({
-      workspaces: session.workspaces,
-      workspaceId: placement.workspaceId,
-    });
+    let resolveKey = keyResolversByServerId.get(placement.serverId);
+    if (!resolveKey) {
+      resolveKey = createWorkspaceMapKeyResolver(session.workspaces);
+      keyResolversByServerId.set(placement.serverId, resolveKey);
+    }
+    const workspaceKey = resolveKey(placement.workspaceId);
     const workspace = workspaceKey ? session.workspaces.get(workspaceKey) : null;
     if (!workspace) continue;
 
@@ -801,11 +845,84 @@ export function buildSidebarWorkspaceEntries(input: {
     : entries;
 }
 
+function areDatesEqual(left: Date | null, right: Date | null): boolean {
+  if (left === right) return true;
+  if (left === null || right === null) return false;
+  return left.valueOf() === right.valueOf();
+}
+
+function areDiffStatsEqual(
+  left: SidebarWorkspaceEntry["diffStat"],
+  right: SidebarWorkspaceEntry["diffStat"],
+): boolean {
+  if (left === right) return true;
+  if (left === null || right === null) return false;
+  return left.additions === right.additions && left.deletions === right.deletions;
+}
+
+function areStringArraysEqual(
+  left: readonly string[] | undefined,
+  right: readonly string[] | undefined,
+): boolean {
+  if (left === right) return true;
+  if (!left || !right || left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i += 1) {
+    if (left[i] !== right[i]) return false;
+  }
+  return true;
+}
+
+function arePrHintsEqual(left: PrHint | null, right: PrHint | null): boolean {
+  if (left === right) return true;
+  if (left === null || right === null) return false;
+  if (
+    left.url !== right.url ||
+    left.number !== right.number ||
+    left.state !== right.state ||
+    left.forge !== right.forge ||
+    left.checksStatus !== right.checksStatus ||
+    left.reviewDecision !== right.reviewDecision
+  ) {
+    return false;
+  }
+  return left.checks === right.checks || equal(left.checks, right.checks);
+}
+
+function areSidebarWorkspaceEntryScalarsEqual(
+  left: SidebarWorkspaceEntry,
+  right: SidebarWorkspaceEntry,
+): boolean {
+  return (
+    left.workspaceDirectoryLabel === right.workspaceDirectoryLabel &&
+    left.title === right.title &&
+    left.pinnedAt === right.pinnedAt &&
+    left.currentBranch === right.currentBranch &&
+    left.statusBucket === right.statusBucket &&
+    left.waitingOn === right.waitingOn &&
+    left.heartbeatCount === right.heartbeatCount &&
+    left.archivingAt === right.archivingAt &&
+    left.archiveHasUncommittedChanges === right.archiveHasUncommittedChanges &&
+    left.archiveUnpushedCommitCount === right.archiveUnpushedCommitCount &&
+    left.hasRunningScripts === right.hasRunningScripts
+  );
+}
+
 export function areSidebarWorkspaceEntriesEqual(
   left: SidebarWorkspaceEntry,
   right: SidebarWorkspaceEntry,
 ): boolean {
-  return left === right || equal(left, right);
+  if (left === right) return true;
+  return (
+    areSidebarWorkspacePlacementsEqual(left, right) &&
+    areSidebarWorkspaceEntryScalarsEqual(left, right) &&
+    areDatesEqual(left.statusEnteredAt, right.statusEnteredAt) &&
+    areDatesEqual(left.createdAt, right.createdAt) &&
+    areDatesEqual(left.lastUserMessageAt, right.lastUserMessageAt) &&
+    areDiffStatsEqual(left.diffStat, right.diffStat) &&
+    areStringArraysEqual(left.labels, right.labels) &&
+    arePrHintsEqual(left.prHint, right.prHint) &&
+    (left.scripts === right.scripts || equal(left.scripts, right.scripts))
+  );
 }
 
 export function buildSidebarProjectsFromStructure(input: {

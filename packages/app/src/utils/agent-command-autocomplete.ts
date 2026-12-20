@@ -149,7 +149,11 @@ export function filterAndRankCommandAutocompleteEntries<TEntry extends CommandAu
     if (a.tier !== b.tier) return a.tier - b.tier;
     if (a.offset !== b.offset) return a.offset - b.offset;
     if (a.spread !== b.spread) return a.spread - b.spread;
-    return a.entry.command.name.localeCompare(b.entry.command.name);
+    const aName = a.entry.command.name;
+    const bName = b.entry.command.name;
+    if (aName < bName) return -1;
+    if (aName > bName) return 1;
+    return 0;
   });
 
   const result: TEntry[] = [];

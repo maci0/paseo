@@ -8171,35 +8171,75 @@ export async function convertClaudeHistoryEntry(
 }
 
 function createAsyncMessageInput<T>(): AsyncMessageInput<T> {
-  const queue: T[] = [];
-  const resolvers: Array<(value: IteratorResult<T, void>) => void> = [];
+  const queue: Array<T | undefined> = [];
+  let queueHead = 0;
+  const resolvers: Array<((value: IteratorResult<T, void>) => void) | undefined> = [];
+  let resolversHead = 0;
   let closed = false;
+
+  function shiftQueue(): T | undefined {
+    const value = queue[queueHead];
+    queue[queueHead] = undefined;
+    queueHead += 1;
+    if (queueHead === queue.length) {
+      queue.length = 0;
+      queueHead = 0;
+    } else if (queueHead >= 64 && queueHead * 2 >= queue.length) {
+      const remaining = queue.length - queueHead;
+      queue.copyWithin(0, queueHead);
+      queue.length = remaining;
+      queueHead = 0;
+    }
+    return value;
+  }
+
+  function shiftResolver(): ((value: IteratorResult<T, void>) => void) | undefined {
+    const resolve = resolvers[resolversHead];
+    resolvers[resolversHead] = undefined;
+    resolversHead += 1;
+    if (resolversHead === resolvers.length) {
+      resolvers.length = 0;
+      resolversHead = 0;
+    } else if (resolversHead >= 64 && resolversHead * 2 >= resolvers.length) {
+      const remaining = resolvers.length - resolversHead;
+      resolvers.copyWithin(0, resolversHead);
+      resolvers.length = remaining;
+      resolversHead = 0;
+    }
+    return resolve;
+  }
 
   return {
     push(item: T) {
       if (closed) {
         return;
       }
-      const resolve = resolvers.shift();
-      if (resolve) {
-        resolve({ value: item, done: false });
-        return;
+      if (resolversHead < resolvers.length) {
+        const resolve = shiftResolver();
+        if (resolve) {
+          resolve({ value: item, done: false });
+          return;
+        }
       }
       queue.push(item);
     },
     end() {
       closed = true;
-      while (resolvers.length > 0) {
-        const resolve = resolvers.shift();
+      while (resolversHead < resolvers.length) {
+        const resolve = resolvers[resolversHead];
+        resolvers[resolversHead] = undefined;
+        resolversHead += 1;
         resolve?.({ value: undefined, done: true });
       }
+      resolvers.length = 0;
+      resolversHead = 0;
     },
     iterable: {
       [Symbol.asyncIterator](): AsyncIterator<T, void> {
         return {
           next: (): Promise<IteratorResult<T, void>> => {
-            if (queue.length > 0) {
-              const value = queue.shift();
+            if (queueHead < queue.length) {
+              const value = shiftQueue();
               if (value !== undefined) {
                 return Promise.resolve({ value, done: false });
               }
