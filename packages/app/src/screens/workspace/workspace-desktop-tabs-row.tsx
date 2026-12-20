@@ -524,8 +524,13 @@ interface WorkspaceTabTrackSnapshot {
   labelWidths: number[];
 }
 
-function workspaceTabLabelSignature(labels: WorkspaceTabLabel[]): string {
-  return JSON.stringify(labels);
+export function workspaceTabLabelSignature(labels: WorkspaceTabLabel[]): string {
+  let signature = `${labels.length}`;
+  for (let i = 0; i < labels.length; i++) {
+    const entry = labels[i]!;
+    signature += `|${entry.key.length}:${entry.key}|${entry.label.length}:${entry.label}|${entry.modified ? "1" : "0"}`;
+  }
+  return signature;
 }
 
 function completeWorkspaceTabLabelWidths(

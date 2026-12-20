@@ -4772,7 +4772,10 @@ export class CodexAppServerAgentSession implements AgentSession {
   private emittedProviderSubagentUserMessageKeys = new Set<string>();
   private subAgentCallsByCallId = new Map<string, CodexSubAgentCallState>();
   private subAgentCallIdByChildThreadId = new Map<string, string>();
-  private pendingSubAgentNotificationsByThreadId = new Map<string, ParsedCodexNotification[]>();
+  private pendingSubAgentNotificationsByThreadId = new Map<
+    string,
+    HeadCursorQueue<ParsedCodexNotification>
+  >();
   private warnedUnknownNotificationMethods = new Set<string>();
   private warnedInvalidNotificationPayloads = new Set<string>();
   private warnedIncompleteEditToolCallIds = new Set<string>();
@@ -5467,19 +5470,27 @@ export class CodexAppServerAgentSession implements AgentSession {
     client: CodexAppServerClientLike,
     rootRoutes: readonly PersistedSubAgentRoute[],
   ): Promise<void> {
-    const queue = rootRoutes.map((route) => ({
-      route,
-      parentCallId: null as string | null,
-      parentSubagentId: null as string | null,
-    }));
+    interface PersistedSubAgentQueueItem {
+      route: PersistedSubAgentRoute;
+      parentCallId: string | null;
+      parentSubagentId: string | null;
+    }
+    const queue: HeadCursorQueue<PersistedSubAgentQueueItem> = {
+      items: rootRoutes.map((route) => ({
+        route,
+        parentCallId: null,
+        parentSubagentId: null,
+      })),
+      head: 0,
+    };
     const visitedThreadIds = new Set(this.currentThreadId ? [this.currentThreadId] : []);
     const replayed: {
       route: PersistedSubAgentRoute;
       state: CodexSubAgentCallState;
       timeline: readonly PersistedTimelineEntry[];
     }[] = [];
-    while (queue.length > 0 && visitedThreadIds.size < 100) {
-      const next = queue.shift();
+    while (queue.head < queue.items.length && visitedThreadIds.size < 100) {
+      const next = shiftQueueItem(queue);
       if (!next || visitedThreadIds.has(next.route.childThreadId)) {
         continue;
       }
@@ -5510,7 +5521,7 @@ export class CodexAppServerAgentSession implements AgentSession {
         }
         timeline = childHistory.timeline;
         for (const route of childHistory.subAgentRoutes) {
-          queue.push({
+          queue.items.push({
             route,
             parentCallId: toolCall.callId,
             parentSubagentId: next.route.childThreadId,
@@ -6948,14 +6959,14 @@ export class CodexAppServerAgentSession implements AgentSession {
     if (!this.client || this.client.isDisposed()) return true;
     // Older app servers reject this request. A failed or malformed probe must retain
     // the process: command completion alone does not mean its terminal has exited.
-    const loaded = z
-      .object({ data: z.array(z.string()) })
-      .parse(await this.client.request("thread/loaded/list", {}, 10_000));
+    const loaded = CodexThreadLoadedListResponseSchema.parse(
+      await this.client.request("thread/loaded/list", {}, 10_000),
+    );
     const threadIds = new Set([this.currentThreadId, ...loaded.data]);
     for (const threadId of threadIds) {
-      const response = z
-        .object({ data: z.array(z.unknown()), nextCursor: z.string().nullable() })
-        .parse(await this.client.request("thread/backgroundTerminals/list", { threadId }, 10_000));
+      const response = CodexBackgroundTerminalsListResponseSchema.parse(
+        await this.client.request("thread/backgroundTerminals/list", { threadId }, 10_000),
+      );
       if (response.data.length > 0 || response.nextCursor !== null) return false;
     }
     return !this.client.hasPendingRequests();
@@ -7743,13 +7754,13 @@ export class CodexAppServerAgentSession implements AgentSession {
           this.pendingSubAgentNotificationsByThreadId.delete(oldestThreadId);
         }
       }
-      pending = [];
+      pending = { items: [], head: 0 };
       this.pendingSubAgentNotificationsByThreadId.set(threadId, pending);
     }
-    if (pending.length >= MAX_PENDING_SUB_AGENT_NOTIFICATIONS_PER_THREAD) {
-      pending.shift();
+    if (pending.items.length - pending.head >= MAX_PENDING_SUB_AGENT_NOTIFICATIONS_PER_THREAD) {
+      shiftQueueItem(pending);
     }
-    pending.push(parsed);
+    pending.items.push(parsed);
   }
 
   private async replayPendingSubAgentNotifications(threadIds: readonly string[]): Promise<void> {
@@ -7763,8 +7774,11 @@ export class CodexAppServerAgentSession implements AgentSession {
       if (!callId) {
         continue;
       }
-      for (const parsed of pending) {
-        await this.dispatchSubAgentNotification(parsed, callId);
+      for (let i = pending.head; i < pending.items.length; i += 1) {
+        const parsed = pending.items[i];
+        if (parsed !== undefined) {
+          await this.dispatchSubAgentNotification(parsed, callId);
+        }
       }
     }
   }
@@ -9324,18 +9338,7 @@ export class CodexAppServerAgentSession implements AgentSession {
   }
 
   private handleCommandApprovalRequest(params: unknown): Promise<unknown> {
-    const parsed = z
-      .object({
-        itemId: z.string(),
-        // Set when several approval callbacks belong to one item; it names the callback.
-        approvalId: z.string().nullable().optional(),
-        threadId: z.string(),
-        turnId: z.string(),
-        command: z.string().nullable().optional(),
-        cwd: z.string().nullable().optional(),
-        reason: z.string().nullable().optional(),
-      })
-      .parse(params);
+    const parsed = CodexCommandApprovalRequestSchema.parse(params);
     const commandPreview = mapCodexExecNotificationToToolCall({
       callId: parsed.itemId,
       command: parsed.command,
@@ -9378,14 +9381,7 @@ export class CodexAppServerAgentSession implements AgentSession {
 
   private async handleFileChangeApprovalRequest(params: unknown): Promise<unknown> {
     await this.pendingNotifications;
-    const parsed = z
-      .object({
-        itemId: z.string(),
-        threadId: z.string(),
-        turnId: z.string(),
-        reason: z.string().nullable().optional(),
-      })
-      .parse(params);
+    const parsed = CodexFileChangeApprovalRequestSchema.parse(params);
     const requestId = `permission-${parsed.itemId}`;
     const detail: ToolCallTimelineItem["detail"] = this.pendingToolCallDetails.get(
       parsed.itemId,
@@ -9420,14 +9416,7 @@ export class CodexAppServerAgentSession implements AgentSession {
   }
 
   private handleToolApprovalRequest(params: unknown): Promise<unknown> {
-    const parsed = z
-      .object({
-        itemId: z.string(),
-        threadId: z.string(),
-        turnId: z.string(),
-        questions: z.array(z.unknown()),
-      })
-      .parse(params);
+    const parsed = CodexToolApprovalRequestSchema.parse(params);
     const requestId = `permission-${parsed.itemId}`;
     const questions = normalizeCodexQuestionPrompts(parsed.questions);
     const request: AgentPermissionRequest = {
@@ -9471,19 +9460,7 @@ export class CodexAppServerAgentSession implements AgentSession {
   }
 
   private handleMcpElicitationRequest(params: unknown, serverRequestId: number): Promise<unknown> {
-    const parsed = z
-      .object({
-        threadId: z.string(),
-        turnId: z.string().nullable().optional(),
-        serverName: z.string(),
-        mode: z.enum(["form", "openai/form", "url"]),
-        message: z.string(),
-        requestedSchema: z.unknown().optional(),
-        url: z.string().optional(),
-        elicitationId: z.string().optional(),
-        _meta: z.unknown().optional(),
-      })
-      .parse(params);
+    const parsed = CodexMcpElicitationRequestSchema.parse(params);
     if (parsed.mode === "url") {
       return Promise.resolve({ action: "decline", content: null, _meta: null });
     }
@@ -9529,6 +9506,79 @@ export class CodexAppServerAgentSession implements AgentSession {
     });
   }
 }
+
+interface HeadCursorQueue<T> {
+  items: (T | undefined)[];
+  head: number;
+}
+
+function shiftQueueItem<T>(queue: HeadCursorQueue<T>): T | undefined {
+  const { items, head } = queue;
+  if (head >= items.length) {
+    return undefined;
+  }
+  const value = items[head];
+  items[head] = undefined;
+  const nextHead = head + 1;
+  if (nextHead === items.length) {
+    items.length = 0;
+    queue.head = 0;
+  } else if (nextHead >= 64 && nextHead * 2 >= items.length) {
+    const remaining = items.length - nextHead;
+    items.copyWithin(0, nextHead);
+    items.length = remaining;
+    queue.head = 0;
+  } else {
+    queue.head = nextHead;
+  }
+  return value;
+}
+
+const CodexThreadLoadedListResponseSchema = z.object({
+  data: z.array(z.string()),
+});
+
+const CodexBackgroundTerminalsListResponseSchema = z.object({
+  data: z.array(z.unknown()),
+  nextCursor: z.string().nullable(),
+});
+
+const CodexCommandApprovalRequestSchema = z.object({
+  itemId: z.string(),
+  // Set when several approval callbacks belong to one item; it names the callback.
+  approvalId: z.string().nullable().optional(),
+  threadId: z.string(),
+  turnId: z.string(),
+  command: z.string().nullable().optional(),
+  cwd: z.string().nullable().optional(),
+  reason: z.string().nullable().optional(),
+});
+
+const CodexFileChangeApprovalRequestSchema = z.object({
+  itemId: z.string(),
+  threadId: z.string(),
+  turnId: z.string(),
+  reason: z.string().nullable().optional(),
+});
+
+const CodexToolApprovalRequestSchema = z.object({
+  itemId: z.string(),
+  threadId: z.string(),
+  turnId: z.string(),
+  questions: z.array(z.unknown()),
+});
+
+const CodexMcpElicitationRequestSchema = z.object({
+  threadId: z.string(),
+  turnId: z.string().nullable().optional(),
+  serverName: z.string(),
+  mode: z.enum(["form", "openai/form", "url"]),
+  message: z.string(),
+  requestedSchema: z.unknown().optional(),
+  url: z.string().optional(),
+  elicitationId: z.string().optional(),
+  _meta: z.unknown().optional(),
+});
 
 const CodexMcpToolApprovalMetaSchema = z.object({
   codex_approval_kind: z.literal("mcp_tool_call"),

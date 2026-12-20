@@ -7968,8 +7968,62 @@ function readClaudeReplayTaskDeclaration(
   };
 }
 
+const LEGACY_CLAUDE_SUBAGENT_ID_PATTERN = /agentId:[^\S\f\n\r\t\v]*([\w-]+)/;
+const MAX_LEGACY_CLAUDE_SUBAGENT_SCAN_DEPTH = 32;
+
 function readLegacyClaudeSubagentId(content: unknown): string | undefined {
-  return /agentId:\s*([\w-]+)/.exec(JSON.stringify(content))?.[1];
+  return scanLegacyClaudeSubagentId(content, 0, undefined);
+}
+
+function scanLegacyClaudeSubagentId(
+  value: unknown,
+  depth: number,
+  seen: WeakSet<object> | undefined,
+): string | undefined {
+  if (typeof value === "string") {
+    const match = LEGACY_CLAUDE_SUBAGENT_ID_PATTERN.exec(value);
+    return match ? match[1] : undefined;
+  }
+  if (
+    value === null ||
+    typeof value !== "object" ||
+    depth >= MAX_LEGACY_CLAUDE_SUBAGENT_SCAN_DEPTH
+  ) {
+    return undefined;
+  }
+  if (seen?.has(value)) {
+    return undefined;
+  }
+  const nextSeen = seen ?? new WeakSet<object>();
+  nextSeen.add(value);
+  const toJSON = (value as { toJSON?: unknown }).toJSON;
+  if (typeof toJSON === "function") {
+    return scanLegacyClaudeSubagentId(toJSON.call(value), depth + 1, nextSeen);
+  }
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) {
+      const match = scanLegacyClaudeSubagentId(value[i], depth + 1, nextSeen);
+      if (match !== undefined) {
+        return match;
+      }
+    }
+    return undefined;
+  }
+  for (const key of Object.keys(value)) {
+    const keyMatch = LEGACY_CLAUDE_SUBAGENT_ID_PATTERN.exec(key);
+    if (keyMatch) {
+      return keyMatch[1];
+    }
+    const match = scanLegacyClaudeSubagentId(
+      (value as Record<string, unknown>)[key],
+      depth + 1,
+      nextSeen,
+    );
+    if (match !== undefined) {
+      return match;
+    }
+  }
+  return undefined;
 }
 
 interface ClaudeHistoryEntry {

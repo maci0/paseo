@@ -198,9 +198,7 @@ export async function collectAgentDirectoryBatches<K extends string>({
       const lastId = ("stored" in last ? last.stored : last).id;
       if (
         boundary.updatedAt < lastUpdatedAt ||
-        (boundary.updatedAt === lastUpdatedAt &&
-          boundary.id !== undefined &&
-          boundary.id.localeCompare(lastId) >= 0)
+        (boundary.updatedAt === lastUpdatedAt && boundary.id !== undefined && boundary.id >= lastId)
       )
         break;
     }
