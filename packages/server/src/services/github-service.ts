@@ -4059,6 +4059,16 @@ function stableStringify(value: unknown): string {
   return JSON.stringify(sortJsonValue(value));
 }
 
+function compareCodeUnits(left: string, right: string): number {
+  if (left < right) {
+    return -1;
+  }
+  if (left > right) {
+    return 1;
+  }
+  return 0;
+}
+
 function sortJsonValue(value: unknown): unknown {
   if (Array.isArray(value)) {
     return value.map(sortJsonValue);
@@ -4066,10 +4076,12 @@ function sortJsonValue(value: unknown): unknown {
   if (!value || typeof value !== "object") {
     return value;
   }
-  const entries = Object.entries(value).sort(([left], [right]) => left.localeCompare(right));
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record).sort(compareCodeUnits);
   const sorted: Record<string, unknown> = {};
-  for (const [key, entryValue] of entries) {
-    sorted[key] = sortJsonValue(entryValue);
+  for (let i = 0; i < keys.length; i += 1) {
+    const key = keys[i];
+    sorted[key] = sortJsonValue(record[key]);
   }
   return sorted;
 }

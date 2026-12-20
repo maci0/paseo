@@ -1941,7 +1941,7 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
     this.assertNotDisposed();
     const normalizedCwd = resolve(cwd);
     const normalizedRef = ref.trim();
-    const key = JSON.stringify(["branch-validation", normalizedCwd, normalizedRef]);
+    const key = `${normalizedCwd.length}:${normalizedCwd}\0${normalizedRef}`;
     return this.readAuxiliaryCache(this.branchValidationCache, key, options, () =>
       this.deps.resolveBranchCheckout(normalizedCwd, normalizedRef),
     );
@@ -1952,7 +1952,7 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
     const normalizedCwd = resolve(cwd);
     const normalizedBranch = branch.trim();
     const ref = `refs/heads/${normalizedBranch}`;
-    const key = JSON.stringify(["local-branch", normalizedCwd, ref]);
+    const key = `${normalizedCwd.length}:${normalizedCwd}\0${ref}`;
     return this.readAuxiliaryCache(this.localBranchCache, key, options, async () => {
       const result = await this.localBranchGit(["rev-parse", "--verify", "--quiet", ref], {
         cwd: normalizedCwd,
@@ -1972,13 +1972,7 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
     const normalizedCwd = resolve(cwd);
     const query = options?.query ?? "";
     const limit = options?.limit;
-    const key = JSON.stringify([
-      "branch-suggestions",
-      normalizedCwd,
-      query,
-      limit ?? null,
-      options?.refMode,
-    ]);
+    const key = `${normalizedCwd.length}:${normalizedCwd}\0${query.length}:${query}\0${limit ?? ""}\0${options?.refMode === undefined ? "" : `:${options.refMode}`}`;
     return this.readAuxiliaryCache(this.branchSuggestionsCache, key, readOptions, () =>
       this.deps.listBranchSuggestions(normalizedCwd, options),
     );
@@ -1992,7 +1986,7 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
     this.assertNotDisposed();
     const normalizedCwd = resolve(cwd);
     const paseoOnly = options?.paseoOnly !== false;
-    const key = JSON.stringify(["stashes", normalizedCwd, paseoOnly]);
+    const key = `${paseoOnly ? "1" : "0"}\0${normalizedCwd}`;
     return this.readAuxiliaryCache(this.stashListCache, key, readOptions, async () => {
       const { stdout } = await this.stashListGit(["stash", "list", "--format=%gd%x00%s"], {
         cwd: normalizedCwd,
@@ -3793,7 +3787,7 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
     // `updateIgnore` have to be the same array, or a skipped update would
     // otherwise latch forever.
     const next = this.workingTreeIgnoreList(target);
-    if (this.haveSamePaths(new Set(target.appliedIgnoreList), new Set(next))) {
+    if (this.haveSameIgnoreList(target.appliedIgnoreList, next)) {
       return;
     }
     try {
@@ -3817,6 +3811,25 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
       return;
     }
     this.notifyWorkingTreeChanged(target, "working-tree-watch-reconfigured");
+  }
+
+  private haveSameIgnoreList(first: string[], second: string[]): boolean {
+    if (first === second) {
+      return true;
+    }
+    if (first.length === second.length) {
+      let sameOrder = true;
+      for (let i = 0; i < first.length; i += 1) {
+        if (first[i] !== second[i]) {
+          sameOrder = false;
+          break;
+        }
+      }
+      if (sameOrder) {
+        return true;
+      }
+    }
+    return this.haveSamePaths(new Set(first), new Set(second));
   }
 
   private haveSamePaths(first: Set<string>, second: Set<string>): boolean {
