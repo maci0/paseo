@@ -1070,6 +1070,281 @@ interface ToolDetailEnvelope {
   output: unknown;
 }
 
+interface CompiledToolDetailBranch {
+  discriminatorKey: "name" | "toolName";
+  hasCwd: boolean;
+  inputSchema: z.ZodType;
+  outputSchema: z.ZodType;
+  transform: (value: Record<string, unknown>) => ToolCallDetail | null | undefined;
+}
+
+interface CompiledToolDetailBranches {
+  discriminatorKey: "name" | "toolName";
+  byName: Map<string, CompiledToolDetailBranch[]>;
+}
+
+const compiledToolDetailBranchesCache = new WeakMap<object, CompiledToolDetailBranches | null>();
+
+function getZodDef(schema: unknown): Record<string, unknown> | undefined {
+  if (typeof schema !== "object" || schema === null) {
+    return undefined;
+  }
+  const zod = (schema as { _zod?: { def?: Record<string, unknown> } })._zod;
+  return zod?.def;
+}
+
+function extractLiteralString(schema: unknown): string | undefined {
+  const def = getZodDef(schema);
+  if (!def || def.type !== "literal") {
+    return undefined;
+  }
+  if (Array.isArray(def.values) && def.values.length === 1 && typeof def.values[0] === "string") {
+    return def.values[0];
+  }
+  if (typeof def.value === "string") {
+    return def.value;
+  }
+  return undefined;
+}
+
+function unwrapNullableSchema(schema: unknown): z.ZodType | undefined {
+  const def = getZodDef(schema);
+  if (!def || def.type !== "nullable" || !def.innerType) {
+    return undefined;
+  }
+  return def.innerType as z.ZodType;
+}
+
+function resolveBranchDiscriminator(
+  shape: Record<string, unknown>,
+  shapeKeys: string[],
+): { discriminatorKey: "name" | "toolName"; hasCwd: boolean } | null {
+  let discriminatorKey: "name" | "toolName";
+  if ("name" in shape && !("toolName" in shape)) {
+    discriminatorKey = "name";
+  } else if ("toolName" in shape && !("name" in shape)) {
+    discriminatorKey = "toolName";
+  } else {
+    return null;
+  }
+  if (shapeKeys.length === 4 && "cwd" in shape) {
+    return { discriminatorKey, hasCwd: true };
+  }
+  if (shapeKeys.length === 3) {
+    return { discriminatorKey, hasCwd: false };
+  }
+  return null;
+}
+
+function isObjectToTransformPipe(pipeDef: Record<string, unknown>): {
+  shape: Record<string, unknown>;
+  transform: (value: Record<string, unknown>) => ToolCallDetail | null | undefined;
+} | null {
+  const inDef = getZodDef(pipeDef.in);
+  const outDef = getZodDef(pipeDef.out);
+  if (
+    !inDef ||
+    inDef.type !== "object" ||
+    typeof inDef.shape !== "object" ||
+    inDef.shape === null ||
+    !outDef ||
+    outDef.type !== "transform" ||
+    typeof outDef.transform !== "function" ||
+    outDef.transform.length > 1
+  ) {
+    return null;
+  }
+  return {
+    shape: inDef.shape as Record<string, unknown>,
+    transform: outDef.transform as (
+      value: Record<string, unknown>,
+    ) => ToolCallDetail | null | undefined,
+  };
+}
+
+function compileSingleToolDetailBranch(
+  branch: unknown,
+): { literal: string; compiled: CompiledToolDetailBranch } | null {
+  const pipeDef = getZodDef(branch);
+  if (!pipeDef || pipeDef.type !== "pipe") {
+    return null;
+  }
+  const pipeInfo = isObjectToTransformPipe(pipeDef);
+  if (!pipeInfo) {
+    return null;
+  }
+  const disc = resolveBranchDiscriminator(pipeInfo.shape, Object.keys(pipeInfo.shape));
+  if (!disc) {
+    return null;
+  }
+  const literal = extractLiteralString(pipeInfo.shape[disc.discriminatorKey]);
+  const inputSchema = unwrapNullableSchema(pipeInfo.shape.input);
+  const outputSchema = unwrapNullableSchema(pipeInfo.shape.output);
+  if (literal === undefined || !inputSchema || !outputSchema) {
+    return null;
+  }
+  return {
+    literal,
+    compiled: {
+      discriminatorKey: disc.discriminatorKey,
+      hasCwd: disc.hasCwd,
+      inputSchema,
+      outputSchema,
+      transform: pipeInfo.transform,
+    },
+  };
+}
+
+function extractBranchOptions(
+  branches: z.ZodType<ToolCallDetail | null | undefined>,
+  rootDef: Record<string, unknown>,
+): unknown[] | null {
+  if (rootDef.type === "union" && Array.isArray(rootDef.options)) {
+    return rootDef.options;
+  }
+  if (rootDef.type === "pipe") {
+    return [branches];
+  }
+  return null;
+}
+
+function compileToolDetailBranches(
+  branches: z.ZodType<ToolCallDetail | null | undefined>,
+): CompiledToolDetailBranches | null {
+  const cached = compiledToolDetailBranchesCache.get(branches);
+  if (cached !== undefined) {
+    return cached;
+  }
+  const rootDef = getZodDef(branches);
+  const options = rootDef ? extractBranchOptions(branches, rootDef) : null;
+  if (!options || options.length === 0) {
+    compiledToolDetailBranchesCache.set(branches, null);
+    return null;
+  }
+  const byName = new Map<string, CompiledToolDetailBranch[]>();
+  let discriminatorKey: "name" | "toolName" | null = null;
+  for (let i = 0; i < options.length; i += 1) {
+    const result = compileSingleToolDetailBranch(options[i]);
+    if (!result) {
+      compiledToolDetailBranchesCache.set(branches, null);
+      return null;
+    }
+    if (discriminatorKey === null) {
+      discriminatorKey = result.compiled.discriminatorKey;
+    } else if (discriminatorKey !== result.compiled.discriminatorKey) {
+      compiledToolDetailBranchesCache.set(branches, null);
+      return null;
+    }
+    const existing = byName.get(result.literal);
+    if (existing) {
+      existing.push(result.compiled);
+    } else {
+      byName.set(result.literal, [result.compiled]);
+    }
+  }
+  const compiled: CompiledToolDetailBranches = {
+    discriminatorKey: discriminatorKey!,
+    byName,
+  };
+  compiledToolDetailBranchesCache.set(branches, compiled);
+  return compiled;
+}
+
+function buildBranchEnvelopeValue(
+  branch: CompiledToolDetailBranch,
+  key: string,
+  input: unknown,
+  output: unknown,
+  cwd: unknown,
+): Record<string, unknown> {
+  if (branch.hasCwd && cwd !== undefined) {
+    return {
+      [branch.discriminatorKey]: key,
+      input,
+      output,
+      cwd,
+    };
+  }
+  return {
+    [branch.discriminatorKey]: key,
+    input,
+    output,
+  };
+}
+
+function isValidBranchCwd(branch: CompiledToolDetailBranch, rawCwd: unknown): boolean {
+  return !branch.hasCwd || rawCwd === undefined || rawCwd === null || typeof rawCwd === "string";
+}
+
+function parseCompiledToolDetail(
+  compiled: CompiledToolDetailBranches,
+  envelope: unknown,
+): ToolCallDetail | undefined {
+  if (typeof envelope !== "object" || envelope === null) {
+    return undefined;
+  }
+  const record = envelope as Record<string, unknown>;
+  const key = record[compiled.discriminatorKey];
+  if (typeof key !== "string") {
+    return undefined;
+  }
+  const candidates = compiled.byName.get(key);
+  if (!candidates) {
+    return undefined;
+  }
+  const rawCwd = record.cwd;
+  const rawOutput = record.output;
+  const rawInput = record.input;
+  const awaitingEntries: Array<{ branch: CompiledToolDetailBranch; output: unknown }> | null =
+    rawInput !== null && (rawOutput === null || rawOutput === undefined) ? [] : null;
+
+  for (let i = 0; i < candidates.length; i += 1) {
+    const branch = candidates[i]!;
+    if (!isValidBranchCwd(branch, rawCwd)) {
+      continue;
+    }
+    const outputParsed =
+      rawOutput === null
+        ? { success: true as const, data: null }
+        : branch.outputSchema.safeParse(rawOutput);
+    if (!outputParsed.success) {
+      continue;
+    }
+    if (awaitingEntries) {
+      awaitingEntries.push({ branch, output: outputParsed.data });
+    }
+    const inputParsed =
+      rawInput === null
+        ? { success: true as const, data: null }
+        : branch.inputSchema.safeParse(rawInput);
+    if (!inputParsed.success) {
+      continue;
+    }
+    const result = branch.transform(
+      buildBranchEnvelopeValue(branch, key, inputParsed.data, outputParsed.data, rawCwd),
+    );
+    if (result) {
+      return result;
+    }
+    // First branch whose schema matches wins in Zod union evaluation.
+    break;
+  }
+
+  if (awaitingEntries) {
+    for (let i = 0; i < awaitingEntries.length; i += 1) {
+      const entry = awaitingEntries[i]!;
+      const result = entry.branch.transform(
+        buildBranchEnvelopeValue(entry.branch, key, null, entry.output, rawCwd),
+      );
+      if (result) {
+        return result;
+      }
+      break;
+    }
+  }
+  return undefined;
+}
+
 // A tool call streams before its arguments are complete: Claude's tool_use block opens with
 // `input: {}` and fills in field by field, in whatever order the model writes them, and
 // OpenCode's pending part carries `input: {}`. Until the call has output, arguments that do not
@@ -1079,6 +1354,10 @@ export function parseKnownToolDetail<Envelope extends ToolDetailEnvelope>(
   branches: z.ZodType<ToolCallDetail | null | undefined>,
   envelope: Envelope,
 ): ToolCallDetail | undefined {
+  const compiled = compileToolDetailBranches(branches);
+  if (compiled) {
+    return parseCompiledToolDetail(compiled, envelope);
+  }
   const parsed = branches.safeParse(envelope);
   if (parsed.success && parsed.data) {
     return parsed.data;

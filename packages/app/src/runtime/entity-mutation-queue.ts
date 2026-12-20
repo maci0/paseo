@@ -66,7 +66,8 @@ interface EntityQueueState<TEntity> {
   /** Maintained in strictly ascending `version` order. */
   slots: Array<SlotState<TEntity>>;
   awaitingSyncCount: number;
-  queue: Array<QueuedWrite<TEntity>>;
+  queue: Array<QueuedWrite<TEntity> | undefined>;
+  queueHead: number;
   running: boolean;
 }
 
@@ -128,7 +129,8 @@ export function createEntityMutationQueue<TEntity>(
     const size = entry ? entry.slots.length : 0;
     if (!entry || size === 0) {
       adapter.setOverlay(entityKey, null);
-      if (entry && !entry.running && entry.queue.length === 0) entities.delete(entityKey);
+      if (entry && !entry.running && entry.queueHead >= entry.queue.length)
+        entities.delete(entityKey);
       syncWatcher();
       return;
     }
@@ -169,8 +171,11 @@ export function createEntityMutationQueue<TEntity>(
     for (let i = 0; i < slots.length; i += 1) clearTimer(slots[i]);
     slots.length = 0;
     entry.awaitingSyncCount = 0;
-    for (const queued of entry.queue) queued.resolve({ status: "superseded" });
+    for (let i = entry.queueHead; i < entry.queue.length; i += 1) {
+      entry.queue[i]!.resolve({ status: "superseded" });
+    }
     entry.queue.length = 0;
+    entry.queueHead = 0;
     entities.delete(entityKey);
     adapter.setOverlay(entityKey, null);
     syncWatcher();
@@ -291,8 +296,8 @@ export function createEntityMutationQueue<TEntity>(
   function enqueue(entry: EntityQueueState<TEntity>, item: QueuedWrite<TEntity>): void {
     if (item.patches.length === 1 && !item.barrier) {
       const targetSlot = item.patches[0].slot;
-      for (let i = entry.queue.length - 1; i >= 0; i -= 1) {
-        const existing = entry.queue[i];
+      for (let i = entry.queue.length - 1; i >= entry.queueHead; i -= 1) {
+        const existing = entry.queue[i]!;
         if (
           existing.patches.length === 1 &&
           existing.patches[0].slot === targetSlot &&
@@ -306,6 +311,23 @@ export function createEntityMutationQueue<TEntity>(
       }
     }
     entry.queue.push(item);
+  }
+
+  function dequeue(entry: EntityQueueState<TEntity>): QueuedWrite<TEntity> {
+    const item = entry.queue[entry.queueHead]!;
+    // Clear the slot reference so settled writes can be GC'd before compaction.
+    entry.queue[entry.queueHead] = undefined;
+    entry.queueHead += 1;
+    if (entry.queueHead === entry.queue.length) {
+      entry.queue.length = 0;
+      entry.queueHead = 0;
+    } else if (entry.queueHead >= 64 && entry.queueHead * 2 >= entry.queue.length) {
+      const remaining = entry.queue.length - entry.queueHead;
+      entry.queue.copyWithin(0, entry.queueHead);
+      entry.queue.length = remaining;
+      entry.queueHead = 0;
+    }
+    return item;
   }
 
   async function runOne(
@@ -346,13 +368,13 @@ export function createEntityMutationQueue<TEntity>(
     entry.running = true;
     void (async () => {
       try {
-        while (entities.get(entityKey) === entry && entry.queue.length > 0) {
-          await runOne(entityKey, entry, entry.queue.shift()!);
+        while (entities.get(entityKey) === entry && entry.queueHead < entry.queue.length) {
+          await runOne(entityKey, entry, dequeue(entry));
         }
       } finally {
         entry.running = false;
         if (entities.get(entityKey) === entry) {
-          if (entry.queue.length > 0) startIfIdle(entityKey, entry);
+          if (entry.queueHead < entry.queue.length) startIfIdle(entityKey, entry);
           else publish(entityKey);
         }
       }
@@ -368,7 +390,14 @@ export function createEntityMutationQueue<TEntity>(
         entry = undefined;
       }
       if (!entry) {
-        entry = { epoch, slots: [], awaitingSyncCount: 0, queue: [], running: false };
+        entry = {
+          epoch,
+          slots: [],
+          awaitingSyncCount: 0,
+          queue: [],
+          queueHead: 0,
+          running: false,
+        };
         entities.set(input.entityKey, entry);
       }
 

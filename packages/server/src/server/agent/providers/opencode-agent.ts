@@ -713,9 +713,10 @@ async function abortOpenCodeSession(params: {
 function isOpenCodeHeadersTimeoutFailure(error: unknown): boolean {
   const diagnostics = new Set<string>();
   const queue: unknown[] = [error];
+  let head = 0;
 
-  while (queue.length > 0) {
-    const current = queue.shift();
+  while (head < queue.length) {
+    const current = queue[head++];
     if (!current) {
       continue;
     }
@@ -4532,10 +4533,11 @@ class OpenCodeAgentSession implements AgentSession {
 
   private async discoverChildSessions(): Promise<OpenCodeChildSessionInfo[]> {
     const queue = [{ id: this.sessionId, directory: this.config.cwd }];
+    let head = 0;
     const visited = new Set<string>();
     const discovered: OpenCodeChildSessionInfo[] = [];
-    while (queue.length > 0 && visited.size < OPENCODE_CHILD_SESSION_HYDRATION_LIMIT) {
-      const parent = queue.shift();
+    while (head < queue.length && visited.size < OPENCODE_CHILD_SESSION_HYDRATION_LIMIT) {
+      const parent = queue[head++];
       if (!parent || visited.has(parent.id)) {
         continue;
       }
@@ -4549,7 +4551,7 @@ class OpenCodeAgentSession implements AgentSession {
       if (this.closed) return discovered;
       for (const child of children) {
         discovered.push(child);
-        if (visited.size + queue.length < OPENCODE_CHILD_SESSION_HYDRATION_LIMIT) {
+        if (visited.size + (queue.length - head) < OPENCODE_CHILD_SESSION_HYDRATION_LIMIT) {
           queue.push({ id: child.id, directory: child.directory ?? parent.directory });
         }
       }
@@ -4560,16 +4562,29 @@ class OpenCodeAgentSession implements AgentSession {
   private async readChildStatuses(
     children: OpenCodeChildSessionInfo[],
   ): Promise<Map<string, Record<string, unknown> | null>> {
+    const directories = [...new Set(children.map((child) => child.directory ?? this.config.cwd))];
+    const results: Array<Record<string, unknown> | null> = Array.from(
+      { length: directories.length },
+      () => null,
+    );
+    const concurrency = Math.min(12, directories.length);
+    let nextIndex = 0;
+    await Promise.all(
+      Array.from({ length: concurrency }, async () => {
+        while (nextIndex < directories.length) {
+          const index = nextIndex++;
+          const directory = directories[index]!;
+          const response = await this.client.session
+            .status({ directory }, { signal: this.recoveryAbortController.signal })
+            .catch(() => null);
+          const record = readOpenCodeRecord(response);
+          results[index] = record && !record.error ? readOpenCodeRecord(record.data) : null;
+        }
+      }),
+    );
     const statusesByDirectory = new Map<string, Record<string, unknown> | null>();
-    for (const directory of new Set(children.map((child) => child.directory ?? this.config.cwd))) {
-      const response = await this.client.session
-        .status({ directory }, { signal: this.recoveryAbortController.signal })
-        .catch(() => null);
-      const record = readOpenCodeRecord(response);
-      statusesByDirectory.set(
-        directory,
-        record && !record.error ? readOpenCodeRecord(record.data) : null,
-      );
+    for (let i = 0; i < directories.length; i += 1) {
+      statusesByDirectory.set(directories[i]!, results[i]!);
     }
     return statusesByDirectory;
   }

@@ -723,6 +723,7 @@ class AcpRuntime {
   private notificationLane: Promise<void> = Promise.resolve();
   private incomingWireSeq = 0;
   private readonly sessionUpdateWireSeqs: number[] = [];
+  private sessionUpdateWireSeqHead = 0;
   private autoAccept = false;
   private activePrompt: ActivePrompt | null = null;
   private lastUsage: ProviderUsage = {};
@@ -841,7 +842,24 @@ class AcpRuntime {
       requestPermission: (request) => this.requestPermission(request),
       createElicitation: (request) => this.createElicitation(request),
       sessionUpdate: (notification) => {
-        const wireSeq = this.sessionUpdateWireSeqs.shift() ?? ++this.incomingWireSeq;
+        let wireSeq: number;
+        if (this.sessionUpdateWireSeqHead < this.sessionUpdateWireSeqs.length) {
+          wireSeq = this.sessionUpdateWireSeqs[this.sessionUpdateWireSeqHead++];
+          if (this.sessionUpdateWireSeqHead === this.sessionUpdateWireSeqs.length) {
+            this.sessionUpdateWireSeqs.length = 0;
+            this.sessionUpdateWireSeqHead = 0;
+          } else if (
+            this.sessionUpdateWireSeqHead >= 64 &&
+            this.sessionUpdateWireSeqHead * 2 >= this.sessionUpdateWireSeqs.length
+          ) {
+            const remaining = this.sessionUpdateWireSeqs.length - this.sessionUpdateWireSeqHead;
+            this.sessionUpdateWireSeqs.copyWithin(0, this.sessionUpdateWireSeqHead);
+            this.sessionUpdateWireSeqs.length = remaining;
+            this.sessionUpdateWireSeqHead = 0;
+          }
+        } else {
+          wireSeq = ++this.incomingWireSeq;
+        }
         const load = this.orderedLoad;
         if (load?.responseSequence !== undefined && wireSeq > load.responseSequence) {
           return this.enqueueNotification(async () => {

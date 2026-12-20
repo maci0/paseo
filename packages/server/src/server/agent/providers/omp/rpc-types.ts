@@ -937,10 +937,14 @@ function isOmpAssistantMessageEvent(value: unknown): boolean {
   }
 }
 
+function isOmpMessageUpdateMessage(value: unknown): boolean {
+  return isRecord(value) && typeof value.role === "string" && isOptionalString(value.responseId);
+}
+
 function isOmpMessageUpdateBody(value: Record<string, unknown>): boolean {
   return (
     isOmpAssistantMessageEvent(value.assistantMessageEvent) &&
-    (value.message === undefined || OmpMessageUpdateMessageSchema.safeParse(value.message).success)
+    (value.message === undefined || isOmpMessageUpdateMessage(value.message))
   );
 }
 
