@@ -118,3 +118,61 @@ it("learns completed SQLite pages and preserves matches after append, rewind, an
     database.close();
   }
 });
+
+it("matches reference bloom bits across ASCII, CR, HTML entities, Unicode, and roles", () => {
+  const rows: TimelineSearchPage["rows"] = [
+    {
+      seqEnd: 1,
+      item: {
+        type: "user_message",
+        text: "Hello WORLD 0123456789\r\nCr\rSplitToken\t\tAlpha-Beta",
+      },
+    },
+    {
+      seqEnd: 2,
+      item: {
+        type: "assistant_message",
+        text: "KELVIN &amp; BREA\rK &lt;tag&gt; &nbsp; café résumé naïve \uD800 tail",
+      },
+    },
+    {
+      seqEnd: 3,
+      item: {
+        type: "user_message",
+        text: "plain & unescaped amp; keepme 99999",
+      },
+    },
+    {
+      seqEnd: 4,
+      item: {
+        type: "assistant_message",
+        text: "x",
+      },
+    },
+  ];
+  const bits = buildSearchPageFilter(rows);
+  expect(bits.length).toBe(4096);
+  for (const query of [
+    "hello world",
+    "crsplittoken",
+    "0123456789",
+    "alpha beta",
+    "kelvin",
+    "break",
+    "tag",
+    "tail",
+    "keepme 99999",
+    "unescaped",
+  ]) {
+    const predicate = compileSearchPageFilter(query)!;
+    expect(predicate(bits), query).toBe(true);
+  }
+  expect(compileSearchPageFilter("absenttermxyz")!(bits)).toBe(false);
+  // Single-role isolation: user terms must only populate first 2048 bytes, assistant second 2048.
+  const userOnly = buildSearchPageFilter([rows[0]!]);
+  expect(userOnly.subarray(2048).every((byte) => byte === 0)).toBe(true);
+  expect(userOnly.subarray(0, 2048).some((byte) => byte !== 0)).toBe(true);
+  const assistantOnly = buildSearchPageFilter([rows[1]!]);
+  expect(assistantOnly.subarray(0, 2048).every((byte) => byte === 0)).toBe(true);
+  expect(assistantOnly.subarray(2048).some((byte) => byte !== 0)).toBe(true);
+});

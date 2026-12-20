@@ -26,42 +26,61 @@ const HEAD_PART_LENGTH = 2000;
 
 export type StreamingMarkdownParser = (completeLines: string) => Root;
 
-const FULL_PARSE_OPTIONS = {
-  extensions: [gfmTable()],
-  mdastExtensions: [gfmTableFromMarkdown()],
-};
+const BASE_DISABLED_INLINE = [
+  "attention",
+  "autolink",
+  "characterReference",
+  "hardBreakEscape",
+  "labelEnd",
+  "labelStartImage",
+  "labelStartLink",
+] as const;
 
 const BLOCK_ONLY_PARSE_OPTIONS = {
   extensions: [
     gfmTable(),
     {
       disable: {
-        null: [
-          "attention",
-          "autolink",
-          "characterEscape",
-          "characterReference",
-          "codeText",
-          "hardBreakEscape",
-          "htmlFlow",
-          "htmlText",
-          "labelEnd",
-          "labelStartImage",
-          "labelStartLink",
-        ],
+        null: [...BASE_DISABLED_INLINE, "characterEscape", "codeText", "htmlFlow", "htmlText"],
       },
     },
   ],
   mdastExtensions: [gfmTableFromMarkdown()],
 };
 
-const parseBlocks: StreamingMarkdownParser = (completeLines) =>
-  fromMarkdown(
-    completeLines,
-    completeLines.includes("<") || completeLines.includes("|") || completeLines.includes("]:")
-      ? FULL_PARSE_OPTIONS
-      : BLOCK_ONLY_PARSE_OPTIONS,
-  );
+const TABLE_PARSE_OPTIONS = {
+  extensions: [
+    gfmTable(),
+    {
+      disable: {
+        null: [...BASE_DISABLED_INLINE, "htmlFlow", "htmlText"],
+      },
+    },
+  ],
+  mdastExtensions: [gfmTableFromMarkdown()],
+};
+
+const HTML_PARSE_OPTIONS = {
+  extensions: [
+    gfmTable(),
+    {
+      disable: {
+        null: [...BASE_DISABLED_INLINE],
+      },
+    },
+  ],
+  mdastExtensions: [gfmTableFromMarkdown()],
+};
+
+const parseBlocks: StreamingMarkdownParser = (completeLines) => {
+  if (completeLines.includes("<")) {
+    return fromMarkdown(completeLines, HTML_PARSE_OPTIONS);
+  }
+  if (completeLines.includes("|")) {
+    return fromMarkdown(completeLines, TABLE_PARSE_OPTIONS);
+  }
+  return fromMarkdown(completeLines, BLOCK_ONLY_PARSE_OPTIONS);
+};
 
 // HTML normalization needs the complete enclosing source, so HTML and every block after it
 // stay in the tail.
@@ -321,12 +340,16 @@ function tryFastSettle(open: string): number {
   return blockCount > 1 ? lastBlockStart : 0;
 }
 
-function settleFromTree(open: string, tree: Root): number {
-  if (tree.children.length <= 1) return 0;
+function settleFromTree(open: string, tree: Root): { settled: number; hitHtml: boolean } {
+  if (tree.children.length <= 1) return { settled: 0, hitHtml: false };
   const mathSpans = findBlockMathSpans(open);
   let settled = 0;
+  let hitHtml = false;
   for (let index = 0; index < tree.children.length - 1; index++) {
-    if (needsDocumentContext(tree.children[index])) break;
+    if (needsDocumentContext(tree.children[index])) {
+      hitHtml = true;
+      break;
+    }
     // mdast starts some nodes after their indentation; the next parser needs it too.
     const nextStart = tree.children[index + 1].position!.start.offset!;
     const splitAt = open.lastIndexOf("\n", nextStart - 1) + 1;
@@ -334,7 +357,7 @@ function settleFromTree(open: string, tree: Root): number {
     if (crossing?.end === Number.POSITIVE_INFINITY) break;
     if (!crossing) settled = splitAt;
   }
-  return settled;
+  return { settled, hitHtml };
 }
 
 /**
@@ -357,6 +380,8 @@ export function createStreamingMarkdownSplitter(
   let activePartStart = 0;
   let head: string[] = emptyHead;
   let hasDefinitions = false;
+  let stuckAtHtml = false;
+  let htmlScanEnd = 0;
   let lastText = "";
   let lastResult: StreamingMarkdownSplit = { head: emptyHead, tail: "" };
 
@@ -365,6 +390,8 @@ export function createStreamingMarkdownSplitter(
     activePartStart = 0;
     head = emptyHead;
     hasDefinitions = false;
+    stuckAtHtml = false;
+    htmlScanEnd = 0;
   }
 
   function commitSettled(text: string, settled: number) {
@@ -394,6 +421,13 @@ export function createStreamingMarkdownSplitter(
       if (nextCompleteEnd === completeEnd) return;
       completeEnd = nextCompleteEnd;
       if (hasDefinitions) return;
+      if (stuckAtHtml) {
+        const defIdx = text.indexOf("]:", htmlScanEnd);
+        if (defIdx === -1 || defIdx >= nextCompleteEnd) {
+          htmlScanEnd = nextCompleteEnd;
+          return;
+        }
+      }
     } else {
       // Not an append: nothing settled so far is known to hold.
       reset();
@@ -402,7 +436,8 @@ export function createStreamingMarkdownSplitter(
     }
 
     const open = text.slice(boundary, nextCompleteEnd);
-    let settled = isDefaultParser ? tryFastSettle(open) : -1;
+    let settled = isDefaultParser && !stuckAtHtml ? tryFastSettle(open) : -1;
+    let hitHtml = stuckAtHtml;
     if (settled === -1) {
       const tree = activeParse(open);
       if (tree.children.some(hasDefinition)) {
@@ -410,9 +445,15 @@ export function createStreamingMarkdownSplitter(
         hasDefinitions = true;
         return;
       }
-      settled = settleFromTree(open, tree);
+      const res = settleFromTree(open, tree);
+      settled = res.settled;
+      hitHtml = res.hitHtml;
     }
     if (settled > 0) commitSettled(text, settled);
+    if (isDefaultParser && hitHtml) {
+      stuckAtHtml = true;
+      htmlScanEnd = nextCompleteEnd;
+    }
   }
 
   return (text) => {

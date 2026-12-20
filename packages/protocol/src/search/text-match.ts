@@ -423,60 +423,131 @@ export function scoreMatch(
     : { tier: matchedTier, offset: matchedOffset, spread: matchedSpread };
 }
 
-interface CompactText {
-  value: string;
-  offsets: number[];
+function isAsciiAlphaNum(code: number): boolean {
+  return (code >= 97 && code <= 122) || (code >= 48 && code <= 57) || (code >= 65 && code <= 90);
 }
 
-function compactText(value: string): CompactText {
+function compactString(value: string): string {
+  const len = value.length;
   let compact = "";
-  const offsets: number[] = [];
-  for (let index = 0; index < value.length; index += 1) {
+  let segmentStart = -1;
+  for (let index = 0; index < len; index += 1) {
     const code = value.charCodeAt(index);
-    if (
-      !((code >= 97 && code <= 122) || (code >= 48 && code <= 57) || (code >= 65 && code <= 90))
-    ) {
+    if ((code >= 97 && code <= 122) || (code >= 48 && code <= 57)) {
+      if (segmentStart === -1) segmentStart = index;
       continue;
     }
-    compact += code >= 65 && code <= 90 ? String.fromCharCode(code + 32) : value[index];
-    offsets.push(index);
+    if (segmentStart !== -1) {
+      compact += value.slice(segmentStart, index);
+      segmentStart = -1;
+    }
+    if (code >= 65 && code <= 90) {
+      compact += String.fromCharCode(code + 32);
+    }
   }
-  return { value: compact, offsets };
+  if (segmentStart !== -1) {
+    return compact === "" && segmentStart === 0 ? value : compact + value.slice(segmentStart);
+  }
+  return compact;
+}
+
+function compactOffsetToOriginal(value: string, targetCompactIndex: number): number {
+  let compactIndex = 0;
+  for (let index = 0; index < value.length; index += 1) {
+    if (!isAsciiAlphaNum(value.charCodeAt(index))) continue;
+    if (compactIndex === targetCompactIndex) return index;
+    compactIndex += 1;
+  }
+  return targetCompactIndex;
+}
+
+function matchCompactPath(
+  compactQuery: string,
+  compactFirst: string,
+  compactLast: string,
+  lowerPath: string,
+  path: string,
+): boolean {
+  const compactLen = compactQuery.length;
+  if (compactLen === 0 || path.length < compactLen) return false;
+  if (lowerPath.indexOf(compactFirst) === -1) return false;
+  if (compactLen > 1 && lowerPath.lastIndexOf(compactLast) === -1) return false;
+  const compactPath = compactString(path);
+  return compactPath.length >= compactLen && matchLower(compactQuery, compactPath, null, true);
+}
+
+function currentMatchScore(): MatchScore {
+  return matchedSpread === -1
+    ? { tier: matchedTier, offset: matchedOffset }
+    : { tier: matchedTier, offset: matchedOffset, spread: matchedSpread };
 }
 
 /** Match a query against a complete displayed path, including its separators. */
 export function scorePathMatch(query: string, path: string): MatchScore | null {
-  const direct = scoreMatch(query, path);
-  if (direct) return direct;
+  if (!query) return { tier: TIER_EXACT, offset: 0 };
+  const lowerPath = path.toLowerCase();
+  if (matchLower(query.toLowerCase(), lowerPath, null, true)) {
+    return currentMatchScore();
+  }
 
-  const compactQuery = compactText(query);
-  const compactPath = compactText(path);
-  if (!compactQuery.value || !compactPath.value) return null;
+  const compactQuery = compactString(query);
+  if (!compactQuery) return null;
+  const compactFirst = compactQuery[0];
+  const compactLast = compactQuery[compactQuery.length - 1];
+  if (!matchCompactPath(compactQuery, compactFirst, compactLast, lowerPath, path)) return null;
 
-  const compactScore = scoreMatch(compactQuery.value, compactPath.value);
-  if (!compactScore) return null;
-  return {
-    ...compactScore,
-    offset: compactPath.offsets[compactScore.offset] ?? compactScore.offset,
+  const offset = compactOffsetToOriginal(path, matchedOffset);
+  return matchedSpread === -1
+    ? { tier: matchedTier, offset }
+    : { tier: matchedTier, offset, spread: matchedSpread };
+}
+
+/** Prepare the query once when scoring many paths against a single query. */
+export function preparePathScorer(query: string): (path: string) => MatchScore | null {
+  if (!query) return () => ({ tier: TIER_EXACT, offset: 0 });
+  const lowerQuery = query.toLowerCase();
+  const compactQuery = compactString(query);
+  if (!compactQuery) {
+    return (path) => {
+      if (!matchLower(lowerQuery, path.toLowerCase(), null, true)) return null;
+      return currentMatchScore();
+    };
+  }
+  const compactFirst = compactQuery[0];
+  const compactLast = compactQuery[compactQuery.length - 1];
+  return (path) => {
+    const lowerPath = path.toLowerCase();
+    if (matchLower(lowerQuery, lowerPath, null, true)) {
+      return currentMatchScore();
+    }
+    if (!matchCompactPath(compactQuery, compactFirst, compactLast, lowerPath, path)) return null;
+    const offset = compactOffsetToOriginal(path, matchedOffset);
+    return matchedSpread === -1
+      ? { tier: matchedTier, offset }
+      : { tier: matchedTier, offset, spread: matchedSpread };
+  };
+}
+
+/** Prepare the query once when filtering many paths without ranking them. */
+export function preparePathMatcher(query: string): (path: string) => boolean {
+  if (!query) return () => true;
+  const lowerQuery = query.toLowerCase();
+  const compactQuery = compactString(query);
+  if (!compactQuery) {
+    return (path) => matchLower(lowerQuery, path.toLowerCase(), null, true);
+  }
+  const compactFirst = compactQuery[0];
+  const compactLast = compactQuery[compactQuery.length - 1];
+  return (path) => {
+    const lowerPath = path.toLowerCase();
+    if (matchLower(lowerQuery, lowerPath, null, true)) return true;
+    return matchCompactPath(compactQuery, compactFirst, compactLast, lowerPath, path);
   };
 }
 
 export interface MatchRange {
   start: number;
   length: number;
-}
-
-function mergeAdjacentRanges(indices: readonly number[]): MatchRange[] {
-  const ranges: MatchRange[] = [];
-  for (const index of indices) {
-    const last = ranges.at(-1);
-    if (last && last.start + last.length === index) {
-      last.length += 1;
-      continue;
-    }
-    ranges.push({ start: index, length: 1 });
-  }
-  return ranges;
 }
 
 function wordRangeAt(text: string, offset: number): MatchRange {
@@ -501,18 +572,22 @@ export function matchRanges(query: string, text: string, score: MatchScore): Mat
   const q = query.toLowerCase();
   if (score.tier === TIER_SUBSEQUENCE) {
     const t = text.toLowerCase();
-    const indices: number[] = [];
+    const ranges: MatchRange[] = [];
+    let last: MatchRange | null = null;
     let queryIndex = 0;
-    for (
-      let textIndex = score.offset;
-      textIndex < t.length && queryIndex < q.length;
-      textIndex += 1
-    ) {
-      if (t[textIndex] !== q[queryIndex]) continue;
-      indices.push(textIndex);
+    const tLen = t.length;
+    const qLen = q.length;
+    for (let textIndex = score.offset; textIndex < tLen && queryIndex < qLen; textIndex += 1) {
+      if (t.charCodeAt(textIndex) !== q.charCodeAt(queryIndex)) continue;
+      if (last !== null && last.start + last.length === textIndex) {
+        last.length += 1;
+      } else {
+        last = { start: textIndex, length: 1 };
+        ranges.push(last);
+      }
       queryIndex += 1;
     }
-    return mergeAdjacentRanges(indices);
+    return ranges;
   }
   return [{ start: score.offset, length: q.length }];
 }

@@ -1,6 +1,6 @@
 import path from "node:path";
 import { LRUCache } from "lru-cache";
-import { scorePathMatch, type MatchScore } from "@getpaseo/protocol/search/text-match";
+import { preparePathScorer, type MatchScore } from "@getpaseo/protocol/search/text-match";
 import { isPathInsideRoot } from "./path.js";
 import { runGitCommand } from "./run-git-command.js";
 import {
@@ -406,9 +406,13 @@ function buildSearchInput({
   });
   if (!plan) return null;
 
+  const rankQuery = (plan.isPathQuery ? plan.normalizedQuery : plan.searchTerm).toLowerCase();
+
   return {
     root,
     plan,
+    rankQuery,
+    scorePath: rankQuery ? preparePathScorer(rankQuery) : null,
     includeDirectories,
     includeFiles,
     matchMode: options.matchMode ?? "fuzzy",
@@ -450,6 +454,8 @@ async function findExactEntry(input: SearchInput): Promise<DirectorySuggestionEn
 interface SearchInput {
   root: string;
   plan: QueryPlan;
+  rankQuery: string;
+  scorePath: ((path: string) => MatchScore | null) | null;
   includeDirectories: boolean;
   includeFiles: boolean;
   matchMode: DirectorySuggestionMatchMode;
@@ -689,9 +695,9 @@ function rankSuggestion(
 function rank(entry: TraversedEntry, input: SearchInput): RankedEntry {
   const relativePath = normalizeRelativePath(input.root, entry.visiblePath);
   const lowerPath = relativePath.toLowerCase();
-  const query = getRankQuery(input);
+  const query = input.rankQuery;
   const segments = lowerPath === "." ? [] : lowerPath.split("/");
-  const pathScore = query ? scorePathMatch(query, relativePath) : null;
+  const pathScore = input.scorePath ? input.scorePath(relativePath) : null;
   const rankFields = input.plan.isPathQuery
     ? rankPathMatch(pathScore)
     : rankTextMatch({ query, lowerPath, pathFormat: input.pathFormat, pathScore, segments });
@@ -702,12 +708,6 @@ function rank(entry: TraversedEntry, input: SearchInput): RankedEntry {
     depth: relativePath === "." ? 0 : segments.length,
     basename: entry.name,
   };
-}
-
-function getRankQuery(input: SearchInput): string {
-  return (
-    input.plan.isPathQuery ? input.plan.normalizedQuery : input.plan.searchTerm
-  ).toLowerCase();
 }
 
 function rankPathMatch(pathScore: MatchScore | null): RankFields {

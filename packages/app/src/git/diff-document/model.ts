@@ -22,15 +22,8 @@ import type {
 export const FILE_HEADER_HEIGHT = 30;
 export const DIFF_BODY_BORDER_HEIGHT = 1;
 const CODE_HORIZONTAL_PADDING = 16;
-
-interface CellSource {
-  type: DiffCell["type"];
-  content: string;
-  lineNumber: number | null;
-  reviewTarget: ReviewableDiffTarget | null;
-  tokenText: readonly { text: string; style?: string | null }[];
-  sourceIdentity: DiffSourceIdentity;
-}
+const EMPTY_TOKENS: DiffTokenRun[] = Object.freeze([]) as unknown as DiffTokenRun[];
+const EMPTY_FRAGMENTS: DiffFragment[] = Object.freeze([]) as unknown as DiffFragment[];
 
 interface ReusableModelIndex {
   model: DiffDocumentModel;
@@ -229,6 +222,7 @@ function repositionReusedRow(
 }
 
 function createDiffReviewTarget(
+  keyPrefix: string,
   filePath: string,
   hunkHeader: string,
   hunkIndex: number,
@@ -241,7 +235,7 @@ function createDiffReviewTarget(
   content: string,
 ): ReviewableDiffTarget {
   return {
-    key: `${filePath}:${side}:${lineNumber}`,
+    key: keyPrefix + lineNumber,
     filePath,
     hunkHeader,
     hunkIndex,
@@ -269,8 +263,8 @@ function createUnmaterializedCell(
     type,
     content,
     lineNumber,
-    tokens: [],
-    fragments: [],
+    tokens: EMPTY_TOKENS,
+    fragments: EMPTY_FRAGMENTS,
     estimatedWrapColumns,
     reviewTarget,
     sourceIdentity: { hunkIndex, lineIndex, side },
@@ -434,6 +428,8 @@ function appendSplitFileRows(ctx: FileRowAppendContext, startTop: number): numbe
   let top = startTop;
   const hunks = ctx.file.hunks;
   const filePath = ctx.filePath;
+  const oldKeyPrefix = `${filePath}:old:`;
+  const newKeyPrefix = `${filePath}:new:`;
   const splitColumns = ctx.splitColumns;
   const pendingRemovals: DiffCell[] = [];
   const pendingAdditions: DiffCell[] = [];
@@ -495,6 +491,7 @@ function appendSplitFileRows(ctx: FileRowAppendContext, startTop: number): numbe
             oldLineNumber,
             splitColumns,
             createDiffReviewTarget(
+              oldKeyPrefix,
               filePath,
               hunkHeader,
               hunkIndex,
@@ -524,6 +521,7 @@ function appendSplitFileRows(ctx: FileRowAppendContext, startTop: number): numbe
             newLineNumber,
             splitColumns,
             createDiffReviewTarget(
+              newKeyPrefix,
               filePath,
               hunkHeader,
               hunkIndex,
@@ -558,6 +556,7 @@ function appendSplitFileRows(ctx: FileRowAppendContext, startTop: number): numbe
             oldLineNumber,
             splitColumns,
             createDiffReviewTarget(
+              oldKeyPrefix,
               filePath,
               hunkHeader,
               hunkIndex,
@@ -579,6 +578,7 @@ function appendSplitFileRows(ctx: FileRowAppendContext, startTop: number): numbe
             newLineNumber,
             splitColumns,
             createDiffReviewTarget(
+              newKeyPrefix,
               filePath,
               hunkHeader,
               hunkIndex,
@@ -609,6 +609,8 @@ function appendUnifiedFileRows(ctx: FileRowAppendContext, startTop: number): num
   let top = startTop;
   const hunks = ctx.file.hunks;
   const filePath = ctx.filePath;
+  const oldKeyPrefix = `${filePath}:old:`;
+  const newKeyPrefix = `${filePath}:new:`;
   const singleColumns = ctx.singleColumns;
 
   for (let hunkIndex = 0; hunkIndex < hunks.length; hunkIndex += 1) {
@@ -631,6 +633,7 @@ function appendUnifiedFileRows(ctx: FileRowAppendContext, startTop: number): num
         lineNumber = oldLineNumber;
         side = "old";
         reviewTarget = createDiffReviewTarget(
+          oldKeyPrefix,
           filePath,
           hunkHeader,
           hunkIndex,
@@ -647,6 +650,7 @@ function appendUnifiedFileRows(ctx: FileRowAppendContext, startTop: number): num
         newLineNo += 1;
         lineNumber = newLineNumber;
         reviewTarget = createDiffReviewTarget(
+          newKeyPrefix,
           filePath,
           hunkHeader,
           hunkIndex,
@@ -665,6 +669,7 @@ function appendUnifiedFileRows(ctx: FileRowAppendContext, startTop: number): num
         newLineNo += 1;
         lineNumber = newLineNumber;
         reviewTarget = createDiffReviewTarget(
+          newKeyPrefix,
           filePath,
           hunkHeader,
           hunkIndex,
@@ -829,19 +834,38 @@ function materializeCells(
     input.measureText.measure("M"),
     input.viewportWidth / cells.length - gutterWidth - CODE_HORIZONTAL_PADDING,
   );
-  return cells.map((cell) => {
-    if (!cell || cell.fragments.length > 0) return cell;
-    const sourceLine =
-      file.hunks[cell.sourceIdentity.hunkIndex]!.lines[cell.sourceIdentity.lineIndex]!;
-    return measureCell({
-      source: {
-        ...cell,
-        tokenText: cell.type === "header" ? [] : compactHighlightTokens(sourceLine.tokens ?? []),
-      },
-      availableWidth,
-      input,
-    });
-  }) as DiffLineRow["cells"];
+  if (cells.length === 1) {
+    const cell0 = cells[0];
+    if (cell0.fragments.length > 0) return cells;
+    return [materializeSingleCell(cell0, file, availableWidth, input)];
+  }
+  const cell0 = cells[0];
+  const cell1 = cells[1];
+  const next0 =
+    cell0 && cell0.fragments.length === 0
+      ? materializeSingleCell(cell0, file, availableWidth, input)
+      : cell0;
+  const next1 =
+    cell1 && cell1.fragments.length === 0
+      ? materializeSingleCell(cell1, file, availableWidth, input)
+      : cell1;
+  return [next0, next1];
+}
+
+function materializeSingleCell(
+  cell: DiffCell,
+  file: BuildDiffDocumentModelInput["files"][number],
+  availableWidth: number,
+  input: BuildDiffDocumentModelInput,
+): DiffCell {
+  const tokenText =
+    cell.type === "header"
+      ? []
+      : compactHighlightTokens(
+          file.hunks[cell.sourceIdentity.hunkIndex]!.lines[cell.sourceIdentity.lineIndex]!.tokens ??
+            [],
+        );
+  return measureCell(cell, tokenText, availableWidth, input);
 }
 
 function displayLineText(text: string): string {
@@ -1092,36 +1116,40 @@ function measuredFileCount(model: DiffDocumentModel): number {
   return model.files.filter((file) => hasMeasuredFileRows(model, file)).length;
 }
 
-function measureCell(input: {
-  source: CellSource;
-  availableWidth: number;
-  input: BuildDiffDocumentModelInput;
-}): DiffCell {
+function measureCell(
+  source: DiffCell,
+  tokenText: readonly { text: string; style?: string | null }[],
+  availableWidth: number,
+  input: BuildDiffDocumentModelInput,
+): DiffCell {
   const fragments = measureFragments({
-    text: input.source.content,
-    availableWidth: input.availableWidth,
-    wrapLines: input.input.wrapLines,
-    lineHeight: input.input.typography.lineHeight,
-    measureText: input.input.measureText,
+    text: source.content,
+    availableWidth,
+    wrapLines: input.wrapLines,
+    lineHeight: input.typography.lineHeight,
+    measureText: input.measureText,
   });
   return {
-    type: input.source.type,
-    content: input.source.content,
-    lineNumber: input.source.lineNumber,
-    tokens: tokenRuns(input.source, input.input.palette),
+    type: source.type,
+    content: source.content,
+    lineNumber: source.lineNumber,
+    tokens: tokenRuns(tokenText, input.palette),
     fragments,
-    reviewTarget: input.source.reviewTarget,
-    sourceIdentity: input.source.sourceIdentity,
+    reviewTarget: source.reviewTarget,
+    sourceIdentity: source.sourceIdentity,
   };
 }
 
 function tokenRuns(
-  source: CellSource,
+  tokenText: readonly { text: string; style?: string | null }[],
   palette: BuildDiffDocumentModelInput["palette"],
 ): DiffTokenRun[] {
+  const len = tokenText.length;
+  if (len === 0) return EMPTY_TOKENS;
   const runs: DiffTokenRun[] = [];
   let offset = 0;
-  for (const token of source.tokenText) {
+  for (let i = 0; i < len; i += 1) {
+    const token = tokenText[i]!;
     const end = offset + token.text.length;
     const color = token.style
       ? (palette.syntax[token.style] ?? palette.foreground)
@@ -1139,7 +1167,8 @@ export function measureFragments(input: {
   lineHeight: number;
   measureText: TextMeasurer;
 }): DiffFragment[] {
-  if (input.text.length === 0) {
+  const text = input.text;
+  if (text.length === 0) {
     return [
       {
         start: 0,
@@ -1153,32 +1182,30 @@ export function measureFragments(input: {
     ];
   }
 
-  const shaped = requiresShaping(input.text);
+  const shaped = requiresShaping(text);
+  const measureText = input.measureText;
 
-  if (!shaped && !input.measureText.measureAdvances && !input.measureText.measureWidth) {
+  if (!shaped && !measureText.measureAdvances && !measureText.measureWidth) {
     return measureAsciiAdditiveFragments(input);
   }
 
-  if (
-    input.wrapLines &&
-    !shaped &&
-    input.measureText.measureAdvances &&
-    input.measureText.measureWidth
-  ) {
-    return measureAsciiAdvancesWrappedFragments({
-      text: input.text,
-      availableWidth: input.availableWidth,
-      lineHeight: input.lineHeight,
-      measureAdvances: input.measureText.measureAdvances.bind(input.measureText),
-    });
+  if (input.wrapLines && !shaped && measureText.measureAdvances && measureText.measureWidth) {
+    return measureAsciiAdvancesWrappedFragments(
+      text,
+      input.availableWidth,
+      input.lineHeight,
+      measureText,
+    );
   }
 
-  const hasTab = input.text.includes("\t");
-  const graphemes = segmentGraphemes(input.text);
-  const displayGraphemes: string[] = [];
-  for (let i = 0; i < graphemes.length; i += 1) {
-    displayGraphemes.push(graphemes[i]!.text);
+  const hasTab = text.includes("\t");
+
+  if (!input.wrapLines && !shaped && !hasTab) {
+    return measureAsciiAdvancesSingleFragment(text, input.lineHeight, measureText);
   }
+
+  const displayGraphemes: string[] = [];
+  const graphemes = segmentGraphemes(text, displayGraphemes);
 
   if (!input.wrapLines) {
     return [
@@ -1189,20 +1216,20 @@ export function measureFragments(input: {
         graphemes.length,
         0,
         input.lineHeight,
-        input.measureText,
-        input.text,
+        measureText,
+        text,
         hasTab,
       ),
     ];
   }
 
   return measureWrappedFragments({
-    text: input.text,
+    text,
     graphemes,
     displayGraphemes,
     availableWidth: input.availableWidth,
     lineHeight: input.lineHeight,
-    measureText: input.measureText,
+    measureText,
     shaped,
     hasTab,
   });
@@ -1220,7 +1247,7 @@ function sliceDisplayGraphemes(
 
 function measureWrappedFragments(input: {
   text: string;
-  graphemes: Array<Omit<DiffGrapheme, "width">>;
+  graphemes: DiffGrapheme[];
   displayGraphemes: readonly string[];
   availableWidth: number;
   lineHeight: number;
@@ -1231,9 +1258,11 @@ function measureWrappedFragments(input: {
   const { graphemes, displayGraphemes, availableWidth, lineHeight, measureText, shaped, hasTab } =
     input;
   const fragments: DiffFragment[] = [];
-  const measureWidth =
-    measureText.measureWidth?.bind(measureText) ??
-    ((slice: readonly string[]) => advancesFor(measureText)(slice).at(-1) ?? 0);
+  const hasMeasureWidth = typeof measureText.measureWidth === "function";
+  const measureSliceWidth = (slice: readonly string[]): number =>
+    hasMeasureWidth
+      ? measureText.measureWidth!(slice)
+      : (advancesFor(measureText)(slice).at(-1) ?? 0);
   let graphemeIndex = 0;
   while (graphemeIndex < graphemes.length) {
     let low = graphemeIndex + 1;
@@ -1244,7 +1273,8 @@ function measureWrappedFragments(input: {
     let fitting = low;
     if (!shaped || high < graphemes.length) {
       while (
-        measureWidth(sliceDisplayGraphemes(displayGraphemes, graphemeIndex, high)) <= availableWidth
+        measureSliceWidth(sliceDisplayGraphemes(displayGraphemes, graphemeIndex, high)) <=
+        availableWidth
       ) {
         fitting = high;
         low = high + 1;
@@ -1254,7 +1284,9 @@ function measureWrappedFragments(input: {
     }
     while (low <= high) {
       const middle = (low + high) >>> 1;
-      const width = measureWidth(sliceDisplayGraphemes(displayGraphemes, graphemeIndex, middle));
+      const width = measureSliceWidth(
+        sliceDisplayGraphemes(displayGraphemes, graphemeIndex, middle),
+      );
       if (width <= availableWidth || middle === graphemeIndex + 1) {
         fitting = middle;
         low = middle + 1;
@@ -1452,30 +1484,71 @@ function measureAsciiAdditiveFragments(input: {
   return fragments;
 }
 
-function measureAsciiAdvancesWrappedFragments(input: {
-  text: string;
-  availableWidth: number;
-  lineHeight: number;
-  measureAdvances: (graphemes: readonly string[]) => number[];
-}): DiffFragment[] {
-  const { text, availableWidth, lineHeight, measureAdvances } = input;
+function measureAsciiAdvancesSingleFragment(
+  text: string,
+  lineHeight: number,
+  measureText: TextMeasurer,
+): DiffFragment[] {
+  const len = text.length;
+  const displayGraphemes: string[] = [];
+  for (let i = 0; i < len; i += 1) {
+    displayGraphemes.push(ASCII_CHARS[text.charCodeAt(i)]!);
+  }
+  const advances = advancesFor(measureText)(displayGraphemes);
+  const graphemes: DiffGrapheme[] = [];
+  let prev = 0;
+  for (let i = 0; i < len; i += 1) {
+    const advance = advances[i] ?? 0;
+    graphemes.push({
+      start: i,
+      end: i + 1,
+      text: displayGraphemes[i]!,
+      width: advance - prev,
+    });
+    prev = advance;
+  }
+  return [
+    {
+      start: 0,
+      end: len,
+      text,
+      width: advances.at(-1) ?? 0,
+      top: 0,
+      baseline: lineHeight * 0.78,
+      graphemes,
+    },
+  ];
+}
+
+function measureAsciiAdvancesWrappedFragments(
+  text: string,
+  availableWidth: number,
+  lineHeight: number,
+  measureText: TextMeasurer,
+): DiffFragment[] {
   const len = text.length;
   const hasTab = text.includes("\t");
   const displayGraphemes: string[] = [];
-  let column = 0;
-  for (let i = 0; i < len; i += 1) {
-    const code = text.charCodeAt(i);
-    if (code === 0x09) {
-      const spaces = TAB_SIZE - (column % TAB_SIZE);
-      displayGraphemes.push(TAB_SPACES[spaces]!);
-      column += spaces;
-    } else {
-      displayGraphemes.push(ASCII_CHARS[code]!);
-      column += 1;
+  if (!hasTab) {
+    for (let i = 0; i < len; i += 1) {
+      displayGraphemes.push(ASCII_CHARS[text.charCodeAt(i)]!);
+    }
+  } else {
+    let column = 0;
+    for (let i = 0; i < len; i += 1) {
+      const code = text.charCodeAt(i);
+      if (code === 0x09) {
+        const spaces = TAB_SIZE - (column % TAB_SIZE);
+        displayGraphemes.push(TAB_SPACES[spaces]!);
+        column += spaces;
+      } else {
+        displayGraphemes.push(ASCII_CHARS[code]!);
+        column += 1;
+      }
     }
   }
 
-  const advances = measureAdvances(displayGraphemes);
+  const advances = measureText.measureAdvances!(displayGraphemes);
   const fragments: DiffFragment[] = [];
   let currentGraphemes: DiffGrapheme[] = [];
   let fragmentStart = 0;
@@ -1534,7 +1607,7 @@ function measureAsciiAdvancesWrappedFragments(input: {
 }
 
 function createFragment(
-  graphemes: Array<Omit<DiffGrapheme, "width">>,
+  graphemes: DiffGrapheme[],
   displayGraphemes: readonly string[],
   startIndex: number,
   endIndex: number,
@@ -1544,14 +1617,22 @@ function createFragment(
   sourceText: string,
   hasTab: boolean,
 ): DiffFragment {
-  const measured = measureGraphemeSlice(
-    graphemes,
-    displayGraphemes,
-    startIndex,
-    endIndex,
-    measureText,
-  );
-  const fragmentGraphemes = measured.graphemes;
+  const count = endIndex - startIndex;
+  const sliceDisplay =
+    startIndex === 0 && endIndex === displayGraphemes.length
+      ? displayGraphemes
+      : displayGraphemes.slice(startIndex, endIndex);
+  const advances = advancesFor(measureText)(sliceDisplay);
+  const fragmentGraphemes =
+    startIndex === 0 && endIndex === graphemes.length
+      ? graphemes
+      : graphemes.slice(startIndex, endIndex);
+  let prev = 0;
+  for (let i = 0; i < count; i += 1) {
+    const advance = advances[i] ?? 0;
+    fragmentGraphemes[i]!.width = advance - prev;
+    prev = advance;
+  }
   const start = fragmentGraphemes[0]?.start ?? 0;
   const end = fragmentGraphemes.at(-1)?.end ?? start;
   const top = visualIndex * lineHeight;
@@ -1568,26 +1649,29 @@ function createFragment(
     start,
     end,
     text,
-    width: measured.width,
+    width: advances.at(-1) ?? 0,
     top,
     baseline: top + lineHeight * 0.78,
     graphemes: fragmentGraphemes,
   };
 }
 
-function segmentGraphemes(text: string): Array<Omit<DiffGrapheme, "width">> {
+function segmentGraphemes(text: string, displayGraphemes?: string[]): DiffGrapheme[] {
   const len = text.length;
-  const segments: Array<Omit<DiffGrapheme, "width">> = [];
+  const segments: DiffGrapheme[] = [];
   let column = 0;
   for (let index = 0; index < len; ) {
     const code = text.charCodeAt(index);
     if (code === 0x09) {
       const spaces = TAB_SIZE - (column % TAB_SIZE);
+      const segText = TAB_SPACES[spaces]!;
       segments.push({
         start: index,
         end: index + 1,
-        text: TAB_SPACES[spaces]!,
+        text: segText,
+        width: 0,
       });
+      if (displayGraphemes) displayGraphemes.push(segText);
       column += spaces;
       index += 1;
       continue;
@@ -1595,69 +1679,46 @@ function segmentGraphemes(text: string): Array<Omit<DiffGrapheme, "width">> {
     if (code >= 0x20 && code <= 0x7e) {
       const nextIndex = index + 1;
       if (nextIndex === len) {
+        const segText = ASCII_CHARS[code]!;
         segments.push({
           start: index,
           end: nextIndex,
-          text: ASCII_CHARS[code]!,
+          text: segText,
+          width: 0,
         });
+        if (displayGraphemes) displayGraphemes.push(segText);
         column += 1;
         index = nextIndex;
         continue;
       }
       const nextCode = text.charCodeAt(nextIndex);
       if ((nextCode >= 0x20 && nextCode <= 0x7e) || nextCode === 0x09) {
+        const segText = ASCII_CHARS[code]!;
         segments.push({
           start: index,
           end: nextIndex,
-          text: ASCII_CHARS[code]!,
+          text: segText,
+          width: 0,
         });
+        if (displayGraphemes) displayGraphemes.push(segText);
         column += 1;
         index = nextIndex;
         continue;
       }
     }
     const end = findClusterBreak(text, index);
+    const segText = text.slice(index, end);
     segments.push({
       start: index,
       end,
-      text: text.slice(index, end),
+      text: segText,
+      width: 0,
     });
+    if (displayGraphemes) displayGraphemes.push(segText);
     column += 1;
     index = end;
   }
   return segments;
-}
-
-function measureGraphemeSlice(
-  graphemes: Array<Omit<DiffGrapheme, "width">>,
-  displayGraphemes: readonly string[],
-  startIndex: number,
-  endIndex: number,
-  measureText: TextMeasurer,
-): { graphemes: DiffGrapheme[]; width: number } {
-  const count = endIndex - startIndex;
-  const sliceDisplay =
-    startIndex === 0 && endIndex === displayGraphemes.length
-      ? displayGraphemes
-      : displayGraphemes.slice(startIndex, endIndex);
-  const advances = advancesFor(measureText)(sliceDisplay);
-  const measuredGraphemes: DiffGrapheme[] = [];
-  let prev = 0;
-  for (let i = 0; i < count; i += 1) {
-    const segment = graphemes[startIndex + i]!;
-    const advance = advances[i] ?? 0;
-    measuredGraphemes.push({
-      start: segment.start,
-      end: segment.end,
-      text: segment.text,
-      width: advance - prev,
-    });
-    prev = advance;
-  }
-  return {
-    graphemes: measuredGraphemes,
-    width: advances.at(-1) ?? 0,
-  };
 }
 
 function firstGraphemeAtOrAfter(fragment: DiffFragment, offset: number): number {

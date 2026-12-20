@@ -148,47 +148,22 @@ function measureIndent(text: string, from: number): { spaces: number; offset: nu
   return measureIndentAt(text, from, text.length);
 }
 
-function matchListMarker(
-  text: string,
+function isPartialClosingFenceAt(
+  source: string,
   from: number,
-  maxIndent = Number.POSITIVE_INFINITY,
-): { markerEnd: number; contentIndent: number } | null {
-  return matchListMarkerAt(text, from, text.length, maxIndent);
-}
-
-function parseFenceOpener(
-  text: string,
-  from: number,
-  maxIndent: number,
-): { char: "`" | "~"; length: number; info: string } | null {
-  return parseFenceOpenerAt(text, from, text.length, maxIndent);
-}
-
-function isClosingFence(
-  text: string,
-  from: number,
-  maxIndent: number,
-  char: "`" | "~",
-  minLength: number,
-): boolean {
-  return isClosingFenceAt(text, from, text.length, maxIndent, char, minLength);
-}
-
-function isPartialClosingFence(
-  text: string,
-  from: number,
+  limit: number,
   maxIndent: number,
   char: "`" | "~",
   openLength: number,
 ): boolean {
-  const { spaces, offset } = measureIndent(text, from);
-  if (spaces > maxIndent || offset >= text.length || text[offset] !== char) return false;
+  const { spaces, offset } = measureIndentAt(source, from, limit);
+  if (spaces > maxIndent || offset >= limit || source[offset] !== char) return false;
   let cursor = offset;
-  while (cursor < text.length && text[cursor] === char) cursor++;
+  while (cursor < limit && source[cursor] === char) cursor++;
   const runLength = cursor - offset;
   // Once trailing whitespace or another character follows a short run, it can no longer
   // become a closing fence and must render as code immediately.
-  return cursor === text.length && runLength >= 1 && runLength < openLength;
+  return cursor === limit && runLength >= 1 && runLength < openLength;
 }
 
 function isBlankRest(text: string, from: number): boolean {
@@ -203,46 +178,47 @@ interface FenceStepState {
   lastClosedFenceLineStart: number;
 }
 
-function hasTrailingOddBackslash(text: string): boolean {
+function hasTrailingOddBackslash(text: string, end: number): boolean {
   let backslashes = 0;
-  for (let i = text.length - 1; i >= 0 && text[i] === "\\"; i--) backslashes++;
+  for (let i = end - 1; i >= 0 && text.charCodeAt(i) === 92; i--) backslashes++;
   return backslashes % 2 === 1;
 }
 
-function hasTrailingPartialDoubleDollarCloser(text: string): boolean {
-  if (!text.endsWith("$")) return false;
-  if (text.length >= 2 && text[text.length - 2] === "$") return false;
-  return !hasTrailingOddBackslash(text.slice(0, -1));
+function hasTrailingPartialDoubleDollarCloser(text: string, start: number, end: number): boolean {
+  if (end <= start || text.charCodeAt(end - 1) !== 36) return false;
+  if (end - start >= 2 && text.charCodeAt(end - 2) === 36) return false;
+  return !hasTrailingOddBackslash(text, end - 1);
 }
 
-function findSameLineBracketClose(text: string, from: number): number {
+function findSameLineBracketClose(text: string, from: number, limit: number): number {
   let j = from;
-  while (j < text.length) {
-    if (text[j] === "\\" && text[j + 1] === "]") return j + 2;
-    if (text[j] === "\\" && j + 1 < text.length) {
-      j += 2;
-      continue;
-    }
-    j++;
+  while (j < limit) {
+    const bs = text.indexOf("\\", j);
+    if (bs === -1 || bs >= limit) return -1;
+    if (bs + 1 < limit && text.charCodeAt(bs + 1) === 93) return bs + 2;
+    j = bs + 2;
   }
   return -1;
 }
 
-function findSameLineDoubleDollarClose(text: string, from: number): number {
+function findSameLineDoubleDollarClose(text: string, from: number, limit: number): number {
   let j = from;
-  while (j < text.length) {
-    if (text[j] === "\\" && j + 1 < text.length) {
-      j += 2;
+  while (j < limit) {
+    const nextDollar = text.indexOf("$", j);
+    if (nextDollar === -1 || nextDollar >= limit) return -1;
+    const nextBs = text.indexOf("\\", j);
+    if (nextBs !== -1 && nextBs < nextDollar) {
+      j = nextBs + 2;
       continue;
     }
-    if (text[j] === "$" && text[j + 1] === "$") {
-      let closeEnd = j;
-      while (closeEnd < text.length && text[closeEnd] === "$") closeEnd++;
-      if (closeEnd - j === 2) return closeEnd;
+    if (nextDollar + 1 < limit && text.charCodeAt(nextDollar + 1) === 36) {
+      let closeEnd = nextDollar;
+      while (closeEnd < limit && text.charCodeAt(closeEnd) === 36) closeEnd++;
+      if (closeEnd - nextDollar === 2) return closeEnd;
       j = closeEnd;
       continue;
     }
-    j++;
+    j = nextDollar + 1;
   }
   return -1;
 }
@@ -253,97 +229,135 @@ function openDisplayMathFromLine(
   from: number,
   openIndex: number,
   restStart: number,
+  limit: number,
   lineStart: number,
   quoteDepth: number,
   isTrailingPartialLine: boolean,
 ): OpenDisplayMath {
-  const withholdFrom = isBlankRest(text.slice(from, openIndex), 0)
-    ? lineStart
-    : lineStart + openIndex;
-  const rest = text.slice(restStart);
-  const effectiveRest =
-    kind === "\\[" && isTrailingPartialLine && hasTrailingOddBackslash(rest)
-      ? rest.slice(0, -1)
-      : rest;
+  const withholdFrom = isBlankRange(text, from, openIndex) ? lineStart : openIndex;
+  const effectiveEnd =
+    kind === "\\[" && isTrailingPartialLine && hasTrailingOddBackslash(text, limit)
+      ? limit - 1
+      : limit;
   return {
     kind,
     withholdFrom,
     quoteDepth,
-    hasContent: !isBlankRest(effectiveRest, 0),
+    hasContent: !isBlankRange(text, restStart, effectiveEnd),
   };
+}
+
+function indexOfInRange(text: string, ch: string, from: number, limit: number): number {
+  const idx = text.indexOf(ch, from);
+  return idx === -1 || idx >= limit ? -1 : idx;
+}
+
+function minTriggerIndex(a: number, b: number, c: number, limit: number): number {
+  let k = limit;
+  if (a !== -1 && a < k) k = a;
+  if (b !== -1 && b < k) k = b;
+  if (c !== -1 && c < k) k = c;
+  return k;
+}
+
+function scanDisplayMathTrigger(
+  text: string,
+  from: number,
+  k: number,
+  limit: number,
+  lineStart: number,
+  quoteDepth: number,
+  isTrailingPartialLine: boolean,
+  state: FenceStepState,
+): number {
+  const code = text.charCodeAt(k);
+  if (code === 92) {
+    if (k + 1 < limit && text.charCodeAt(k + 1) === 91) {
+      const closeEnd = findSameLineBracketClose(text, k + 2, limit);
+      if (closeEnd !== -1) return closeEnd;
+      state.openDisplayMath = openDisplayMathFromLine(
+        "\\[",
+        text,
+        from,
+        k,
+        k + 2,
+        limit,
+        lineStart,
+        quoteDepth,
+        isTrailingPartialLine,
+      );
+      return -1;
+    }
+    return k + (k + 1 < limit && isAsciiPunctuation(text[k + 1]) ? 2 : 1);
+  }
+  if (code === 96) {
+    let runEnd = k;
+    while (runEnd < limit && text.charCodeAt(runEnd) === 96) runEnd++;
+    const closePos = findMatchingBacktickRun(
+      text.slice(lineStart, limit),
+      runEnd - lineStart,
+      runEnd - k,
+    );
+    return closePos !== -1 ? lineStart + closePos + (runEnd - k) : runEnd;
+  }
+  let runEnd = k;
+  while (runEnd < limit && text.charCodeAt(runEnd) === 36) runEnd++;
+  if (runEnd - k !== 2) return runEnd;
+  const closeEnd = findSameLineDoubleDollarClose(text, runEnd, limit);
+  if (closeEnd !== -1) return closeEnd;
+  state.openDisplayMath = openDisplayMathFromLine(
+    "$$",
+    text,
+    from,
+    k,
+    runEnd,
+    limit,
+    lineStart,
+    quoteDepth,
+    isTrailingPartialLine,
+  );
+  return -1;
 }
 
 function scanLineForDisplayMath(
   text: string,
   from: number,
+  limit: number,
   lineStart: number,
   quoteDepth: number,
   isTrailingPartialLine: boolean,
   state: FenceStepState,
 ): void {
-  let k = from;
-  while (k < text.length) {
-    const ch = text[k];
-    if (ch === "\\") {
-      if (text[k + 1] === "[") {
-        const closeEnd = findSameLineBracketClose(text, k + 2);
-        if (closeEnd !== -1) {
-          k = closeEnd;
-          continue;
-        }
-        state.openDisplayMath = openDisplayMathFromLine(
-          "\\[",
-          text,
-          from,
-          k,
-          k + 2,
-          lineStart,
-          quoteDepth,
-          isTrailingPartialLine,
-        );
-        return;
-      }
-      k += k + 1 < text.length && isAsciiPunctuation(text[k + 1]) ? 2 : 1;
-      continue;
+  if (from >= limit) return;
+  let nextBs = indexOfInRange(text, "\\", from, limit);
+  let nextTick = indexOfInRange(text, "`", from, limit);
+  let nextDollar = indexOfInRange(text, "$", from, limit);
+
+  while (nextBs !== -1 || nextTick !== -1 || nextDollar !== -1) {
+    const k = minTriggerIndex(nextBs, nextTick, nextDollar, limit);
+    const nextK = scanDisplayMathTrigger(
+      text,
+      from,
+      k,
+      limit,
+      lineStart,
+      quoteDepth,
+      isTrailingPartialLine,
+      state,
+    );
+    if (nextK === -1 || nextK >= limit) return;
+    if (nextBs !== -1 && nextBs < nextK) nextBs = indexOfInRange(text, "\\", nextK, limit);
+    if (nextTick !== -1 && nextTick < nextK) nextTick = indexOfInRange(text, "`", nextK, limit);
+    if (nextDollar !== -1 && nextDollar < nextK) {
+      nextDollar = indexOfInRange(text, "$", nextK, limit);
     }
-    if (ch === "`") {
-      let runEnd = k;
-      while (runEnd < text.length && text[runEnd] === "`") runEnd++;
-      const closePos = findMatchingBacktickRun(text, runEnd, runEnd - k);
-      k = closePos !== -1 ? closePos + (runEnd - k) : runEnd;
-      continue;
-    }
-    if (ch === "$") {
-      let runEnd = k;
-      while (runEnd < text.length && text[runEnd] === "$") runEnd++;
-      if (runEnd - k === 2) {
-        const closeEnd = findSameLineDoubleDollarClose(text, runEnd);
-        if (closeEnd !== -1) {
-          k = closeEnd;
-          continue;
-        }
-        state.openDisplayMath = openDisplayMathFromLine(
-          "$$",
-          text,
-          from,
-          k,
-          runEnd,
-          lineStart,
-          quoteDepth,
-          isTrailingPartialLine,
-        );
-        return;
-      }
-      k = runEnd;
-      continue;
-    }
-    k++;
   }
 }
 
 function stepOpenDisplayMathLine(
   text: string,
   offset: number,
+  limit: number,
   lineStart: number,
   quoteDepth: number,
   isTrailingPartialLine: boolean,
@@ -356,41 +370,49 @@ function stepOpenDisplayMathLine(
   }
   const closeEnd =
     open.kind === "$$"
-      ? findSameLineDoubleDollarClose(text, offset)
-      : findSameLineBracketClose(text, offset);
+      ? findSameLineDoubleDollarClose(text, offset, limit)
+      : findSameLineBracketClose(text, offset, limit);
   if (closeEnd !== -1) {
     state.openDisplayMath = null;
     state.lastClosedFenceLineStart = lineStart;
-    scanLineForDisplayMath(text, closeEnd, lineStart, quoteDepth, isTrailingPartialLine, state);
+    scanLineForDisplayMath(
+      text,
+      closeEnd,
+      limit,
+      lineStart,
+      quoteDepth,
+      isTrailingPartialLine,
+      state,
+    );
     return true;
   }
-  const rest = text.slice(offset);
-  let effectiveRest = rest;
+  let effectiveEnd = limit;
   if (isTrailingPartialLine) {
-    if (open.kind === "$$" && hasTrailingPartialDoubleDollarCloser(rest)) {
-      effectiveRest = rest.slice(0, -1);
-    } else if (open.kind === "\\[" && hasTrailingOddBackslash(rest)) {
-      effectiveRest = rest.slice(0, -1);
+    if (open.kind === "$$" && hasTrailingPartialDoubleDollarCloser(text, offset, limit)) {
+      effectiveEnd = limit - 1;
+    } else if (open.kind === "\\[" && hasTrailingOddBackslash(text, limit)) {
+      effectiveEnd = limit - 1;
     }
   }
-  if (!isBlankRest(effectiveRest, 0)) open.hasContent = true;
+  if (!isBlankRange(text, offset, effectiveEnd)) open.hasContent = true;
   return true;
 }
 
 function stepFenceLine(
-  text: string,
+  source: string,
   lineStart: number,
+  limit: number,
   isTrailingPartialLine: boolean,
   state: FenceStepState,
 ): void {
-  const { quoteDepth, offset } = stripBlockquotes(text);
+  const { quoteDepth, offset } = stripBlockquotesAt(source, lineStart, limit);
 
   if (state.openFence !== null) {
     if (
       checkFenceContainerExit(
-        text,
-        0,
-        text.length,
+        source,
+        lineStart,
+        limit,
         state.openFence.quoteDepth,
         state.openFence.listMinIndent,
       ).exited
@@ -399,9 +421,10 @@ function stepFenceLine(
       state.lastClosedFenceLineStart = state.openFence.lastLineStart;
       state.openFence = null;
     } else if (
-      isClosingFence(
-        text,
+      isClosingFenceAt(
+        source,
         offset,
+        limit,
         state.openFence.maxCloseIndent,
         state.openFence.char,
         state.openFence.length,
@@ -415,26 +438,35 @@ function stepFenceLine(
       const partialCloser =
         isTrailingPartialLine &&
         quoteDepth === state.openFence.quoteDepth &&
-        isPartialClosingFence(
-          text,
+        isPartialClosingFenceAt(
+          source,
           offset,
+          limit,
           state.openFence.maxCloseIndent,
           state.openFence.char,
           state.openFence.length,
         );
-      if (!partialCloser && !isBlankRest(text, offset)) state.openFence.hasContent = true;
+      if (!partialCloser && !isBlankRange(source, offset, limit)) state.openFence.hasContent = true;
       return;
     }
   }
 
   if (
     state.openDisplayMath !== null &&
-    stepOpenDisplayMathLine(text, offset, lineStart, quoteDepth, isTrailingPartialLine, state)
+    stepOpenDisplayMathLine(
+      source,
+      offset,
+      limit,
+      lineStart,
+      quoteDepth,
+      isTrailingPartialLine,
+      state,
+    )
   ) {
     return;
   }
 
-  if (isBlankRest(text, offset)) {
+  if (isBlankRange(source, offset, limit)) {
     if (quoteDepth < state.listQuoteDepth) {
       state.listContentIndent = 0;
       state.listQuoteDepth = quoteDepth;
@@ -449,13 +481,13 @@ function stepFenceLine(
 
   let cursor = offset;
   let lineIndentBase = quoteDepth === state.listQuoteDepth ? state.listContentIndent : 0;
-  const { spaces: firstSpaces } = measureIndent(text, cursor);
+  const { spaces: firstSpaces } = measureIndentAt(source, cursor, limit);
   if (quoteDepth === state.listQuoteDepth && firstSpaces < state.listContentIndent) {
     state.listContentIndent = 0;
     lineIndentBase = 0;
   }
   let peeledList = false;
-  let marker = matchListMarker(text, cursor, lineIndentBase + 3);
+  let marker = matchListMarkerAt(source, cursor, limit, lineIndentBase + 3);
   while (marker) {
     const markerBase = cursor === offset ? 0 : lineIndentBase;
     const totalIndent = markerBase + marker.contentIndent;
@@ -464,10 +496,10 @@ function stepFenceLine(
     lineIndentBase = totalIndent;
     cursor = marker.markerEnd;
     peeledList = true;
-    marker = matchListMarker(text, cursor, 3);
+    marker = matchListMarkerAt(source, cursor, limit, 3);
   }
 
-  const opener = parseFenceOpener(text, cursor, peeledList ? 3 : lineIndentBase + 3);
+  const opener = parseFenceOpenerAt(source, cursor, limit, peeledList ? 3 : lineIndentBase + 3);
   if (opener) {
     state.openFence = {
       char: opener.char,
@@ -482,22 +514,44 @@ function stepFenceLine(
     return;
   }
 
-  scanLineForDisplayMath(text, offset, lineStart, quoteDepth, isTrailingPartialLine, state);
+  scanLineForDisplayMath(
+    source,
+    offset,
+    limit,
+    lineStart,
+    quoteDepth,
+    isTrailingPartialLine,
+    state,
+  );
 }
 
 function advanceFenceRange(source: string, from: number, to: number, state: FenceStepState): void {
+  const crPos = source.indexOf("\r", from);
+  const hasCr = crPos !== -1 && crPos < to;
   let start = from;
+  if (!hasCr) {
+    while (start < to) {
+      const nl = source.indexOf("\n", start);
+      if (nl === -1 || nl >= to) {
+        stepFenceLine(source, start, to, false, state);
+        return;
+      }
+      stepFenceLine(source, start, nl, false, state);
+      start = nl + 1;
+    }
+    return;
+  }
   for (let i = from; i < to; i++) {
     const ch = source.charCodeAt(i);
     if (ch === 10 || ch === 13) {
       const contentEnd = i;
       if (ch === 13 && i + 1 < to && source.charCodeAt(i + 1) === 10) i++;
-      stepFenceLine(source.slice(start, contentEnd), start, false, state);
+      stepFenceLine(source, start, contentEnd, false, state);
       start = i + 1;
     }
   }
   if (start < to) {
-    stepFenceLine(source.slice(start, to), start, false, state);
+    stepFenceLine(source, start, to, false, state);
   }
 }
 
@@ -558,7 +612,7 @@ function resolveFenceState(
   }
 
   if (completedEnd < source.length) {
-    stepFenceLine(source.slice(completedEnd), completedEnd, true, state);
+    stepFenceLine(source, completedEnd, source.length, true, state);
   }
 
   return {
@@ -1671,9 +1725,10 @@ function stabilizeOpenFence(
       const lastQ = stripBlockquotes(lastText);
       if (
         lastQ.quoteDepth === openFence.quoteDepth &&
-        (isPartialClosingFence(
+        (isPartialClosingFenceAt(
           lastText,
           lastQ.offset,
+          lastText.length,
           openFence.maxCloseIndent,
           openFence.char,
           openFence.length,
@@ -1696,10 +1751,13 @@ function stabilizeOpenDisplayMath(
     return source.slice(0, openDisplayMath.withholdFrom);
   }
   if (!endsWithNewline) {
-    if (openDisplayMath.kind === "$$" && hasTrailingPartialDoubleDollarCloser(source)) {
+    if (
+      openDisplayMath.kind === "$$" &&
+      hasTrailingPartialDoubleDollarCloser(source, 0, source.length)
+    ) {
       return source.slice(0, -1);
     }
-    if (openDisplayMath.kind === "\\[" && hasTrailingOddBackslash(source)) {
+    if (openDisplayMath.kind === "\\[" && hasTrailingOddBackslash(source, source.length)) {
       return source.slice(0, -1);
     }
   }

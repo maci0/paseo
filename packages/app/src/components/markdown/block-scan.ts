@@ -97,6 +97,40 @@ export function findLineEnd(source: string, from: number, hasCarriageReturn?: bo
   return { contentEnd: lf, nextLineStart: lf + 1 };
 }
 
+/** Zero-allocation variant of `findLineEnd` that writes results into `out`. */
+export function findLineEndInto(
+  source: string,
+  from: number,
+  out: LineEnd,
+  hasCarriageReturn?: boolean,
+): void {
+  const lf = source.indexOf("\n", from);
+  if (hasCarriageReturn === false) {
+    if (lf === -1) {
+      out.contentEnd = source.length;
+      out.nextLineStart = source.length;
+    } else {
+      out.contentEnd = lf;
+      out.nextLineStart = lf + 1;
+    }
+    return;
+  }
+  const limit = lf === -1 ? source.length : lf;
+  const cr = source.indexOf("\r", from);
+  if (cr !== -1 && cr < limit) {
+    out.contentEnd = cr;
+    out.nextLineStart = cr + 1 === lf ? lf + 1 : cr + 1;
+    return;
+  }
+  if (lf === -1) {
+    out.contentEnd = source.length;
+    out.nextLineStart = source.length;
+    return;
+  }
+  out.contentEnd = lf;
+  out.nextLineStart = lf + 1;
+}
+
 export function stripBlockquotesAt(source: string, from: number, limit: number): BlockquoteStrip {
   let offset = from;
   let quoteDepth = 0;

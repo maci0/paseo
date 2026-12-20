@@ -7,6 +7,7 @@ import {
   classifyBlockLine,
   createBlockScanState,
   findLineEnd,
+  findLineEndInto,
   isAsciiPunctuation,
   isBlankRange,
   isClosingFenceAt,
@@ -16,6 +17,7 @@ import {
   parseFenceOpenerAt,
   stripBlockquotesAt,
   type BlockScanState,
+  type LineEnd,
 } from "./block-scan";
 import { scanMarkdownMath, type MathRange } from "./math";
 
@@ -977,9 +979,11 @@ function scanHtmlRangesFast(source: string): { start: number; end: number }[] | 
   };
   const para: ParagraphState = { start: -1, end: -1, quoteDepth: 0 };
 
+  const lineEnd: LineEnd = { contentEnd: 0, nextLineStart: 0 };
   let lineStart = 0;
   while (lineStart < len) {
-    const { contentEnd, nextLineStart } = findLineEnd(source, lineStart, hasCr);
+    findLineEndInto(source, lineStart, lineEnd, hasCr);
+    const { contentEnd, nextLineStart } = lineEnd;
 
     if (fence.active && stepFenceLine(fence, source, lineStart, contentEnd, null)) {
       lineStart = nextLineStart;
@@ -1623,8 +1627,9 @@ function scanGfmTableBody(
 ): { tableEnd: number; nextLineStart: number } {
   let tableEnd = initialEnd;
   let bodyStart = startLine;
+  const bodyLine: LineEnd = { contentEnd: 0, nextLineStart: 0 };
   while (bodyStart < len) {
-    const bodyLine = findLineEnd(tableSource, bodyStart, hasCr);
+    findLineEndInto(tableSource, bodyStart, bodyLine, hasCr);
     const bodyQuotes = stripBlockquotesAt(tableSource, bodyStart, bodyLine.contentEnd);
     if (bodyQuotes.quoteDepth !== quoteDepth) break;
     if (isBlankRange(tableSource, bodyQuotes.offset, bodyLine.contentEnd)) break;
@@ -1708,9 +1713,11 @@ function scanGfmTableRangesFast(tableSource: string): { start: number; end: numb
   const len = tableSource.length;
   const fence = createFenceState();
 
+  const lineEnd: LineEnd = { contentEnd: 0, nextLineStart: 0 };
   let lineStart = 0;
   while (lineStart < len) {
-    const { contentEnd, nextLineStart } = findLineEnd(tableSource, lineStart, hasCr);
+    findLineEndInto(tableSource, lineStart, lineEnd, hasCr);
+    const { contentEnd, nextLineStart } = lineEnd;
 
     if (fence.active && stepFenceLine(fence, tableSource, lineStart, contentEnd, null)) {
       lineStart = nextLineStart;
@@ -1762,42 +1769,80 @@ function scanGfmTableRangesFast(tableSource: string): { start: number; end: numb
   return tableRanges;
 }
 
+function hasLinePrefixText(
+  source: string,
+  cursor: number,
+  offset: number,
+  prevHasPrefix: boolean,
+): boolean {
+  if (offset <= cursor) return prevHasPrefix;
+  const prevNl = source.lastIndexOf("\n", offset - 1);
+  if (prevNl >= cursor) {
+    for (let index = prevNl + 1; index < offset; index++) {
+      const code = source.charCodeAt(index);
+      if (code !== 32 && code !== 9 && code !== 13) return true;
+    }
+    return false;
+  }
+  if (prevHasPrefix) return true;
+  for (let index = cursor; index < offset; index++) {
+    const code = source.charCodeAt(index);
+    if (code !== 32 && code !== 9 && code !== 13) return true;
+  }
+  return false;
+}
+
+function nextNonWrapperPrefixState(raw: string, inCode: boolean, prevHasPrefix: boolean): boolean {
+  if (inCode || CODE_OPEN_RE.test(raw)) {
+    if (hasNonWhitespaceAfterNewline(raw)) return true;
+    return raw.includes("\n") ? false : prevHasPrefix;
+  }
+  return raw.includes("\n") ? false : prevHasPrefix;
+}
+
 function collectTableRanges(
   source: string,
   codeRanges: readonly { start: number; end: number }[],
 ): { start: number; end: number }[] {
+  if (!source.includes("|")) return [];
+  if (!source.includes("<")) return scanGfmTableRangesFast(source);
+
   let cursor = 0;
   let codeIndex = 0;
   let lineHasPrefixText = false;
-  // Advance line/code state monotonically in a single forward pass so large single-line HTML tables stay O(n)
-  // while nested leading wrappers (e.g. `<details><summary>Results</summary><div>| A | B |`) follow
-  // line breaks introduced by earlier masked tags.
-  const tableSource = source.replace(HTML, (raw, offset: number) => {
-    for (let index = cursor; index < offset; index++) {
-      const code = source.charCodeAt(index);
-      if (code === 10) lineHasPrefixText = false;
-      else if (code !== 32 && code !== 9 && code !== 13) lineHasPrefixText = true;
-    }
+  let parts: string[] | null = null;
+  let copyFrom = 0;
+  HTML.lastIndex = 0;
+
+  let match: RegExpExecArray | null;
+  while ((match = HTML.exec(source)) !== null) {
+    const raw = match[0];
+    const offset = match.index;
+    lineHasPrefixText = hasLinePrefixText(source, cursor, offset, lineHasPrefixText);
     cursor = offset + raw.length;
     while (codeIndex < codeRanges.length && codeRanges[codeIndex].end <= offset) codeIndex++;
     const inCode = codeIndex < codeRanges.length && offset >= codeRanges[codeIndex].start;
     if (!isTableWrapperTag(raw, inCode)) {
-      if (inCode || CODE_OPEN_RE.test(raw)) {
-        if (hasNonWhitespaceAfterNewline(raw)) lineHasPrefixText = true;
-        else if (raw.includes("\n")) lineHasPrefixText = false;
-      } else if (raw.includes("\n")) {
-        lineHasPrefixText = false;
-      }
-      return raw;
+      lineHasPrefixText = nextNonWrapperPrefixState(raw, inCode, lineHasPrefixText);
+      continue;
     }
     const blanked = raw.replace(NON_NEWLINE_RE, " ");
+    let replacement: string;
     if (!lineHasPrefixText && blanked.length > 0 && !blanked.endsWith("\n")) {
-      return `${blanked.slice(0, -1)}\n`;
+      replacement = `${blanked.slice(0, -1)}\n`;
+    } else {
+      if (blanked.includes("\n")) lineHasPrefixText = false;
+      replacement = blanked;
     }
-    if (blanked.includes("\n")) lineHasPrefixText = false;
-    return blanked;
-  });
-  return scanGfmTableRangesFast(tableSource);
+    if (parts === null) parts = [];
+    if (offset > copyFrom) parts.push(source.slice(copyFrom, offset));
+    parts.push(replacement);
+    copyFrom = cursor;
+  }
+
+  if (parts === null) return scanGfmTableRangesFast(source);
+  if (copyFrom < source.length) parts.push(source.slice(copyFrom));
+  return scanGfmTableRangesFast(parts.join(""));
 }
 
 function appendMergedRange(merged: MathRange[], current: MathRange): void {

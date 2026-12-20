@@ -1,4 +1,4 @@
-import { scorePathMatch } from "@getpaseo/protocol/search/text-match";
+import { preparePathMatcher } from "@getpaseo/protocol/search/text-match";
 
 export interface BuildWorkingDirectorySuggestionsInput {
   recommendedPaths: string[];
@@ -15,9 +15,11 @@ export function buildWorkingDirectorySuggestions(
     return recommended;
   }
 
-  const matchingRecommended = recommended.filter((path) =>
-    recommendedPathMatchesQuery(path, query),
-  );
+  const normalizedQuery = normalizePath(query);
+  const matchingRecommended =
+    normalizedQuery === "~" || normalizedQuery === "~/"
+      ? recommended
+      : filterRecommendedPaths(recommended, normalizedQuery);
 
   // Server paths are already ranked by the daemon. Recommended paths use the
   // same shared matcher, then keep their existing recommendation order.
@@ -38,14 +40,9 @@ function uniquePaths(paths: string[]): string[] {
   return ordered;
 }
 
-function recommendedPathMatchesQuery(path: string, query: string): boolean {
-  const candidate = normalizePath(path);
-  const normalizedQuery = normalizePath(query);
-  if (["~", "~/"].includes(normalizedQuery)) {
-    return true;
-  }
-
-  return scorePathMatch(normalizedQuery, candidate) !== null;
+function filterRecommendedPaths(recommended: string[], normalizedQuery: string): string[] {
+  const matchesPath = preparePathMatcher(normalizedQuery);
+  return recommended.filter((path) => matchesPath(normalizePath(path)));
 }
 
 function normalizePath(value: string): string {
