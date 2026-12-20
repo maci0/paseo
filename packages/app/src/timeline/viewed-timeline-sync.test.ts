@@ -2060,13 +2060,11 @@ test("multi-source visibility cache, archiving, and tab closing stay consistent 
     },
     readCursor: (agentId) => cursors.get(agentId),
     fetchPage: async (agentId) => ({
+      outcome: "applied",
       hasNewer: false,
       endCursor: { epoch: `ep-${agentId}`, seq: 10 },
     }),
-    fetchLatestTail: async (agentId) => ({
-      hasNewer: false,
-      endCursor: { epoch: `ep-${agentId}`, seq: 10 },
-    }),
+    fetchLatestTail: async () => undefined,
     onCatchUpEnded: (agentId) => {
       ended.push(agentId);
     },
