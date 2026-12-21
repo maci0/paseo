@@ -3,6 +3,7 @@ import {
   classifyBlockLine,
   createBlockScanState,
   findLineEnd,
+  findLineEndInto,
   isAsciiAlnum,
   isAsciiPunctuation,
   isClosingFenceAt,
@@ -12,6 +13,7 @@ import {
   stripBlockquotesAt,
   type BlockLine,
   type BlockScanState,
+  type LineEnd,
 } from "./block-scan";
 
 export interface MathRange {
@@ -1059,17 +1061,35 @@ function escapeTableMathPipes(body: string): string {
   return out;
 }
 
-function findUnescapedPercent(line: string): number {
-  let i = 0;
-  while (i < line.length) {
-    if (line[i] === "\\") {
+function findUnescapedPercent(line: string, start = 0, end = line.length): number {
+  let i = start;
+  while (i < end) {
+    const ch = line.charCodeAt(i);
+    if (ch === 92) {
       i += 2;
       continue;
     }
-    if (line[i] === "%") return i;
+    if (ch === 37) return i;
     i++;
   }
   return -1;
+}
+
+function stripQuotePrefixRange(
+  source: string,
+  start: number,
+  end: number,
+  quoteDepth: number,
+): number {
+  let offset = start;
+  let depth = 0;
+  while (offset < end && depth < quoteDepth) {
+    const { quoteDepth: stepDepth, offset: nextOffset } = stripBlockquotesAt(source, offset, end);
+    if (stepDepth === 0) break;
+    depth += stepDepth;
+    offset = nextOffset;
+  }
+  return offset;
 }
 
 // md4c reads `$$` math inside a paragraph, so each body line is first parsed as a Markdown line:
@@ -1077,52 +1097,70 @@ function findUnescapedPercent(line: string): number {
 // another block. TeX reads a line break as a space, so the body goes on one line. Later lines drop
 // the quote markers of the math's own container, which Markdown would have stripped.
 function normalizeDisplayMathBody(body: string, quoteDepth: number): string {
-  if (!LINE_BREAK_RE.test(body)) return body;
-  const pieces: string[] = [];
-  body.split(/\r\n|\r|\n/).forEach((line, idx) => {
-    const commentIndex = findUnescapedPercent(line);
-    const uncommented = commentIndex === -1 ? line : line.slice(0, commentIndex);
-    const piece = idx === 0 ? uncommented : stripQuotePrefixFromBody(uncommented, quoteDepth);
-    if (piece.trim()) pieces.push(piece.trim());
-  });
-  return pieces.join(" ");
+  const hasCR = body.includes("\r");
+  if (!hasCR && !body.includes("\n")) return body;
+  const len = body.length;
+  const lineEnd: LineEnd = { contentEnd: 0, nextLineStart: 0 };
+  let out = "";
+  let lineStart = 0;
+  let isFirst = true;
+  while (lineStart < len) {
+    findLineEndInto(body, lineStart, lineEnd, hasCR);
+    const commentIndex = findUnescapedPercent(body, lineStart, lineEnd.contentEnd);
+    const pieceEnd = commentIndex === -1 ? lineEnd.contentEnd : commentIndex;
+    const pieceStart =
+      isFirst || quoteDepth === 0
+        ? lineStart
+        : stripQuotePrefixRange(body, lineStart, pieceEnd, quoteDepth);
+    if (pieceStart < pieceEnd) {
+      const trimmed = body.slice(pieceStart, pieceEnd).trim();
+      if (trimmed) out = out ? `${out} ${trimmed}` : trimmed;
+    }
+    if (lineEnd.nextLineStart >= len) break;
+    lineStart = lineEnd.nextLineStart;
+    isFirst = false;
+  }
+  return out;
 }
 
 function stripQuotePrefixFromBody(body: string, quoteDepth: number): string {
   if (quoteDepth === 0) return body;
-  return body
-    .replace(/\r\n|\r/g, "\n")
-    .split("\n")
-    .map((line) => {
-      let offset = 0;
-      let depth = 0;
-      while (offset < line.length && depth < quoteDepth) {
-        const { quoteDepth: stepDepth, offset: nextOffset } = stripBlockquotesAt(
-          line,
-          offset,
-          line.length,
-        );
-        if (stepDepth === 0) break;
-        depth += stepDepth;
-        offset = nextOffset;
-      }
-      return line.slice(offset);
-    })
-    .join("\n");
+  const hasCR = body.includes("\r");
+  const len = body.length;
+  const lineEnd: LineEnd = { contentEnd: 0, nextLineStart: 0 };
+  let out = "";
+  let lineStart = 0;
+  for (;;) {
+    findLineEndInto(body, lineStart, lineEnd, hasCR);
+    const offset = stripQuotePrefixRange(body, lineStart, lineEnd.contentEnd, quoteDepth);
+    out += (lineStart > 0 ? "\n" : "") + body.slice(offset, lineEnd.contentEnd);
+    if (lineEnd.nextLineStart >= len) {
+      if (lineEnd.contentEnd < len) out += "\n";
+      break;
+    }
+    lineStart = lineEnd.nextLineStart;
+  }
+  return out;
 }
 
-function stripLeadingSpaces(line: string, maxSpaces: number): string {
-  if (maxSpaces <= 0) return line;
+function stripLeadingSpacesSlice(
+  source: string,
+  start: number,
+  end: number,
+  maxSpaces: number,
+): { start: number; prefix: string } {
+  if (maxSpaces <= 0) return { start, prefix: "" };
   let removed = 0;
-  let offset = 0;
-  while (offset < line.length && removed < maxSpaces) {
-    if (line[offset] === " ") {
+  let offset = start;
+  while (offset < end && removed < maxSpaces) {
+    const ch = source.charCodeAt(offset);
+    if (ch === 32) {
       removed++;
       offset++;
-    } else if (line[offset] === "\t") {
+    } else if (ch === 9) {
       const tabWidth = 4 - (removed % 4);
       if (removed + tabWidth > maxSpaces) {
-        return " ".repeat(removed + tabWidth - maxSpaces) + line.slice(offset + 1);
+        return { start: offset + 1, prefix: " ".repeat(removed + tabWidth - maxSpaces) };
       }
       removed += tabWidth;
       offset++;
@@ -1130,23 +1168,64 @@ function stripLeadingSpaces(line: string, maxSpaces: number): string {
       break;
     }
   }
-  return line.slice(offset);
-}
-
-function stripIndentFromBody(body: string, maxSpaces: number): string {
-  if (maxSpaces <= 0) return body;
-  return body
-    .replace(/\r\n|\r/g, "\n")
-    .split("\n")
-    .map((line) => stripLeadingSpaces(line, maxSpaces))
-    .join("\n");
+  return { start: offset, prefix: "" };
 }
 
 function formatFencedDisplayMath(body: string, opener: FenceLine): string {
-  const unquoted = stripQuotePrefixFromBody(body, opener.quoteDepth);
-  const unindented = stripIndentFromBody(unquoted, opener.contentStripIndent);
-  const trimmed = unindented.replace(/^\n+|\n+$/g, "");
-  const adapted = normalizeDisplayMathBody(escapeInternalDollars(trimmed), 0);
+  const quoteDepth = opener.quoteDepth;
+  const maxSpaces = opener.contentStripIndent;
+  const hasCR = body.includes("\r");
+  const len = body.length;
+  const lineEnd: LineEnd = { contentEnd: 0, nextLineStart: 0 };
+  let lineStart = 0;
+  let started = false;
+  let multiLine = false;
+  let singleLine = "";
+  let out = "";
+
+  const appendNormalized = (raw: string) => {
+    const commentIndex = findUnescapedPercent(raw);
+    const uncommented = commentIndex === -1 ? raw : raw.slice(0, commentIndex);
+    const piece = uncommented.trim();
+    if (piece) out = out ? `${out} ${piece}` : piece;
+  };
+
+  for (;;) {
+    findLineEndInto(body, lineStart, lineEnd, hasCR);
+    const unquotedStart =
+      quoteDepth > 0
+        ? stripQuotePrefixRange(body, lineStart, lineEnd.contentEnd, quoteDepth)
+        : lineStart;
+    const { start: strippedStart, prefix } = stripLeadingSpacesSlice(
+      body,
+      unquotedStart,
+      lineEnd.contentEnd,
+      maxSpaces,
+    );
+    const isEmpty = prefix.length === 0 && strippedStart >= lineEnd.contentEnd;
+    if (!isEmpty) {
+      const line =
+        prefix.length > 0
+          ? prefix + body.slice(strippedStart, lineEnd.contentEnd)
+          : body.slice(strippedStart, lineEnd.contentEnd);
+      if (!started) {
+        started = true;
+        singleLine = line;
+      } else {
+        if (!multiLine) {
+          multiLine = true;
+          appendNormalized(singleLine);
+          singleLine = "";
+        }
+        appendNormalized(line);
+      }
+    }
+    if (lineEnd.nextLineStart >= len) break;
+    lineStart = lineEnd.nextLineStart;
+  }
+
+  if (!started) return `${opener.firstLinePrefix}$$$$`;
+  const adapted = multiLine ? escapeInternalDollars(out) : escapeInternalDollars(singleLine);
   return `${opener.firstLinePrefix}$$${adapted}$$`;
 }
 

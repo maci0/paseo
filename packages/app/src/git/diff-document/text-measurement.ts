@@ -202,6 +202,46 @@ export function createChunkedWidthMeasurer(
   };
 }
 
+export interface UnshapedAsciiAdvanceCache {
+  ascii: Float64Array;
+  fallbackWidths: Map<string, number>;
+  measure: (text: string) => number;
+}
+
+const unshapedAsciiAdvanceCaches = new WeakMap<
+  (graphemes: readonly string[]) => number[],
+  UnshapedAsciiAdvanceCache
+>();
+
+/** Internal fast-path cache for functions returned by `createMeasuredAdvances`. */
+export function getUnshapedAsciiAdvanceCache(
+  measureAdvances: (graphemes: readonly string[]) => number[],
+): UnshapedAsciiAdvanceCache | undefined {
+  return unshapedAsciiAdvanceCaches.get(measureAdvances);
+}
+
+/**
+ * Matches `chunkEnd` for an unshaped ASCII string where `requiresShaping(text)`
+ * is already `false`. Tabs expand to ASCII spaces, which always split cleanly.
+ */
+export function asciiChunkEnd(text: string, start: number): number {
+  const len = text.length;
+  const limit = start + SHAPED_RUN_LIMIT;
+  if (limit >= len) return len;
+  const floor = Math.max(start + 1, limit - BOUNDARY_SEARCH_LIMIT);
+  for (let end = limit; end > floor; end -= 1) {
+    const prevCode = text.charCodeAt(end - 1);
+    const nextCode = text.charCodeAt(end);
+    if (
+      (prevCode === 0x09 || CLEAN_SPLIT_ASCII[prevCode] === 1) &&
+      (nextCode === 0x09 || CLEAN_SPLIT_ASCII[nextCode] === 1)
+    ) {
+      return end;
+    }
+  }
+  return limit;
+}
+
 /**
  * Advance measurement for a backend that can only measure a whole string, which
  * is every backend except a native paragraph shaper.
@@ -213,7 +253,7 @@ export function createMeasuredAdvances(
   ascii.fill(Number.NaN);
   const fallbackWidths = new Map<string, number>();
 
-  return (graphemes) => {
+  const measureAdvances = (graphemes: readonly string[]): number[] => {
     const len = graphemes.length;
     if (len === 0) return [];
     const result = allocNumbers(len);
@@ -254,6 +294,8 @@ export function createMeasuredAdvances(
     }
     return result;
   };
+  unshapedAsciiAdvanceCaches.set(measureAdvances, { ascii, fallbackWidths, measure });
+  return measureAdvances;
 }
 
 const measurerAdvances = new WeakMap<TextMeasurer, (graphemes: readonly string[]) => number[]>();

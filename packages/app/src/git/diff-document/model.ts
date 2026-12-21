@@ -3,7 +3,13 @@ import { findClusterBreak } from "@marijn/find-cluster-break";
 import type { ReviewableDiffTarget } from "@/utils/diff-layout";
 import { compactHighlightTokens } from "@/utils/diff-rendering";
 import { getInlineReviewThreadState, getSplitInlineReviewThreadState } from "@/review/geometry";
-import { advancesFor, requiresShaping } from "./text-measurement";
+import {
+  advancesFor,
+  asciiChunkEnd,
+  getUnshapedAsciiAdvanceCache,
+  requiresShaping,
+  type UnshapedAsciiAdvanceCache,
+} from "./text-measurement";
 import type {
   BuildDiffDocumentModelInput,
   DiffCell,
@@ -1520,6 +1526,121 @@ function measureAsciiAdvancesSingleFragment(
   ];
 }
 
+function measureCachedTabWidth(
+  asciiCache: UnshapedAsciiAdvanceCache,
+  charText: string,
+  spaces: number,
+): number {
+  if (spaces === 1) {
+    let width = asciiCache.ascii[0x20]!;
+    if (width !== width) {
+      width = asciiCache.measure(charText);
+      asciiCache.ascii[0x20] = width;
+    }
+    return width;
+  }
+  let cached = asciiCache.fallbackWidths.get(charText);
+  if (cached === undefined) {
+    cached = asciiCache.measure(charText);
+    asciiCache.fallbackWidths.set(charText, cached);
+  }
+  return cached;
+}
+
+function measureAsciiCachedWrappedFragments(
+  text: string,
+  availableWidth: number,
+  lineHeight: number,
+  hasTab: boolean,
+  asciiCache: UnshapedAsciiAdvanceCache,
+): DiffFragment[] {
+  const len = text.length;
+  const { ascii, measure } = asciiCache;
+  const fragments: DiffFragment[] = [];
+  let currentGraphemes: DiffGrapheme[] = [];
+  let fragmentStart = 0;
+  let fragmentWidth = 0;
+  let fragmentText = "";
+  let column = 0;
+  let base = 0;
+  let chunkAdvance = 0;
+  let prevAdvance = 0;
+  let chunkEndIndex = 0;
+
+  for (let i = 0; i < len; i += 1) {
+    if (i === chunkEndIndex) {
+      if (i > 0) base = prevAdvance;
+      chunkAdvance = 0;
+      chunkEndIndex = asciiChunkEnd(text, i);
+    }
+
+    const code = text.charCodeAt(i);
+    let charText: string;
+    let rawWidth: number;
+    if (hasTab && code === 0x09) {
+      const spaces = TAB_SIZE - (column % TAB_SIZE);
+      charText = TAB_SPACES[spaces]!;
+      column += spaces;
+      rawWidth = measureCachedTabWidth(asciiCache, charText, spaces);
+    } else {
+      charText = ASCII_CHARS[code]!;
+      rawWidth = ascii[code]!;
+      if (rawWidth !== rawWidth) {
+        rawWidth = measure(charText);
+        ascii[code] = rawWidth;
+      }
+      column += 1;
+    }
+
+    chunkAdvance += rawWidth;
+    const advance = base + chunkAdvance;
+    const charWidth = advance - prevAdvance;
+    prevAdvance = advance;
+
+    if (currentGraphemes.length > 0 && fragmentWidth + charWidth > availableWidth) {
+      const top = fragments.length * lineHeight;
+      fragments.push({
+        start: fragmentStart,
+        end: i,
+        text: hasTab ? fragmentText : text.slice(fragmentStart, i),
+        width: fragmentWidth,
+        top,
+        baseline: top + lineHeight * 0.78,
+        graphemes: currentGraphemes,
+      });
+      currentGraphemes = [];
+      fragmentStart = i;
+      fragmentWidth = 0;
+      fragmentText = "";
+    }
+
+    const nextWidth = fragmentWidth + charWidth;
+    currentGraphemes.push({
+      start: i,
+      end: i + 1,
+      text: charText,
+      width: nextWidth - fragmentWidth,
+    });
+    fragmentWidth = nextWidth;
+    if (hasTab) fragmentText += charText;
+  }
+
+  if (currentGraphemes.length > 0) {
+    const top = fragments.length * lineHeight;
+    fragments.push({
+      start: fragmentStart,
+      end: len,
+      text: hasTab ? fragmentText : text.slice(fragmentStart, len),
+      width: fragmentWidth,
+      top,
+      baseline: top + lineHeight * 0.78,
+      graphemes: currentGraphemes,
+    });
+  }
+
+  return fragments;
+}
+
 function measureAsciiAdvancesWrappedFragments(
   text: string,
   availableWidth: number,
@@ -1528,6 +1649,11 @@ function measureAsciiAdvancesWrappedFragments(
 ): DiffFragment[] {
   const len = text.length;
   const hasTab = text.includes("\t");
+  const asciiCache = getUnshapedAsciiAdvanceCache(measureText.measureAdvances!);
+  if (asciiCache) {
+    return measureAsciiCachedWrappedFragments(text, availableWidth, lineHeight, hasTab, asciiCache);
+  }
+
   const displayGraphemes: string[] = [];
   if (!hasTab) {
     for (let i = 0; i < len; i += 1) {

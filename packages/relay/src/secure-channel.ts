@@ -249,7 +249,9 @@ class ClientSecureChannel implements SecureChannel {
   private state: "handshaking" | "open" | "closed" = "handshaking";
   private closeNotified = false;
   private inner: InnerChannel | null = null;
-  private pendingSends: Array<string | ArrayBuffer> = [];
+  private pendingSends: Array<string | ArrayBuffer | undefined> = [];
+  private pendingSendsHead = 0;
+  private pendingSendsCount = 0;
   private readonly onOpenCallbacks: Array<() => void> = [];
   private readonly onCloseCallbacks: Array<() => void> = [];
   private handshake: ClientHandshakeState | null;
@@ -335,10 +337,19 @@ class ClientSecureChannel implements SecureChannel {
     this.events.onopen?.();
     for (const cb of this.onOpenCallbacks) cb();
     const pending = this.pendingSends;
+    const head = this.pendingSendsHead;
+    const count = this.pendingSendsCount;
     this.pendingSends = [];
+    this.pendingSendsHead = 0;
+    this.pendingSendsCount = 0;
     void (async () => {
       try {
-        for (const item of pending) await inner.send(item);
+        for (let i = 0; i < count; i += 1) {
+          const idx = (head + i) % pending.length;
+          const item = pending[idx]!;
+          pending[idx] = undefined;
+          await inner.send(item);
+        }
       } catch (error) {
         const err = error instanceof Error ? error : new Error(String(error));
         this.events.onerror?.(err);
@@ -373,8 +384,13 @@ class ClientSecureChannel implements SecureChannel {
 
   async send(data: string | ArrayBuffer): Promise<void> {
     if (this.state === "handshaking") {
-      if (this.pendingSends.length >= MAX_PENDING_SENDS) this.pendingSends.shift();
-      this.pendingSends.push(data);
+      if (this.pendingSendsCount >= MAX_PENDING_SENDS) {
+        this.pendingSends[this.pendingSendsHead] = data;
+        this.pendingSendsHead = (this.pendingSendsHead + 1) % MAX_PENDING_SENDS;
+      } else {
+        this.pendingSends.push(data);
+        this.pendingSendsCount += 1;
+      }
       return;
     }
     if (this.state !== "open" || !this.inner) throw new Error("Channel not open");

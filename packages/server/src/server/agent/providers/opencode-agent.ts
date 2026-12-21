@@ -769,17 +769,99 @@ function readOpenCodeMcpOperationError(data: unknown, name: string): unknown {
   return entry.error ?? `OpenCode reported MCP server '${name}' failed`;
 }
 
+function isJsonOmittedValue(value: unknown): boolean {
+  return value === undefined || typeof value === "function" || typeof value === "symbol";
+}
+
+function nextJsonKeyIndex(obj: Record<string, unknown>, keys: string[], start: number): number {
+  let index = start;
+  while (index < keys.length && isJsonOmittedValue(obj[keys[index]])) {
+    index += 1;
+  }
+  return index;
+}
+
+function jsonArraysEqual(left: readonly unknown[], right: readonly unknown[]): boolean {
+  if (left.length !== right.length) {
+    return false;
+  }
+  for (let i = 0; i < left.length; i += 1) {
+    const l = left[i];
+    const r = right[i];
+    // In JSON.stringify, undefined/function/symbol array elements serialize as null.
+    const lNull = l === null || isJsonOmittedValue(l);
+    const rNull = r === null || isJsonOmittedValue(r);
+    if (lNull || rNull) {
+      if (lNull !== rNull) return false;
+      continue;
+    }
+    if (!jsonValuesEqual(l, r)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function jsonObjectsEqual(left: Record<string, unknown>, right: Record<string, unknown>): boolean {
+  const leftKeys = Object.keys(left);
+  const rightKeys = Object.keys(right);
+  let i = 0;
+  let j = 0;
+  while (true) {
+    i = nextJsonKeyIndex(left, leftKeys, i);
+    j = nextJsonKeyIndex(right, rightKeys, j);
+    if (i === leftKeys.length || j === rightKeys.length) {
+      return i === leftKeys.length && j === rightKeys.length;
+    }
+    const key = leftKeys[i];
+    if (key !== rightKeys[j] || !jsonValuesEqual(left[key], right[key])) {
+      return false;
+    }
+    i += 1;
+    j += 1;
+  }
+}
+
+function isJsonNullValue(value: unknown): boolean {
+  return value === null || (typeof value === "number" && !Number.isFinite(value));
+}
+
+function jsonValuesEqual(left: unknown, right: unknown): boolean {
+  if (Object.is(left, right)) {
+    return true;
+  }
+  if (isJsonNullValue(left) || isJsonNullValue(right)) {
+    return isJsonNullValue(left) && isJsonNullValue(right);
+  }
+  if (
+    (typeof left === "object" && typeof (left as { toJSON?: unknown }).toJSON === "function") ||
+    (typeof right === "object" && typeof (right as { toJSON?: unknown }).toJSON === "function")
+  ) {
+    return JSON.stringify(left) === JSON.stringify(right);
+  }
+  if (typeof left !== "object" || typeof right !== "object") {
+    return typeof left === "number" && typeof right === "number" && left === 0 && right === 0;
+  }
+  const leftIsArray = Array.isArray(left);
+  if (leftIsArray !== Array.isArray(right)) {
+    return false;
+  }
+  return leftIsArray
+    ? jsonArraysEqual(left, right as readonly unknown[])
+    : jsonObjectsEqual(left as Record<string, unknown>, right as Record<string, unknown>);
+}
+
 function matchesHydratedFingerprint(
-  fingerprints: Map<string, string> | undefined,
+  fingerprints: Map<string, unknown> | undefined,
   id: string,
   value: unknown,
 ): boolean {
-  const hydratedFingerprint = fingerprints?.get(id);
-  if (!hydratedFingerprint) {
+  if (!fingerprints?.has(id)) {
     return false;
   }
-  fingerprints?.delete(id);
-  return hydratedFingerprint === JSON.stringify(value);
+  const hydratedValue = fingerprints.get(id);
+  fingerprints.delete(id);
+  return jsonValuesEqual(hydratedValue, value);
 }
 
 // `null` = no explicit mode. The `agent` field is then omitted from OpenCode
@@ -2310,8 +2392,8 @@ export interface OpenCodeEventTranslationState {
   emittedStructuredMessageIds: Set<string>;
   compactionSummaryMessageIds: Set<string>;
   emittedCompactionPartIds: Set<string>;
-  hydratedMessageFingerprints?: Map<string, string>;
-  hydratedPartFingerprints?: Map<string, string>;
+  hydratedMessageFingerprints?: Map<string, unknown>;
+  hydratedPartFingerprints?: Map<string, unknown>;
   suppressAssistantMessagesUntilIdle?: { active: boolean };
   partTypes: Map<string, string>;
   subAgentsByCallId?: Map<string, OpenCodeSubAgentActivityState>;
@@ -4695,10 +4777,10 @@ class OpenCodeAgentSession implements AgentSession {
     if (latestReplayedMessage) {
       translationState.hydratedMessageFingerprints?.set(
         latestReplayedMessage.info.id,
-        JSON.stringify(latestReplayedMessage.info),
+        latestReplayedMessage.info,
       );
       for (const part of latestReplayedMessage.parts) {
-        translationState.hydratedPartFingerprints?.set(part.id, JSON.stringify(part));
+        translationState.hydratedPartFingerprints?.set(part.id, part);
       }
     }
     this.emitHydratedChildPresentation(child, messages);

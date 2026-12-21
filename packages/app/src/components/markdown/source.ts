@@ -150,23 +150,37 @@ export type MarkdownDestinations = "host" | "https";
 
 const INLINE_CODE_PATTERN_CACHE_MAX = 128;
 const inlineCodePatterns = new Map<string, RegExp>();
+const inlineCodePatternKeys = new WeakMap<ReadonlySet<string>, { size: number; key: string }>();
 const EMPTY_INLINE_CODE_PATTERN = /^(?:https?:\/\/[^\s<>]+)$/;
 
 function inlineCodePattern(inlineCodePaths: ReadonlySet<string>): RegExp {
   if (inlineCodePaths.size === 0) return EMPTY_INLINE_CODE_PATTERN;
   // Sorted join: same path set from a growing streaming source hits one entry.
-  const key = [...inlineCodePaths].sort().join("\u0000");
-  let pattern = inlineCodePatterns.get(key);
-  if (!pattern) {
-    const alternatives = key
-      .split("\u0000")
-      .map((path) => path.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
-    pattern = new RegExp(String.raw`^(?:https?://[^\s<>]+|${alternatives.join("|")})$`);
-    if (inlineCodePatterns.size >= INLINE_CODE_PATTERN_CACHE_MAX) {
-      inlineCodePatterns.clear();
-    }
-    inlineCodePatterns.set(key, pattern);
+  const cachedKey = inlineCodePatternKeys.get(inlineCodePaths);
+  let key: string;
+  let sortedPaths: string[] | undefined;
+  if (cachedKey && cachedKey.size === inlineCodePaths.size) {
+    key = cachedKey.key;
+  } else {
+    sortedPaths = [...inlineCodePaths].sort();
+    key = sortedPaths.join("\u0000");
+    inlineCodePatternKeys.set(inlineCodePaths, { size: inlineCodePaths.size, key });
   }
+  let pattern = inlineCodePatterns.get(key);
+  if (pattern) {
+    // Refresh insertion order for O(1) LRU eviction.
+    inlineCodePatterns.delete(key);
+    inlineCodePatterns.set(key, pattern);
+    return pattern;
+  }
+  const paths = sortedPaths ?? key.split("\u0000");
+  const alternatives = paths.map((path) => path.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  pattern = new RegExp(String.raw`^(?:https?://[^\s<>]+|${alternatives.join("|")})$`);
+  if (inlineCodePatterns.size >= INLINE_CODE_PATTERN_CACHE_MAX) {
+    const oldestKey = inlineCodePatterns.keys().next().value;
+    if (oldestKey !== undefined) inlineCodePatterns.delete(oldestKey);
+  }
+  inlineCodePatterns.set(key, pattern);
   return pattern;
 }
 
@@ -2241,6 +2255,7 @@ export function prepareMarkdownSource(
     // MD4C's always-enabled spoiler extension otherwise consumes adjacent cell
     // delimiters. Spaces keep empty GFM cells empty without producing spoilers.
     const row = source.slice(start, end);
+    if (!row.includes("||")) return;
     for (const match of row.matchAll(/(?<!\\)\|(?=\|)/g)) {
       if (isInMath(start + match.index)) continue;
       edits.push({ start: start + match.index + 1, end: start + match.index + 1, text: " " });
@@ -2248,6 +2263,7 @@ export function prepareMarkdownSource(
   }
   function adaptTextNode(start: number, end: number, inTableCell: boolean) {
     const slice = source.slice(start, end);
+    if (!slice.includes("&") && !slice.includes("||")) return;
     const text = slice.replace(
       /(?<!\\)(?:((?:&(?:#(?:[xX][\da-fA-F]+|\d+)|[a-zA-Z][a-zA-Z\d]+);)+)|\|\|)/g,
       (match, entities: string | undefined, offset: number) => {

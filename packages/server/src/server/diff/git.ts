@@ -518,12 +518,18 @@ interface BoundedRenamePairing {
 
 const pendingBoundedRenames = new Map<string, Promise<BoundedRenamePairing | null>>();
 
+function encodeKeyPart(value: string | null | undefined): string {
+  if (value === null) return "N";
+  if (value === undefined) return "U";
+  return `S${value.length}:${value}`;
+}
+
 function readBoundedRenamePairing(
   compare: Compare,
   parent: string,
   head: string,
 ): Promise<BoundedRenamePairing | null> {
-  const key = JSON.stringify([compare.cwd, parent, head]);
+  const key = `${encodeKeyPart(compare.cwd)}\0${encodeKeyPart(parent)}\0${encodeKeyPart(head)}`;
   const existing = pendingBoundedRenames.get(key);
   if (existing) return existing;
   const pending = computeBoundedRenamePairing(compare, parent, head).finally(() => {
@@ -879,10 +885,10 @@ async function readComparisonInputs(
     if (compare.head.kind === "worktree") {
       const input = worktreeInputs.get(file.entry.path);
       if (!input) throw new Error(`Missing worktree identity for ${file.entry.path}`);
-      file.identity = JSON.stringify([input.oldMode, input.oldBlob, identity, oldIdentity]);
+      file.identity = `${encodeKeyPart(input.oldMode)}\0${encodeKeyPart(input.oldBlob)}\0${encodeKeyPart(identity)}\0${encodeKeyPart(oldIdentity)}`;
       continue;
     }
-    file.identity += JSON.stringify([identity, oldIdentity]);
+    file.identity += `\0${encodeKeyPart(identity)}\0${encodeKeyPart(oldIdentity)}`;
   }
   return gitInputs;
 }

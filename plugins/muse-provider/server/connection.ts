@@ -1,11 +1,80 @@
 import type { ProviderLaunch } from "@getpaseo/plugin/server/provider";
 import { spawnProcess, terminateProcess } from "@getpaseo/plugin/server";
 import { randomBytes } from "node:crypto";
-import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import { MuseError, classifyExit } from "./errors.js";
-import { frameSchema, initializedSchema, fingerprint } from "./wire.js";
+import { initializedSchema, fingerprint } from "./wire.js";
+
+export interface WireFrame {
+  jsonrpc: "2.0";
+  id?: string | number | null;
+  method?: string;
+  params?: unknown;
+  result?: unknown;
+  error?: {
+    code: number;
+    message: string;
+    data?: { kind?: string; reason?: string; [key: string]: unknown };
+  };
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Validate a decoded JSON-RPC frame without Zod allocation overhead on the streaming hot path.
+ * Preserves `frameSchema` semantics: rejects non-objects, bad `jsonrpc`, invalid `id`/`method`,
+ * and malformed `error` / `error.data` shapes while passing through unknown fields on `error.data`.
+ */
+function validateFrameError(error: unknown): void {
+  if (!isPlainRecord(error)) {
+    throw new Error("Invalid MSP frame error");
+  }
+  if (typeof error.code !== "number" || !Number.isFinite(error.code)) {
+    throw new Error("Invalid MSP frame error code");
+  }
+  if (typeof error.message !== "string") {
+    throw new Error("Invalid MSP frame error message");
+  }
+  const { data } = error;
+  if (data === undefined) return;
+  if (!isPlainRecord(data)) {
+    throw new Error("Invalid MSP frame error data");
+  }
+  if (data.kind !== undefined && typeof data.kind !== "string") {
+    throw new Error("Invalid MSP frame error data.kind");
+  }
+  if (data.reason !== undefined && typeof data.reason !== "string") {
+    throw new Error("Invalid MSP frame error data.reason");
+  }
+}
+
+export function parseFrame(raw: unknown): WireFrame {
+  if (!isPlainRecord(raw)) {
+    throw new Error("Expected MSP frame object");
+  }
+  if (raw.jsonrpc !== "2.0") {
+    throw new Error('Expected jsonrpc "2.0"');
+  }
+  const { id, method, error } = raw;
+  if (
+    id !== undefined &&
+    id !== null &&
+    typeof id !== "string" &&
+    (typeof id !== "number" || !Number.isFinite(id))
+  ) {
+    throw new Error("Invalid MSP frame id");
+  }
+  if (method !== undefined && typeof method !== "string") {
+    throw new Error("Invalid MSP frame method");
+  }
+  if (error !== undefined) {
+    validateFrameError(error);
+  }
+  return raw as unknown as WireFrame;
+}
 
 export function commandId(): string {
   const bytes = randomBytes(16);
@@ -64,23 +133,72 @@ export class MspConnection {
     this.child.stderr.on("data", (chunk: string) => {
       this.stderr = (this.stderr + chunk).slice(-8192);
     });
-    const lines = createInterface({ input: this.child.stdout });
-    lines.on("line", (line) => {
+    let closed = false;
+    let pending: Buffer[] = [];
+    const onLine = (line: string): void => {
+      if (closed) return;
       try {
-        this.receive(frameSchema.parse(JSON.parse(line)));
+        this.receive(parseFrame(JSON.parse(line)));
       } catch (error) {
+        closed = true;
+        pending = [];
         const message = error instanceof Error ? error.message : String(error);
         this.fail(new MuseError("invalidFrame", `Invalid MSP frame: ${message}`));
         void this.close().catch(() => {});
       }
-    });
+    };
+    const onData = (chunk: Buffer | string): void => {
+      if (closed) return;
+      const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
+      let start = 0;
+      for (;;) {
+        const nl = buf.indexOf(0x0a, start);
+        if (nl === -1) {
+          if (start < buf.length) pending.push(start === 0 ? buf : buf.subarray(start));
+          return;
+        }
+        let line: string;
+        if (pending.length === 0) {
+          const end = nl > start && buf[nl - 1] === 0x0d ? nl - 1 : nl;
+          line = buf.toString("utf8", start, end);
+        } else {
+          if (nl > start) pending.push(buf.subarray(start, nl));
+          const merged = pending.length === 1 ? pending[0]! : Buffer.concat(pending);
+          pending = [];
+          const end =
+            merged.length > 0 && merged[merged.length - 1] === 0x0d
+              ? merged.length - 1
+              : merged.length;
+          line = merged.toString("utf8", 0, end);
+        }
+        start = nl + 1;
+        onLine(line);
+        if (closed) return;
+      }
+    };
+    const onEnd = (): void => {
+      if (closed || pending.length === 0) return;
+      const merged = pending.length === 1 ? pending[0]! : Buffer.concat(pending);
+      pending = [];
+      const end =
+        merged.length > 0 && merged[merged.length - 1] === 0x0d ? merged.length - 1 : merged.length;
+      if (end > 0) onLine(merged.toString("utf8", 0, end));
+    };
+    const closeLines = (): void => {
+      closed = true;
+      pending = [];
+      this.child.stdout.off("data", onData);
+      this.child.stdout.off("end", onEnd);
+    };
+    this.child.stdout.on("data", onData);
+    this.child.stdout.on("end", onEnd);
     this.child.stdin.on("error", () => {
       /* Process exit owns the diagnostic and pending requests. */
     });
     this.child.on("error", (error) => this.fail(new MuseError("spawn", error.message)));
     this.exited = new Promise((resolve) => {
       this.child.once("close", (code, signal) => {
-        lines.close();
+        closeLines();
         this.fail(classifyExit(code, signal, this.stderr));
         resolve();
       });
@@ -180,7 +298,7 @@ export class MspConnection {
   private write(frame: object): void {
     this.child.stdin.write(JSON.stringify(frame) + "\n");
   }
-  private receive(frame: z.infer<typeof frameSchema>): void {
+  private receive(frame: WireFrame): void {
     if (frame.method) {
       if (frame.id !== undefined) {
         if (["approval/request", "userInput/request"].includes(frame.method)) {

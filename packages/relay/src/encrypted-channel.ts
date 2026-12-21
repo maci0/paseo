@@ -326,7 +326,9 @@ export class EncryptedChannel {
   private state: ChannelState = "handshaking";
   private events: EncryptedChannelEvents;
   private options: EncryptedChannelOptions;
-  private pendingSends: Array<string | ArrayBuffer> = [];
+  private pendingSends: Array<string | ArrayBuffer | undefined> = [];
+  private pendingSendsHead = 0;
+  private pendingSendsCount = 0;
   private flushingPendingSends = false;
   private onOpenCallbacks: Array<() => void> = [];
   private onCloseCallbacks: Array<() => void> = [];
@@ -471,10 +473,13 @@ export class EncryptedChannel {
     // Sends issued while the handshake backlog drains must queue behind it;
     // going straight to the transport would let them overtake earlier sends.
     if (this.state === "handshaking" || this.flushingPendingSends) {
-      if (this.pendingSends.length >= MAX_PENDING_SENDS) {
-        this.pendingSends.shift();
+      if (this.pendingSendsCount >= MAX_PENDING_SENDS) {
+        this.pendingSends[this.pendingSendsHead] = data;
+        this.pendingSendsHead = (this.pendingSendsHead + 1) % MAX_PENDING_SENDS;
+      } else {
+        this.pendingSends.push(data);
+        this.pendingSendsCount += 1;
       }
-      this.pendingSends.push(data);
       return;
     }
 
@@ -509,10 +514,17 @@ export class EncryptedChannel {
     if (this.state !== "open") return;
     this.flushingPendingSends = true;
     try {
-      while (this.pendingSends.length > 0) {
+      while (this.pendingSendsCount > 0) {
         const pending = this.pendingSends;
+        const head = this.pendingSendsHead;
+        const count = this.pendingSendsCount;
         this.pendingSends = [];
-        for (const item of pending) {
+        this.pendingSendsHead = 0;
+        this.pendingSendsCount = 0;
+        for (let i = 0; i < count; i += 1) {
+          const idx = (head + i) % pending.length;
+          const item = pending[idx]!;
+          pending[idx] = undefined;
           await this.sendNow(item);
         }
       }
