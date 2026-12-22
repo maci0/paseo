@@ -1013,20 +1013,24 @@ async function tryResolveMergeBase(cwd: string, baseRef: string): Promise<string
 type FileStat = { additions: number; deletions: number; isBinary: boolean } | null;
 
 // Parsed patches need a stable wire format regardless of terminal presentation settings.
-export const GIT_PATCH_FORMAT_ARGS = [
-  "--no-ext-diff",
-  "--no-color",
-  "--src-prefix=a/",
-  "--dst-prefix=b/",
-] as const;
+export function buildGitPatchArgs(
+  command: "diff" | "diff-tree" | "show",
+  extra: string[],
+): string[] {
+  return [
+    "-c",
+    "diff.suppressBlankEmpty=false",
+    command,
+    "--no-ext-diff",
+    "--no-color",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+    ...extra,
+  ];
+}
 
 function buildGitDiffArgs(args: { ignoreWhitespace?: boolean; extra: string[] }): string[] {
-  return [
-    "diff",
-    ...GIT_PATCH_FORMAT_ARGS,
-    ...(args.ignoreWhitespace ? ["-w"] : []),
-    ...args.extra,
-  ];
+  return buildGitPatchArgs("diff", [...(args.ignoreWhitespace ? ["-w"] : []), ...args.extra]);
 }
 
 const TRACKED_DIFF_NUMSTAT_MAX_BYTES = 2 * 1024 * 1024; // 2MB
@@ -3760,6 +3764,7 @@ async function getCheckoutCommitRecords({
   const args = [
     "log",
     revision,
+    "--root",
     "--diff-merges=first-parent",
     // Signature diagnostics would prefix the NUL-delimited commit header.
     "--no-show-signature",
@@ -3966,7 +3971,7 @@ export async function getCommitFileDiff({
   const oldPath = renames.get(path);
   const paths = oldPath === undefined ? [path] : [oldPath, path];
   const { stdout } = await runGitWithLiteralPaths(
-    ["show", sha, "--format=", "--diff-merges=first-parent", "-M", ...GIT_PATCH_FORMAT_ARGS],
+    buildGitPatchArgs("show", [sha, "--format=", "--diff-merges=first-parent", "-M"]),
     paths,
     {
       cwd: worktreeRoot,

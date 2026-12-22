@@ -1,4 +1,5 @@
 import type { SearchPageFilter } from "../../chat-search/page-filter.js";
+import { TimelineDeliveryHistory, type TimelineDelivery } from "../../timeline-delivery.js";
 import { randomUUID } from "node:crypto";
 import type {
   AgentMetric,
@@ -176,6 +177,7 @@ export type TimelineReconcileResult =
   | { kind: "provider_switch_open" };
 
 export interface TimelineIngestOptions {
+  delivery?: TimelineDelivery;
   /**
    * Runs right after the commit, before any later operation on the agent's timeline starts, so
    * publications leave in commit order. Not called when the commit fails or is a duplicate.
@@ -205,6 +207,7 @@ export interface TimelineRetention {
  * that fails rejects, consumes no sequence number, and publishes nothing.
  */
 export class AgentTimeline {
+  private readonly deliveries = new Map<string, TimelineDeliveryHistory>();
   private readonly tails = new Map<string, Promise<void>>();
   private readonly sizes = new Map<string, number>();
   private closed = false;
@@ -229,7 +232,9 @@ export class AgentTimeline {
   ): Promise<TimelineHead> {
     return this.run(scope, async () => {
       this.retain(scope, options);
-      return this.track(scope, await this.backendFor(scope).create(scope, seed));
+      const head = await this.backendFor(scope).create(scope, seed);
+      this.deliveries.delete(sizeKey(scope));
+      return this.track(scope, head);
     });
   }
 
@@ -293,7 +298,19 @@ export class AgentTimeline {
 
   /** The agent's provider children, retired ones included. */
   listChildren(agentId: string, ids?: ReadonlySet<string>): Promise<TimelineChild[]> {
-    return this.run({ agentId }, () => this.backendFor({ agentId }).children(agentId, ids));
+    if (ids) {
+      const requested = [...ids];
+      return this.run({ agentId }, async () => {
+        const backend = this.backendFor({ agentId });
+        const children: TimelineChild[] = [];
+        for (const subagentId of requested) {
+          const child = await backend.child({ agentId, subagentId });
+          if (child) children.push(child);
+        }
+        return children;
+      });
+    }
+    return this.run({ agentId }, () => this.backendFor({ agentId }).children(agentId));
   }
 
   getChild(scope: TimelineScope): Promise<TimelineChild | null> {
@@ -346,6 +363,7 @@ export class AgentTimeline {
       const child = await this.backendFor(scope).child(scope);
       if (child?.retired) return false;
       await this.backendFor(scope).delete(scope);
+      this.deliveries.delete(sizeKey(scope));
       this.sizes.delete(sizeKey(scope));
       return true;
     });
@@ -355,6 +373,7 @@ export class AgentTimeline {
   delete(scope: TimelineScope): Promise<void> {
     return this.run(scope, async () => {
       await this.backendFor(scope).delete(scope);
+      this.deliveries.delete(sizeKey(scope));
       if (scope.subagentId !== undefined) {
         this.sizes.delete(sizeKey(scope));
         return;
@@ -384,7 +403,17 @@ export class AgentTimeline {
         }
       }
       if (await this.backendFor(scope).isRetired(scope, entry)) return { kind: "dropped" };
+      const delivery = options?.delivery;
+      let record: ReturnType<TimelineDelivery> | undefined;
+      if (delivery) {
+        const key = sizeKey(scope);
+        const history = this.deliveries.get(key) ?? new TimelineDeliveryHistory();
+        this.deliveries.set(key, history);
+        record = delivery(history);
+        if (!record) return { kind: "dropped" };
+      }
       const [commit] = await this.commit(scope, [entry]);
+      record?.(commit.row.seq);
       const failure = publishCommitted(options?.publish, commit);
       return failure
         ? { kind: "unpublished", ...commit, error: failure.error }
@@ -705,6 +734,7 @@ export class AgentTimeline {
         selectChildren: childrenSpawnedBy,
       });
       this.track(scope, result.head);
+      this.deliveries.get(sizeKey(scope))?.rewind(retireFromSeq);
       const commit: TimelineRetirementCommit = {
         retirement: result.retirement,
         retiredChildIds: result.retiredChildIds,
@@ -735,6 +765,7 @@ export class AgentTimeline {
   async close(): Promise<void> {
     this.closed = true;
     await Promise.all(this.tails.values());
+    this.deliveries.clear();
   }
 
   /** Projected row count as of the last committed write, for diagnostics. */

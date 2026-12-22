@@ -29,9 +29,9 @@ interface WriteToolInput {
 }
 
 interface FindToolInput {
-  pattern: string;
+  query: string;
+  grep_keywords: string[];
   path?: string;
-  limit?: number;
 }
 
 interface GrepToolInput {
@@ -263,10 +263,15 @@ function parseWriteToolArgs(rawArgs: unknown): WriteToolInput | null {
 }
 
 function parseFindToolArgs(rawArgs: unknown): FindToolInput | null {
-  if (!isRecord(rawArgs) || typeof rawArgs.pattern !== "string") return null;
-  const out: FindToolInput = { pattern: rawArgs.pattern };
+  if (
+    !isRecord(rawArgs) ||
+    typeof rawArgs.query !== "string" ||
+    !Array.isArray(rawArgs.grep_keywords) ||
+    !rawArgs.grep_keywords.every((keyword) => typeof keyword === "string")
+  )
+    return null;
+  const out: FindToolInput = { query: rawArgs.query, grep_keywords: rawArgs.grep_keywords };
   if (!copyOptionalString(rawArgs, out, "path")) return null;
-  if (!copyOptionalNumber(rawArgs, out, "limit")) return null;
   return out;
 }
 
@@ -683,9 +688,9 @@ function parseEditToolArgs(rawArgs: unknown): OmpTrackedToolCall {
 function mapFindToolDetail(args: FindToolInput, result: OmpToolResult): ToolCallDetail {
   return {
     type: "search",
-    query: args.pattern,
+    query: args.query,
     toolName: "search",
-    content: typeof result === "string" ? result : undefined,
+    content: extractTextFromToolResult(result),
   };
 }
 
@@ -694,7 +699,7 @@ function mapGrepToolDetail(args: GrepToolInput, result: OmpToolResult): ToolCall
     type: "search",
     query: args.pattern,
     toolName: "grep",
-    content: typeof result === "string" ? result : undefined,
+    content: extractTextFromToolResult(result),
   };
 }
 
@@ -702,6 +707,6 @@ function mapLsToolDetail(args: LsToolInput, result: OmpToolResult): ToolCallDeta
   return {
     type: "search",
     query: args.path ?? "ls",
-    content: typeof result === "string" ? result : undefined,
+    content: extractTextFromToolResult(result),
   };
 }

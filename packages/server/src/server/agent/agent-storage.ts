@@ -916,6 +916,10 @@ function isSqlOrderedHistoryId(id: string): boolean {
   return (id.length === 36 && UUID.test(id)) || (id.length > 0 && !/[^0-9]/.test(id));
 }
 
+export interface AgentStorageOptions {
+  writeRecord?: (filePath: string, record: StoredAgentRecord) => Promise<void>;
+}
+
 export class AgentStorage {
   private cache: Map<string, StoredAgentRecord> = new Map();
   private readonly recordChangeListeners = new Set<AgentRecordChangeListener>();
@@ -937,14 +941,20 @@ export class AgentStorage {
   private catalogReady = false;
   private incompleteScan = false;
   private logger: Logger;
+  private readonly writeRecordToDisk: (
+    filePath: string,
+    record: StoredAgentRecord,
+  ) => Promise<void>;
 
   constructor(
     baseDir: string,
     logger: Logger,
     private readonly catalog?: SqliteAgentCatalog,
+    options?: AgentStorageOptions,
   ) {
     this.baseDir = baseDir;
     this.logger = logger.child({ module: "agent", component: "agent-storage" });
+    this.writeRecordToDisk = options?.writeRecord ?? writeJsonFileAtomic;
   }
 
   async initialize(): Promise<void> {
@@ -1425,8 +1435,8 @@ export class AgentStorage {
     agentId: string,
     buildRecord: () => StoredAgentRecord | null | Promise<StoredAgentRecord | null>,
   ): Promise<void> {
-    const prev = this.pendingWrites.get(agentId) ?? Promise.resolve();
-    const next = prev.then(async () => {
+    const previous = this.waitForPendingWrite(agentId);
+    const next = previous.then(async () => {
       if (this.deleting.has(agentId)) {
         return undefined;
       }
@@ -1469,7 +1479,7 @@ export class AgentStorage {
     const nextPath = this.buildRecordPath(record);
     const previousPath = this.pathById.get(agentId);
 
-    await writeJsonFileAtomic(nextPath, record);
+    await this.writeRecordToDisk(nextPath, record);
     this.removeDuplicatePath(agentId, nextPath);
 
     if (previousPath && previousPath !== nextPath) {
@@ -1507,7 +1517,7 @@ export class AgentStorage {
   async remove(agentId: string): Promise<void> {
     await this.initialize();
     this.beginDelete(agentId);
-    await (this.pendingWrites.get(agentId) ?? Promise.resolve());
+    await this.waitForPendingWrite(agentId);
     let removedRecord: StoredAgentRecord | null = this.cache.get(agentId) ?? null;
     if (this.catalogReady) {
       if (!this.loaded && this.recordChangeListeners.size > 0 && removedRecord === null) {
@@ -1790,6 +1800,16 @@ export class AgentStorage {
       this.daemonAgentIdsByExecution.delete(key);
     }
     this.daemonExecutionKeysByAgentId.delete(agentId);
+  }
+
+  /**
+   * The caught tail of the agent's write queue: resolves once every write
+   * queued so far has settled, absorbing any rejection so waiting never
+   * fails just because an earlier write did. Callers that must observe their
+   * own write's outcome await the promise queueRecordMutation returns.
+   */
+  private waitForPendingWrite(agentId: string): Promise<void> {
+    return (this.pendingWrites.get(agentId) ?? Promise.resolve()).catch(() => undefined);
   }
 }
 

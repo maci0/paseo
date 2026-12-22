@@ -1,3 +1,4 @@
+import { getWorkspaceStateBucketPriority } from "@getpaseo/protocol/agent-state-bucket";
 import type { Agent, WorkspaceDescriptor } from "@/stores/session-store";
 import { isWorkspaceRootAgent } from "@/subagents/policies";
 import { deriveSidebarStateBucket } from "./sidebar-agent-state";
@@ -87,22 +88,25 @@ function updateWorkspaceActivity(
     return previous?.agentId === agentId ? undefined : activity;
   }
 
-  const timestamp = agentActivityTime(agent).getTime();
-  if (!Number.isFinite(timestamp)) return;
+  const enteredAt = agentActivityTime(agent);
+  if (!Number.isFinite(enteredAt.getTime())) return;
+  const candidate = workspaceActivity(agent);
   if (previous) {
+    const winner = before.get(previous.agentId);
+    if (!winner) return;
+    const winnerTime = agentActivityTime(winner);
     if (previous.agentId === agentId) {
-      if (!(timestamp >= agentActivityTime(oldAgent).getTime())) return;
+      if (candidate.status !== previous.status || enteredAt < winnerTime) return;
     } else {
-      const winner = before.get(previous.agentId);
-      if (!winner) return;
-      const winnerTime = agentActivityTime(winner).getTime();
-      if (timestamp < winnerTime) return activity;
-      // Equal timestamps use the directory's insertion order.
-      if (!(timestamp > winnerTime)) return;
+      const previousActivity = { ...previous, enteredAt: winnerTime };
+      if (!outranks(candidate.status, enteredAt, previousActivity)) {
+        if (candidate.status === previous.status && +enteredAt === +winnerTime) return;
+        return activity;
+      }
     }
   }
 
-  const next = retainActivityEntry(workspaceActivity(agent), previous, after);
+  const next = retainActivityEntry(candidate, previous, after);
   return previous === next ? activity : new Map(activity).set(workspaceId, next);
 }
 
@@ -111,18 +115,17 @@ export function buildWorkspaceAgentActivityIndex(
   previous?: ReadonlyMap<string, WorkspaceAgentActivity>,
 ): Map<string, WorkspaceAgentActivity> {
   const activityByWorkspaceId = new Map<string, WorkspaceAgentActivity>();
-  const latestActivityAtByWorkspaceId = new Map<string, number>();
   let ordered = true;
 
   for (const agent of agents.values()) {
     if (!agent.workspaceId || !isActivityCandidate(agent, agents)) continue;
 
-    const timestamp = agentActivityTime(agent).getTime();
-    if (!Number.isFinite(timestamp)) ordered = false;
-    const latestActivityAt = latestActivityAtByWorkspaceId.get(agent.workspaceId);
-    if (latestActivityAt !== undefined && timestamp <= latestActivityAt) continue;
-    latestActivityAtByWorkspaceId.set(agent.workspaceId, timestamp);
-    activityByWorkspaceId.set(agent.workspaceId, workspaceActivity(agent));
+    const activity = workspaceActivity(agent);
+    const enteredAt = agentActivityTime(agent);
+    if (!Number.isFinite(enteredAt.getTime())) ordered = false;
+    if (outranks(activity.status, enteredAt, activityByWorkspaceId.get(agent.workspaceId))) {
+      activityByWorkspaceId.set(agent.workspaceId, activity);
+    }
   }
 
   if (ordered) orderedActivityTimes.add(agents);
@@ -137,6 +140,20 @@ export function buildWorkspaceAgentActivityIndex(
     return previous instanceof Map ? previous : new Map(previous);
   }
   return activityByWorkspaceId;
+}
+
+function outranks(
+  status: WorkspaceAgentActivity["status"],
+  enteredAt: Date,
+  current: WorkspaceAgentActivity | undefined,
+): boolean {
+  if (!current) return true;
+  const priorityDifference =
+    getWorkspaceStateBucketPriority(status) - getWorkspaceStateBucketPriority(current.status);
+  return (
+    priorityDifference < 0 ||
+    (priorityDifference === 0 && (!current.enteredAt || enteredAt > current.enteredAt))
+  );
 }
 
 function areWorkspaceAgentActivityIndexesIdentical(

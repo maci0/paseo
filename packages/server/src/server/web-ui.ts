@@ -1,7 +1,7 @@
 import { createReadStream, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { brotliCompress, gzip } from "node:zlib";
-import type { RequestHandler, Response } from "express";
+import type { Request, RequestHandler, Response } from "express";
 import type { Logger } from "pino";
 
 const EXCLUDED_PATH_PREFIXES = ["/api/", "/mcp/", "/_internal/", "/public/"];
@@ -118,20 +118,32 @@ interface ContentEncodingResult {
 }
 
 function resolveContentEncoding(
-  resolvedFile: string,
-  req: Parameters<RequestHandler>[0],
+  { resolvedFile, isIndexHtml }: ResolvedTarget,
+  req: Request,
 ): ContentEncodingResult | null {
-  const encodings = ["br", "gzip", "identity"];
-  while (true) {
-    const encoding = req.acceptsEncodings(...encodings);
-    if (!encoding) return null;
-    if (encoding === "identity") return { finalFile: resolvedFile, contentEncoding: null };
+  const identity = { finalFile: resolvedFile, contentEncoding: null };
+  const header = req.headers["accept-encoding"];
+  if (isIndexHtml || !header) return identity;
 
+  // Express recognizes only lowercase q, but HTTP weight names are case-insensitive.
+  req.headers["accept-encoding"] = header.replace(/;\s*Q=/g, ";q=");
+
+  // Browsers list gzip before br. Keep Brotli first unless the client supplies weights.
+  const offered = header.includes(";")
+    ? null
+    : req.acceptsEncodings().map((name) => name.toLowerCase());
+  const available = ["br", "gzip", "identity"];
+  while (true) {
+    const encoding = offered
+      ? available.find((name) => offered.includes(name) || offered.includes("*"))
+      : req.acceptsEncodings(available);
+    if (!encoding) return null;
+    if (encoding === "identity") return identity;
     const compressedFile = `${resolvedFile}.${encoding === "br" ? "br" : "gz"}`;
     if (safeStat(compressedFile)?.isFile()) {
       return { finalFile: compressedFile, contentEncoding: encoding };
     }
-    encodings.splice(encodings.indexOf(encoding), 1);
+    available.splice(available.indexOf(encoding), 1);
   }
 }
 
@@ -256,7 +268,7 @@ function serveWebUiFile(options: ServeWebUiFileOptions): void {
   // precompressed-file path.
   const representation = isIndexHtml
     ? resolveNegotiatedEncoding(resolvedFile, req)
-    : resolveContentEncoding(resolvedFile, req);
+    : resolveContentEncoding(target, req);
   if (!representation) {
     res.status(406).end();
     return;

@@ -1,3 +1,4 @@
+import { failedToolDetail } from "../tool-call-mapper-utils.js";
 import { mapCustomMessageToToolCall } from "../custom-message.js";
 import {
   MessageContentStream,
@@ -37,6 +38,7 @@ import {
   type AgentSlashCommand,
   type AgentSlashCommandKind,
   type AgentStreamEvent,
+  type AgentTimelineItem,
   type FetchCatalogOptions,
   type SteerActiveTurnOptions,
   type SteerResult,
@@ -128,6 +130,7 @@ import {
 import type { PaseoToolCatalog } from "../../tools/types.js";
 import { createSessionMetricsReporter } from "../metrics.js";
 import {
+  extractTextFromToolResult,
   mapToolDetail,
   parseToolArgs,
   parseToolResult,
@@ -1603,7 +1606,7 @@ export class PiRpcAgentSession implements AgentSession {
           await this.completePromptIfHandledWithoutTurn(turnId);
         }
       } catch (error) {
-        if (this.activeTurnId !== turnId) {
+        if (this.closed || this.activeTurnId !== turnId) {
           return;
         }
         this.flushActiveAssistantContent(turnId);
@@ -2554,6 +2557,8 @@ export class PiRpcAgentSession implements AgentSession {
     this.pendingSettledMessages = null;
     this.pendingSteerSubmissions.length = 0;
     this.clearNoTurnBuffers();
+    // Shutdown preserves unfinished work, but a timed-out Stop still cancels it.
+    if (this.closed && !stopped) return;
     this.emit(
       stopped
         ? { type: "turn_canceled", provider: this.provider, turnId, reason: "interrupted" }
@@ -2636,7 +2641,7 @@ export class PiRpcAgentSession implements AgentSession {
             turnId: this.currentTurnIdForEvent(),
           });
         }
-        this.emitToolCallEvent(event.toolCallId, toolCall, "running", null, null);
+        this.emitToolCallEvent(event.toolCallId, toolCall, "running", null);
         return;
       }
       case "tool_execution_update": {
@@ -2646,7 +2651,7 @@ export class PiRpcAgentSession implements AgentSession {
         }
 
         const partialResult = parseToolResult(event.partialResult);
-        this.emitToolCallEvent(event.toolCallId, toolCall, "running", partialResult, null);
+        this.emitToolCallEvent(event.toolCallId, toolCall, "running", partialResult);
         return;
       }
       case "tool_execution_end": {
@@ -2724,7 +2729,6 @@ export class PiRpcAgentSession implements AgentSession {
     // each one as an assistant_message markdown image after the tool_call (mirroring the Claude
     // provider, upstream #1717).
     const { images, result } = splitPiToolResultImages(parseToolResult(event.result));
-    const error = event.isError ? result : null;
     const status = event.isError ? "failed" : "completed";
     this.extensionHost.onToolEnd({
       callId: event.toolCallId,
@@ -2733,7 +2737,7 @@ export class PiRpcAgentSession implements AgentSession {
       status,
       result,
     });
-    this.emitToolCallEvent(event.toolCallId, toolCall, status, result, error);
+    this.emitToolCallEvent(event.toolCallId, toolCall, status, result);
     if (images.length === 0) return;
     const turnId = this.currentTurnIdForEvent();
     this.emitAsync(() => this.renderToolResultImages(images, turnId, event.toolCallId));
@@ -2906,7 +2910,6 @@ export class PiRpcAgentSession implements AgentSession {
     toolCall: PiTrackedToolCall,
     status: "running" | "completed" | "failed",
     result: PiToolResult,
-    error: unknown,
   ): boolean {
     const turnId = this.currentTurnIdForEvent();
     const mapping = this.extensionHost.mapToolCall({
@@ -2933,8 +2936,16 @@ export class PiRpcAgentSession implements AgentSession {
       ...(mcp ? { mcp } : {}),
       detail,
     };
-    const item =
-      status === "failed" ? { ...baseItem, status, error } : { ...baseItem, status, error: null };
+    let item: AgentTimelineItem;
+    if (status === "failed") {
+      let error = result;
+      if (detail.type === "search") {
+        error = extractTextFromToolResult(result) ?? result;
+      }
+      item = { ...baseItem, status, error, detail: failedToolDetail(detail, error) };
+    } else {
+      item = { ...baseItem, status, error: null };
+    }
     this.emit({
       type: "timeline",
       provider: this.provider,

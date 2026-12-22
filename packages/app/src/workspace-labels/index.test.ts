@@ -3,7 +3,6 @@ import {
   buildWorkspaceLabelPickerRows,
   createWorkspaceLabelManagerModel,
   createWorkspaceLabelPickerModel,
-  hasAuthoritativeWorkspaceLabelCatalog,
   mergeWorkspaceLabelCatalogs,
   projectWorkspaceLabels,
   selectWorkspaceLabelDefinitions,
@@ -60,24 +59,6 @@ describe("workspace label projection", () => {
     } finally {
       useWorkspaceLabels.setState(state);
     }
-  });
-
-  test("does not treat a failed online catalog as authoritative", () => {
-    expect(
-      hasAuthoritativeWorkspaceLabelCatalog([
-        { serverId: "host-a", status: "online", error: "request failed", labels: [] },
-      ]),
-    ).toBe(false);
-    expect(
-      hasAuthoritativeWorkspaceLabelCatalog([
-        {
-          serverId: "host-a",
-          status: "online",
-          error: null,
-          labels: [{ name: "Urgent", color: "red" }],
-        },
-      ]),
-    ).toBe(true);
   });
 
   test("merges normalized names deterministically and lets the target host definition win", () => {

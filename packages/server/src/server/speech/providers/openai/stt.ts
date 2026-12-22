@@ -77,7 +77,7 @@ export class OpenAISTT implements SpeechToTextProvider {
     let connected = false;
     let segmentId = v4();
     let previousSegmentId: string | null = null;
-    const pcmChunks: Buffer[] = [];
+    let pcmChunks: Buffer[] = [];
     let pcmByteLength = 0;
     const transcribeAudio = this.transcribeAudioInternal.bind(this);
 
@@ -136,11 +136,17 @@ export class OpenAISTT implements SpeechToTextProvider {
 
         const committedId = segmentId;
         const prev = previousSegmentId;
+        const committedChunks = pcmChunks;
+        const committedByteLength = pcmByteLength;
+        previousSegmentId = committedId;
+        segmentId = v4();
+        pcmChunks = [];
+        pcmByteLength = 0;
         emitter.emit("committed", { segmentId: committedId, previousSegmentId: prev });
 
         void (async () => {
           try {
-            if (pcmByteLength === 0) {
+            if (committedByteLength === 0) {
               emitter.emit("transcript", {
                 segmentId: committedId,
                 transcript: "",
@@ -151,7 +157,7 @@ export class OpenAISTT implements SpeechToTextProvider {
               return;
             }
 
-            const wav = convertPCMChunksToWavBuffer(pcmChunks, pcmByteLength);
+            const wav = convertPCMChunksToWavBuffer(committedChunks, committedByteLength);
             const result = await transcribeAudio(
               wav,
               "audio/wav",
@@ -171,11 +177,6 @@ export class OpenAISTT implements SpeechToTextProvider {
             });
           } catch (err) {
             emitter.emit("error", err);
-          } finally {
-            previousSegmentId = committedId;
-            segmentId = v4();
-            pcmChunks.length = 0;
-            pcmByteLength = 0;
           }
         })();
       },

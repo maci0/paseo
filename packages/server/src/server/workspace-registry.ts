@@ -13,6 +13,7 @@ import {
   existsWorkspaceRegistryOnDisk,
   loadWorkspaceRecords,
   SqliteWorkspaceRegistryStorage,
+  WorkspaceRegistryStorageError,
 } from "./workspace-registry-storage.js";
 import { applyRecordPatch } from "./record-patch.js";
 import { areEquivalentPaths } from "../utils/path.js";
@@ -756,8 +757,10 @@ class FileBackedRegistry<TRecord extends RegistryRecord> {
   }
 
   /**
-   * The records on disk when the registry first loads. A subclass whose file needs stricter
-   * handling than "log and start empty" overrides this.
+   * The records on disk when the registry first loads. A missing file loads empty, but any
+   * other read, parse, or schema failure throws instead of loading empty, because the next
+   * write would replace what is on disk. A subclass whose file needs different handling
+   * (e.g. the legacy workspace migration) overrides this.
    */
   protected async readStoredRecords(): Promise<TRecord[]> {
     let foundFile = false;
@@ -783,9 +786,7 @@ class FileBackedRegistry<TRecord extends RegistryRecord> {
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       if (code !== "ENOENT" || foundFile) {
-        // An empty import would make SQLite authoritative and drop the unreadable records.
-        if (this.storage) throw error;
-        this.logger.error({ err: error, filePath: this.filePath }, "Failed to load registry file");
+        throw new WorkspaceRegistryStorageError(this.filePath, "unreadable", { cause: error });
       }
       return [];
     }
