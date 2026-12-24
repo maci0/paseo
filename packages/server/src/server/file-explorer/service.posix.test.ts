@@ -34,7 +34,7 @@ describe.skipIf(isPlatform("win32"))("service POSIX-only", () => {
           expect.objectContaining({ name: "README.md", path: "alias/README.md" }),
           expect.objectContaining({
             name: "trailing-space.txt ",
-            path: "alias/trailing-space.txt",
+            path: "alias/trailing-space.txt ",
           }),
         ]),
       );
