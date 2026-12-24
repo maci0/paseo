@@ -52,6 +52,9 @@ export interface WorktreeInput {
   /** Content Git cannot read as a regular file, such as a symlink target or submodule state. */
   literal: string | null;
 }
+// Inherited literal mode disables the :(literal) pathspec magic.
+const PATHSPEC_READ_ENV = { GIT_OPTIONAL_LOCKS: "0", GIT_LITERAL_PATHSPECS: undefined };
+
 interface ResolvedComparison {
   baseSha: string;
   headSha: string;
@@ -315,7 +318,7 @@ async function readCommitPatch(
     [...diffArguments(compare, baseSha, headSha), ...REVISION_LIST_ARGS, "--patch", ...pathspec],
     {
       cwd: compare.cwd,
-      envOverlay: { GIT_OPTIONAL_LOCKS: "0" },
+      envOverlay: PATHSPEC_READ_ENV,
       maxOutputBytes: DEFAULT_MAX_OUTPUT_BYTES + COMMIT_METADATA_ALLOWANCE,
     },
   );
@@ -575,7 +578,7 @@ function readRenamePairs(
     : [];
   return readFields(
     [...diffArguments(compare, parent, head), "--diff-filter=ACDRT", "--raw", "-z", ...pathspec],
-    { cwd: compare.cwd, envOverlay: { GIT_OPTIONAL_LOCKS: "0" } },
+    { cwd: compare.cwd, envOverlay: PATHSPEC_READ_ENV },
     rawReader((candidate, _header, oldPath) => visit(candidate, oldPath)),
   );
 }
@@ -656,7 +659,7 @@ async function readComparisonList(
   const options: GitCommandOptions = {
     cwd,
     envOverlay: {
-      GIT_OPTIONAL_LOCKS: "0",
+      ...PATHSPEC_READ_ENV,
       ...(privateIndex ? { GIT_INDEX_FILE: privateIndex.indexFile } : {}),
     },
   };
