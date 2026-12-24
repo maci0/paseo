@@ -4450,7 +4450,8 @@ export function parseCodexNotification(method: string, params: unknown): ParsedC
   if (handler) {
     return handler(method, params);
   }
-  return { kind: "unknown_method", method, params };
+  // The schema owns methods without a fast handler, including unknown ones.
+  return CodexNotificationSchema.parse({ method, params });
 }
 
 async function readCodexConfiguredDefaults(
