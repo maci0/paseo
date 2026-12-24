@@ -865,6 +865,18 @@ function publishCommitted<T>(
   }
 }
 
+// A queued batch has several display anchors but one provider prompt.
+function providerGroups(prompts: readonly TimelinePrompt[]) {
+  const groups: { id: string | undefined; first: number; last: number }[] = [];
+  for (const [index, prompt] of prompts.entries()) {
+    const id = prompt.providerMessageId ?? prompt.messageId;
+    const previous = groups.at(-1);
+    if (previous && id !== undefined && previous.id === id) previous.last = index;
+    else groups.push({ id, first: index, last: index });
+  }
+  return groups;
+}
+
 /**
  * The provider's prompts must be, in order, a prefix of the active prompts it has acknowledged.
  * All of them: the rewind did not happen. A prefix ending before the target: it happened, keeping
@@ -876,7 +888,8 @@ function judgeRewindEvidence(
   providerPromptIds: readonly string[],
 ): TimelineRewindVerdict {
   const known = prompts.filter((prompt) => !prompt.submitted || prompt.providerMessageId);
-  const keys = known.map((prompt) => prompt.providerMessageId ?? prompt.messageId);
+  const groups = providerGroups(known);
+  const keys = groups.map((group) => group.id);
   if (providerPromptIds.length === 0) {
     return { kind: "unknown", reason: "The provider history has no prompts" };
   }
@@ -885,7 +898,8 @@ function judgeRewindEvidence(
     return { kind: "unknown", reason: "The provider history differs from Paseo's" };
   }
   if (providerPromptIds.length === keys.length) return { kind: "unchanged" };
-  const target = known.findIndex((prompt) => prompt.messageId === intent.messageId);
+  const index = known.findIndex((prompt) => prompt.messageId === intent.messageId);
+  const target = groups.findIndex((group) => group.first <= index && index <= group.last);
   if (target < 0 || providerPromptIds.length > target) {
     return { kind: "unknown", reason: "The provider history ends after the rewind target" };
   }

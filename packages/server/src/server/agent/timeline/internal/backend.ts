@@ -180,7 +180,10 @@ export interface AgentTimelineBackend {
   ): MaybePromise<ProjectedTimelineRow[]>;
   /** Sequence of the earliest active prompt with this message ID. */
   findPromptSeq(scope: TimelineScope, messageId: string): MaybePromise<number | undefined>;
-  /** Earliest active prompt after the segment boundary matching the provider's rewind anchor. */
+  /**
+   * Last active prompt after the segment boundary matching the provider's rewind anchor. Prompts
+   * delivered together share one provider ID, and a rewind keeps all of them.
+   */
   findRetainedPromptSeq(
     scope: TimelineScope,
     retainedId: string,

@@ -346,7 +346,7 @@ export class SqliteTimelineBackend implements AgentTimelineBackend {
       const { id } = requireScope(sql, scope);
       return sql.get<{ seq_start: number }>(
         `SELECT seq_start FROM timeline_rows WHERE scope_id = ? AND ${ACTIVE_PROMPT}
-         AND ${RETAINED_PROMPT_ID} = ? AND seq_start > ? ORDER BY seq_start LIMIT 1`,
+         AND ${RETAINED_PROMPT_ID} = ? AND seq_start > ? ORDER BY seq_start DESC LIMIT 1`,
         id,
         retainedId,
         segmentStartSeq,

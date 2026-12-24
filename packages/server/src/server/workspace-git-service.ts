@@ -1940,10 +1940,9 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
   ): Promise<WorkspaceGitBranchValidationResult> {
     this.assertNotDisposed();
     const normalizedCwd = resolve(cwd);
-    const normalizedRef = ref.trim();
-    const key = `${normalizedCwd.length}:${normalizedCwd}\0${normalizedRef}`;
+    const key = `${normalizedCwd.length}:${normalizedCwd}\0${ref}`;
     return this.readAuxiliaryCache(this.branchValidationCache, key, options, () =>
-      this.deps.resolveBranchCheckout(normalizedCwd, normalizedRef),
+      this.deps.resolveBranchCheckout(normalizedCwd, ref),
     );
   }
 

@@ -191,7 +191,7 @@ export class MemoryTimelineBackend implements AgentTimelineBackend {
   ): number | undefined {
     return this.requireState(scope)
       .projection.getPromptRows()
-      .find(
+      .findLast(
         ({ item, providerMessageId, seqStart }) =>
           seqStart > segmentStartSeq &&
           item.type === "user_message" &&

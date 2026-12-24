@@ -1,3 +1,4 @@
+import { readLines } from "./read-lines.js";
 import type { ProviderLaunch } from "@getpaseo/plugin/server/provider";
 import { spawnProcess, terminateProcess } from "@getpaseo/plugin/server";
 import { randomBytes } from "node:crypto";
@@ -133,72 +134,24 @@ export class MspConnection {
     this.child.stderr.on("data", (chunk: string) => {
       this.stderr = (this.stderr + chunk).slice(-8192);
     });
-    let closed = false;
-    let pending: Buffer[] = [];
-    const onLine = (line: string): void => {
-      if (closed) return;
+    const lines = readLines(this.child.stdout, (line) => {
+      if (this.failure) return;
       try {
         this.receive(parseFrame(JSON.parse(line)));
       } catch (error) {
-        closed = true;
-        pending = [];
+        lines.close();
         const message = error instanceof Error ? error.message : String(error);
         this.fail(new MuseError("invalidFrame", `Invalid MSP frame: ${message}`));
         void this.close().catch(() => {});
       }
-    };
-    const onData = (chunk: Buffer | string): void => {
-      if (closed) return;
-      const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
-      let start = 0;
-      for (;;) {
-        const nl = buf.indexOf(0x0a, start);
-        if (nl === -1) {
-          if (start < buf.length) pending.push(start === 0 ? buf : buf.subarray(start));
-          return;
-        }
-        let line: string;
-        if (pending.length === 0) {
-          const end = nl > start && buf[nl - 1] === 0x0d ? nl - 1 : nl;
-          line = buf.toString("utf8", start, end);
-        } else {
-          if (nl > start) pending.push(buf.subarray(start, nl));
-          const merged = pending.length === 1 ? pending[0]! : Buffer.concat(pending);
-          pending = [];
-          const end =
-            merged.length > 0 && merged[merged.length - 1] === 0x0d
-              ? merged.length - 1
-              : merged.length;
-          line = merged.toString("utf8", 0, end);
-        }
-        start = nl + 1;
-        onLine(line);
-        if (closed) return;
-      }
-    };
-    const onEnd = (): void => {
-      if (closed || pending.length === 0) return;
-      const merged = pending.length === 1 ? pending[0]! : Buffer.concat(pending);
-      pending = [];
-      const end =
-        merged.length > 0 && merged[merged.length - 1] === 0x0d ? merged.length - 1 : merged.length;
-      if (end > 0) onLine(merged.toString("utf8", 0, end));
-    };
-    const closeLines = (): void => {
-      closed = true;
-      pending = [];
-      this.child.stdout.off("data", onData);
-      this.child.stdout.off("end", onEnd);
-    };
-    this.child.stdout.on("data", onData);
-    this.child.stdout.on("end", onEnd);
+    });
     this.child.stdin.on("error", () => {
       /* Process exit owns the diagnostic and pending requests. */
     });
     this.child.on("error", (error) => this.fail(new MuseError("spawn", error.message)));
     this.exited = new Promise((resolve) => {
       this.child.once("close", (code, signal) => {
-        closeLines();
+        lines.close();
         this.fail(classifyExit(code, signal, this.stderr));
         resolve();
       });
