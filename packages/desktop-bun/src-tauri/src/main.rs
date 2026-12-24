@@ -83,6 +83,20 @@ fn is_loopback_http(url: &tauri::Url) -> bool {
     }
 }
 
+/// WebKit also asks before loading an iframe. HTML previews use `data:text/html`
+/// and interactive blocks use `srcdoc`.
+fn is_embedded_document(url: &tauri::Url) -> bool {
+    match url.scheme() {
+        "about" => matches!(url.path(), "srcdoc" | "blank"),
+        "data" => url
+            .path()
+            .split([';', ','])
+            .next()
+            .is_some_and(|mime| mime.eq_ignore_ascii_case("text/html")),
+        _ => false,
+    }
+}
+
 fn capture_permission(
     kind: PermissionKind,
     page: Option<&tauri::Url>,
@@ -103,7 +117,34 @@ fn capture_permission(
 
 #[cfg(test)]
 mod tests {
-    use super::{capture_permission, is_loopback_http, PermissionKind, PermissionResponse};
+    use super::{
+        capture_permission, is_embedded_document, is_loopback_http, PermissionKind,
+        PermissionResponse,
+    };
+
+    #[test]
+    fn allows_only_embedded_html_documents() {
+        for url in [
+            "about:srcdoc",
+            "about:srcdoc#section",
+            "about:blank",
+            "data:text/html;charset=utf-8,%3Cp%3E",
+            "data:text/html,%3Cp%3E",
+        ] {
+            assert!(is_embedded_document(&url.parse().unwrap()), "{url}");
+        }
+        for url in [
+            "about:config",
+            "data:,text",
+            "data:text/html-other,x",
+            "data:image/svg+xml,%3Csvg%3E",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "https://example.com/",
+        ] {
+            assert!(!is_embedded_document(&url.parse().unwrap()), "{url}");
+        }
+    }
 
     #[test]
     fn grants_only_microphone_capture_on_the_ui_origin() {
@@ -250,7 +291,10 @@ fn main() {
                     .inner_size(1280.0, 860.0)
                     .min_inner_size(900.0, 600.0)
                     .on_navigation(move |target| {
-                        if target.origin() == allowed_origin || is_loopback_http(target) {
+                        if target.origin() == allowed_origin
+                            || is_loopback_http(target)
+                            || is_embedded_document(target)
+                        {
                             return true;
                         }
                         if matches!(target.scheme(), "https" | "http") {
