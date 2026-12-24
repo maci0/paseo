@@ -154,6 +154,7 @@ describe("terminal worker runtime copy", () => {
     const directory = path.join(terminalWorkerDirectory(home), first.runtime!);
     rmSync(directory, { recursive: true });
     mkdirSync(directory);
+    writeFileSync(path.join(directory, "partial"), "");
 
     prepareTerminalWorkerRuntime({ paseoHome: home, paseoVersion: "1.0.0", ...sources });
 
