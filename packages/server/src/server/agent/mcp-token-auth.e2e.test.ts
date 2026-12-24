@@ -1,4 +1,4 @@
-import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -9,6 +9,7 @@ import { hashDaemonPassword } from "../auth.js";
 import { DaemonPasswordStore } from "../auth/daemon-password-store.js";
 import { PasswordAttemptLimiter } from "../auth/password-attempt-limiter.js";
 import { ownerRequest } from "../test-utils/owner-request.js";
+import { withPersistedAgentStorage } from "../test-utils/persisted-agent-storage.js";
 import { createTestAgentClients } from "../test-utils/fake-agent-client.js";
 import { createTestPaseoDaemon, type TestPaseoDaemon } from "../test-utils/paseo-daemon.js";
 import type { AgentSessionConfig } from "./agent-sdk-types.js";
@@ -175,15 +176,16 @@ describe("Agent MCP per-agent capability token authentication", () => {
       headers: { Authorization: `Bearer ${tokenA!}` },
     });
 
-    // Persisted agent JSON on disk must never contain capability tokens or internal paseo MCP server.
+    // Persisted agent records must never contain capability tokens or internal paseo MCP server.
     await daemon.daemon.agentStorage.flush();
-    const agentsDir = path.join(daemon.paseoHome, "agents");
-    const agentFiles = (await readdir(agentsDir, { recursive: true })).filter((entry) =>
-      entry.endsWith(".json"),
+    const records = await withPersistedAgentStorage(daemon.paseoHome, (storage) =>
+      storage.listAll(),
     );
-    expect(agentFiles.length).toBeGreaterThanOrEqual(2);
-    for (const file of agentFiles) {
-      const content = await readFile(path.join(agentsDir, file), "utf8");
+    expect(records.map((record) => record.id)).toEqual(
+      expect.arrayContaining([agentA.id, agentB.id]),
+    );
+    for (const record of records) {
+      const content = JSON.stringify(record);
       expect(content).not.toContain(tokenA!);
       expect(content).not.toContain(tokenB!);
       expect(content).not.toContain("/_internal/mcp/agents");
