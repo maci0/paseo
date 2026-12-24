@@ -62,7 +62,7 @@ type AssembledFrame =
 export class FrameTransport {
   enabled = false;
   codec: FrameCodec | undefined;
-  private assemblyChunks: Uint8Array[] | undefined;
+  private assembly: Uint8Array | undefined;
   private size = 0;
   private kind: 0 | 1 = 0;
   private assemblyEncoded = false;
@@ -261,7 +261,7 @@ export class FrameTransport {
     // Fast path for unchunked, uncompressed frames: avoid AssembledFrame allocation and
     // dead O(L) frameByteLength() scan when wireBytes is not needed for inbound queueing.
     if (typeof frame === "string" || frame[0] !== OPCODE) {
-      if (this.assemblyChunks !== undefined) {
+      if (this.assembly !== undefined) {
         this.close();
         throw this.toProtocolError(new Error("Interrupted chunked message"));
       }
@@ -431,28 +431,39 @@ export class FrameTransport {
     if ((!encoded || !(start && end)) && !this.enabled) {
       throw new Error("Invalid chunk header");
     }
-    if (start === (this.assemblyChunks !== undefined)) throw new Error("Invalid chunk sequence");
+    if (start === (this.assembly !== undefined)) throw new Error("Invalid chunk sequence");
     return { kind, start, end, encoded };
   }
 
   private appendAssemblyChunk(payload: Uint8Array): void {
     this.size += payload.byteLength;
     if (this.size > this.maxMessageBytes) throw new Error("Logical message too large");
-    this.assemblyChunks!.push(payload);
+    // One growing buffer bounds retained memory: a chunk list would keep an object and the
+    // whole wire frame alive per chunk, which a peer can inflate with one-byte chunks.
+    if (this.assembly!.byteLength < this.size) {
+      const capacity = Math.min(
+        this.maxMessageBytes,
+        Math.max(this.size, this.assembly!.byteLength * 2, 16384),
+      );
+      const grown = new Uint8Array(capacity);
+      grown.set(this.assembly!.subarray(0, this.size - payload.byteLength));
+      this.assembly = grown;
+    }
+    this.assembly!.set(payload, this.size - payload.byteLength);
   }
 
   private assemble(frame: Uint8Array): AssembledFrame | undefined {
     const { kind, start, end, encoded } = this.parseEnvelopeHeader(frame);
     const payload = frame.subarray(HEADER);
 
-    // Fast path for a single-frame encoded message: avoid chunk list and copy.
+    // Fast path for a single-frame encoded message: avoid temporary growth buffer copy.
     if (start && end && encoded) {
       if (payload.byteLength > this.maxMessageBytes) throw new Error("Logical message too large");
       return { encoded: true, kind, data: payload, wireBytes: payload.byteLength };
     }
 
     if (start) {
-      this.assemblyChunks = [];
+      this.assembly = new Uint8Array(0);
       this.kind = kind;
       this.assemblyEncoded = encoded;
       this.size = 0;
@@ -463,37 +474,18 @@ export class FrameTransport {
     this.appendAssemblyChunk(payload);
     if (!end) return;
 
-    const chunks = this.assemblyChunks!;
-    const totalSize = this.size;
+    const data = this.assembly!.subarray(0, this.size);
     const wasEncoded = this.assemblyEncoded;
     const assembledKind = this.kind;
-    this.assemblyChunks = undefined;
+    this.assembly = undefined;
     this.size = 0;
     this.assemblyEncoded = false;
-
-    if (chunks.length === 1) {
-      const only = chunks[0]!;
-      if (wasEncoded) {
-        return { encoded: true, kind: assembledKind, data: only.slice(), wireBytes: totalSize };
-      }
-      const decodedFrame: TransportFrame =
-        assembledKind === 0 ? fatalUtf8Decoder.decode(only) : only.slice();
-      return { encoded: false, frame: decodedFrame, wireBytes: totalSize };
-    }
-
-    const data = new Uint8Array(totalSize);
-    let offset = 0;
-    for (let i = 0; i < chunks.length; i++) {
-      const chunk = chunks[i]!;
-      data.set(chunk, offset);
-      offset += chunk.byteLength;
-    }
-
     if (wasEncoded) {
-      return { encoded: true, kind: assembledKind, data, wireBytes: totalSize };
+      return { encoded: true, kind: assembledKind, data: data.slice(), wireBytes: data.byteLength };
     }
-    const decodedFrame: TransportFrame = assembledKind === 0 ? fatalUtf8Decoder.decode(data) : data;
-    return { encoded: false, frame: decodedFrame, wireBytes: totalSize };
+    const decodedFrame: TransportFrame =
+      assembledKind === 0 ? fatalUtf8Decoder.decode(data) : data.slice();
+    return { encoded: false, frame: decodedFrame, wireBytes: data.byteLength };
   }
 
   private fail(error: unknown): void {
@@ -506,7 +498,7 @@ export class FrameTransport {
     this.closed = true;
     this.enabled = false;
     this.codec = undefined;
-    this.assemblyChunks = undefined;
+    this.assembly = undefined;
     this.size = 0;
     this.assemblyEncoded = false;
   }
