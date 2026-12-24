@@ -189,7 +189,7 @@ try {
   );
   if (process.platform === "darwin") {
     const unixTerminal = readFileSync(
-      path.join(bundle, "packages/server/node_modules/node-pty/lib/unixTerminal.js"),
+      path.join(bundle, "node_modules/node-pty/lib/unixTerminal.js"),
       "utf8",
     );
     assert.ok(

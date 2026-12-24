@@ -190,9 +190,8 @@ const patchedPackages = [
     patchPrefix: "app-builder-lib+",
   },
   {
-    nodeModulesPath: "packages/server/node_modules/@opencode-ai/sdk",
+    nodeModulesPath: "node_modules/@opencode-ai/sdk",
     patchPrefix: "@opencode-ai+sdk+",
-    cwd: "packages/server",
   },
   {
     nodeModulesPath: "node_modules/@xterm/addon-serialize",
@@ -215,9 +214,8 @@ const patchedPackages = [
   // machine delays that message past 5 s, and the program then exits with code -1 before it
   // starts. Upstream keeps 5 s through 1.2.0-beta.18; keep while the server uses node-pty.
   {
-    nodeModulesPath: "packages/server/node_modules/node-pty",
+    nodeModulesPath: "node_modules/node-pty",
     patchPrefix: "node-pty+",
-    cwd: "packages/server",
   },
 ];
 
