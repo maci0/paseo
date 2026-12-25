@@ -47,13 +47,13 @@ export interface StreamLayoutInput {
   isTurnActive: boolean;
   history: StreamItem[];
   liveHead: StreamItem[];
-  timingByItemId: Map<string, TurnTiming>;
+  timingByItemId: ReadonlyMap<string, TurnTiming>;
 }
 
 interface LayoutSegmentInput {
   strategy: StreamStrategy;
   items: StreamItem[];
-  timingByItemId: Map<string, TurnTiming>;
+  timingByItemId: ReadonlyMap<string, TurnTiming>;
   auxiliaryTurnFooter: TurnFooterHost | null;
   hasAuxiliaryFooter: boolean;
   frameOrder: StreamFrameChildOrder;
@@ -75,7 +75,7 @@ function createTurnFooterHost(input: {
   item: StreamItem;
   items: StreamItem[];
   index: number;
-  timingByItemId: Map<string, TurnTiming>;
+  timingByItemId: ReadonlyMap<string, TurnTiming>;
 }): TurnFooterHost {
   const { turnMetrics } = turnSource(input.item);
   return {
@@ -168,7 +168,7 @@ function resolveCompletedFooter(input: {
   index: number;
   item: StreamItem;
   belowItem: StreamItem | null;
-  timingByItemId: Map<string, TurnTiming>;
+  timingByItemId: ReadonlyMap<string, TurnTiming>;
   auxiliaryTurnFooter: TurnFooterHost | null;
   boundaryAboveItems: StreamItem[] | null;
   boundaryAboveIndex: number | null;
@@ -364,11 +364,50 @@ interface HistoryLayoutCacheEntry {
   liveAnchorSeq: number | undefined;
   auxItemId: string | null;
   hasAuxiliaryFooter: boolean;
+  timingByItemId: ReadonlyMap<string, TurnTiming>;
   result: StreamLayoutItem[];
   byKey: Map<string, StreamLayoutItem[]> | undefined;
 }
 
+interface LastHistoryLayoutSnapshot {
+  history: StreamItem[];
+  result: StreamLayoutItem[];
+  frameOrder: HistoryLayoutCacheEntry["frameOrder"];
+  historyBoundaryIndex: number | null;
+  timingByItemId: ReadonlyMap<string, TurnTiming>;
+  auxItemId: string | null;
+  hasAuxiliaryFooter: boolean;
+}
+
 const historyLayoutCache = new WeakMap<StreamItem[], HistoryLayoutCacheEntry>();
+const lastHistoryLayoutByStrategy = new WeakMap<StreamStrategy, LastHistoryLayoutSnapshot>();
+
+function findReusablePrefixEnd(
+  prevHistory: readonly StreamItem[],
+  nextHistory: readonly StreamItem[],
+): number {
+  const prevLen = prevHistory.length;
+  if (prevLen === 0 || nextHistory.length <= prevLen) {
+    return 0;
+  }
+  for (let i = 0; i < prevLen; i += 1) {
+    if (prevHistory[i] !== nextHistory[i]) {
+      return 0;
+    }
+  }
+  // Walk backward from the old end until a response/turn boundary so the last turn
+  // (whose footer or tool sequence may be affected by the appended items) is re-laid out.
+  let boundary = prevLen - 1;
+  while (boundary > 0) {
+    const prev = nextHistory[boundary - 1]!;
+    const curr = nextHistory[boundary]!;
+    if (isResponseBoundary(prev, curr) && !continuesTurn(prev, curr)) {
+      return boundary;
+    }
+    boundary -= 1;
+  }
+  return 0;
+}
 
 function encodeKeyPart(value: string | number | null | undefined): string {
   if (value === null) return "N";
@@ -398,12 +437,14 @@ function matchesHistoryCacheEntry(
   liveHeadBoundaryItem: StreamItem | null,
   auxItemId: string | null,
   hasAuxiliaryFooter: boolean,
+  timingByItemId: ReadonlyMap<string, TurnTiming>,
 ): boolean {
   const hasLive = liveHeadBoundaryItem !== null;
   const liveCursor = hasLive ? liveHeadBoundaryItem.timelineCursor : undefined;
   return (
     entry.frameOrder === frameOrder &&
     entry.historyBoundaryIndex === historyBoundaryIndex &&
+    entry.timingByItemId === timingByItemId &&
     entry.hasLive === hasLive &&
     entry.liveId === (hasLive ? liveHeadBoundaryItem.id : undefined) &&
     entry.liveKind === (hasLive ? liveHeadBoundaryItem.kind : undefined) &&
@@ -429,12 +470,14 @@ function updateHistoryCacheEntry(
   liveHeadBoundaryItem: StreamItem | null,
   auxItemId: string | null,
   hasAuxiliaryFooter: boolean,
+  timingByItemId: ReadonlyMap<string, TurnTiming>,
   result: StreamLayoutItem[],
 ): void {
   const hasLive = liveHeadBoundaryItem !== null;
   const liveCursor = hasLive ? liveHeadBoundaryItem.timelineCursor : undefined;
   entry.frameOrder = frameOrder;
   entry.historyBoundaryIndex = historyBoundaryIndex;
+  entry.timingByItemId = timingByItemId;
   entry.hasLive = hasLive;
   entry.liveId = hasLive ? liveHeadBoundaryItem.id : undefined;
   entry.liveKind = hasLive ? liveHeadBoundaryItem.kind : undefined;
@@ -465,13 +508,14 @@ function layoutHistoryWithCache(
       liveHeadBoundaryItem,
       auxItemId,
       hasAuxiliaryFooter,
+      input.timingByItemId,
     )
   ) {
     return entry.result;
   }
 
-  const compute = () =>
-    layoutSegment({
+  const compute = (): StreamLayoutItem[] => {
+    const segmentInput: LayoutSegmentInput = {
       strategy: input.strategy,
       items: input.history,
       timingByItemId: input.timingByItemId,
@@ -484,7 +528,30 @@ function layoutHistoryWithCache(
       boundaryAboveItems: null,
       boundaryAboveIndex: null,
       phase: "complete",
-    });
+    };
+
+    const last = lastHistoryLayoutByStrategy.get(input.strategy);
+    if (
+      last &&
+      last.frameOrder === frameOrder &&
+      last.historyBoundaryIndex === last.history.length - 1 &&
+      historyBoundaryIndex === input.history.length - 1 &&
+      last.timingByItemId === input.timingByItemId &&
+      last.auxItemId === auxItemId &&
+      last.hasAuxiliaryFooter === hasAuxiliaryFooter
+    ) {
+      const prefixEnd = findReusablePrefixEnd(last.history, input.history);
+      if (prefixEnd > 0) {
+        const nextResult = last.result.slice(0, prefixEnd);
+        for (let i = prefixEnd; i < input.history.length; i += 1) {
+          nextResult.push(layoutSegmentItem(segmentInput, input.history[i]!, i));
+        }
+        return nextResult;
+      }
+    }
+
+    return layoutSegment(segmentInput);
+  };
 
   if (!entry) {
     const history = compute();
@@ -493,6 +560,7 @@ function layoutHistoryWithCache(
     historyLayoutCache.set(input.history, {
       frameOrder,
       historyBoundaryIndex,
+      timingByItemId: input.timingByItemId,
       hasLive,
       liveId: hasLive ? liveHeadBoundaryItem.id : undefined,
       liveKind: hasLive ? liveHeadBoundaryItem.kind : undefined,
@@ -504,13 +572,24 @@ function layoutHistoryWithCache(
       result: history,
       byKey: undefined,
     });
+    lastHistoryLayoutByStrategy.set(input.strategy, {
+      history: input.history,
+      result: history,
+      frameOrder,
+      historyBoundaryIndex,
+      timingByItemId: input.timingByItemId,
+      auxItemId,
+      hasAuxiliaryFooter,
+    });
     return history;
   }
 
   let byKey = entry.byKey;
   if (!byKey) {
     byKey = new Map();
-    byKey.set(entryToCacheKey(entry), entry.result);
+    if (entry.timingByItemId === input.timingByItemId) {
+      byKey.set(entryToCacheKey(entry), entry.result);
+    }
     entry.byKey = byKey;
   }
   const key = buildHistoryCacheKey(
@@ -520,8 +599,11 @@ function layoutHistoryWithCache(
     auxItemId,
     hasAuxiliaryFooter,
   );
-  let history = byKey.get(key);
+  let history = entry.timingByItemId === input.timingByItemId ? byKey.get(key) : undefined;
   if (!history) {
+    if (entry.timingByItemId !== input.timingByItemId) {
+      byKey.clear();
+    }
     history = compute();
     byKey.set(key, history);
   }
@@ -532,8 +614,18 @@ function layoutHistoryWithCache(
     liveHeadBoundaryItem,
     auxItemId,
     hasAuxiliaryFooter,
+    input.timingByItemId,
     history,
   );
+  lastHistoryLayoutByStrategy.set(input.strategy, {
+    history: input.history,
+    result: history,
+    frameOrder,
+    historyBoundaryIndex,
+    timingByItemId: input.timingByItemId,
+    auxItemId,
+    hasAuxiliaryFooter,
+  });
   return history;
 }
 

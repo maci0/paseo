@@ -578,7 +578,8 @@ function getNodeBuffer(): NodeBufferLike | undefined {
   return typeof candidate?.byteLength === "function" ? (candidate as NodeBufferLike) : undefined;
 }
 
-const BUFFER_COUNTS_LONE_SURROGATE_AS_3 = getNodeBuffer()?.byteLength("\uD800", "utf8") === 3;
+const NODE_BUFFER = getNodeBuffer();
+const BUFFER_COUNTS_LONE_SURROGATE_AS_3 = NODE_BUFFER?.byteLength("\uD800", "utf8") === 3;
 const STRING_IS_WELL_FORMED: ((this: string) => boolean) | undefined = (() => {
   const fn = (String.prototype as { isWellFormed?: (this: string) => boolean }).isWellFormed;
   return typeof fn === "function" ? fn : undefined;
@@ -608,9 +609,8 @@ function measureUtf8ByteLengthFallback(value: string): number {
 }
 
 function measureUtf8ByteLength(value: string): number {
-  const nodeBuffer = getNodeBuffer();
-  if (nodeBuffer !== undefined) {
-    const byteLength = nodeBuffer.byteLength(value, "utf8");
+  if (NODE_BUFFER !== undefined) {
+    const byteLength = NODE_BUFFER.byteLength(value, "utf8");
     if (
       BUFFER_COUNTS_LONE_SURROGATE_AS_3 ||
       byteLength === value.length ||

@@ -11,6 +11,7 @@ import type { FileVersion } from "@getpaseo/protocol/messages";
 import {
   PaseoConfigRawSchema,
   PaseoConfigSchema,
+  PaseoScriptEntryRawSchema,
   type PaseoConfig,
   type PaseoConfigRaw,
   type PaseoConfigRevision,
@@ -155,14 +156,25 @@ async function validateConfig(json: unknown): Promise<{
   const entries = Object.entries(scripts);
   if (entries.length > 32) await nextTurn();
   let lastYield = performance.now();
+  const runtimeScripts = runtime.scripts!;
+  const editScripts = edit.success ? edit.data.scripts! : null;
   for (let offset = 0; offset < entries.length; offset += 32) {
-    const group = { scripts: Object.fromEntries(entries.slice(offset, offset + 32)) };
-    if (edit.success) {
-      const parsed = PaseoConfigRawSchema.safeParse(group);
-      if (parsed.success) Object.assign(edit.data.scripts!, parsed.data.scripts);
-      else edit = parsed;
+    const end = Math.min(offset + 32, entries.length);
+    for (let i = offset; i < end; i += 1) {
+      const [key, value] = entries[i]!;
+      const parsed = PaseoScriptEntryRawSchema.safeParse(value);
+      if (parsed.success) {
+        runtimeScripts[key] = parsed.data;
+        if (edit.success && editScripts) {
+          editScripts[key] = parsed.data;
+        }
+      } else {
+        runtimeScripts[key] = {};
+        if (edit.success) {
+          edit = PaseoConfigRawSchema.safeParse({ scripts: { [key]: value } });
+        }
+      }
     }
-    Object.assign(runtime.scripts!, PaseoConfigSchema.parse(group).scripts);
     if (performance.now() - lastYield >= 2) {
       await nextTurn();
       lastYield = performance.now();

@@ -250,22 +250,28 @@ export function createGlobalConfigSigner(options: GlobalConfigSignerOptions): Gl
     let hasConditionalInclude = included.hasConditionalInclude;
     let hasOnBranch = included.hasOnBranch;
     let hasRacyHash = stamped.racyHashed;
-    for (const includedPath of included.paths) {
-      const child = await stampConfigTree({
-        configPath: includedPath,
-        home,
-        visited,
-        depth: depth + 1,
-        stampedAtMs,
-        racyAnchorMs,
-      });
-      if (child === null) {
-        return null;
+    if (included.paths.length > 0) {
+      const children = await Promise.all(
+        included.paths.map((includedPath) =>
+          stampConfigTree({
+            configPath: includedPath,
+            home,
+            visited,
+            depth: depth + 1,
+            stampedAtMs,
+            racyAnchorMs,
+          }),
+        ),
+      );
+      for (const child of children) {
+        if (child === null) {
+          return null;
+        }
+        entries.push(...child.entries);
+        hasConditionalInclude ||= child.hasConditionalInclude;
+        hasOnBranch ||= child.hasOnBranch;
+        hasRacyHash ||= child.hasRacyHash;
       }
-      entries.push(...child.entries);
-      hasConditionalInclude ||= child.hasConditionalInclude;
-      hasOnBranch ||= child.hasOnBranch;
-      hasRacyHash ||= child.hasRacyHash;
     }
     return { entries, hasConditionalInclude, hasOnBranch, hasRacyHash };
   };
@@ -277,15 +283,22 @@ export function createGlobalConfigSigner(options: GlobalConfigSignerOptions): Gl
     let hasConditionalInclude = false;
     let hasOnBranch = false;
     let hasRacyHash = false;
-    for (const configPath of input.configPaths) {
-      const tree = await stampConfigTree({
-        configPath,
-        home: input.home,
-        visited: input.visited,
-        depth: 0,
-        stampedAtMs: input.stampedAtMs,
-        racyAnchorMs: input.racyAnchorMs,
-      });
+    if (input.configPaths.length === 0) {
+      return { entries, hasConditionalInclude, hasOnBranch, hasRacyHash };
+    }
+    const trees = await Promise.all(
+      input.configPaths.map((configPath) =>
+        stampConfigTree({
+          configPath,
+          home: input.home,
+          visited: input.visited,
+          depth: 0,
+          stampedAtMs: input.stampedAtMs,
+          racyAnchorMs: input.racyAnchorMs,
+        }),
+      ),
+    );
+    for (const tree of trees) {
       if (tree === null) {
         return null;
       }

@@ -6,10 +6,16 @@ export function draftCreationKey(draftId: string, request: object): string {
   return `${draftId}:${hash(canonicalJson(request))}`;
 }
 
+function compareCodeUnits(a: string, b: string): number {
+  if (a < b) return -1;
+  if (a > b) return 1;
+  return 0;
+}
+
 function canonicalJson(value: unknown): string {
   return JSON.stringify(value, (_key, entry: unknown) =>
     entry && typeof entry === "object" && !Array.isArray(entry)
-      ? Object.fromEntries(Object.entries(entry).sort(([a], [b]) => a.localeCompare(b)))
+      ? Object.fromEntries(Object.entries(entry).sort(([a], [b]) => compareCodeUnits(a, b)))
       : entry,
   );
 }

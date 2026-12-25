@@ -552,6 +552,53 @@ async function closeReplaySources(descriptors: Iterable<FileHandle>): Promise<vo
   if (failure) throw failure.reason;
 }
 
+const INDEX_CONCURRENCY = 8;
+
+async function runBounded<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  fn: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  const results: R[] = Array.from({ length: items.length });
+  let nextIndex = 0;
+  const workerCount = Math.min(concurrency, items.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIndex < items.length) {
+        const index = nextIndex++;
+        results[index] = await fn(items[index]!, index);
+      }
+    }),
+  );
+  return results;
+}
+
+function recordDiscoveredFile(
+  sidechainDirectory: string,
+  file: string,
+  name: string,
+  sidechainFiles: string[],
+  workflowFiles: Map<string, string[]>,
+  metaFiles: { agentId: string; file: string }[],
+): void {
+  if (name.endsWith(".jsonl")) {
+    const parts = path.relative(sidechainDirectory, file).split(path.sep);
+    if (parts[0] === "workflows" && parts.length >= 3) {
+      const runId = parts[1]!;
+      const files = workflowFiles.get(runId) ?? [];
+      files.push(file);
+      workflowFiles.set(runId, files);
+    } else {
+      sidechainFiles.push(file);
+    }
+    return;
+  }
+  const agentId = /^agent-(.+)\.meta\.json$/.exec(name)?.[1];
+  if (agentId) {
+    metaFiles.push({ agentId, file });
+  }
+}
+
 async function indexHistory(
   historyPath: string,
   descriptors: Map<string, FileHandle>,
@@ -563,53 +610,87 @@ async function indexHistory(
   const sidechainDirectory = path.join(sessionDirectory, "subagents");
   const sidechainFiles = [historyPath];
   const workflowFiles = new Map<string, string[]>();
+  const metaFiles: { agentId: string; file: string }[] = [];
   const metaByAgentId = new Map<string, ClaudeSubagentMeta>();
   const directories = [sidechainDirectory];
   while (directories.length) {
-    const directory = directories.pop()!;
-    for (const entry of await optionalDirectory(directory)) {
-      const file = path.join(directory, entry.name);
-      if (entry.isDirectory()) {
-        directories.push(file);
-        continue;
+    const batch = directories.splice(0, directories.length);
+    const listings = await runBounded(batch, INDEX_CONCURRENCY, (directory) =>
+      optionalDirectory(directory).then((entries) => ({ directory, entries })),
+    );
+    for (const { directory, entries } of listings) {
+      for (const entry of entries) {
+        const file = path.join(directory, entry.name);
+        if (entry.isDirectory()) {
+          directories.push(file);
+          continue;
+        }
+        if (!entry.isFile()) continue;
+        recordDiscoveredFile(
+          sidechainDirectory,
+          file,
+          entry.name,
+          sidechainFiles,
+          workflowFiles,
+          metaFiles,
+        );
       }
-      if (!entry.isFile()) continue;
-      if (entry.name.endsWith(".jsonl")) {
-        const parts = path.relative(sidechainDirectory, file).split(path.sep);
-        if (parts[0] === "workflows" && parts.length >= 3) {
-          const runId = parts[1]!;
-          const files = workflowFiles.get(runId) ?? [];
-          files.push(file);
-          workflowFiles.set(runId, files);
-        } else sidechainFiles.push(file);
-        continue;
-      }
-      const agentId = /^agent-(.+)\.meta\.json$/.exec(entry.name)?.[1];
-      if (!agentId) continue;
-      const contents = await readOptionalFile(file);
-      const meta = contents === null ? null : parseClaudeSubagentMeta(contents);
-      if (meta) metaByAgentId.set(agentId, meta);
     }
+  }
+  sidechainFiles.sort();
+  for (const files of workflowFiles.values()) {
+    files.sort();
+  }
+  const metaResults = await runBounded(metaFiles, INDEX_CONCURRENCY, async ({ agentId, file }) => {
+    const contents = await readOptionalFile(file);
+    return {
+      agentId,
+      meta: contents === null ? null : parseClaudeSubagentMeta(contents),
+    };
+  });
+  for (const { agentId, meta } of metaResults) {
+    if (meta) metaByAgentId.set(agentId, meta);
   }
   const parentLocations: RecordLocation[] = [];
   const locationsByAgentId = new Map<string, RecordLocation[]>();
-  for (const file of sidechainFiles) {
+  const sidechainResults = await runBounded(sidechainFiles, INDEX_CONCURRENCY, async (file) => {
+    const fileParentLocations: RecordLocation[] = [];
+    const fileAgentLocations = new Map<string, RecordLocation[]>();
     const { fd, size } = await openAndStatFile(file, descriptors);
     await scanSidechainFile(
       file,
       fd,
       size,
       file === historyPath,
-      parentLocations,
-      locationsByAgentId,
+      fileParentLocations,
+      fileAgentLocations,
     );
+    return { fileParentLocations, fileAgentLocations };
+  });
+  for (const { fileParentLocations, fileAgentLocations } of sidechainResults) {
+    for (const loc of fileParentLocations) parentLocations.push(loc);
+    for (const [agentId, locs] of fileAgentLocations) {
+      let existing = locationsByAgentId.get(agentId);
+      if (!existing) {
+        existing = [];
+        locationsByAgentId.set(agentId, existing);
+      }
+      for (const loc of locs) existing.push(loc);
+    }
   }
   const workflowEntriesByRunId = new Map<string, AsyncIterable<TranscriptEntry>>();
-  for (const [runId, files] of workflowFiles) {
-    const locations: WorkflowRecordLocation[] = [];
-    for (const file of files) {
+  const workflowEntries = [...workflowFiles.entries()];
+  const workflowsPromise = readWorkflows(sessionDirectory);
+  await runBounded(workflowEntries, INDEX_CONCURRENCY, async ([runId, files]) => {
+    const fileLocations = await runBounded(files, INDEX_CONCURRENCY, async (file) => {
+      const locs: WorkflowRecordLocation[] = [];
       const { fd, size } = await openAndStatFile(file, descriptors);
-      await scanWorkflowFile(file, fd, size, locations);
+      await scanWorkflowFile(file, fd, size, locs);
+      return locs;
+    });
+    const locations: WorkflowRecordLocation[] = [];
+    for (const locs of fileLocations) {
+      for (const loc of locs) locations.push(loc);
     }
     locations.sort((a, b) => {
       if (a.timestampMs === null && b.timestampMs === null) return 0;
@@ -618,7 +699,7 @@ async function indexHistory(
       return a.timestampMs - b.timestampMs;
     });
     workflowEntriesByRunId.set(runId, indexedRecords(locations, descriptors));
-  }
+  });
   return {
     parentEntries: indexedRecords(parentLocations, descriptors),
     subagents: [...locationsByAgentId].map(([agentId, locations]) => ({
@@ -626,18 +707,22 @@ async function indexHistory(
       meta: metaByAgentId.get(agentId) ?? null,
       entries: indexedRecords(locations, descriptors),
     })),
-    workflows: await readWorkflows(sessionDirectory),
+    workflows: await workflowsPromise,
     workflowEntriesByRunId,
   };
 }
 
 async function readWorkflows(sessionDirectory: string): Promise<ClaudeWorkflowRun[]> {
-  const workflows: ClaudeWorkflowRun[] = [];
   const workflowDirectory = path.join(sessionDirectory, "workflows");
-  for (const entry of await optionalDirectory(workflowDirectory)) {
-    if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
+  const entries = (await optionalDirectory(workflowDirectory))
+    .filter((entry) => entry.isFile() && entry.name.endsWith(".json"))
+    .sort((a, b) => a.name.localeCompare(b.name));
+  const parsed = await runBounded(entries, INDEX_CONCURRENCY, async (entry) => {
     const contents = await readOptionalFile(path.join(workflowDirectory, entry.name));
-    const workflow = contents === null ? null : parseClaudeWorkflowRun(contents);
+    return contents === null ? null : parseClaudeWorkflowRun(contents);
+  });
+  const workflows: ClaudeWorkflowRun[] = [];
+  for (const workflow of parsed) {
     if (workflow) workflows.push(workflow);
   }
   return workflows;

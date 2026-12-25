@@ -921,7 +921,13 @@ function commentsByTargetJson(commentsByTarget: CommentsByTarget): string {
     comments.push([target, ids]);
   }
   if (comments.length > 1) {
-    comments.sort(([left], [right]) => String(left).localeCompare(String(right)));
+    comments.sort(([left], [right]) => {
+      const a = String(left);
+      const b = String(right);
+      if (a < b) return -1;
+      if (a > b) return 1;
+      return 0;
+    });
   }
   const json = JSON.stringify(comments);
   commentsByTargetKeyCache.set(commentsByTarget, { size, json });

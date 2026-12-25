@@ -200,39 +200,48 @@ function parseSnapshotNode(value: unknown): SnapshotNode | null {
   if (kind !== "role" && kind !== "text" && kind !== "group") {
     return null;
   }
-  return {
+  const node: SnapshotNode = {
     kind,
-    ...(readString(record.role) ? { role: readString(record.role) ?? undefined } : {}),
-    ...(readString(record.name) ? { name: readString(record.name) ?? undefined } : {}),
-    ...(readString(record.text) ? { text: readString(record.text) ?? undefined } : {}),
-    ...(readString(record.tagName) ? { tagName: readString(record.tagName) ?? undefined } : {}),
-    ...(readString(record.ref) ? { ref: readString(record.ref) ?? undefined } : {}),
-    ...(parseFingerprint(record.fingerprint)
-      ? { fingerprint: parseFingerprint(record.fingerprint) ?? undefined }
-      : {}),
     attributes: readStringArray(record.attributes),
-    children: Array.isArray(record.children)
-      ? record.children.flatMap((child): SnapshotNode[] => {
-          const parsed = parseSnapshotNode(child);
-          return parsed ? [parsed] : [];
-        })
-      : [],
+    children: [],
   };
+  const role = readString(record.role);
+  if (role) node.role = role;
+  const name = readString(record.name);
+  if (name) node.name = name;
+  const text = readString(record.text);
+  if (text) node.text = text;
+  const tagName = readString(record.tagName);
+  if (tagName) node.tagName = tagName;
+  const ref = readString(record.ref);
+  if (ref) node.ref = ref;
+  const fingerprint = parseFingerprint(record.fingerprint);
+  if (fingerprint) node.fingerprint = fingerprint;
+  if (Array.isArray(record.children)) {
+    const rawChildren = record.children;
+    const children = node.children!;
+    for (let i = 0; i < rawChildren.length; i++) {
+      const parsed = parseSnapshotNode(rawChildren[i]);
+      if (parsed) children.push(parsed);
+    }
+  }
+  return node;
 }
 
 function parseRefs(value: unknown): BrowserRefMetadata[] {
   if (!Array.isArray(value)) {
     return [];
   }
-  return value.flatMap((item): BrowserRefMetadata[] => {
-    if (!item || typeof item !== "object") {
-      return [];
-    }
+  const refs: BrowserRefMetadata[] = [];
+  for (let i = 0; i < value.length; i++) {
+    const item = value[i];
+    if (!item || typeof item !== "object") continue;
     const record = item as Record<string, unknown>;
     const ref = readString(record.ref);
     const fingerprint = parseFingerprint(record.fingerprint);
-    return ref && fingerprint ? [{ ref, fingerprint }] : [];
-  });
+    if (ref && fingerprint) refs.push({ ref, fingerprint });
+  }
+  return refs;
 }
 
 function parseFingerprint(value: unknown): BrowserRefFingerprint | null {
@@ -256,40 +265,52 @@ function parseStats(value: unknown): BrowserAriaSnapshotStats {
     return { nodeCount: 0, refCount: 0, textLength: 0 };
   }
   const record = value as Record<string, unknown>;
-  return {
+  const stats: BrowserAriaSnapshotStats = {
     nodeCount: readNumber(record.nodeCount) ?? 0,
     refCount: readNumber(record.refCount) ?? 0,
     textLength: readNumber(record.textLength) ?? 0,
-    ...(readNumber(record.iframeCount) !== null
-      ? { iframeCount: readNumber(record.iframeCount) ?? undefined }
-      : {}),
-    ...(readNumber(record.maxDepth) !== null
-      ? { maxDepth: readNumber(record.maxDepth) ?? undefined }
-      : {}),
   };
+  const iframeCount = readNumber(record.iframeCount);
+  if (iframeCount !== null) stats.iframeCount = iframeCount;
+  const maxDepth = readNumber(record.maxDepth);
+  if (maxDepth !== null) stats.maxDepth = maxDepth;
+  return stats;
 }
 
 function renderSnapshot(root: SnapshotNode): string {
-  const lines = renderNode(root, 0);
+  const lines: string[] = [];
+  renderNodeInto(root, 0, lines);
   return lines.length > 0 ? lines.join("\n") : "- document";
 }
 
-function renderNode(node: SnapshotNode, depth: number): string[] {
+function renderNodeInto(node: SnapshotNode, depth: number, out: string[]): void {
+  const children = node.children;
   if (node.kind === "group") {
-    return (node.children ?? []).flatMap((child) => renderNode(child, depth));
+    if (children) {
+      for (let i = 0; i < children.length; i++) renderNodeInto(children[i], depth, out);
+    }
+    return;
   }
   const indent = "  ".repeat(depth);
   if (node.kind === "text") {
-    return [`${indent}- text: ${JSON.stringify(node.text ?? "")}`];
+    out.push(`${indent}- text: ${JSON.stringify(node.text ?? "")}`);
+    return;
   }
-  const attrs = [...(node.attributes ?? [])];
-  if (node.ref) {
-    attrs.push(`ref=${node.ref}`);
+  const baseAttrs = node.attributes;
+  const hasRef = Boolean(node.ref);
+  let suffix = "";
+  if (baseAttrs && baseAttrs.length > 0) {
+    suffix = hasRef ? ` [${baseAttrs.join(" ")} ref=${node.ref}]` : ` [${baseAttrs.join(" ")}]`;
+  } else if (hasRef) {
+    suffix = ` [ref=${node.ref}]`;
   }
-  const suffix = attrs.length > 0 ? ` [${attrs.join(" ")}]` : "";
-  const ownLine = `${indent}- ${node.role ?? "generic"}${node.name ? ` ${JSON.stringify(node.name)}` : ""}${suffix}`;
-  const childLines = (node.children ?? []).flatMap((child) => renderNode(child, depth + 1));
-  return [ownLine, ...childLines];
+  out.push(
+    `${indent}- ${node.role ?? "generic"}${node.name ? ` ${JSON.stringify(node.name)}` : ""}${suffix}`,
+  );
+  if (children) {
+    const nextDepth = depth + 1;
+    for (let i = 0; i < children.length; i++) renderNodeInto(children[i], nextDepth, out);
+  }
 }
 
 function capRenderedSnapshot(

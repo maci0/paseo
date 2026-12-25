@@ -38,9 +38,21 @@ export function arrayBufferToBase64Fallback(buffer: ArrayBuffer): string {
 }
 
 export function base64ToArrayBufferFallback(base64: string): ArrayBuffer {
+  const len = base64.length;
+  if (
+    len > 0 &&
+    (len & 3) === 0 &&
+    base64.charCodeAt(0) > 32 &&
+    base64.charCodeAt(len - 1) > 32 &&
+    !base64.includes("-") &&
+    !base64.includes("_")
+  ) {
+    return toOwnedArrayBuffer(toByteArray(base64));
+  }
   const trimmed = base64.trim();
-  const standard = trimmed.replace(/-/g, "+").replace(/_/g, "/");
-  const padLen = (4 - (standard.length % 4)) % 4;
+  const hasUrlSafe = trimmed.includes("-") || trimmed.includes("_");
+  const standard = hasUrlSafe ? trimmed.replace(/-/g, "+").replace(/_/g, "/") : trimmed;
+  const padLen = (4 - (standard.length & 3)) & 3;
   const normalized = padLen === 0 ? standard : standard + "=".repeat(padLen);
 
   return toOwnedArrayBuffer(toByteArray(normalized));

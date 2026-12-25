@@ -50,6 +50,29 @@ export class WorkspaceRegistryStorageError extends Error {
 
 type StoredFile<TRecord> = { found: false } | { found: true; records: TRecord[] };
 
+const bunFileFn: ((path: string) => { json: () => Promise<unknown> }) | null = (() => {
+  const runtime = (
+    globalThis as { Bun?: { file?: (path: string) => { json: () => Promise<unknown> } } }
+  ).Bun;
+  return typeof runtime?.file === "function" ? runtime.file.bind(runtime) : null;
+})();
+
+const arraySchemaCache = new WeakMap<
+  z.ZodType<unknown, unknown>,
+  z.ZodArray<z.ZodType<unknown, unknown>>
+>();
+
+function getArraySchema<TRecord>(
+  schema: z.ZodType<TRecord, unknown>,
+): z.ZodType<TRecord[], unknown> {
+  let cached = arraySchemaCache.get(schema);
+  if (!cached) {
+    cached = z.array(schema);
+    arraySchemaCache.set(schema, cached);
+  }
+  return cached as z.ZodType<TRecord[], unknown>;
+}
+
 /**
  * The one strict single-file reader both registries share. A missing file is
  * `found: false` (callers decide empty vs legacy fallback); any other read,
@@ -60,15 +83,30 @@ export async function readRegistryRecordsFile<TRecord>(
   filePath: string,
   schema: z.ZodType<TRecord, unknown>,
 ): Promise<StoredFile<TRecord>> {
-  let raw: string;
-  try {
-    raw = await fs.readFile(filePath, "utf8");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { found: false };
-    throw new WorkspaceRegistryStorageError(filePath, "unreadable", { cause: error });
+  let parsed: unknown;
+  if (bunFileFn) {
+    try {
+      parsed = await bunFileFn(filePath).json();
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return { found: false };
+      throw new WorkspaceRegistryStorageError(filePath, "unreadable", { cause: error });
+    }
+  } else {
+    let raw: string;
+    try {
+      raw = await fs.readFile(filePath, "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return { found: false };
+      throw new WorkspaceRegistryStorageError(filePath, "unreadable", { cause: error });
+    }
+    try {
+      parsed = JSON.parse(raw);
+    } catch (error) {
+      throw new WorkspaceRegistryStorageError(filePath, "unreadable", { cause: error });
+    }
   }
   try {
-    return { found: true, records: z.array(schema).parse(JSON.parse(raw)) };
+    return { found: true, records: getArraySchema(schema).parse(parsed) };
   } catch (error) {
     throw new WorkspaceRegistryStorageError(filePath, "unreadable", { cause: error });
   }

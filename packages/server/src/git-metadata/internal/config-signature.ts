@@ -108,9 +108,11 @@ export async function areAllConfigPathsStamped(
     if (visitedRealContainment !== null) {
       return visitedRealContainment;
     }
+    const resolved = await Promise.all(
+      [...visitedKeys].map((key) => realpath(key).catch(() => null)),
+    );
     const resolvedSet = new Set<string>();
-    for (const key of visitedKeys) {
-      const real = await realpath(key).catch(() => null);
+    for (const real of resolved) {
       if (real !== null) {
         resolvedSet.add(normalizeConfigContainmentKey(real));
       }
@@ -307,16 +309,14 @@ export function createConfigSigner(options: ConfigSignerOptions): ConfigSigner {
     ): Promise<ConfigSignatureResult | null> {
       const stampedAtMs = computeOptions.stampedAtMs ?? now();
       const racyAnchorMs = computeOptions.racyAnchorMs;
-      const globalResult = await globalConfigSigner.readGlobalAndSystemStamp({
-        stampedAtMs,
-        racyAnchorMs,
-      });
+      const worktreeConfigPath = join(dirs.gitDir, "config.worktree");
+      const [globalResult, worktreeConfigStatus] = await Promise.all([
+        globalConfigSigner.readGlobalAndSystemStamp({ stampedAtMs, racyAnchorMs }),
+        isWorktreeConfigMissing(dirs.gitDir, { stampedAtMs }),
+      ]);
       if (globalResult === null) {
         return null;
       }
-
-      const worktreeConfigPath = join(dirs.gitDir, "config.worktree");
-      const worktreeConfigStatus = await isWorktreeConfigMissing(dirs.gitDir, { stampedAtMs });
       if (worktreeConfigStatus === "unsignable") {
         return null;
       }

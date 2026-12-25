@@ -1,4 +1,5 @@
 import { LRUCache } from "lru-cache";
+import { jsonStructurallyEqual } from "./sync/versioned-collection.js";
 import {
   FrameTransport,
   FrameTransportProtocolError,
@@ -559,7 +560,7 @@ function areServerCapabilitiesEqual(
   current: ServerCapabilities | undefined,
   next: ServerCapabilities | undefined,
 ): boolean {
-  return JSON.stringify(current ?? null) === JSON.stringify(next ?? null);
+  return jsonStructurallyEqual(current ?? null, next ?? null);
 }
 
 function bufferFromWsData(data: Buffer | ArrayBuffer | Buffer[] | string): Buffer {
@@ -2546,8 +2547,7 @@ export class VoiceAssistantWebSocketServer {
     // state cannot leak. Remove after 2027-01-12.
     existing.session.updateClientCapabilities(newClientCapabilities, ws, newAppVersion);
     if (
-      JSON.stringify(existing.clientCapabilities ?? null) !==
-      JSON.stringify(newClientCapabilities ?? null)
+      !jsonStructurallyEqual(existing.clientCapabilities ?? null, newClientCapabilities ?? null)
     ) {
       existing.clientCapabilities = newClientCapabilities;
     }

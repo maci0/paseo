@@ -123,12 +123,20 @@ export function openDaemonDatabase(input: {
         "PRAGMA foreign_keys = ON",
         // Index migrations can sort the entire catalog. Let those sorts spill to disk.
         "PRAGMA temp_store = FILE",
+        "PRAGMA cache_size = -65536",
         `PRAGMA journal_size_limit = ${JOURNAL_SIZE_LIMIT_BYTES}`,
       ].join(";"),
     );
     const database = new SqliteDaemonDatabase(connection, input.logger);
     migrate({ database, file: input.path, modules: input.modules });
     connection.exec("PRAGMA temp_store = MEMORY");
+    if (isFile) {
+      try {
+        connection.exec("PRAGMA mmap_size = 268435456");
+      } catch {
+        // Memory-mapped I/O is optional and may be unsupported on some builds or filesystems.
+      }
+    }
     if (isFile) ensurePrivateDatabaseFiles(input.path);
     if (isFile) {
       if (journalMode === "wal") {
@@ -396,7 +404,7 @@ export class SqliteDaemonDatabase implements DaemonDatabase {
   /** Runs `fn` with a handle that stops working, and closes its iterations, when `fn` returns. */
   private scoped<T>(fn: (sql: WriteSql) => T): T {
     let valid = true;
-    const iterations = new Set<OpenIteration>();
+    let iterations: Set<OpenIteration> | undefined;
     const assertValid = () => {
       if (!valid) throw new Error("A database handle was used after its transaction ended");
     };
@@ -422,6 +430,7 @@ export class SqliteDaemonDatabase implements DaemonDatabase {
       iterate: <R>(sql: string, ...params: SqlValue[]) => {
         assertValid();
         const { statement, cached } = this.prepareStatement({ sql, params });
+        iterations ??= new Set<OpenIteration>();
         return this.iterate<R>({
           sql,
           prepared: statement,
@@ -450,7 +459,9 @@ export class SqliteDaemonDatabase implements DaemonDatabase {
       return result;
     } finally {
       valid = false;
-      for (const iteration of iterations) iteration.close();
+      if (iterations) {
+        for (const iteration of iterations) iteration.close();
+      }
     }
   }
 

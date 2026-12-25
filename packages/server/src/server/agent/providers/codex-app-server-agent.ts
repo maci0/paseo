@@ -7028,16 +7028,46 @@ export class CodexAppServerAgentSession implements AgentSession {
     if (!this.client || this.client.isDisposed()) return true;
     // Older app servers reject this request. A failed or malformed probe must retain
     // the process: command completion alone does not mean its terminal has exited.
-    const loaded = CodexThreadLoadedListResponseSchema.parse(
-      await this.client.request("thread/loaded/list", {}, 10_000),
+    const rawLoaded: unknown = await this.client.request("thread/loaded/list", {}, 10_000);
+    const loaded =
+      typeof rawLoaded === "object" &&
+      rawLoaded !== null &&
+      "data" in rawLoaded &&
+      Array.isArray((rawLoaded as { data: unknown }).data) &&
+      (rawLoaded as { data: unknown[] }).data.every((item) => typeof item === "string")
+        ? (rawLoaded as { data: string[] })
+        : CodexThreadLoadedListResponseSchema.parse(rawLoaded);
+    const threadIds = [...new Set([this.currentThreadId, ...loaded.data])];
+    const client = this.client;
+    let hasActiveTerminal = false;
+    let nextIndex = 0;
+    const workerCount = Math.min(8, threadIds.length);
+    await Promise.all(
+      Array.from({ length: workerCount }, async () => {
+        while (!hasActiveTerminal && nextIndex < threadIds.length) {
+          const threadId = threadIds[nextIndex++]!;
+          const rawResponse: unknown = await client.request(
+            "thread/backgroundTerminals/list",
+            { threadId },
+            10_000,
+          );
+          const response =
+            typeof rawResponse === "object" &&
+            rawResponse !== null &&
+            "data" in rawResponse &&
+            "nextCursor" in rawResponse &&
+            Array.isArray((rawResponse as { data: unknown }).data) &&
+            ((rawResponse as { nextCursor: unknown }).nextCursor === null ||
+              typeof (rawResponse as { nextCursor: unknown }).nextCursor === "string")
+              ? (rawResponse as { data: unknown[]; nextCursor: string | null })
+              : CodexBackgroundTerminalsListResponseSchema.parse(rawResponse);
+          if (response.data.length > 0 || response.nextCursor !== null) {
+            hasActiveTerminal = true;
+          }
+        }
+      }),
     );
-    const threadIds = new Set([this.currentThreadId, ...loaded.data]);
-    for (const threadId of threadIds) {
-      const response = CodexBackgroundTerminalsListResponseSchema.parse(
-        await this.client.request("thread/backgroundTerminals/list", { threadId }, 10_000),
-      );
-      if (response.data.length > 0 || response.nextCursor !== null) return false;
-    }
+    if (hasActiveTerminal) return false;
     return !this.client.hasPendingRequests();
   }
 

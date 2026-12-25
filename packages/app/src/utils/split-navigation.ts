@@ -60,7 +60,9 @@ function compareCandidates(left: PaneCandidate, right: PaneCandidate): number {
   if (left.centerDistance !== right.centerDistance) {
     return left.centerDistance - right.centerDistance;
   }
-  return left.paneId.localeCompare(right.paneId);
+  if (left.paneId < right.paneId) return -1;
+  if (left.paneId > right.paneId) return 1;
+  return 0;
 }
 
 function buildCandidate(input: {

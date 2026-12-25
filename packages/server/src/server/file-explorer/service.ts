@@ -323,7 +323,7 @@ export function compareDirectoryEntries(
     }
     return left.modifiedAt < right.modifiedAt ? 1 : -1;
   }
-  return left.name === right.name ? 0 : left.name.localeCompare(right.name);
+  return left.name === right.name ? 0 : DEFAULT_DIRECTORY_COLLATOR.compare(left.name, right.name);
 }
 
 function compareDirectoryEntriesSimpleAscii(
@@ -343,7 +343,7 @@ function compareDirectoryEntriesSimpleAscii(
 function compareByDefaultName(left: FileExplorerPageCursor, right: FileExplorerPageCursor): number {
   if (left.kind !== right.kind) return left.kind === "directory" ? -1 : 1;
   if (left.name !== right.name) {
-    const nameOrder = left.name.localeCompare(right.name);
+    const nameOrder = DEFAULT_DIRECTORY_COLLATOR.compare(left.name, right.name);
     if (nameOrder !== 0) return nameOrder;
   }
   if (left.modifiedAt !== right.modifiedAt) {
@@ -379,7 +379,7 @@ function compareBySize(left: FileExplorerPageCursor, right: FileExplorerPageCurs
     }
     return left.modifiedAt < right.modifiedAt ? 1 : -1;
   }
-  return left.name === right.name ? 0 : left.name.localeCompare(right.name);
+  return left.name === right.name ? 0 : DEFAULT_DIRECTORY_COLLATOR.compare(left.name, right.name);
 }
 
 function compareBySizeSimpleAscii(
@@ -406,7 +406,7 @@ function compareByModified(left: FileExplorerPageCursor, right: FileExplorerPage
     }
     return left.modifiedAt < right.modifiedAt ? 1 : -1;
   }
-  return left.name === right.name ? 0 : left.name.localeCompare(right.name);
+  return left.name === right.name ? 0 : DEFAULT_DIRECTORY_COLLATOR.compare(left.name, right.name);
 }
 
 function compareByModifiedSimpleAscii(
@@ -688,6 +688,8 @@ export async function readExplorerFileBytes({
   }
 }
 
+const MAX_INLINE_PREFETCH_BYTES = 4 * 1024 * 1024;
+
 export async function streamExplorerFile(
   { root, relativePath }: ReadFileParams,
   consume: (file: FileExplorerFileStream) => Promise<void>,
@@ -705,8 +707,11 @@ export async function streamExplorerFile(
     const advertisedRevision = fileRevision(stats);
     const ext = path.extname(filePath.resolvedPath).toLowerCase();
     const isImage = ext in IMAGE_MIME_TYPES;
-    const isBinary =
-      isImage || ext in BINARY_MIME_TYPES || (await isFileHandleBinary(handle, advertisedSize));
+    const knownBinary = isImage || ext in BINARY_MIME_TYPES;
+    const classification = knownBinary
+      ? { isBinary: true, prefetchedChunks: [] as Uint8Array[], nextPosition: 0 }
+      : await classifyAndPrefetchFileHandle(handle, advertisedSize);
+    const isBinary = classification.isBinary;
     let kind: ExplorerFileKind = "text";
     let mimeType = textMimeTypeForExtension(ext);
     if (isImage) {
@@ -725,17 +730,43 @@ export async function streamExplorerFile(
       size: advertisedSize,
       modifiedAt: stats.mtime.toISOString(),
       revision: advertisedRevision,
-      chunks: readFileHandleChunks(handle, advertisedSize, advertisedRevision),
+      chunks: readFileHandleChunks(
+        handle,
+        advertisedSize,
+        advertisedRevision,
+        classification.prefetchedChunks,
+        classification.nextPosition,
+      ),
     });
   } finally {
     await handle.close();
   }
 }
 
-async function isFileHandleBinary(handle: FileHandle, advertisedSize: number): Promise<boolean> {
-  if (advertisedSize === 0) return false;
+function classificationResult(
+  isBinary: boolean,
+  cacheEnabled: boolean,
+  prefetchedChunks: Uint8Array[],
+  position: number,
+): { isBinary: boolean; prefetchedChunks: Uint8Array[]; nextPosition: number } {
+  return {
+    isBinary,
+    prefetchedChunks: cacheEnabled ? prefetchedChunks : [],
+    nextPosition: cacheEnabled ? position : 0,
+  };
+}
+
+async function classifyAndPrefetchFileHandle(
+  handle: FileHandle,
+  advertisedSize: number,
+): Promise<{ isBinary: boolean; prefetchedChunks: Uint8Array[]; nextPosition: number }> {
+  if (advertisedSize === 0) {
+    return classificationResult(false, false, [], 0);
+  }
 
   const decoder = new TextDecoder("utf-8", { fatal: true });
+  const cacheEnabled = advertisedSize <= MAX_INLINE_PREFETCH_BYTES;
+  const prefetchedChunks: Uint8Array[] = [];
   let position = 0;
   let suspiciousBytes = 0;
   while (position < advertisedSize) {
@@ -747,33 +778,46 @@ async function isFileHandleBinary(handle: FileHandle, advertisedSize: number): P
       throw new Error("File changed during transfer");
     }
     const bytes = block.subarray(0, bytesRead);
+    if (cacheEnabled) prefetchedChunks.push(bytes);
+    position += bytesRead;
     for (const byte of bytes) {
-      if (byte === 0) return true;
+      if (byte === 0) {
+        return classificationResult(true, cacheEnabled, prefetchedChunks, position);
+      }
       const isControl = byte < 32 && byte !== 9 && byte !== 10 && byte !== 13;
       if (isControl || byte === 127) suspiciousBytes += 1;
     }
     try {
       decoder.decode(bytes, { stream: true });
     } catch {
-      return true;
+      return classificationResult(true, cacheEnabled, prefetchedChunks, position);
     }
-    position += bytesRead;
   }
 
   try {
     decoder.decode();
   } catch {
-    return true;
+    return classificationResult(true, cacheEnabled, prefetchedChunks, position);
   }
-  return suspiciousBytes / advertisedSize > 0.3;
+  return classificationResult(
+    suspiciousBytes / advertisedSize > 0.3,
+    cacheEnabled,
+    prefetchedChunks,
+    position,
+  );
 }
 
 async function* readFileHandleChunks(
   handle: FileHandle,
   advertisedSize: number,
   advertisedRevision: string,
+  prefetchedChunks: readonly Uint8Array[],
+  startPosition: number,
 ): AsyncIterable<Uint8Array> {
-  let position = 0;
+  for (let i = 0; i < prefetchedChunks.length; i += 1) {
+    yield prefetchedChunks[i]!;
+  }
+  let position = startPosition;
   while (position < advertisedSize) {
     const chunk = Buffer.allocUnsafe(
       Math.min(FILE_EXPLORER_STREAM_CHUNK_BYTES, advertisedSize - position),
@@ -1216,16 +1260,21 @@ async function resolveScopedPath({
   const workspacePath = expandUserPath(root);
   const requestedPath = resolvePathFromBase(workspacePath, relativePath);
   assertWithinWorkspace(workspacePath, requestedPath);
-  const canonicalRoot = await fs.realpath(workspacePath);
-  try {
-    const canonicalPath = await fs.realpath(requestedPath);
-    assertWithinWorkspace(canonicalRoot, canonicalPath);
-    return { requestedPath, resolvedPath: canonicalPath, canonicalRoot };
-  } catch (error) {
-    if (isMissingEntryError(error))
+  const [canonicalRoot, requestedResult] = await Promise.all([
+    fs.realpath(workspacePath),
+    fs.realpath(requestedPath).then(
+      (value) => ({ ok: true as const, value }),
+      (error: unknown) => ({ ok: false as const, error }),
+    ),
+  ]);
+  if (!requestedResult.ok) {
+    if (isMissingEntryError(requestedResult.error)) {
       return { requestedPath, resolvedPath: requestedPath, canonicalRoot };
-    throw error;
+    }
+    throw requestedResult.error;
   }
+  assertWithinWorkspace(canonicalRoot, requestedResult.value);
+  return { requestedPath, resolvedPath: requestedResult.value, canonicalRoot };
 }
 
 function assertWithinWorkspace(root: string, candidate: string): void {

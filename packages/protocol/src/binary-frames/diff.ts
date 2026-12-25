@@ -372,13 +372,29 @@ class Writer {
 
 const scratchWriter = new Writer(SCRATCH_WRITER_INITIAL_CAPACITY);
 
+function isAsciiRange(bytes: Uint8Array, start: number, end: number): boolean {
+  let i = start;
+  const end4 = end - 3;
+  for (; i < end4; i += 4) {
+    if ((bytes[i] | bytes[i + 1] | bytes[i + 2] | bytes[i + 3]) >= 128) return false;
+  }
+  for (; i < end; i++) {
+    if (bytes[i] >= 128) return false;
+  }
+  return true;
+}
+
 class Reader {
   private offset = 0;
-  private readonly latin1Buf: FastBufferView | null;
-  constructor(private bytes: Uint8Array) {
-    this.latin1Buf = FastBuffer
-      ? FastBuffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
-      : null;
+  private latin1Buf: FastBufferView | null | undefined = undefined;
+  constructor(private bytes: Uint8Array) {}
+  private getLatin1Buf(): FastBufferView | null {
+    if (this.latin1Buf === undefined) {
+      this.latin1Buf = FastBuffer
+        ? FastBuffer.from(this.bytes.buffer, this.bytes.byteOffset, this.bytes.byteLength)
+        : null;
+    }
+    return this.latin1Buf;
   }
   byte(): number {
     if (this.offset >= this.bytes.length) throw new InvalidDiffFrameError("Truncated diff frame");
@@ -445,24 +461,10 @@ class Reader {
         const b3 = bytes[start + 3];
         if ((b0 | b1 | b2 | b3) < 128) return String.fromCharCode(b0, b1, b2, b3);
       }
-    } else if (this.latin1Buf !== null && size <= 256) {
-      let i = start;
-      const end4 = end - 3;
-      let isAscii = true;
-      for (; i < end4; i += 4) {
-        if ((bytes[i] | bytes[i + 1] | bytes[i + 2] | bytes[i + 3]) >= 128) {
-          isAscii = false;
-          break;
-        }
-      }
-      if (isAscii) {
-        for (; i < end; i++) {
-          if (bytes[i] >= 128) {
-            isAscii = false;
-            break;
-          }
-        }
-        if (isAscii) return this.latin1Buf.latin1Slice(start, end);
+    } else {
+      const latin1Buf = this.getLatin1Buf();
+      if (latin1Buf !== null && isAsciiRange(bytes, start, end)) {
+        return latin1Buf.latin1Slice(start, end);
       }
     }
     try {

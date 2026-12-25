@@ -98,22 +98,34 @@ export const ARIA_SNAPSHOT_SCRIPT = String.raw`(() => {
     const tag = element.tagName.toLowerCase();
     const labelledBy = element.getAttribute('aria-labelledby');
     if (labelledBy) {
-      const text = labelledBy.split(/\s+/).map((id) => document.getElementById(id)?.textContent || '').join(' ');
+      const ids = labelledBy.split(/\s+/);
+      let text = '';
+      for (let i = 0; i < ids.length; i++) {
+        const part = document.getElementById(ids[i])?.textContent || '';
+        text = i === 0 ? part : text + ' ' + part;
+      }
       const normalized = normalizeText(text);
       if (normalized) return normalized;
     }
-    const pieces = [
-      element.getAttribute('aria-label'),
-      labelText(element),
-      element.getAttribute('alt'),
-      element.getAttribute('title'),
-      tag === 'input' || tag === 'textarea' ? element.getAttribute('placeholder') : null,
-      tag === 'input' || tag === 'textarea' ? element.value : null,
-      role === 'button' || role === 'link' || role === 'heading' || ACTIONABLE_ROLES.has(role)
-        ? element.textContent
-        : null
-    ];
-    return normalizeText(pieces.find((piece) => normalizeText(piece).length > 0) || '');
+    const ariaLabel = normalizeText(element.getAttribute('aria-label'));
+    if (ariaLabel) return ariaLabel;
+    const label = labelText(element);
+    if (label) return label;
+    const alt = normalizeText(element.getAttribute('alt'));
+    if (alt) return alt;
+    const title = normalizeText(element.getAttribute('title'));
+    if (title) return title;
+    if (tag === 'input' || tag === 'textarea') {
+      const placeholder = normalizeText(element.getAttribute('placeholder'));
+      if (placeholder) return placeholder;
+      const value = normalizeText(element.value);
+      if (value) return value;
+    }
+    if (role === 'button' || role === 'link' || role === 'heading' || ACTIONABLE_ROLES.has(role)) {
+      const content = normalizeText(element.textContent);
+      if (content) return content;
+    }
+    return '';
   }
 
   function fingerprintNameFor(element, role, name) {
@@ -131,10 +143,10 @@ export const ARIA_SNAPSHOT_SCRIPT = String.raw`(() => {
     return element.closest('[aria-disabled="true"]') !== null;
   }
 
-  function isActionable(element, role) {
+  function isActionable(element, role, visibility, disabled) {
     if (!role || !ACTIONABLE_ROLES.has(role)) return false;
-    if (visibilityFor(element) !== 'box') return false;
-    if (inheritedDisabled(element)) return false;
+    if ((visibility !== undefined ? visibility : visibilityFor(element)) !== 'box') return false;
+    if (disabled !== undefined ? disabled : inheritedDisabled(element)) return false;
     return true;
   }
 
@@ -254,7 +266,7 @@ export const ARIA_SNAPSHOT_SCRIPT = String.raw`(() => {
   // Upload can target file inputs even when the visible tree skips their entire subtree.
   const fileInputs = new Set(document.querySelectorAll('input[type=file]:enabled'));
 
-  function visitNode(domNode, depth) {
+  function visitNode(domNode, depth, parentDisabled) {
     if (!countNode(depth)) return null;
     if (domNode.nodeType === Node.TEXT_NODE) {
       const text = cappedText(normalizeText(domNode.textContent));
@@ -266,11 +278,16 @@ export const ARIA_SNAPSHOT_SCRIPT = String.raw`(() => {
     if (!visibility) return null;
     if (domNode.getAttribute('aria-hidden') === 'true') return null;
 
+    const isDisabled =
+      parentDisabled ||
+      domNode.hasAttribute('disabled') ||
+      domNode.getAttribute('aria-disabled') === 'true';
     const role = roleFor(domNode);
     const name = role ? nameFor(domNode, role) : '';
     const children = [];
-    for (const child of Array.from(domNode.childNodes)) {
-      const childSnapshot = visitNode(child, depth + 1);
+    const childNodes = domNode.childNodes;
+    for (let i = 0; i < childNodes.length; i++) {
+      const childSnapshot = visitNode(childNodes[i], depth + 1, isDisabled);
       if (childSnapshot) children.push(childSnapshot);
       if (truncated) break;
     }
@@ -286,7 +303,7 @@ export const ARIA_SNAPSHOT_SCRIPT = String.raw`(() => {
     const snapshotNode = role ? elementNode(domNode, role, name) : { kind: 'group', children: [] };
     snapshotNode.children = children;
     fileInputs.delete(domNode);
-    if (role && isActionable(domNode, role)) assignRef(domNode, snapshotNode);
+    if (role && isActionable(domNode, role, visibility, isDisabled)) assignRef(domNode, snapshotNode);
     return snapshotNode;
   }
 
@@ -298,8 +315,11 @@ export const ARIA_SNAPSHOT_SCRIPT = String.raw`(() => {
     attributes: [],
     children: []
   };
-  for (const child of Array.from(document.body ? document.body.childNodes : document.documentElement.childNodes)) {
-    const childSnapshot = visitNode(child, 1);
+  const rootContainer = document.body || document.documentElement;
+  const rootDisabled = rootContainer ? inheritedDisabled(rootContainer) : false;
+  const rootChildren = rootContainer.childNodes;
+  for (let i = 0; i < rootChildren.length; i++) {
+    const childSnapshot = visitNode(rootChildren[i], 1, rootDisabled);
     if (childSnapshot) root.children.push(childSnapshot);
     if (truncated) break;
   }

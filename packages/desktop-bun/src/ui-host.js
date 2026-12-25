@@ -1,5 +1,3 @@
-import { Elysia } from "elysia";
-import { WebSocket } from "ws";
 import path from "node:path";
 import { MAX_WEBSOCKET_MESSAGE_BYTES } from "@getpaseo/protocol/websocket-message-limit";
 
@@ -190,14 +188,25 @@ export function createUiHost({
     const origin = request.headers.get("origin");
     return !origin || allowedOrigins.has(origin);
   };
+  const extractPathAndSearch = (rawUrl) => {
+    const schemeEnd = rawUrl.indexOf("://");
+    if (schemeEnd === -1 || rawUrl.includes("\\")) {
+      const parsed = new URL(rawUrl);
+      return parsed.pathname + parsed.search;
+    }
+    const pathStart = rawUrl.indexOf("/", schemeEnd + 3);
+    if (pathStart === -1) return "/";
+    const hashStart = rawUrl.indexOf("#", pathStart);
+    return hashStart === -1 ? rawUrl.slice(pathStart) : rawUrl.slice(pathStart, hashStart);
+  };
   const proxy = (request) => {
-    const url = new URL(request.url);
+    const pathAndSearch = extractPathAndSearch(request.url);
     const headers = new Headers(request.headers);
     headers.delete("host");
     headers.delete("connection");
     headers.set("origin", target.origin);
     headers.set("accept-encoding", "identity");
-    return fetch(new URL(url.pathname + url.search, target), {
+    return fetch(new URL(pathAndSearch, target), {
       method: request.method,
       headers,
       redirect: "manual",
@@ -215,156 +224,193 @@ export function createUiHost({
     cachedIndex = { mtimeMs: info.mtimeMs, size: info.size, body };
     return new Response(body, INDEX_RESPONSE_INIT);
   };
-  const app = new Elysia()
-    .get("/__paseo_ui/health", () => ({ ok: true, framework: "elysia", daemon: target.origin }))
-    .get("/__paseo_ui/clipboard", async ({ request, set }) => {
-      if (!allowed(request) || request.headers.get("x-paseo-clipboard") !== "1") {
-        set.status = 403;
-        return { error: "Forbidden" };
-      }
+  const handleClipboard = async (request) => {
+    const method = request.method;
+    if (method !== "GET" && method !== "POST") {
+      return new Response("Not found", { status: 404 });
+    }
+    if (!allowed(request) || request.headers.get("x-paseo-clipboard") !== "1") {
+      return Response.json({ error: "Forbidden" }, { status: 403 });
+    }
+    if (method === "GET") {
       const text = await readSystemClipboardText();
-      if (text === null) {
-        set.status = 503;
-        return { error: "Clipboard unavailable" };
-      }
-      return { text };
-    })
-    .post("/__paseo_ui/clipboard", async ({ request, set }) => {
-      if (!allowed(request) || request.headers.get("x-paseo-clipboard") !== "1") {
-        set.status = 403;
-        return { error: "Forbidden" };
-      }
-      let body;
-      try {
-        body = await request.json();
-      } catch {
-        set.status = 400;
-        return { error: "Invalid JSON" };
-      }
-      if (typeof body?.text !== "string") {
-        set.status = 400;
-        return { error: "text must be a string" };
-      }
-      if (!(await writeSystemClipboardText(body.text))) {
-        set.status = 503;
-        return { error: "Clipboard unavailable" };
-      }
-      return { ok: true };
-    })
-    .get("/__paseo_ui/update", async ({ set }) => {
-      if (!updater) return { available: false, currentVersion: null, version: null };
+      return text === null
+        ? Response.json({ error: "Clipboard unavailable" }, { status: 503 })
+        : Response.json({ text });
+    }
+    let body;
+    try {
+      body = await request.json();
+    } catch {
+      return Response.json({ error: "Invalid JSON" }, { status: 400 });
+    }
+    if (typeof body?.text !== "string") {
+      return Response.json({ error: "text must be a string" }, { status: 400 });
+    }
+    if (!(await writeSystemClipboardText(body.text))) {
+      return Response.json({ error: "Clipboard unavailable" }, { status: 503 });
+    }
+    return Response.json({ ok: true });
+  };
+  const handleUpdate = async (request) => {
+    const method = request.method;
+    if (method === "GET") {
+      if (!updater) return Response.json({ available: false, currentVersion: null, version: null });
       try {
         const { currentVersion, update } = await updater.check();
-        return {
+        return Response.json({
           available: Boolean(update),
           currentVersion,
           version: update?.version ?? null,
-        };
+        });
       } catch (error) {
-        set.status = 502;
-        return { error: error instanceof Error ? error.message : "Update check failed" };
+        return Response.json(
+          { error: error instanceof Error ? error.message : "Update check failed" },
+          { status: 502 },
+        );
       }
-    })
-    .post("/__paseo_ui/update", async ({ set }) => {
+    }
+    if (method === "POST") {
       if (!updater) {
-        set.status = 404;
-        return { error: "Updates are unavailable" };
+        return Response.json({ error: "Updates are unavailable" }, { status: 404 });
       }
       try {
         const { update } = await updater.check();
-        if (!update) return { installed: false, version: null };
+        if (!update) return Response.json({ installed: false, version: null });
         await updater.stage(update);
-        return await updater.install();
+        return Response.json(await updater.install());
       } catch (error) {
-        set.status = 502;
-        return { error: error instanceof Error ? error.message : "Update failed" };
+        return Response.json(
+          { error: error instanceof Error ? error.message : "Update failed" },
+          { status: 502 },
+        );
       }
-    })
-    .all("/.well-known/*", ({ request }) => proxy(request), { parse: "none" })
-    .all("/api/*", ({ request }) => proxy(request), { parse: "none" })
-    .get("*", async ({ request }) => {
-      let pathname;
-      try {
-        pathname = decodeURIComponent(extractPathname(request.url));
-      } catch {
-        return new Response("Invalid path", { status: 400 });
-      }
-      const filePath = path.resolve(root, "." + pathname);
-      if (filePath !== root && !filePath.startsWith(rootPrefix)) {
-        return new Response("Forbidden", { status: 403 });
-      }
-      if (filePath === root || filePath === indexPath) return indexResponse();
-      const file = Bun.file(filePath);
-      if (await file.exists()) {
-        return new Response(file, {
-          headers: {
-            "Cache-Control": assetCacheControl(pathname),
-          },
-        });
-      }
-      if (path.extname(pathname)) return new Response("Not found", { status: 404 });
-      return indexResponse();
-    });
+    }
+    return new Response("Not found", { status: 404 });
+  };
+  const handleHttp = async (request, rawPathname) => {
+    const method = request.method;
+    if (rawPathname === "/__paseo_ui/health" && method === "GET") {
+      return Response.json({ ok: true, framework: "elysia", daemon: target.origin });
+    }
+    if (rawPathname === "/__paseo_ui/clipboard") return handleClipboard(request);
+    if (rawPathname === "/__paseo_ui/update") return handleUpdate(request);
+    if (rawPathname.startsWith("/.well-known/") || rawPathname.startsWith("/api/")) {
+      return proxy(request);
+    }
+    if (method !== "GET") {
+      return new Response("Not found", { status: 404 });
+    }
+    let pathname;
+    try {
+      pathname = decodeURIComponent(rawPathname);
+    } catch {
+      return new Response("Invalid path", { status: 400 });
+    }
+    const filePath = path.resolve(root, "." + pathname);
+    if (filePath !== root && !filePath.startsWith(rootPrefix)) {
+      return new Response("Forbidden", { status: 403 });
+    }
+    if (filePath === root || filePath === indexPath) return indexResponse();
+    const file = Bun.file(filePath);
+    if (await file.exists()) {
+      return new Response(file, {
+        headers: {
+          "Cache-Control": assetCacheControl(pathname),
+        },
+      });
+    }
+    if (path.extname(pathname)) return new Response("Not found", { status: 404 });
+    return indexResponse();
+  };
 
-  async function upgrade(request, url) {
-    const upstreamUrl = new URL(url.pathname + url.search, target);
+  async function upgrade(request) {
+    const upstreamUrl = new URL(extractPathAndSearch(request.url), target);
     upstreamUrl.protocol = target.protocol === "https:" ? "wss:" : "ws:";
     const protocols = (request.headers.get("sec-websocket-protocol") ?? "")
       .split(",")
       .map((p) => p.trim())
       .filter(Boolean);
-    const upstream = new WebSocket(upstreamUrl, protocols, {
-      origin: target.origin,
-      maxPayload: MAX_WEBSOCKET_MESSAGE_BYTES,
-      perMessageDeflate: false,
-    });
+    const wsOptions =
+      protocols.length > 0
+        ? { protocols, headers: { Origin: target.origin } }
+        : { headers: { Origin: target.origin } };
+    const upstream = new globalThis.WebSocket(upstreamUrl.toString(), wsOptions);
+    upstream.binaryType = "arraybuffer";
     const session = { upstream, front: null, pending: [], pendingBytes: 0, closed: false };
-    upstream.on("message", (data, binary) => {
+    const terminateUpstream = () => {
+      try {
+        upstream.close();
+      } catch {
+        // Already closed.
+      }
+    };
+    upstream.addEventListener("message", (event) => {
+      const data = event.data;
+      const isString = typeof data === "string";
+      const byteLength = isString ? data.length : data.byteLength;
+      if (byteLength > MAX_WEBSOCKET_MESSAGE_BYTES) {
+        terminateUpstream();
+        return;
+      }
       if (session.front) {
-        if (session.front.send(binary ? data : data.toString()) === -1) upstream.pause();
+        session.front.send(isString ? data : new Uint8Array(data));
       } else {
-        session.pendingBytes += data.length;
+        session.pendingBytes += byteLength;
         if (session.pendingBytes > MAX_WEBSOCKET_MESSAGE_BYTES) {
-          upstream.terminate();
+          terminateUpstream();
           return;
         }
-        session.pending.push([data, binary]);
+        session.pending.push([isString ? data : new Uint8Array(data), !isString]);
       }
     });
-    upstream.on("error", () => session.front?.close(1011, "Daemon connection failed"));
-    upstream.on("close", () => {
+    upstream.addEventListener("error", () =>
+      session.front?.close(1011, "Daemon connection failed"),
+    );
+    upstream.addEventListener("close", () => {
       session.closed = true;
       session.front?.close();
     });
     try {
       await new Promise((resolve, reject) => {
         const timeout = setTimeout(() => {
-          upstream.terminate();
+          terminateUpstream();
           reject(new Error("Daemon timeout"));
         }, 10_000);
-        upstream.once("open", () => {
+        const onOpen = () => {
           clearTimeout(timeout);
+          upstream.removeEventListener("error", onError);
+          upstream.removeEventListener("close", onClose);
           resolve();
-        });
-        upstream.once("error", (error) => {
+        };
+        const onError = (error) => {
           clearTimeout(timeout);
+          upstream.removeEventListener("open", onOpen);
+          upstream.removeEventListener("close", onClose);
           reject(error);
-        });
-        upstream.once("close", () => {
+        };
+        const onClose = () => {
           clearTimeout(timeout);
+          upstream.removeEventListener("open", onOpen);
+          upstream.removeEventListener("error", onError);
           reject(new Error("Daemon closed"));
-        });
+        };
+        upstream.addEventListener("open", onOpen, { once: true });
+        upstream.addEventListener("error", onError, { once: true });
+        upstream.addEventListener("close", onClose, { once: true });
       });
       if (session.closed) throw new Error("Daemon closed");
-      const headers = upstream.protocol ? { "Sec-WebSocket-Protocol": upstream.protocol } : {};
-      if (server.upgrade(request, { data: session, headers })) {
+      const upgradeOptions = upstream.protocol
+        ? { data: session, headers: { "Sec-WebSocket-Protocol": upstream.protocol } }
+        : { data: session };
+      if (server.upgrade(request, upgradeOptions)) {
         sessions.add(session);
         return;
       }
     } catch {
       /* The HTTP handshake must fail rather than create a disconnected client. */
     }
-    upstream.terminate();
+    terminateUpstream();
     return new Response("Daemon unavailable", { status: 502 });
   }
   server = Bun.serve({
@@ -372,11 +418,11 @@ export function createUiHost({
     port,
     fetch(request) {
       if (!allowed(request)) return new Response("Forbidden", { status: 403 });
-      if (request.headers.get("upgrade")?.toLowerCase() === "websocket") {
-        const url = new URL(request.url);
-        if (url.pathname === "/ws") return upgrade(request, url);
+      const rawPathname = extractPathname(request.url);
+      if (rawPathname === "/ws" && request.headers.get("upgrade")?.toLowerCase() === "websocket") {
+        return upgrade(request);
       }
-      return app.fetch(request);
+      return handleHttp(request, rawPathname);
     },
     websocket: {
       maxPayloadLength: MAX_WEBSOCKET_MESSAGE_BYTES,
@@ -385,7 +431,7 @@ export function createUiHost({
       open(socket) {
         const session = socket.data;
         session.front = socket;
-        for (const [data, binary] of session.pending) socket.send(binary ? data : data.toString());
+        for (const [data] of session.pending) socket.send(data);
         session.pending = [];
         session.pendingBytes = 0;
         if (session.closed) socket.close();
@@ -393,18 +439,17 @@ export function createUiHost({
       message(socket, data) {
         const upstream = socket.data.upstream;
         if (
-          upstream.readyState !== WebSocket.OPEN ||
+          upstream.readyState !== globalThis.WebSocket.OPEN ||
           upstream.bufferedAmount > 2 * MAX_WEBSOCKET_MESSAGE_BYTES
         ) {
           socket.close(1013, "Daemon busy");
           return;
         }
-        upstream.send(data, { binary: typeof data !== "string" }, (error) => {
-          if (error) socket.close(1011);
-        });
-      },
-      drain(socket) {
-        socket.data.upstream.resume();
+        try {
+          upstream.send(data);
+        } catch {
+          socket.close(1011);
+        }
       },
       close(socket) {
         sessions.delete(socket.data);
@@ -422,7 +467,13 @@ export function createUiHost({
     server,
     url: `http://127.0.0.1:${server.port}`,
     stop() {
-      for (const session of sessions) session.upstream.terminate();
+      for (const session of sessions) {
+        try {
+          session.upstream.close();
+        } catch {
+          // Already closed.
+        }
+      }
       sessions.clear();
       server.stop(true);
     },

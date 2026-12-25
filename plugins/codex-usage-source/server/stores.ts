@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
@@ -33,14 +33,35 @@ export interface OpencodeOauthLogin {
   expires?: number;
 }
 
-const opencodeRowSchema = z.object({ id: z.string(), value: z.string() });
-const opencodeColumnSchema = z.object({ name: z.string() });
-const opencodeCredentialSchema = z.object({
-  type: z.literal("oauth"),
-  access: z.string().min(1),
-  expires: z.number().optional(),
-  metadata: z.object({ accountID: z.string().min(1).optional() }).optional(),
-});
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isValidOauthCredential(value: unknown): value is {
+  type: "oauth";
+  access: string;
+  expires?: number;
+  metadata?: { accountID?: string };
+} {
+  if (
+    !isPlainRecord(value) ||
+    value.type !== "oauth" ||
+    typeof value.access !== "string" ||
+    value.access.length === 0 ||
+    (value.expires !== undefined &&
+      (typeof value.expires !== "number" || !Number.isFinite(value.expires)))
+  ) {
+    return false;
+  }
+  if (value.metadata !== undefined) {
+    if (!isPlainRecord(value.metadata)) return false;
+    const accountID = value.metadata.accountID;
+    if (accountID !== undefined && (typeof accountID !== "string" || accountID.length === 0)) {
+      return false;
+    }
+  }
+  return true;
+}
 
 export async function readJson(path: string): Promise<unknown> {
   try {
@@ -76,14 +97,16 @@ export function opencodeStorePaths(env: NodeJS.ProcessEnv, home: string): Openco
   };
 }
 
+let cachedBuiltinSqlite: Sqlite | undefined | null = null;
 function builtinSqlite(): Sqlite | undefined {
+  if (cachedBuiltinSqlite !== null) return cachedBuiltinSqlite;
   // Node 20 must still compile/load the plugin; only SQLite-backed stores need this newer builtin.
-  const parsed = z
-    .object({
-      DatabaseSync: z.custom<Sqlite["DatabaseSync"]>((value) => typeof value === "function"),
-    })
-    .safeParse(process.getBuiltinModule?.("node:sqlite"));
-  return parsed.success ? parsed.data : undefined;
+  const mod: unknown = process.getBuiltinModule?.("node:sqlite");
+  cachedBuiltinSqlite =
+    isPlainRecord(mod) && typeof mod.DatabaseSync === "function"
+      ? (mod as unknown as Sqlite)
+      : undefined;
+  return cachedBuiltinSqlite;
 }
 
 function parseCredential(value: string): unknown | null {
@@ -95,23 +118,39 @@ function parseCredential(value: string): unknown | null {
   }
 }
 
-/**
- * OpenCode v2 keeps its logins in its own database and no longer writes the v1
- * credential file, so the file alone cannot describe the active ChatGPT login.
- */
-export function readOpencodeOauth(path: string, lookup: StoreLookup = {}): OpencodeOauthLogin[] {
-  const sqlite = (lookup.sqlite ?? builtinSqlite)();
-  if (!sqlite || !existsSync(path)) return [];
+interface OpencodeDbCacheEntry {
+  mtimeMs: number;
+  size: number;
+  ino: number;
+  logins: OpencodeOauthLogin[];
+}
+const opencodeDbCache = new Map<string, OpencodeDbCacheEntry>();
+
+function getOpencodeDbStat(
+  path: string,
+): { mtimeMs: number; size: number; ino: number } | undefined {
+  try {
+    const info = statSync(path);
+    return { mtimeMs: info.mtimeMs, size: info.size, ino: info.ino };
+  } catch {
+    return undefined;
+  }
+}
+
+function readOpencodeLoginsFromDb(sqlite: Sqlite, path: string): OpencodeOauthLogin[] | null {
   let db: Database | undefined;
   try {
     db = new sqlite.DatabaseSync(path, { readOnly: true });
-    const columns = db
-      .prepare("PRAGMA table_info(credential)")
-      .all()
-      .map((value) => opencodeColumnSchema.safeParse(value));
-    if (!columns.some((column) => column.success && column.data.name === "integration_id")) {
-      return [];
+    const rawColumns = db.prepare("PRAGMA table_info(credential)").all();
+    let hasIntegrationId = false;
+    for (let i = 0; i < rawColumns.length; i += 1) {
+      const col = rawColumns[i];
+      if (isPlainRecord(col) && col.name === "integration_id") {
+        hasIntegrationId = true;
+        break;
+      }
     }
+    if (!hasIntegrationId) return [];
     const rows = db
       .prepare(
         // Migrated v1 rows have no active flag. OpenCode selects the newest
@@ -119,32 +158,80 @@ export function readOpencodeOauth(path: string, lookup: StoreLookup = {}): Openc
         "SELECT id, value FROM credential WHERE integration_id = ? AND (active = 1 OR active IS NULL) ORDER BY active DESC, time_created DESC, id DESC LIMIT 1",
       )
       .all("openai");
-    return rows.flatMap((value) => {
-      const row = opencodeRowSchema.safeParse(value);
-      if (!row.success) return [];
-      const credential = opencodeCredentialSchema.safeParse(parseCredential(row.data.value));
-      if (!credential.success) return [];
-      const accountId = credential.data.metadata?.accountID;
-      return [
-        {
-          id: row.data.id,
-          access: credential.data.access,
-          ...(accountId ? { accountId } : {}),
-          ...(credential.data.expires !== undefined ? { expires: credential.data.expires } : {}),
-        },
-      ];
-    });
+    const logins: OpencodeOauthLogin[] = [];
+    for (let i = 0; i < rows.length; i += 1) {
+      const row = rows[i];
+      if (!isPlainRecord(row) || typeof row.id !== "string" || typeof row.value !== "string") {
+        continue;
+      }
+      const credential = parseCredential(row.value);
+      if (!isValidOauthCredential(credential)) continue;
+      const accountId = credential.metadata?.accountID;
+      logins.push({
+        id: row.id,
+        access: credential.access,
+        ...(accountId ? { accountId } : {}),
+        ...(credential.expires !== undefined ? { expires: credential.expires } : {}),
+      });
+    }
+    return logins;
   } catch {
-    return [];
+    return null;
   } finally {
     db?.close();
   }
 }
 
+/**
+ * OpenCode v2 keeps its logins in its own database and no longer writes the v1
+ * credential file, so the file alone cannot describe the active ChatGPT login.
+ */
+export function readOpencodeOauth(path: string, lookup: StoreLookup = {}): OpencodeOauthLogin[] {
+  const sqlite = (lookup.sqlite ?? builtinSqlite)();
+  if (!sqlite || !existsSync(path)) {
+    opencodeDbCache.delete(path);
+    return [];
+  }
+  const useCache = lookup.sqlite === undefined;
+  const fileStat = useCache ? getOpencodeDbStat(path) : undefined;
+  if (useCache && !fileStat) {
+    opencodeDbCache.delete(path);
+    return [];
+  }
+  if (fileStat) {
+    const cached = opencodeDbCache.get(path);
+    if (
+      cached &&
+      cached.mtimeMs === fileStat.mtimeMs &&
+      cached.size === fileStat.size &&
+      cached.ino === fileStat.ino
+    ) {
+      return cached.logins;
+    }
+  }
+  const logins = readOpencodeLoginsFromDb(sqlite, path);
+  if (logins === null) return [];
+  if (fileStat) {
+    opencodeDbCache.set(path, { ...fileStat, logins });
+  }
+  return logins;
+}
+
 export async function readHarness(route: Extract<Route, { path: string }>) {
   const provider = route.store === "opencode" ? "openai" : "openai-codex";
-  const parsed = z.record(z.string(), z.unknown()).safeParse(await readJson(route.path));
-  if (!parsed.success) return null;
-  const oauth = oauthSchema.extend({ type: z.literal("oauth") }).safeParse(parsed.data[provider]);
-  return oauth.success ? oauth.data : null;
+  const parsed = await readJson(route.path);
+  if (!isPlainRecord(parsed)) return null;
+  const candidate = parsed[provider];
+  if (
+    !isPlainRecord(candidate) ||
+    candidate.type !== "oauth" ||
+    typeof candidate.access !== "string" ||
+    candidate.access.length === 0 ||
+    (candidate.accountId !== undefined && typeof candidate.accountId !== "string") ||
+    (candidate.expires !== undefined &&
+      (typeof candidate.expires !== "number" || !Number.isFinite(candidate.expires)))
+  ) {
+    return null;
+  }
+  return candidate as z.infer<typeof oauthSchema> & { type: "oauth" };
 }

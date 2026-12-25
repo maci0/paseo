@@ -233,58 +233,45 @@ export function createSqliteAgentSubscriptionStore(
       targetAgentId: string,
       targetServerId: string | null,
     ): Promise<AgentSubscription[]> {
-      return database.write((sql) => {
-        const serverKey = normalizeServerKey(targetServerId);
-        const rows = sql.all<SubscriptionRow>(
-          `SELECT ${COLUMNS} FROM agent_subscriptions ` +
-            "WHERE target_agent_id = ? AND COALESCE(target_server_id, '') = ? AND bound_to_parent = 1",
-          targetAgentId,
-          serverKey,
-        );
-        if (rows.length === 0) return [];
-        sql.run(
-          "DELETE FROM agent_subscriptions " +
-            "WHERE target_agent_id = ? AND COALESCE(target_server_id, '') = ? AND bound_to_parent = 1",
-          targetAgentId,
-          serverKey,
-        );
-        return rows.map(deserializeRow);
-      });
+      return database.write((sql) =>
+        sql
+          .all<SubscriptionRow>(
+            "DELETE FROM agent_subscriptions " +
+              "WHERE target_agent_id = ? AND COALESCE(target_server_id, '') = ? AND bound_to_parent = 1 " +
+              `RETURNING ${COLUMNS}`,
+            targetAgentId,
+            normalizeServerKey(targetServerId),
+          )
+          .map(deserializeRow),
+      );
     },
 
     async removeBySubscriber(subscriberAgentId: string): Promise<AgentSubscription[]> {
-      return database.write((sql) => {
-        const rows = sql.all<SubscriptionRow>(
-          `SELECT ${COLUMNS} FROM agent_subscriptions WHERE subscriber_agent_id = ?`,
-          subscriberAgentId,
-        );
-        if (rows.length === 0) return [];
-        sql.run("DELETE FROM agent_subscriptions WHERE subscriber_agent_id = ?", subscriberAgentId);
-        return rows.map(deserializeRow);
-      });
+      return database.write((sql) =>
+        sql
+          .all<SubscriptionRow>(
+            `DELETE FROM agent_subscriptions WHERE subscriber_agent_id = ? RETURNING ${COLUMNS}`,
+            subscriberAgentId,
+          )
+          .map(deserializeRow),
+      );
     },
 
     async removeByTarget(
       targetAgentId: string,
       targetServerId: string | null,
     ): Promise<AgentSubscription[]> {
-      return database.write((sql) => {
-        const serverKey = normalizeServerKey(targetServerId);
-        const rows = sql.all<SubscriptionRow>(
-          `SELECT ${COLUMNS} FROM agent_subscriptions ` +
-            "WHERE target_agent_id = ? AND COALESCE(target_server_id, '') = ?",
-          targetAgentId,
-          serverKey,
-        );
-        if (rows.length === 0) return [];
-        sql.run(
-          "DELETE FROM agent_subscriptions " +
-            "WHERE target_agent_id = ? AND COALESCE(target_server_id, '') = ?",
-          targetAgentId,
-          serverKey,
-        );
-        return rows.map(deserializeRow);
-      });
+      return database.write((sql) =>
+        sql
+          .all<SubscriptionRow>(
+            "DELETE FROM agent_subscriptions " +
+              "WHERE target_agent_id = ? AND COALESCE(target_server_id, '') = ? " +
+              `RETURNING ${COLUMNS}`,
+            targetAgentId,
+            normalizeServerKey(targetServerId),
+          )
+          .map(deserializeRow),
+      );
     },
   };
 }

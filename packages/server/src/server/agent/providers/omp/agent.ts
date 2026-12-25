@@ -1394,7 +1394,7 @@ export class OmpAgentSession implements AgentSession {
     const items = parseOmpBackgroundWorkStatus(statusText, {
       canStop: this.canStopBackgroundJobs,
     });
-    if (!items || JSON.stringify(items) === JSON.stringify(this.backgroundWorkItems)) return;
+    if (!items || areBackgroundWorkItemsEqual(items, this.backgroundWorkItems)) return;
     this.backgroundWorkItems = items;
     this.emit({ type: "background_work", provider: this.provider, items });
     this.wakeBackgroundWorkWaiters();
@@ -3360,4 +3360,27 @@ export class OmpAgentClient implements AgentClient {
       defaultBinary: "omp",
     });
   }
+}
+
+function areBackgroundWorkItemsEqual(
+  left: readonly AgentBackgroundWorkInput[],
+  right: readonly AgentBackgroundWorkInput[] | null,
+): boolean {
+  if (!right || left.length !== right.length) {
+    return false;
+  }
+  for (let i = 0; i < left.length; i += 1) {
+    const a = left[i]!;
+    const b = right[i]!;
+    if (
+      a.id !== b.id ||
+      a.kind !== b.kind ||
+      a.description !== b.description ||
+      a.command !== b.command ||
+      a.canStop !== b.canStop
+    ) {
+      return false;
+    }
+  }
+  return true;
 }

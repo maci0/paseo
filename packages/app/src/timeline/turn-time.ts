@@ -7,7 +7,7 @@ export interface TurnTiming {
 }
 
 export interface StreamTurnTiming {
-  byItemId: Map<string, TurnTiming>;
+  byItemId: ReadonlyMap<string, TurnTiming>;
   runningStartedAt: Date | null;
 }
 
@@ -20,7 +20,7 @@ interface OpenTurn {
 
 interface HeadTurnTiming {
   additions: Map<string, TurnTiming>;
-  byItemId: Map<string, TurnTiming>;
+  byItemId: ReadonlyMap<string, TurnTiming>;
 }
 
 interface TailTurnTiming {
@@ -117,20 +117,78 @@ function getTailTurnTiming(tail: StreamItem[]): TailTurnTiming {
   return timing;
 }
 
+function createLayeredTurnTimingMap(
+  base: ReadonlyMap<string, TurnTiming>,
+  overlay: ReadonlyMap<string, TurnTiming>,
+): ReadonlyMap<string, TurnTiming> {
+  let addedNewCount = 0;
+  for (const id of overlay.keys()) {
+    if (!base.has(id)) {
+      addedNewCount += 1;
+    }
+  }
+  const totalSize = base.size + addedNewCount;
+
+  const entries = function* (): Generator<[string, TurnTiming], undefined, unknown> {
+    for (const entry of base.entries()) {
+      const overridden = overlay.get(entry[0]);
+      yield overridden !== undefined ? [entry[0], overridden] : entry;
+    }
+    for (const entry of overlay.entries()) {
+      if (!base.has(entry[0])) {
+        yield entry;
+      }
+    }
+  };
+
+  return {
+    get size() {
+      return totalSize;
+    },
+    get(key: string) {
+      const value = overlay.get(key);
+      return value !== undefined ? value : base.get(key);
+    },
+    has(key: string) {
+      return overlay.has(key) || base.has(key);
+    },
+    forEach(callbackfn, thisArg) {
+      for (const [key, value] of entries()) {
+        callbackfn.call(thisArg, value, key, this);
+      }
+    },
+    entries: () => entries() as unknown as MapIterator<[string, TurnTiming]>,
+    keys() {
+      return (function* () {
+        for (const [key] of entries()) {
+          yield key;
+        }
+      })() as unknown as MapIterator<string>;
+    },
+    values() {
+      return (function* () {
+        for (const [, value] of entries()) {
+          yield value;
+        }
+      })() as unknown as MapIterator<TurnTiming>;
+    },
+    [Symbol.iterator]() {
+      return entries() as unknown as MapIterator<[string, TurnTiming]>;
+    },
+  };
+}
+
 function resolveByItemId(
   tail: TailTurnTiming,
   additions: Map<string, TurnTiming>,
-): Map<string, TurnTiming> {
+): ReadonlyMap<string, TurnTiming> {
   if (additions.size === 0) {
     return tail.completed;
   }
   if (tail.lastHead && areTimingsEqual(tail.lastHead.additions, additions)) {
     return tail.lastHead.byItemId;
   }
-  const byItemId = new Map(tail.completed);
-  for (const [id, timing] of additions) {
-    byItemId.set(id, timing);
-  }
+  const byItemId = createLayeredTurnTimingMap(tail.completed, additions);
   tail.lastHead = { additions, byItemId };
   return byItemId;
 }

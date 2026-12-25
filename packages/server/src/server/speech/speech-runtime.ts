@@ -2,16 +2,11 @@ import type { Logger } from "pino";
 
 import type { PaseoOpenAIConfig, PaseoSpeechConfig } from "../bootstrap.js";
 import type { LocalSpeechModelId } from "./providers/local/config.js";
-import {
+import type {
+  LocalSpeechModelEntry,
   LocalSpeechModelLibrary,
-  type LocalSpeechModelEntry,
 } from "./providers/local/model-library.js";
-import { initializeLocalSpeechServices } from "./providers/local/runtime.js";
-import {
-  getOpenAiSpeechAvailability,
-  initializeOpenAiSpeechServices,
-  validateOpenAiCredentialRequirements,
-} from "./providers/openai/runtime.js";
+import type { OpenAiSpeechAvailability } from "./providers/openai/runtime.js";
 import type { SpeechToTextProvider, TextToSpeechProvider } from "./speech-provider.js";
 import type { RequestedSpeechProviders } from "./speech-types.js";
 import type { TurnDetectionProvider } from "./turn-detection-provider.js";
@@ -331,6 +326,60 @@ export interface SpeechService {
   ready: Promise<void>;
 }
 
+function getOpenAiSpeechAvailability(
+  openaiConfig: PaseoOpenAIConfig | undefined,
+): OpenAiSpeechAvailability {
+  return {
+    stt: Boolean(openaiConfig?.stt?.apiKey),
+    tts: Boolean(openaiConfig?.tts?.apiKey),
+    dictationStt: Boolean(openaiConfig?.dictationStt?.apiKey),
+  };
+}
+
+function validateOpenAiCredentialRequirements(params: {
+  providers: RequestedSpeechProviders;
+  openaiConfig: PaseoOpenAIConfig | undefined;
+  logger: Logger;
+}): void {
+  const { providers, logger, openaiConfig } = params;
+  const missingOpenAiCredentialsFor: string[] = [];
+  if (
+    providers.voiceStt.enabled !== false &&
+    providers.voiceStt.provider === "openai" &&
+    !openaiConfig?.stt?.apiKey
+  ) {
+    missingOpenAiCredentialsFor.push("voice.stt");
+  }
+  if (
+    providers.voiceTts.enabled !== false &&
+    providers.voiceTts.provider === "openai" &&
+    !openaiConfig?.tts?.apiKey
+  ) {
+    missingOpenAiCredentialsFor.push("voice.tts");
+  }
+  if (
+    providers.dictationStt.enabled !== false &&
+    providers.dictationStt.provider === "openai" &&
+    !openaiConfig?.dictationStt?.apiKey
+  ) {
+    missingOpenAiCredentialsFor.push("dictation.stt");
+  }
+
+  if (missingOpenAiCredentialsFor.length > 0) {
+    logger.warn(
+      {
+        requestedProviders: {
+          dictationStt: providers.dictationStt.provider,
+          voiceStt: providers.voiceStt.provider,
+          voiceTts: providers.voiceTts.provider,
+        },
+        missingOpenAiCredentialsFor,
+      },
+      "Invalid speech configuration: OpenAI provider selected but credentials are missing — speech features will be unavailable",
+    );
+  }
+}
+
 export function createSpeechService(
   params: SpeechServiceConfig & {
     logger: Logger;
@@ -342,10 +391,26 @@ export function createSpeechService(
   let providers = resolveRequestedSpeechProviders(speechConfig);
   let requestedProviders = describeRequestedProviders(providers);
   // The models directory is fixed for the daemon's lifetime; settings changes only pick
-  // which of its models are used.
-  const modelLibrary = speechConfig
-    ? new LocalSpeechModelLibrary(speechConfig.localModelsDir, logger)
-    : null;
+  // which of its models are used. Loaded lazily so booting without speech avoids importing
+  // local model management modules.
+  const localModelsDir = speechConfig?.localModelsDir ?? null;
+  let modelLibrary: LocalSpeechModelLibrary | null = null;
+  let modelLibraryPromise: Promise<LocalSpeechModelLibrary | null> | null = null;
+  const getModelLibrary = (): Promise<LocalSpeechModelLibrary | null> => {
+    if (!localModelsDir) {
+      return Promise.resolve(null);
+    }
+    if (modelLibrary) {
+      return Promise.resolve(modelLibrary);
+    }
+    modelLibraryPromise ??= import("./providers/local/model-library.js").then(
+      ({ LocalSpeechModelLibrary: ModelLibrary }) => {
+        modelLibrary = new ModelLibrary(localModelsDir, logger);
+        return modelLibrary;
+      },
+    );
+    return modelLibraryPromise;
+  };
 
   const logReconciliationStart = (): void => {
     validateOpenAiCredentialRequirements({
@@ -476,29 +541,62 @@ export function createSpeechService(
   };
 
   const refreshMissingLocalModels = async (): Promise<void> => {
-    missingLocalModelIds =
-      localModelConfig && modelLibrary
-        ? await modelLibrary.listMissing(localModelConfig.defaultModelIds)
-        : [];
+    if (!localModelConfig || !localModelsDir) {
+      missingLocalModelIds = [];
+      return;
+    }
+    const library = await getModelLibrary();
+    missingLocalModelIds = library
+      ? await library.listMissing(localModelConfig.defaultModelIds)
+      : [];
+  };
+
+  const needsOpenAiSpeech = (existing: {
+    sttService: SpeechToTextProvider | null;
+    ttsService: TextToSpeechProvider | null;
+    dictationSttService: SpeechToTextProvider | null;
+  }): boolean => {
+    const hasAnyCredential = Boolean(
+      openaiConfig?.stt?.apiKey || openaiConfig?.tts?.apiKey || openaiConfig?.dictationStt?.apiKey,
+    );
+    if (!hasAnyCredential) {
+      return false;
+    }
+    return (
+      (!existing.sttService &&
+        providers.voiceStt.enabled !== false &&
+        providers.voiceStt.provider === "openai") ||
+      (!existing.ttsService &&
+        providers.voiceTts.enabled !== false &&
+        providers.voiceTts.provider === "openai") ||
+      (!existing.dictationSttService &&
+        providers.dictationStt.enabled !== false &&
+        providers.dictationStt.provider === "openai")
+    );
   };
 
   const reconcileServices = async (): Promise<void> => {
+    const { initializeLocalSpeechServices } = await import("./providers/local/runtime.js");
     const nextLocalSpeech = await initializeLocalSpeechServices({
       providers,
       speechConfig,
       logger,
     });
-    const nextOpenAiSpeech = initializeOpenAiSpeechServices({
-      providers,
-      openaiConfig,
-      existing: {
-        turnDetectionService: nextLocalSpeech.turnDetectionService,
-        sttService: nextLocalSpeech.sttService,
-        ttsService: nextLocalSpeech.ttsService,
-        dictationSttService: nextLocalSpeech.dictationSttService,
-      },
-      logger,
-    });
+    let nextOpenAiSpeech = {
+      turnDetectionService: nextLocalSpeech.turnDetectionService,
+      sttService: nextLocalSpeech.sttService,
+      ttsService: nextLocalSpeech.ttsService,
+      dictationSttService: nextLocalSpeech.dictationSttService,
+    };
+    if (needsOpenAiSpeech(nextOpenAiSpeech)) {
+      const { initializeOpenAiSpeechServices } = await import("./providers/openai/runtime.js");
+      nextOpenAiSpeech = initializeOpenAiSpeechServices({
+        providers,
+        openaiConfig,
+        existing: nextOpenAiSpeech,
+        logger,
+      });
+    }
 
     const previousLocalCleanup = localCleanup;
     turnDetectionService = nextOpenAiSpeech.turnDetectionService;
@@ -572,7 +670,8 @@ export function createSpeechService(
     if (stopped || backgroundDownloadInProgress || !modelLibrary) {
       return;
     }
-    const modelsDir = modelLibrary.getModelsDir();
+    const library = modelLibrary;
+    const modelsDir = library.getModelsDir();
     const modelIds = [...missingLocalModelIds];
     if (modelIds.length === 0) {
       return;
@@ -592,7 +691,7 @@ export function createSpeechService(
 
     backgroundDownloadPromise = (async () => {
       try {
-        await Promise.all(modelIds.map((modelId) => modelLibrary.download(modelId)));
+        await Promise.all(modelIds.map((modelId) => library.download(modelId)));
         await runReconcile();
         backgroundDownloadError = null;
       } catch (error) {
@@ -674,22 +773,23 @@ export function createSpeechService(
     });
   };
 
-  const requireModelLibrary = (): LocalSpeechModelLibrary => {
-    if (!modelLibrary) {
+  const requireModelLibrary = async (): Promise<LocalSpeechModelLibrary> => {
+    const library = await getModelLibrary();
+    if (!library) {
       throw new Error("Local speech models are unavailable on this daemon");
     }
-    return modelLibrary;
+    return library;
   };
 
   const listLocalModels = async (): Promise<LocalSpeechModelStatus[]> => {
     const inUse = new Set(localModelConfig?.defaultModelIds ?? []);
-    const entries = await requireModelLibrary().list();
+    const entries = await (await requireModelLibrary()).list();
     return entries.map(({ spec, state }) => ({ spec, state, inUse: inUse.has(spec.id) }));
   };
 
   const downloadLocalModel = (modelId: LocalSpeechModelId): void => {
     void requireModelLibrary()
-      .download(modelId)
+      .then((library) => library.download(modelId))
       .then(() => runMonitorTick())
       .catch((error) => {
         logger.warn({ err: error, modelId }, "Local speech model download failed");
@@ -700,7 +800,7 @@ export function createSpeechService(
     if (localModelConfig?.defaultModelIds.includes(modelId)) {
       throw new LocalSpeechModelInUseError(modelId);
     }
-    await requireModelLibrary().delete(modelId);
+    await (await requireModelLibrary()).delete(modelId);
   };
 
   const start = (): void => {

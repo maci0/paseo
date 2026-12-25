@@ -17,7 +17,15 @@ export function setPageSecurityHeaders(res: ServerResponse): void {
   res.setHeader("X-Content-Type-Options", "nosniff");
 }
 
+const bunEscapeHtml: ((value: string) => string) | null = (() => {
+  const runtime = (globalThis as { Bun?: { escapeHTML?: (value: string) => string } }).Bun;
+  return typeof runtime?.escapeHTML === "function" ? runtime.escapeHTML.bind(runtime) : null;
+})();
+
 function escapeHtml(value: string): string {
+  if (bunEscapeHtml && !value.includes("'")) {
+    return bunEscapeHtml(value);
+  }
   return value
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")

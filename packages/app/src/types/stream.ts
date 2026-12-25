@@ -220,11 +220,17 @@ export function appendSubmittedUserMessage(input: {
   if (!clientMessageId) {
     throw new Error("Submitted user message requires client identity");
   }
-  const alreadyExists = [...input.tail, ...input.head].some(
-    (item) => item.kind === "user_message" && item.clientMessageId === clientMessageId,
-  );
-  if (alreadyExists) {
-    throw new Error(`Submitted user message already exists: ${clientMessageId}`);
+  for (let i = input.head.length - 1; i >= 0; i -= 1) {
+    const item = input.head[i]!;
+    if (item.kind === "user_message" && item.clientMessageId === clientMessageId) {
+      throw new Error(`Submitted user message already exists: ${clientMessageId}`);
+    }
+  }
+  for (let i = input.tail.length - 1; i >= 0; i -= 1) {
+    const item = input.tail[i]!;
+    if (item.kind === "user_message" && item.clientMessageId === clientMessageId) {
+      throw new Error(`Submitted user message already exists: ${clientMessageId}`);
+    }
   }
   const appended: StreamItem[] = input.providerSwitch
     ? [input.providerSwitch, input.message]
@@ -1660,14 +1666,42 @@ function appendThought(
   return [...state, item];
 }
 
-export function finalizeActiveThoughts(state: StreamItem[], active?: StreamItem): StreamItem[] {
-  let next = state;
+const firstLoadingThoughtIndexCache = new WeakMap<
+  StreamItem[],
+  { index: number; length: number }
+>();
+
+function getFirstLoadingThoughtIndex(state: StreamItem[]): number {
+  const cached = firstLoadingThoughtIndexCache.get(state);
+  if (cached !== undefined && cached.length === state.length) {
+    return cached.index;
+  }
   for (let index = 0; index < state.length; index++) {
-    const entry = state[index];
+    const entry = state[index]!;
+    if (entry.kind === "thought" && entry.status !== "ready") {
+      firstLoadingThoughtIndexCache.set(state, { index, length: state.length });
+      return index;
+    }
+  }
+  firstLoadingThoughtIndexCache.set(state, { index: -1, length: state.length });
+  return -1;
+}
+
+export function finalizeActiveThoughts(state: StreamItem[], active?: StreamItem): StreamItem[] {
+  const firstLoading = getFirstLoadingThoughtIndex(state);
+  if (firstLoading < 0) {
+    return state;
+  }
+  let next = state;
+  for (let index = firstLoading; index < state.length; index++) {
+    const entry = state[index]!;
     if (entry === active || entry.kind !== "thought") continue;
     if (entry.status === "ready") continue;
     if (next === state) next = state.slice();
     next[index] = markThoughtReady(entry);
+  }
+  if (active === undefined) {
+    firstLoadingThoughtIndexCache.set(next, { index: -1, length: next.length });
   }
   return next;
 }
@@ -1704,7 +1738,7 @@ function findExistingAgentToolCallIndex(
   turnId: string | undefined,
 ): number {
   const normalizedTurnId = turnId || undefined;
-  for (let i = 0; i < state.length; i += 1) {
+  for (let i = state.length - 1; i >= 0; i -= 1) {
     const entry = state[i]!;
     if (
       isAgentToolCallItem(entry) &&
@@ -2000,6 +2034,15 @@ function appendPluginTimelineItem(
   return next;
 }
 
+function buildTodoItemsSeed(items: readonly TodoEntry[]): string {
+  let seed = "";
+  for (let i = 0; i < items.length; i += 1) {
+    const entry = items[i]!;
+    seed += `${entry.id ?? ""}\0${entry.text}\0${entry.completed ? "1" : "0"}\0${entry.status ?? ""}\0${entry.activeForm ?? ""}\n`;
+  }
+  return seed;
+}
+
 function appendTodoList(
   state: StreamItem[],
   provider: AgentProvider,
@@ -2054,9 +2097,14 @@ function appendTodoList(
     return next;
   }
 
+  const itemsSeed = buildTodoItemsSeed(normalizedItems);
   const next = [...state];
   for (const activity of activities) {
-    const idSeed = `${provider}:${JSON.stringify(activity)}:${JSON.stringify(normalizedItems)}`;
+    const activitySeed =
+      activity.type === "created"
+        ? `${activity.type}:${activity.count}`
+        : `${activity.type}:${activity.task}`;
+    const idSeed = `${provider}:${activitySeed}:${itemsSeed}`;
     next.push({
       kind: "todo_list",
       id: createUniqueTimelineId(next, "todo", idSeed, timestamp),
@@ -2538,6 +2586,96 @@ function appendDistinctHydratedPrompt(
   return true;
 }
 
+function collectItemIds(items: readonly StreamItem[]): Set<string> {
+  const ids = new Set<string>();
+  for (let i = 0; i < items.length; i += 1) {
+    ids.add(items[i]!.id);
+  }
+  return ids;
+}
+
+function isAppendOnlyHydrationItemType(
+  type: Extract<AgentStreamEventPayload, { type: "timeline" }>["item"]["type"],
+): boolean {
+  switch (type) {
+    case "todo":
+    case "notification":
+    case "error":
+    case "compaction":
+    case "plugin":
+    case "provider_switch":
+      return true;
+    default:
+      return false;
+  }
+}
+
+function recordAppendedHydrationItem(
+  index: HistoryIndex,
+  itemType: Extract<AgentStreamEventPayload, { type: "timeline" }>["item"]["type"],
+  appended: StreamItem,
+  position: number,
+): void {
+  index.ids?.add(appended.id);
+  if (itemType === "plugin" || itemType === "tool_call") {
+    const identity = streamTimelineItemIdentity(appended);
+    if (identity !== null && !index.toolPositions.has(identity)) {
+      index.toolPositions.set(identity, position);
+    }
+  }
+  if (itemType === "user_message") {
+    index.prompts = undefined;
+  }
+  index.pendingThoughtStart = undefined;
+}
+
+function updateIndexAfterReducedStep(
+  index: HistoryIndex,
+  event: AgentStreamEventPayload,
+  previous: StreamItem[],
+  next: StreamItem[],
+): boolean {
+  const prevLen = previous.length;
+  const nextLen = next.length;
+  if (appendedHydratedPrompt(event, prevLen, nextLen)) {
+    index.ids?.add(next[nextLen - 1]!.id);
+    index.prompts = undefined;
+    index.pendingThoughtStart = undefined;
+    return true;
+  }
+  if (next === previous) {
+    return true;
+  }
+  if (event.type === "turn_completed") {
+    index.pendingThoughtStart = undefined;
+    return prevLen === nextLen;
+  }
+  if (event.type !== "timeline") {
+    return false;
+  }
+  const hasTurnMetrics = Boolean(event.turnMetrics?.length);
+  const itemType = event.item.type;
+  if (!hasTurnMetrics && !isAppendOnlyHydrationItemType(itemType)) {
+    return false;
+  }
+  if (nextLen === prevLen) {
+    index.pendingThoughtStart = undefined;
+    return true;
+  }
+  if (nextLen !== prevLen + 1) {
+    return false;
+  }
+  if (
+    itemType === "provider_switch" &&
+    prevLen > 0 &&
+    next[prevLen - 1]?.id !== previous[prevLen - 1]?.id
+  ) {
+    return false;
+  }
+  recordAppendedHydrationItem(index, itemType, next[nextLen - 1]!, nextLen - 1);
+  return true;
+}
+
 function applyIndexedCanonicalStep(
   hydrated: StreamItem[],
   index: HistoryIndex | null,
@@ -2549,7 +2687,7 @@ function applyIndexedCanonicalStep(
   if (!index || source !== "canonical" || event.type !== "timeline") return false;
   if (event.item.type === "reasoning") {
     if (event.turnMetrics?.length) return false;
-    index.ids ??= new Set(hydrated.map((row) => row.id));
+    index.ids ??= collectItemIds(hydrated);
     index.pendingThoughtStart ??= Math.max(0, hydrated.length - 1);
     appendThought(hydrated, event.item.text, timestamp, timelineCursor, event.turnId, index.ids);
     return true;
@@ -2602,11 +2740,7 @@ export function hydrateStreamState(
       (event.item.type !== "tool_call" && event.item.type !== "assistant_message")
     ) {
       const next = reduceStreamUpdate(hydrated, event, timestamp, { ...options, timelineCursor });
-      // A newly appended user row preserves every indexed position. A reconciled row may change ID.
-      if (index && appendedHydratedPrompt(event, hydrated.length, next.length)) {
-        index.ids?.add(next[next.length - 1]!.id);
-        index.prompts = undefined;
-      } else {
+      if (index && !updateIndexAfterReducedStep(index, event, hydrated, next)) {
         index = null;
       }
       hydrated = next;
@@ -2619,7 +2753,7 @@ export function hydrateStreamState(
       index = { toolPositions: indexTimelinePositions(hydrated) };
     }
     if (event.item.type === "assistant_message") {
-      index.ids ??= new Set(hydrated.map((item) => item.id));
+      index.ids ??= collectItemIds(hydrated);
       hydrated = appendAssistantMessage(
         hydrated,
         event.item.text,
@@ -2990,6 +3124,17 @@ function applyCanonicalUserMessageEvent(params: {
  * - Non-streamable items flush head to tail first, then go to tail
  * - Turn completion events flush head to tail
  */
+const tailItemIdSetCache = new WeakMap<StreamItem[], Set<string>>();
+
+function getTailItemIdSet(tail: StreamItem[]): Set<string> {
+  let ids = tailItemIdSetCache.get(tail);
+  if (!ids) {
+    ids = collectItemIds(tail);
+    tailItemIdSetCache.set(tail, ids);
+  }
+  return ids;
+}
+
 export function applyStreamEvent(params: {
   tail: StreamItem[];
   head: StreamItem[];
@@ -3072,7 +3217,7 @@ export function applyStreamEvent(params: {
   if (incomingKind !== null && isStreamableKind(incomingKind)) {
     const reservedItemIds =
       incomingKind === "assistant_message" && getActiveAssistantHeadIndex(nextHead) < 0
-        ? new Set(nextTail.map((item) => item.id))
+        ? getTailItemIdSet(nextTail)
         : undefined;
     const reduced = reduceStreamUpdate(nextHead, event, timestamp, {
       source,

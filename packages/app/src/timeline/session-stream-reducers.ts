@@ -845,7 +845,10 @@ function mergeTimelineWindow(args: {
     currentEndSeq: currentCursor.endSeq,
   });
   // Reconciled rows already contain the page snapshot and skip hydration below.
-  const reconciledEnds = new Set(Array.from(projected.reconciledUnits, (unit) => unit.seqEnd));
+  const reconciledEnds = new Set<number>();
+  for (const unit of projected.reconciledUnits) {
+    reconciledEnds.add(unit.seqEnd);
+  }
   // Later work on the page seals a live thought before history is ordered.
   const liveThought = projected.head.at(-1);
   const position = liveThought?.kind === "thought" ? liveThought.timelineCursor : undefined;
@@ -863,13 +866,32 @@ function mergeTimelineWindow(args: {
     return outsideWindow || reconciledEnds.has(cursor.seq);
   });
   const reservedItemIds = collectStreamItemIds(retainedTail, retainedHead);
+  let activeThoughtAnchors: number[] | undefined;
+  let activeThoughtEnds: number[] | undefined;
+  for (let i = 0; i < retainedHead.length; i += 1) {
+    const item = retainedHead[i]!;
+    if (item.kind === "thought" && item.timelineCursor?.epoch === payload.epoch) {
+      activeThoughtAnchors ??= [];
+      activeThoughtEnds ??= [];
+      activeThoughtAnchors.push(item.timelineCursor.anchorSeq);
+      activeThoughtEnds.push(item.timelineCursor.seq);
+    }
+  }
   const missing = timelineUnits.filter((unit) => {
     if (projected.reconciledUnits.has(unit)) return false;
-    if (unit.event.type !== "timeline" || unit.event.item.type !== "reasoning") return true;
-    return !retainedHead.some((item) => {
-      if (item.kind !== "thought" || item.timelineCursor?.epoch !== payload.epoch) return false;
-      return item.timelineCursor.anchorSeq <= unit.seq && item.timelineCursor.seq >= unit.seqEnd;
-    });
+    if (
+      !activeThoughtAnchors ||
+      unit.event.type !== "timeline" ||
+      unit.event.item.type !== "reasoning"
+    ) {
+      return true;
+    }
+    for (let i = 0; i < activeThoughtAnchors.length; i += 1) {
+      if (activeThoughtAnchors[i]! <= unit.seq && activeThoughtEnds![i]! >= unit.seqEnd) {
+        return false;
+      }
+    }
+    return true;
   });
   const hydrated = hydrateStreamState(toHydratedEvents(missing), {
     source: "canonical",

@@ -69,12 +69,6 @@ export const OmpAccountWithoutUsageSchema = z.object({
   usageAuthRejected: finiteNumber.optional(),
 });
 
-const OmpUsagePayloadEnvelopeSchema = z.object({
-  generatedAt: finiteNumber.optional(),
-  reports: z.array(z.unknown()),
-  accountsWithoutUsage: z.array(z.unknown()).optional(),
-});
-
 export type OmpUsageLimit = z.infer<typeof OmpUsageLimitSchema>;
 export type OmpUsageReport = Omit<z.infer<typeof OmpUsageReportSchema>, "limits"> & {
   limits: OmpUsageLimit[];
@@ -125,6 +119,137 @@ function isUnsupportedUsageOutput(stderr: string, stdout: string): boolean {
   return UNSUPPORTED_USAGE_PATTERN.test(combined) || HELP_OUTPUT_PATTERN.test(combined);
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+function isOptionalString(value: unknown): value is string | undefined {
+  return value === undefined || typeof value === "string";
+}
+
+function isOptionalFiniteNumber(value: unknown): value is number | undefined {
+  return value === undefined || isFiniteNumber(value);
+}
+
+function isOptionalStringArray(value: unknown): value is string[] | undefined {
+  if (value === undefined) return true;
+  if (!Array.isArray(value)) return false;
+  for (let i = 0; i < value.length; i += 1) {
+    if (typeof value[i] !== "string") return false;
+  }
+  return true;
+}
+
+function isValidUsageScope(value: unknown): boolean {
+  if (value === undefined) return true;
+  return (
+    isRecord(value) &&
+    isOptionalString(value.provider) &&
+    isOptionalString(value.accountId) &&
+    isOptionalString(value.projectId) &&
+    isOptionalString(value.orgId) &&
+    isOptionalString(value.modelId) &&
+    isOptionalString(value.tier) &&
+    isOptionalString(value.windowId) &&
+    (value.shared === undefined || typeof value.shared === "boolean") &&
+    isOptionalString(value.sharedGroup)
+  );
+}
+
+function isValidUsageWindow(value: unknown): boolean {
+  if (value === undefined) return true;
+  return (
+    isRecord(value) &&
+    isOptionalString(value.id) &&
+    isOptionalString(value.label) &&
+    isOptionalFiniteNumber(value.durationMs) &&
+    isOptionalFiniteNumber(value.resetsAt) &&
+    isOptionalString(value.resetLabel)
+  );
+}
+
+function isValidUsageAmount(value: unknown): boolean {
+  if (value === undefined) return true;
+  return (
+    isRecord(value) &&
+    isOptionalFiniteNumber(value.used) &&
+    isOptionalFiniteNumber(value.limit) &&
+    isOptionalFiniteNumber(value.remaining) &&
+    isOptionalFiniteNumber(value.usedFraction) &&
+    isOptionalFiniteNumber(value.remainingFraction) &&
+    isOptionalString(value.unit)
+  );
+}
+
+function parseUsageLimit(raw: unknown): OmpUsageLimit | undefined {
+  if (
+    !isRecord(raw) ||
+    typeof raw.id !== "string" ||
+    raw.id.length === 0 ||
+    !isOptionalString(raw.label) ||
+    !isValidUsageScope(raw.scope) ||
+    !isValidUsageWindow(raw.window) ||
+    !isValidUsageAmount(raw.amount) ||
+    !isOptionalString(raw.status) ||
+    !isOptionalStringArray(raw.notes)
+  ) {
+    return undefined;
+  }
+  return raw as OmpUsageLimit;
+}
+
+function parseAccountWithoutUsage(raw: unknown): OmpAccountWithoutUsage | undefined {
+  if (
+    !isRecord(raw) ||
+    typeof raw.provider !== "string" ||
+    raw.provider.length === 0 ||
+    (raw.type !== undefined && raw.type !== "oauth" && raw.type !== "api_key") ||
+    !isOptionalString(raw.email) ||
+    !isOptionalString(raw.accountId) ||
+    !isOptionalString(raw.projectId) ||
+    !isOptionalString(raw.orgId) ||
+    !isOptionalString(raw.orgName) ||
+    !isOptionalFiniteNumber(raw.expires) ||
+    !isOptionalFiniteNumber(raw.usageAuthRejected)
+  ) {
+    return undefined;
+  }
+  return raw as OmpAccountWithoutUsage;
+}
+
+function parseUsageReport(entry: unknown): OmpUsageReport | undefined {
+  if (
+    !isRecord(entry) ||
+    typeof entry.provider !== "string" ||
+    entry.provider.length === 0 ||
+    !isOptionalFiniteNumber(entry.fetchedAt) ||
+    (entry.limits !== undefined && !Array.isArray(entry.limits)) ||
+    !isOptionalStringArray(entry.notes) ||
+    (entry.metadata !== undefined && !isRecord(entry.metadata))
+  ) {
+    return undefined;
+  }
+  const rawLimits = (entry.limits as unknown[] | undefined) ?? [];
+  const limits: OmpUsageLimit[] = [];
+  for (let j = 0; j < rawLimits.length; j += 1) {
+    const parsedLimit = parseUsageLimit(rawLimits[j]);
+    if (parsedLimit !== undefined) limits.push(parsedLimit);
+  }
+  return {
+    provider: entry.provider,
+    ...(entry.fetchedAt !== undefined ? { fetchedAt: entry.fetchedAt } : {}),
+    ...(entry.notes !== undefined ? { notes: entry.notes } : {}),
+    ...(entry.metadata !== undefined
+      ? { metadata: entry.metadata as Record<string, unknown> }
+      : {}),
+    limits,
+  };
+}
+
 export function parseOmpUsagePayload(raw: string): OmpUsageCommandResult {
   const trimmed = raw.trim();
   if (!trimmed) return { status: "unavailable" };
@@ -137,30 +262,29 @@ export function parseOmpUsagePayload(raw: string): OmpUsageCommandResult {
   } catch {
     return { status: "malformed", error: "Oh My Pi returned invalid usage JSON." };
   }
-  const envelope = OmpUsagePayloadEnvelopeSchema.safeParse(json);
-  if (!envelope.success) {
+  if (
+    !isRecord(json) ||
+    !isOptionalFiniteNumber(json.generatedAt) ||
+    !Array.isArray(json.reports) ||
+    (json.accountsWithoutUsage !== undefined && !Array.isArray(json.accountsWithoutUsage))
+  ) {
     return { status: "malformed", error: "Oh My Pi returned an unexpected usage payload." };
   }
   const reports: OmpUsageReport[] = [];
-  for (const entry of envelope.data.reports) {
-    const parsedReport = OmpUsageReportSchema.safeParse(entry);
-    if (!parsedReport.success) continue;
-    const limits: OmpUsageLimit[] = [];
-    for (const rawLimit of parsedReport.data.limits) {
-      const parsedLimit = OmpUsageLimitSchema.safeParse(rawLimit);
-      if (parsedLimit.success) limits.push(parsedLimit.data);
-    }
-    reports.push({ ...parsedReport.data, limits });
+  for (let i = 0; i < json.reports.length; i += 1) {
+    const report = parseUsageReport(json.reports[i]);
+    if (report !== undefined) reports.push(report);
   }
   const accountsWithoutUsage: OmpAccountWithoutUsage[] = [];
-  for (const entry of envelope.data.accountsWithoutUsage ?? []) {
-    const parsedAccount = OmpAccountWithoutUsageSchema.safeParse(entry);
-    if (parsedAccount.success) accountsWithoutUsage.push(parsedAccount.data);
+  const rawAccounts = (json.accountsWithoutUsage as unknown[] | undefined) ?? [];
+  for (let i = 0; i < rawAccounts.length; i += 1) {
+    const parsedAccount = parseAccountWithoutUsage(rawAccounts[i]);
+    if (parsedAccount !== undefined) accountsWithoutUsage.push(parsedAccount);
   }
   return {
     status: "ok",
     payload: {
-      generatedAt: envelope.data.generatedAt,
+      generatedAt: json.generatedAt,
       reports,
       accountsWithoutUsage,
     },

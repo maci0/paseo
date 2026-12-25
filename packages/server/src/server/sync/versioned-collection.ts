@@ -52,6 +52,123 @@ interface VersionedCollectionOptions<T> {
   maxTombstones?: number;
 }
 
+const MAX_STRUCTURAL_EQ_DEPTH = 32;
+
+function isJsonSerializablePrimitive(value: unknown): boolean {
+  return value === null || typeof value !== "object";
+}
+
+function isPlainObject(value: object): boolean {
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function isJsonOmittedValue(value: unknown): boolean {
+  const type = typeof value;
+  return type === "undefined" || type === "function" || type === "symbol";
+}
+
+function jsonPrimitivesEqual(left: unknown, right: unknown): boolean {
+  if (typeof left === "number" && !Number.isFinite(left)) {
+    return right === null || (typeof right === "number" && !Number.isFinite(right));
+  }
+  if (typeof right === "number" && !Number.isFinite(right)) {
+    return left === null;
+  }
+  return isJsonOmittedValue(left) && isJsonOmittedValue(right);
+}
+
+function jsonArraysEqual(leftObj: unknown[], rightObj: unknown[], depth: number): boolean {
+  if (leftObj.length !== rightObj.length) {
+    return false;
+  }
+  for (let i = 0; i < leftObj.length; i += 1) {
+    const l = leftObj[i];
+    const r = rightObj[i];
+    if (l === r) continue;
+    const lNorm = isJsonOmittedValue(l) ? null : l;
+    const rNorm = isJsonOmittedValue(r) ? null : r;
+    if (!jsonStructurallyEqualInternal(lNorm, rNorm, depth + 1)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function jsonObjectsEqual(
+  leftRecord: Record<string, unknown>,
+  rightRecord: Record<string, unknown>,
+  depth: number,
+): boolean {
+  let leftVisibleCount = 0;
+  for (const key in leftRecord) {
+    if (!Object.prototype.hasOwnProperty.call(leftRecord, key)) continue;
+    const l = leftRecord[key];
+    if (isJsonOmittedValue(l)) continue;
+    leftVisibleCount += 1;
+    if (!Object.prototype.hasOwnProperty.call(rightRecord, key)) return false;
+    const r = rightRecord[key];
+    if (isJsonOmittedValue(r)) return false;
+    if (l !== r && !jsonStructurallyEqualInternal(l, r, depth + 1)) {
+      return false;
+    }
+  }
+  let rightVisibleCount = 0;
+  for (const key in rightRecord) {
+    if (!Object.prototype.hasOwnProperty.call(rightRecord, key)) continue;
+    if (!isJsonOmittedValue(rightRecord[key])) {
+      rightVisibleCount += 1;
+      if (rightVisibleCount > leftVisibleCount) return false;
+    }
+  }
+  return rightVisibleCount === leftVisibleCount;
+}
+
+function jsonStructurallyEqualInternal(left: unknown, right: unknown, depth: number): boolean {
+  if (left === right) return true;
+  if (depth > MAX_STRUCTURAL_EQ_DEPTH) {
+    return JSON.stringify(left) === JSON.stringify(right);
+  }
+  if (isJsonSerializablePrimitive(left) || isJsonSerializablePrimitive(right)) {
+    return jsonPrimitivesEqual(left, right);
+  }
+
+  const leftObj = left as object;
+  const rightObj = right as object;
+  if (
+    typeof (leftObj as { toJSON?: unknown }).toJSON === "function" ||
+    typeof (rightObj as { toJSON?: unknown }).toJSON === "function"
+  ) {
+    return JSON.stringify(leftObj) === JSON.stringify(rightObj);
+  }
+
+  const leftIsArray = Array.isArray(leftObj);
+  const rightIsArray = Array.isArray(rightObj);
+  if (leftIsArray || rightIsArray) {
+    return leftIsArray && rightIsArray && jsonArraysEqual(leftObj, rightObj, depth);
+  }
+
+  if (!isPlainObject(leftObj) || !isPlainObject(rightObj)) {
+    return JSON.stringify(leftObj) === JSON.stringify(rightObj);
+  }
+
+  return jsonObjectsEqual(
+    leftObj as Record<string, unknown>,
+    rightObj as Record<string, unknown>,
+    depth,
+  );
+}
+
+/** Structural equality matching `JSON.stringify(a) === JSON.stringify(b)` without temp strings. */
+export function jsonStructurallyEqual(left: unknown, right: unknown): boolean {
+  if (left === right) return true;
+  try {
+    return jsonStructurallyEqualInternal(left, right, 0);
+  } catch {
+    return JSON.stringify(left) === JSON.stringify(right);
+  }
+}
+
 /** Owns latest-state sequencing for one keyed collection: values, tombstones and a head sequence. */
 export class VersionedCollection<T> {
   private readonly valuesById = new Map<string, StoredValue<T>>();
@@ -61,7 +178,7 @@ export class VersionedCollection<T> {
   private tombstonesHead: StoredTombstone | null = null;
   private tombstonesTail: StoredTombstone | null = null;
   private readonly getId: (value: T) => string;
-  private readonly fingerprint: (value: T) => string;
+  private readonly fingerprint: ((value: T) => string) | null;
   private readonly isSameValue?: (previous: T, next: T) => boolean;
   private readonly maxTombstones: number;
   private expiredThroughSeq = 0;
@@ -70,7 +187,7 @@ export class VersionedCollection<T> {
 
   constructor(options: VersionedCollectionOptions<T>) {
     this.getId = options.getId;
-    this.fingerprint = options.fingerprint ?? ((value) => JSON.stringify(value));
+    this.fingerprint = options.fingerprint ?? null;
     this.isSameValue = options.isSameValue;
     this.maxTombstones = options.maxTombstones ?? 5_000;
   }
@@ -99,6 +216,7 @@ export class VersionedCollection<T> {
     const upserts: VersionedValue<T>[] = [];
     const removals: VersionedRemoval[] = [];
     const isSameValue = this.isSameValue;
+    const fingerprintFn = this.fingerprint;
 
     for (const value of values) {
       const id = this.getId(value);
@@ -111,13 +229,18 @@ export class VersionedCollection<T> {
         if (isSameValue ? isSameValue(previous.value, value) : previous.value === value) {
           continue;
         }
-        const previousFingerprint = (previous.fingerprint ??= this.fingerprint(previous.value));
-        const fingerprint = this.fingerprint(value);
-        if (previousFingerprint === fingerprint) continue;
+        let nextFingerprint: string | undefined;
+        if (fingerprintFn) {
+          const previousFingerprint = (previous.fingerprint ??= fingerprintFn(previous.value));
+          nextFingerprint = fingerprintFn(value);
+          if (previousFingerprint === nextFingerprint) continue;
+        } else if (jsonStructurallyEqual(previous.value, value)) {
+          continue;
+        }
 
         const seq = this.advance();
         previous.seq = seq;
-        previous.fingerprint = fingerprint;
+        previous.fingerprint = nextFingerprint;
         previous.value = value;
         this.moveValueToTail(previous);
         upserts.push({ seq, value });
@@ -189,13 +312,19 @@ export class VersionedCollection<T> {
       if (this.isSameValue ? this.isSameValue(previous.value, value) : previous.value === value) {
         return null;
       }
-      const previousFingerprint = (previous.fingerprint ??= this.fingerprint(previous.value));
-      const fingerprint = this.fingerprint(value);
-      if (previousFingerprint === fingerprint) return null;
+      const fingerprintFn = this.fingerprint;
+      let nextFingerprint: string | undefined;
+      if (fingerprintFn) {
+        const previousFingerprint = (previous.fingerprint ??= fingerprintFn(previous.value));
+        nextFingerprint = fingerprintFn(value);
+        if (previousFingerprint === nextFingerprint) return null;
+      } else if (jsonStructurallyEqual(previous.value, value)) {
+        return null;
+      }
 
       const seq = this.advance();
       previous.seq = seq;
-      previous.fingerprint = fingerprint;
+      previous.fingerprint = nextFingerprint;
       previous.value = value;
       this.moveValueToTail(previous);
       return { kind: "upsert", seq, value };

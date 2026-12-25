@@ -1,5 +1,8 @@
+import { open } from "node:fs/promises";
 import { getUserMessageText, type PiCapturedUserMessageEntry } from "./history-mapper.js";
 import type { PiAgentMessage } from "./rpc-types.js";
+
+const READ_CHUNK_BYTES = 256 * 1024;
 
 export interface PiTranscript {
   messages: PiAgentMessage[];
@@ -14,9 +17,14 @@ interface PiRecord {
   [key: string]: unknown;
 }
 
-interface PiTreeRecord extends PiRecord {
+interface PiTreeNode {
   id: string;
   parentId: string | null;
+  type: string;
+}
+
+interface PiMessageTreeNode extends PiTreeNode {
+  entry: PiRecord;
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -175,36 +183,16 @@ function appendMessageEntry(entry: PiRecord, result: PiTranscript): void {
   }
 }
 
-function readLegacyTranscript(contents: string, startPos: number): PiTranscript {
-  const result: PiTranscript = { messages: [], userEntries: [] };
-  const len = contents.length;
-  let pos = startPos;
-  while (pos < len) {
-    let nl = contents.indexOf("\n", pos);
-    if (nl === -1) nl = len;
-    const start = pos;
-    pos = nl + 1;
-    if (start === nl) continue;
-    const line = contents.slice(start, nl);
-    if (contents.charCodeAt(start) !== 123 && line.trim().length === 0) continue;
-    const row = parseRecord(JSON.parse(line));
-    if (row.type === "message" || row.type === "custom_message") {
-      appendMessageEntry(row, result);
-    }
-  }
-  return result;
-}
-
 function collectActiveBranch(
-  byId: Map<string, PiTreeRecord | null>,
-  tip: PiTreeRecord | undefined,
-): PiTreeRecord[] {
-  const branch: PiTreeRecord[] = [];
-  let entry: PiTreeRecord | undefined = tip;
+  byId: Map<string, PiTreeNode | null>,
+  tip: PiTreeNode | undefined,
+): PiMessageTreeNode[] {
+  const branch: PiMessageTreeNode[] = [];
+  let entry: PiTreeNode | undefined = tip;
   while (entry) {
     byId.set(entry.id, null);
     if (entry.type === "message" || entry.type === "custom_message") {
-      branch.push(entry);
+      branch.push(entry as PiMessageTreeNode);
     }
     if (entry.parentId === null) break;
     const parent = byId.get(entry.parentId);
@@ -215,74 +203,143 @@ function collectActiveBranch(
   return branch;
 }
 
-function readTreeTranscript(contents: string, startPos: number): PiTranscript {
-  const byId = new Map<string, PiTreeRecord | null>();
-  let tip: PiTreeRecord | undefined;
-  let prevWasIdlessTitle = false;
-  const len = contents.length;
-  let pos = startPos;
+class PiTranscriptAccumulator {
+  private header: PiRecord | undefined;
+  private isLegacy = false;
+  private readonly legacyResult: PiTranscript = { messages: [], userEntries: [] };
+  private readonly byId = new Map<string, PiTreeNode | null>();
+  private tip: PiTreeNode | undefined;
+  private prevWasIdlessTitle = false;
 
-  while (pos < len) {
-    let nl = contents.indexOf("\n", pos);
-    if (nl === -1) nl = len;
-    const start = pos;
-    pos = nl + 1;
-    if (start === nl) continue;
-    const line = contents.slice(start, nl);
-    if (contents.charCodeAt(start) !== 123 && line.trim().length === 0) continue;
+  pushLine(line: string): void {
+    if (line.length === 0) return;
+    if (line.charCodeAt(0) !== 123 && line.trim().length === 0) return;
     const row = parseRecord(JSON.parse(line));
+    if (!this.header) {
+      this.header = row;
+      if (row.type !== "session") {
+        throw new Error("Pi transcript is missing its session header");
+      }
+      this.isLegacy = row.version === 1;
+      return;
+    }
+    if (this.isLegacy) {
+      if (row.type === "message" || row.type === "custom_message") {
+        appendMessageEntry(row, this.legacyResult);
+      }
+      return;
+    }
     const id = row.id;
     // An automatic title without an ID has no position in the message tree.
     if (!id && row.type === "session_info") {
-      prevWasIdlessTitle = true;
-      continue;
+      this.prevWasIdlessTitle = true;
+      return;
     }
     const parentId = row.parentId;
     if (
       !id ||
-      byId.has(id) ||
-      (parentId === undefined && row.type !== "model_change" && !prevWasIdlessTitle)
+      this.byId.has(id) ||
+      (parentId === undefined && row.type !== "model_change" && !this.prevWasIdlessTitle)
     ) {
       throw new Error("Invalid Pi transcript tree entry");
     }
-    prevWasIdlessTitle = false;
+    this.prevWasIdlessTitle = false;
     // After an ID-less title, Pi can append the next entry as a new root.
-    if (parentId === undefined) row.parentId = null;
-    tip = row as PiTreeRecord;
-    byId.set(id, tip);
+    const resolvedParentId = parentId === undefined ? null : parentId;
+    let node: PiTreeNode;
+    if (row.type === "message" || row.type === "custom_message") {
+      row.parentId = resolvedParentId;
+      node = { id, parentId: resolvedParentId, type: row.type, entry: row } as PiMessageTreeNode;
+    } else {
+      // Retain only lightweight structural fields for non-message tree nodes.
+      node = { id, parentId: resolvedParentId, type: row.type };
+    }
+    this.tip = node;
+    this.byId.set(id, node);
   }
 
-  const branch = collectActiveBranch(byId, tip);
-  const result: PiTranscript = { messages: [], userEntries: [] };
-  for (let i = branch.length - 1; i >= 0; i--) {
-    appendMessageEntry(branch[i]!, result);
+  finish(): PiTranscript {
+    if (!this.header || this.header.type !== "session") {
+      throw new Error("Pi transcript is missing its session header");
+    }
+    if (this.isLegacy) {
+      return this.legacyResult;
+    }
+    const branch = collectActiveBranch(this.byId, this.tip);
+    const result: PiTranscript = { messages: [], userEntries: [] };
+    for (let i = branch.length - 1; i >= 0; i--) {
+      appendMessageEntry(branch[i]!.entry, result);
+    }
+    return result;
   }
-  return result;
 }
 
 /** Select the persisted active ancestry, retaining structural links across compaction. */
 export function readPiTranscript(contents: string): PiTranscript {
+  const accumulator = new PiTranscriptAccumulator();
   const len = contents.length;
   let pos = 0;
-
-  let header: PiRecord | undefined;
   while (pos < len) {
     let nl = contents.indexOf("\n", pos);
     if (nl === -1) nl = len;
     const start = pos;
     pos = nl + 1;
     if (start === nl) continue;
-    const line = contents.slice(start, nl);
-    if (contents.charCodeAt(start) !== 123 && line.trim().length === 0) continue;
-    header = parseRecord(JSON.parse(line));
-    break;
+    accumulator.pushLine(contents.slice(start, nl));
   }
+  return accumulator.finish();
+}
 
-  if (header?.type !== "session") {
-    throw new Error("Pi transcript is missing its session header");
+function joinPendingLine(pending: Buffer[], pendingLen: number): string {
+  return pending.length === 1
+    ? pending[0]!.toString("utf8")
+    : Buffer.concat(pending, pendingLen).toString("utf8");
+}
+
+/** Stream a persisted Pi `.jsonl` transcript file in chunks without buffering the whole file. */
+export async function readPiTranscriptFile(filePath: string): Promise<PiTranscript> {
+  const accumulator = new PiTranscriptAccumulator();
+  const handle = await open(filePath, "r");
+  const buffer = Buffer.allocUnsafe(READ_CHUNK_BYTES);
+  let pending: Buffer[] = [];
+  let pendingLen = 0;
+  const pushChunkLine = (start: number, nl: number): void => {
+    if (pendingLen === 0) {
+      if (nl > start) accumulator.pushLine(buffer.toString("utf8", start, nl));
+      return;
+    }
+    if (nl > start) {
+      pending.push(buffer.subarray(start, nl));
+      pendingLen += nl - start;
+    }
+    const line = joinPendingLine(pending, pendingLen);
+    pending = [];
+    pendingLen = 0;
+    accumulator.pushLine(line);
+  };
+  try {
+    for (;;) {
+      const { bytesRead } = await handle.read(buffer, 0, READ_CHUNK_BYTES, null);
+      if (bytesRead === 0) break;
+      let start = 0;
+      let nl: number;
+      while ((nl = buffer.indexOf(0x0a, start)) !== -1 && nl < bytesRead) {
+        pushChunkLine(start, nl);
+        start = nl + 1;
+      }
+      if (start < bytesRead) {
+        const tailLen = bytesRead - start;
+        const copy = Buffer.allocUnsafe(tailLen);
+        buffer.copy(copy, 0, start, bytesRead);
+        pending.push(copy);
+        pendingLen += tailLen;
+      }
+    }
+    if (pendingLen > 0) {
+      accumulator.pushLine(joinPendingLine(pending, pendingLen));
+    }
+    return accumulator.finish();
+  } finally {
+    await handle.close();
   }
-
-  return header.version === 1
-    ? readLegacyTranscript(contents, pos)
-    : readTreeTranscript(contents, pos);
 }
