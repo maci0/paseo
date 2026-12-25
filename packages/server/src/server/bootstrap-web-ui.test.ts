@@ -216,4 +216,26 @@ describe("daemon web UI bootstrap", () => {
       label: expectedHostName,
     });
   });
+
+  test("serves /api/health and /api/status with Content-Length for GET and HEAD", async () => {
+    daemonHandle = await createTestPaseoDaemon({ mcpEnabled: false });
+    const base = `http://127.0.0.1:${daemonHandle.port}`;
+
+    for (const route of ["/api/health", "/api/status"]) {
+      const getRes = await fetch(`${base}${route}`);
+      expect(getRes.status).toBe(200);
+      expect(getRes.headers.get("content-type")).toBe("application/json; charset=utf-8");
+      const text = await getRes.text();
+      expect(getRes.headers.get("content-length")).toBe(String(Buffer.byteLength(text)));
+      expect(JSON.parse(text)).toMatchObject(
+        route === "/api/health" ? { status: "ok" } : { status: "server_info" },
+      );
+
+      const headRes = await fetch(`${base}${route}`, { method: "HEAD" });
+      expect(headRes.status).toBe(200);
+      expect(headRes.headers.get("content-type")).toBe("application/json; charset=utf-8");
+      expect(Number(headRes.headers.get("content-length"))).toBeGreaterThan(0);
+      expect(await headRes.text()).toBe("");
+    }
+  });
 });

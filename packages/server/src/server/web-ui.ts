@@ -1,10 +1,16 @@
-import { createReadStream, readFileSync, statSync } from "node:fs";
+import { createReadStream, readFileSync, statSync, type Stats } from "node:fs";
 import path from "node:path";
 import type { Request, RequestHandler, Response } from "express";
 import type { Logger } from "pino";
 
 const EXCLUDED_PATH_PREFIXES = ["/api/", "/mcp/", "/_internal/", "/public/"];
 const EXCLUDED_PATHS = new Set(["/api", "/mcp", "/_internal", "/public"]);
+
+const INDEX_TEMPLATE_CACHE_MAX_ENTRIES = 16;
+const RENDERED_INDEX_CACHE_MAX_ENTRIES = 32;
+const STATIC_ASSET_CACHE_MAX_TOTAL_BYTES = 16 * 1024 * 1024;
+const STATIC_ASSET_CACHE_MAX_ENTRY_BYTES = 4 * 1024 * 1024;
+const STATIC_STREAM_HIGH_WATER_MARK = 256 * 1024;
 
 function isExcludedPath(requestPath: string): boolean {
   for (const prefix of EXCLUDED_PATH_PREFIXES) {
@@ -53,55 +59,64 @@ function isHashedAsset(filePath: string): boolean {
   return /[-.][0-9a-f]{16,}[-.]/i.test(base);
 }
 
-function isInsideDir(targetPath: string, dirPath: string): boolean {
-  const resolvedDir = path.resolve(dirPath);
-  const resolvedTarget = path.resolve(targetPath);
+function isInsideResolvedDir(resolvedTarget: string, resolvedDir: string): boolean {
   return resolvedTarget === resolvedDir || resolvedTarget.startsWith(resolvedDir + path.sep);
 }
 
 interface ResolvedTarget {
   resolvedFile: string;
   isIndexHtml: boolean;
+  stats: Stats;
 }
 
 interface ResolveTargetFileOptions {
   distDir: string;
+  resolvedDistDir: string;
   requestPath: string;
   spaFallback: boolean;
 }
 
 function resolveTargetFile(options: ResolveTargetFileOptions): ResolvedTarget | null {
-  const { distDir, requestPath, spaFallback } = options;
-  const safePath = path.normalize(requestPath).replace(/^(\.\.[/\\])+/, "");
-  let filePath = path.join(distDir, safePath);
-
-  const stat = safeStat(filePath);
-  if (stat?.isDirectory()) {
-    filePath = path.join(filePath, "index.html");
+  const { distDir, resolvedDistDir, requestPath, spaFallback } = options;
+  let filePath: string;
+  if (requestPath === "/") {
+    filePath = path.join(distDir, "index.html");
+  } else {
+    const safePath = path.normalize(requestPath).replace(/^(\.\.[/\\])+/, "");
+    filePath = path.join(distDir, safePath);
   }
 
-  const finalStat = safeStat(filePath);
-  if (!finalStat?.isFile()) {
+  let fileStat = safeStat(filePath);
+  if (fileStat?.isDirectory()) {
+    filePath = path.join(filePath, "index.html");
+    fileStat = safeStat(filePath);
+  }
+
+  if (!fileStat?.isFile()) {
     if (!spaFallback) {
       return null;
     }
-    filePath = path.join(distDir, "index.html");
-    const fallbackStat = safeStat(filePath);
-    if (!fallbackStat?.isFile()) {
+    const fallbackPath = path.join(distDir, "index.html");
+    if (fallbackPath === filePath) {
+      return null;
+    }
+    filePath = fallbackPath;
+    fileStat = safeStat(filePath);
+    if (!fileStat?.isFile()) {
       return null;
     }
   }
 
-  if (!isInsideDir(filePath, distDir)) {
+  const resolvedFile = path.resolve(filePath);
+  if (!isInsideResolvedDir(resolvedFile, resolvedDistDir)) {
     return null;
   }
 
-  const resolvedFile = path.resolve(filePath);
   const isIndexHtml = path.basename(resolvedFile).toLowerCase() === "index.html";
-  return { resolvedFile, isIndexHtml };
+  return { resolvedFile, isIndexHtml, stats: fileStat };
 }
 
-function safeStat(filePath: string): ReturnType<typeof statSync> | null {
+function safeStat(filePath: string): Stats | null {
   try {
     return statSync(filePath);
   } catch {
@@ -112,48 +127,108 @@ function safeStat(filePath: string): ReturnType<typeof statSync> | null {
 interface ContentEncodingResult {
   finalFile: string;
   contentEncoding: string | null;
+  stats: Stats;
+}
+
+function parseUnweightedEncodings(header: string): { br: boolean; gzip: boolean } {
+  let acceptsBr = false;
+  let acceptsGzip = false;
+  const parts = header.split(",");
+  for (let i = 0; i < parts.length; i += 1) {
+    const token = parts[i]!.trim().toLowerCase();
+    if (token === "br") {
+      acceptsBr = true;
+    } else if (token === "gzip") {
+      acceptsGzip = true;
+    } else if (token === "*") {
+      return { br: true, gzip: true };
+    }
+  }
+  return { br: acceptsBr, gzip: acceptsGzip };
 }
 
 function resolveContentEncoding(
-  { resolvedFile, isIndexHtml }: ResolvedTarget,
+  { resolvedFile, isIndexHtml, stats }: ResolvedTarget,
   req: Request,
 ): ContentEncodingResult | null {
-  const identity = { finalFile: resolvedFile, contentEncoding: null };
+  const identity: ContentEncodingResult = {
+    finalFile: resolvedFile,
+    contentEncoding: null,
+    stats,
+  };
   const header = req.headers["accept-encoding"];
   if (isIndexHtml || !header) return identity;
 
-  // Express recognizes only lowercase q, but HTTP weight names are case-insensitive.
-  req.headers["accept-encoding"] = header.replace(/;\s*Q=/g, ";q=");
-
   // Browsers list gzip before br. Keep Brotli first unless the client supplies weights.
-  const offered = header.includes(";")
-    ? null
-    : req.acceptsEncodings().map((name) => name.toLowerCase());
+  if (!header.includes(";")) {
+    const accepted = parseUnweightedEncodings(header);
+    if (accepted.br) {
+      const brFile = `${resolvedFile}.br`;
+      const brStat = safeStat(brFile);
+      if (brStat?.isFile()) {
+        return { finalFile: brFile, contentEncoding: "br", stats: brStat };
+      }
+    }
+    if (accepted.gzip) {
+      const gzFile = `${resolvedFile}.gz`;
+      const gzStat = safeStat(gzFile);
+      if (gzStat?.isFile()) {
+        return { finalFile: gzFile, contentEncoding: "gzip", stats: gzStat };
+      }
+    }
+    return identity;
+  }
+
+  // Express recognizes only lowercase q, but HTTP weight names are case-insensitive.
+  if (header.includes("Q")) {
+    req.headers["accept-encoding"] = header.replace(/;\s*Q=/g, ";q=");
+  }
+
   const available = ["br", "gzip", "identity"];
   while (true) {
-    const encoding = offered
-      ? available.find((name) => offered.includes(name) || offered.includes("*"))
-      : req.acceptsEncodings(available);
+    const encoding = req.acceptsEncodings(available);
     if (!encoding) return null;
     if (encoding === "identity") return identity;
     const compressedFile = `${resolvedFile}.${encoding === "br" ? "br" : "gz"}`;
-    if (safeStat(compressedFile)?.isFile()) {
-      return { finalFile: compressedFile, contentEncoding: encoding };
+    const compressedStat = safeStat(compressedFile);
+    if (compressedStat?.isFile()) {
+      return { finalFile: compressedFile, contentEncoding: encoding, stats: compressedStat };
     }
     available.splice(available.indexOf(encoding), 1);
   }
 }
 
-function setResponseCacheHeaders(res: Response, isIndexHtml: boolean, resolvedFile: string): void {
+function setResponseCacheHeaders(res: Response, isIndexHtml: boolean, hashedAsset: boolean): void {
   if (isIndexHtml) {
     res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
     res.setHeader("Pragma", "no-cache");
     res.setHeader("Expires", "0");
-  } else if (isHashedAsset(resolvedFile)) {
+  } else if (hashedAsset) {
     res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
   } else {
     res.setHeader("Cache-Control", "no-cache");
   }
+}
+
+function getLru<K, V>(cache: Map<K, V>, key: K): V | undefined {
+  const value = cache.get(key);
+  if (value !== undefined) {
+    cache.delete(key);
+    cache.set(key, value);
+  }
+  return value;
+}
+
+function setLru<K, V>(cache: Map<K, V>, key: K, value: V, maxEntries: number): void {
+  if (cache.has(key)) {
+    cache.delete(key);
+  } else if (cache.size >= maxEntries) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey !== undefined) {
+      cache.delete(oldestKey);
+    }
+  }
+  cache.set(key, value);
 }
 
 export interface WebUiMiddlewareOptions {
@@ -166,8 +241,9 @@ export interface WebUiMiddlewareOptions {
 export function createWebUiMiddleware(options: WebUiMiddlewareOptions): RequestHandler {
   const { enabled, distDir, label, logger } = options;
   const childLogger = logger.child({ module: "web-ui" });
+  const resolvedDistDir = distDir ? path.resolve(distDir) : null;
 
-  if (!enabled || !distDir) {
+  if (!enabled || !distDir || !resolvedDistDir) {
     childLogger.info(
       { enabled, hasDistDir: !!distDir },
       "Daemon web UI disabled or missing dist directory",
@@ -187,17 +263,18 @@ export function createWebUiMiddleware(options: WebUiMiddlewareOptions): RequestH
       return;
     }
 
-    if (!enabled || !distDir) {
+    if (!enabled || !distDir || !resolvedDistDir) {
       res.status(404).end();
       return;
     }
 
-    serveWebUiFile({ distDir, requestPath: req.path, label, req, res });
+    serveWebUiFile({ distDir, resolvedDistDir, requestPath: req.path, label, req, res });
   };
 }
 
 interface ServeWebUiFileOptions {
   distDir: string;
+  resolvedDistDir: string;
   requestPath: string;
   label: string;
   req: Parameters<RequestHandler>[0];
@@ -205,10 +282,15 @@ interface ServeWebUiFileOptions {
 }
 
 function serveWebUiFile(options: ServeWebUiFileOptions): void {
-  const { distDir, requestPath, label, req, res } = options;
+  const { distDir, resolvedDistDir, requestPath, label, req, res } = options;
 
   const wellKnown = isWellKnownPath(requestPath);
-  const target = resolveTargetFile({ distDir, requestPath, spaFallback: !wellKnown });
+  const target = resolveTargetFile({
+    distDir,
+    resolvedDistDir,
+    requestPath,
+    spaFallback: !wellKnown,
+  });
   if (!target) {
     if (wellKnown) {
       res.status(404).json({ error: "Not found" });
@@ -225,27 +307,111 @@ function serveWebUiFile(options: ServeWebUiFileOptions): void {
     res.status(406).end();
     return;
   }
-  const { finalFile, contentEncoding } = representation;
+  const { finalFile, contentEncoding, stats } = representation;
 
   res.setHeader("Content-Type", getContentType(resolvedFile));
   if (contentEncoding) {
     res.setHeader("Content-Encoding", contentEncoding);
   }
-  setResponseCacheHeaders(res, isIndexHtml, resolvedFile);
+
+  if (!isIndexHtml) {
+    const hashedAsset = isHashedAsset(resolvedFile);
+    res.setHeader("Content-Length", String(stats.size));
+    setResponseCacheHeaders(res, false, hashedAsset);
+    if (req.method === "HEAD") {
+      res.status(200).end();
+      return;
+    }
+    if (hashedAsset) {
+      serveHashedStaticFile(res, finalFile, stats);
+      return;
+    }
+    serveStaticFile(res, finalFile);
+    return;
+  }
+
+  setResponseCacheHeaders(res, true, false);
 
   if (req.method === "HEAD") {
     res.status(200).end();
     return;
   }
 
-  if (isIndexHtml) {
-    sendIndexHtml(res, finalFile, req, label);
-    return;
+  sendIndexHtml(res, finalFile, stats, req, label);
+}
+
+interface CachedStaticAsset {
+  mtimeMs: number;
+  size: number;
+  buffer: Buffer;
+}
+
+const staticAssetCache = new Map<string, CachedStaticAsset>();
+let staticAssetCacheBytes = 0;
+
+function readCachedHashedAsset(filePath: string, stats: Stats): Buffer | null {
+  const size = Number(stats.size);
+  if (size > STATIC_ASSET_CACHE_MAX_ENTRY_BYTES) {
+    return null;
+  }
+  const mtimeMs = Number(stats.mtimeMs);
+  const cached = staticAssetCache.get(filePath);
+  if (cached) {
+    if (cached.mtimeMs === mtimeMs && cached.size === size) {
+      staticAssetCache.delete(filePath);
+      staticAssetCache.set(filePath, cached);
+      return cached.buffer;
+    }
+    staticAssetCache.delete(filePath);
+    staticAssetCacheBytes -= cached.buffer.byteLength;
   }
 
-  const stream = createReadStream(finalFile);
+  const buffer = readFileSync(filePath);
+  if (buffer.byteLength <= STATIC_ASSET_CACHE_MAX_ENTRY_BYTES && buffer.byteLength === size) {
+    while (
+      staticAssetCacheBytes + buffer.byteLength > STATIC_ASSET_CACHE_MAX_TOTAL_BYTES &&
+      staticAssetCache.size > 0
+    ) {
+      const oldest = staticAssetCache.entries().next().value as
+        | [string, CachedStaticAsset]
+        | undefined;
+      if (!oldest) break;
+      staticAssetCache.delete(oldest[0]);
+      staticAssetCacheBytes -= oldest[1].buffer.byteLength;
+    }
+    staticAssetCache.set(filePath, { mtimeMs, size, buffer });
+    staticAssetCacheBytes += buffer.byteLength;
+  }
+  return buffer;
+}
+
+function serveHashedStaticFile(res: Response, filePath: string, stats: Stats): void {
+  try {
+    const buffer = readCachedHashedAsset(filePath, stats);
+    if (buffer !== null) {
+      if (buffer.byteLength !== Number(stats.size)) {
+        res.setHeader("Content-Length", String(buffer.byteLength));
+      }
+      res.status(200).end(buffer);
+      return;
+    }
+  } catch {
+    if (!res.headersSent) {
+      res.removeHeader("Content-Length");
+      res.status(500).end();
+    } else {
+      res.end();
+    }
+    return;
+  }
+  serveStaticFile(res, filePath);
+}
+
+function serveStaticFile(res: Response, filePath: string): void {
+  const stream = createReadStream(filePath, { highWaterMark: STATIC_STREAM_HIGH_WATER_MARK });
   stream.on("error", () => {
     if (!res.headersSent) {
+      res.removeHeader("Content-Length");
       res.status(500).end();
     } else {
       res.end();
@@ -254,16 +420,64 @@ function serveWebUiFile(options: ServeWebUiFileOptions): void {
   stream.pipe(res);
 }
 
+interface CachedIndexHtmlTemplate {
+  mtimeMs: number;
+  size: number;
+  prefix: string;
+  suffix: string;
+}
+
+const indexHtmlTemplateCache = new Map<string, CachedIndexHtmlTemplate>();
+const renderedIndexHtmlCache = new Map<string, Buffer>();
+
+function readIndexHtmlTemplate(filePath: string, stats: Stats): CachedIndexHtmlTemplate {
+  const mtimeMs = Number(stats.mtimeMs);
+  const size = Number(stats.size);
+  const cached = getLru(indexHtmlTemplateCache, filePath);
+  if (cached && cached.mtimeMs === mtimeMs && cached.size === size) {
+    return cached;
+  }
+  const html = readFileSync(filePath, "utf-8");
+  const match = /<\/head>/i.exec(html);
+  const entry: CachedIndexHtmlTemplate = match
+    ? {
+        mtimeMs,
+        size,
+        prefix: html.slice(0, match.index),
+        suffix: `</head>${html.slice(match.index + match[0].length)}`,
+      }
+    : {
+        mtimeMs,
+        size,
+        prefix: "",
+        suffix: html,
+      };
+  setLru(indexHtmlTemplateCache, filePath, entry, INDEX_TEMPLATE_CACHE_MAX_ENTRIES);
+  return entry;
+}
+
 function sendIndexHtml(
   res: Response,
   filePath: string,
+  stats: Stats,
   req: Parameters<RequestHandler>[0],
   label: string,
 ): void {
   try {
-    const html = readFileSync(filePath, "utf-8");
-    const injected = injectConnectionHint(html, req, label);
-    res.status(200).send(injected);
+    const mtimeMs = Number(stats.mtimeMs);
+    const size = Number(stats.size);
+    const hint = resolveConnectionHint(req, label);
+    const cacheKey = `${filePath}\0${mtimeMs}\0${size}\0${hint.listen}\0${hint.useTls ? "1" : "0"}\0${hint.label}`;
+    let raw = getLru(renderedIndexHtmlCache, cacheKey);
+    if (!raw) {
+      const template = readIndexHtmlTemplate(filePath, stats);
+      const script = `<script>window.__PASEO_INITIAL_DAEMON_CONNECTION__=${serializeInlineScriptJson(hint)}</script>`;
+      raw = Buffer.from(template.prefix + script + template.suffix, "utf-8");
+      setLru(renderedIndexHtmlCache, cacheKey, raw, RENDERED_INDEX_CACHE_MAX_ENTRIES);
+    }
+
+    res.setHeader("Content-Length", String(raw.byteLength));
+    res.status(200).end(raw);
   } catch {
     res.status(500).end();
   }
@@ -292,30 +506,19 @@ function hasExplicitPort(host: string): boolean {
   return colon !== -1 && colon === host.lastIndexOf(":") && /^\d{1,5}$/.test(host.slice(colon + 1));
 }
 
-function injectConnectionHint(
-  html: string,
+function resolveConnectionHint(
   req: Parameters<RequestHandler>[0],
   label: string,
-): string {
+): { listen: string; useTls: boolean; label: string } {
   const host = typeof req.headers.host === "string" ? req.headers.host : "";
   const useTls = req.protocol === "https";
   let listen = host;
   if (host && !hasExplicitPort(host)) {
-    let defaultPort = 80;
-    if (useTls) {
-      defaultPort = 443;
-    }
-    listen = `${host}:${defaultPort}`;
+    listen = `${host}:${useTls ? 443 : 80}`;
   }
-  const hint = {
+  return {
     listen,
     useTls,
     label,
   };
-  const script = `<script>window.__PASEO_INITIAL_DAEMON_CONNECTION__=${serializeInlineScriptJson(hint)}</script>`;
-  const headClose = /<\/head>/i;
-  if (headClose.test(html)) {
-    return html.replace(headClose, `${script}</head>`);
-  }
-  return script + html;
 }

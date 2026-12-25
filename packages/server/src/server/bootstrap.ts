@@ -561,6 +561,34 @@ function mountWebUi(app: express.Application, config: PaseoDaemonConfig, logger:
   );
 }
 
+function isMcpServerRoutePath(requestPath: string): boolean {
+  if (
+    requestPath === "/mcp" ||
+    requestPath.startsWith("/mcp/") ||
+    requestPath.startsWith("/oauth/") ||
+    requestPath === "/oauth" ||
+    requestPath.startsWith("/.well-known/") ||
+    requestPath === "/.well-known"
+  ) {
+    return true;
+  }
+  if (requestPath.length >= 4) {
+    const c1 = requestPath.charCodeAt(1);
+    if (c1 === 77 || c1 === 109 || c1 === 79 || c1 === 111 || c1 === 46) {
+      const lower = requestPath.toLowerCase();
+      return (
+        lower === "/mcp" ||
+        lower.startsWith("/mcp/") ||
+        lower.startsWith("/oauth/") ||
+        lower === "/oauth" ||
+        lower.startsWith("/.well-known/") ||
+        lower === "/.well-known"
+      );
+    }
+  }
+  return false;
+}
+
 function resolveExpressTrustProxySetting(config: PaseoDaemonConfig): true | string[] {
   return config.trustedProxies ?? ["loopback"];
 }
@@ -922,10 +950,11 @@ async function assemblePaseoDaemon({
   // MCP Server routes (/mcp with its /mcp/agents alias, OAuth discovery, /oauth/*): mounted after
   // the Host allowlist (DNS-rebinding check) and before global CORS, Web UI, and daemon bearer
   // auth, so browser requests carrying Origin to /mcp are refused with 403 and the MCP Server uses
-  // its own auth independent of daemon credentials. Other paths fall through.
+  // its own auth independent of daemon credentials. Prefix-gating skips the Express Router walk
+  // (and its setImmediate fallthrough) for unrelated HTTP routes.
   let mcpServerRoutes: express.RequestHandler | null = null;
   app.use((req, res, next) => {
-    if (!mcpServerRoutes) {
+    if (!mcpServerRoutes || !isMcpServerRoutePath(req.path)) {
       next();
       return;
     }
@@ -966,6 +995,15 @@ async function assemblePaseoDaemon({
       return;
     }
     next();
+  });
+
+  // Health check endpoint (bearer-free; mounted after Host + CORS checks to skip downstream middleware).
+  app.get("/api/health", (req, res) => {
+    const json = `{"status":"ok","timestamp":"${new Date().toISOString()}"}`;
+    res.statusCode = 200;
+    res.setHeader("Content-Type", "application/json; charset=utf-8");
+    res.setHeader("Content-Length", String(json.length));
+    res.end(req.method === "HEAD" ? undefined : json);
   });
 
   const handleTerminalActivityRequest = createTerminalActivityRouteHandler(terminalManager);
@@ -1092,15 +1130,10 @@ async function assemblePaseoDaemon({
 
   app.use(express.json());
 
-  // Health check endpoint
-  app.get("/api/health", (_req, res) => {
-    res.json({ status: "ok", timestamp: new Date().toISOString() });
-  });
-
-  app.get("/api/status", (_req, res) => {
+  app.get("/api/status", (req, res) => {
     const machineKind = getCachedHostMachineKind();
     const passwordStatus = passwordStore.getStatus();
-    res.json({
+    const json = JSON.stringify({
       status: "server_info",
       serverId,
       hostname: getHostName(),
@@ -1110,6 +1143,10 @@ async function assemblePaseoDaemon({
       passwordConfigured: passwordStatus.configured,
       passwordManagedByEnv: passwordStatus.managedByEnv,
     });
+    res.statusCode = 200;
+    res.setHeader("Content-Type", "application/json; charset=utf-8");
+    res.setHeader("Content-Length", String(Buffer.byteLength(json)));
+    res.end(req.method === "HEAD" ? undefined : json);
   });
 
   const handleFileDownload = async (req: express.Request, res: express.Response): Promise<void> => {

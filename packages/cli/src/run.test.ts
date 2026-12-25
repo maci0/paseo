@@ -178,4 +178,28 @@ describe("runCli", () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it.each(["--version", "-v"])(
+    "fast-paths %s with exact version output and exit 0",
+    async (flag) => {
+      const { runCli } = await import("./run");
+      const { resolveCliVersion } = await import("./version");
+      const writes: string[] = [];
+      const origWrite = process.stdout.write.bind(process.stdout);
+      const origExitCode = process.exitCode;
+      process.exitCode = undefined;
+      process.stdout.write = ((chunk: string | Uint8Array) => {
+        writes.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
+        return true;
+      }) as typeof process.stdout.write;
+      try {
+        const code = await runCli([flag]);
+        expect(code).toBe(0);
+        expect(writes.join("")).toBe(`${resolveCliVersion()}\n`);
+      } finally {
+        process.stdout.write = origWrite;
+        process.exitCode = origExitCode;
+      }
+    },
+  );
 });
