@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -188,7 +188,10 @@ export class OpenCodeBridge {
     const artifact = await loadOpenCodeBridgePluginArtifact(import.meta.url);
     const digest = createHash("sha256").update(artifact).digest("hex");
     const destination = path.join(this.paseoHome, "runtime", "opencode", `paseo-${digest}.mjs`);
-    await writeFileAtomic(destination, artifact);
+    const existing = await stat(destination).catch(() => null);
+    if (!existing?.isFile() || existing.size !== artifact.byteLength) {
+      await writeFileAtomic(destination, artifact);
+    }
     return pathToFileURL(destination).href;
   }
 

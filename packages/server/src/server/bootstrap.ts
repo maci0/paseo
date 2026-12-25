@@ -819,7 +819,17 @@ async function assemblePaseoDaemon({
   });
 
   const serverId = getOrCreateServerId(config.paseoHome, { logger });
-  const daemonKeyPair = await loadOrCreateDaemonKeyPair(config.paseoHome, logger);
+  let boundListenTarget: ListenTarget | null = null;
+  let loopbackAgentEndpoint: LoopbackAgentEndpoint | null = null;
+  let workspaceRegistry: SqliteWorkspaceRegistry | null = null;
+  const { daemonKeyPair, terminalManager } = await initializeKeyPairAndTerminalManager({
+    paseoHome: config.paseoHome,
+    daemonVersion,
+    logger,
+    pluginRuntime,
+    lazyTerminalWorker: Boolean(dependencies.lazyTerminalWorker),
+    getTerminalActivityUrl: () => loopbackAgentEndpoint?.getTerminalActivityUrl() ?? null,
+  });
   const managedProcesses = createBootstrapManagedProcessRegistry(config, logger);
   // Reconcile the helper-process ledger in the background so it never blocks the
   // daemon from coming up; terminating a live leftover can take a few seconds.
@@ -847,19 +857,6 @@ async function assemblePaseoDaemon({
   daemonConfigStore.onFieldChange("trustedProxies", (value) => {
     app.set("trust proxy", value ?? ["loopback"]);
   });
-  let boundListenTarget: ListenTarget | null = null;
-  let loopbackAgentEndpoint: LoopbackAgentEndpoint | null = null;
-  let workspaceRegistry: SqliteWorkspaceRegistry | null = null;
-  const terminalManager = withTerminalCreateHook(
-    await startWorkerTerminalManager({
-      paseoHome: config.paseoHome,
-      paseoVersion: daemonVersion,
-      logger,
-      getTerminalActivityUrl: () => loopbackAgentEndpoint?.getTerminalActivityUrl() ?? null,
-      eagerLaunch: !dependencies.lazyTerminalWorker,
-    }),
-    pluginRuntime,
-  );
   applyTerminalAgentHookSetting({ store: daemonConfigStore, logger });
 
   const scriptRuntimeStore = new WorkspaceScriptRuntimeStore();
@@ -2751,6 +2748,40 @@ async function assemblePaseoDaemon({
     getListenTarget: () => boundListenTarget,
     getOwnerEndpoint: () => ownerListener?.endpoint,
     getServerId: () => serverId,
+  };
+}
+
+async function initializeKeyPairAndTerminalManager(input: {
+  paseoHome: string;
+  daemonVersion: string;
+  logger: Logger;
+  pluginRuntime: PluginService;
+  lazyTerminalWorker: boolean;
+  getTerminalActivityUrl: () => string | null;
+}) {
+  const terminalManagerPromise = startWorkerTerminalManager({
+    paseoHome: input.paseoHome,
+    paseoVersion: input.daemonVersion,
+    logger: input.logger,
+    getTerminalActivityUrl: input.getTerminalActivityUrl,
+    eagerLaunch: !input.lazyTerminalWorker,
+  }).then((manager) => withTerminalCreateHook(manager, input.pluginRuntime));
+  const [keyPairResult, terminalManagerResult] = await Promise.allSettled([
+    loadOrCreateDaemonKeyPair(input.paseoHome, input.logger),
+    terminalManagerPromise,
+  ]);
+  if (keyPairResult.status === "rejected") {
+    if (terminalManagerResult.status === "fulfilled") {
+      await terminalManagerResult.value.closeTerminals().catch(() => undefined);
+    }
+    throw keyPairResult.reason;
+  }
+  if (terminalManagerResult.status === "rejected") {
+    throw terminalManagerResult.reason;
+  }
+  return {
+    daemonKeyPair: keyPairResult.value,
+    terminalManager: terminalManagerResult.value,
   };
 }
 

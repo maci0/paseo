@@ -1109,6 +1109,44 @@ describe("OpenCodeBridge", () => {
       await bridge.close();
     }
   });
+
+  test("reuses an existing content-addressed plugin file when byte size matches and rewrites when truncated", async () => {
+    const paseoHome = await mkdtemp(path.join(tmpdir(), "paseo-opencode-bridge-reuse-"));
+    temporaryDirectories.push(paseoHome);
+    const first = new OpenCodeBridge({ paseoHome, logger: createTestLogger() });
+    await first.start();
+    let pluginPath: string;
+    let initialStat: Awaited<ReturnType<typeof stat>>;
+    try {
+      const config = JSON.parse(first.decorateServerEnv({}).OPENCODE_CONFIG_CONTENT) as {
+        plugin: Array<[string, unknown]>;
+      };
+      pluginPath = fileURLToPath(config.plugin[0]![0]);
+      initialStat = await stat(pluginPath);
+    } finally {
+      await first.close();
+    }
+
+    const second = new OpenCodeBridge({ paseoHome, logger: createTestLogger() });
+    await second.start();
+    try {
+      const reusedStat = await stat(pluginPath);
+      expect(reusedStat.ino).toBe(initialStat.ino);
+      expect(reusedStat.size).toBe(initialStat.size);
+    } finally {
+      await second.close();
+    }
+
+    await writeFile(pluginPath, "// truncated");
+    const third = new OpenCodeBridge({ paseoHome, logger: createTestLogger() });
+    await third.start();
+    try {
+      const repairedStat = await stat(pluginPath);
+      expect(repairedStat.size).toBe(initialStat.size);
+    } finally {
+      await third.close();
+    }
+  });
 });
 
 interface V2TestTool {

@@ -108,17 +108,24 @@ export function openDaemonDatabase(input: {
     if (isFile) createPrivateFileIfMissing(input.path);
     connection = new sqlite.DatabaseSync(input.path, { timeout: BUSY_TIMEOUT_MS });
     assertSupported(connection);
-    assertCompatibleSchema({ connection, path: input.path, modules: input.modules });
+    const schemaStatus = assertCompatibleSchema({
+      connection,
+      path: input.path,
+      modules: input.modules,
+    });
+    assertUniqueModuleNames(input.modules);
     // The file holds every prompt and reply. Tighten existing files before WAL mode creates
     // sidecars that inherit the database file's mode, and again after migration creates them.
     if (isFile) ensurePrivateDatabaseFiles(input.path);
-    if (isEmptyDatabase(connection)) {
+    // Set synchronous = NORMAL before auto_vacuum/WAL setup so fresh DB init avoids FULL-mode
+    // rollback-journal fsyncs before WAL takes over.
+    connection.exec("PRAGMA synchronous = NORMAL");
+    if (!schemaStatus.hasVersionsTable && isEmptyDatabase(connection)) {
       connection.exec("PRAGMA auto_vacuum = INCREMENTAL");
     }
     const journalMode = enableWalMode(connection);
     connection.exec(
       [
-        "PRAGMA synchronous = NORMAL",
         "PRAGMA checkpoint_fullfsync = ON",
         "PRAGMA foreign_keys = ON",
         "PRAGMA temp_store = MEMORY",
@@ -126,7 +133,9 @@ export function openDaemonDatabase(input: {
       ].join(";"),
     );
     const database = new SqliteDaemonDatabase(connection, input.logger);
-    migrate({ database, file: input.path, modules: input.modules });
+    if (!schemaStatus.upToDate) {
+      migrate({ database, file: input.path, modules: input.modules });
+    }
     if (isFile) ensurePrivateDatabaseFiles(input.path);
     if (isFile) {
       if (journalMode === "wal") {
@@ -173,6 +182,14 @@ function enableWalMode(connection: DatabaseSync): string {
   return row?.journal_mode?.toLowerCase() ?? "";
 }
 
+function assertUniqueModuleNames(modules: readonly SchemaModule[]): void {
+  const names = new Set<string>();
+  for (const module of modules) {
+    if (names.has(module.name)) throw new Error(`Schema module '${module.name}' is listed twice`);
+    names.add(module.name);
+  }
+}
+
 /**
  * Checks `schema_versions` using read-only queries before running mutating PRAGMAs so an older
  * daemon never alters page 1 or creates WAL sidecars on a newer database.
@@ -181,14 +198,17 @@ function assertCompatibleSchema(input: {
   connection: DatabaseSync;
   path: string;
   modules: readonly SchemaModule[];
-}): void {
-  const hasVersionsTable = input.connection
-    .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_versions'")
-    .get();
-  if (!hasVersionsTable) return;
+}): { hasVersionsTable: boolean; upToDate: boolean } {
+  const hasVersionsTable = Boolean(
+    input.connection
+      .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_versions'")
+      .get(),
+  );
+  if (!hasVersionsTable) return { hasVersionsTable: false, upToDate: false };
   const statement = input.connection.prepare(
     "SELECT version, min_reader_version FROM schema_versions WHERE module = ?",
   );
+  let upToDate = true;
   for (const module of input.modules) {
     const stored = statement.get(module.name) as StoredVersion | undefined;
     if (stored && stored.min_reader_version > module.migrations.length) {
@@ -199,7 +219,11 @@ function assertCompatibleSchema(input: {
         module.migrations.length,
       );
     }
+    if ((stored?.version ?? 0) < module.migrations.length) {
+      upToDate = false;
+    }
   }
+  return { hasVersionsTable: true, upToDate };
 }
 
 function loadSqlite(): typeof import("node:sqlite") {
@@ -233,10 +257,7 @@ function migrate(input: {
       "CREATE TABLE IF NOT EXISTS schema_versions (" +
         "module TEXT PRIMARY KEY, version INTEGER NOT NULL, min_reader_version INTEGER NOT NULL)",
     );
-    const names = new Set<string>();
     for (const module of input.modules) {
-      if (names.has(module.name)) throw new Error(`Schema module '${module.name}' is listed twice`);
-      names.add(module.name);
       migrateModule({ sql, file: input.file, module });
     }
   });

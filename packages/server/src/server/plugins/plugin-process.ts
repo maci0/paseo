@@ -70,7 +70,6 @@ import { createPluginClientId } from "./plugin-session-identity.js";
 
 import { PluginSettingsStore } from "./settings/index.js";
 import { readPluginProviderIcon } from "./provider-icon.js";
-import { initializeEnvironmentProxy } from "../network/index.js";
 function describeError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -1665,17 +1664,37 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   process.once("disconnect", () => {
     if (!closedByShutdown) process.exit(0);
   });
+  let initializing: Promise<void> | null = null;
+  const queuedMessages: unknown[] = [];
+  const deliverMessage = (raw: unknown) => {
+    if (worker) for (const handler of handlers) handler(raw as PluginProcessRequest);
+  };
   process.on("message", (raw) => {
-    const parsed = PluginProcessRequestSchema.safeParse(raw);
-    if (!worker && parsed.success && parsed.data.type === "initialize") {
-      try {
-        initializeEnvironmentProxy();
-        worker = createPluginWorker({ channel, contribute: evaluateBundle(parsed.data.bundle) });
-      } catch (error) {
-        channel.send({ type: "fatal", error: describeError(error) });
+    if (initializing) {
+      queuedMessages.push(raw);
+      return;
+    }
+    if (!worker) {
+      const parsed = PluginProcessRequestSchema.safeParse(raw);
+      if (parsed.success && parsed.data.type === "initialize") {
+        const bundle = parsed.data.bundle;
+        initializing = (async () => {
+          try {
+            const { initializeEnvironmentProxy } = await import("../network/index.js");
+            initializeEnvironmentProxy();
+            worker = createPluginWorker({ channel, contribute: evaluateBundle(bundle) });
+            deliverMessage(raw);
+            for (const queued of queuedMessages.splice(0)) deliverMessage(queued);
+          } catch (error) {
+            queuedMessages.length = 0;
+            channel.send({ type: "fatal", error: describeError(error) });
+          } finally {
+            initializing = null;
+          }
+        })();
         return;
       }
     }
-    if (worker) for (const handler of handlers) handler(raw as PluginProcessRequest);
+    deliverMessage(raw);
   });
 }

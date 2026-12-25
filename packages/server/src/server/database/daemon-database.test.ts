@@ -140,6 +140,19 @@ describe("opening the daemon database", () => {
     expect(versions(database)).toEqual([{ module: "notes", version: 1, min_reader_version: 1 }]);
   });
 
+  it("rejects duplicate module names even when reopening an up-to-date database", () => {
+    const database = open([notes]);
+    database.close();
+    opened.length = 0;
+    expect(() =>
+      openDaemonDatabase({
+        path: databasePath,
+        modules: [notes, notes],
+        logger: createTestLogger(),
+      }),
+    ).toThrow(DatabaseOpenError);
+  });
+
   it("runs only the pending migrations of a module that gained some", () => {
     let database = open([notes]);
     database.write((sql) => sql.run("INSERT INTO notes_items (text) VALUES ('a')"));

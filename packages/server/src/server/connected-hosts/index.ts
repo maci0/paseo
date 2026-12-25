@@ -29,7 +29,7 @@ import {
   type HelloClientPlatform,
   type WSHelloMessage,
 } from "@getpaseo/protocol/messages";
-import { webSocketProxyAgent } from "../network/index.js";
+import { webSocketProxyAgent } from "../network/proxy-environment.js";
 
 function resolveNodeHostOs(platform: NodeJS.Platform): {
   platform: HelloClientPlatform;

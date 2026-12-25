@@ -1,9 +1,19 @@
-import MarkdownIt from "markdown-it";
+import type MarkdownIt from "markdown-it";
 import { setImmediate } from "node:timers/promises";
 import type { AgentTimelineRow } from "../agent-timeline-store-types.js";
 import { projectTimelineRows } from "../timeline-projection.js";
 
-const markdown = new MarkdownIt({ html: false });
+let loadedMarkdown: MarkdownIt | undefined;
+let markdownPromise: Promise<MarkdownIt> | undefined;
+
+function loadMarkdown(): Promise<MarkdownIt> {
+  markdownPromise ??= import("markdown-it").then(({ default: MarkdownItCtor }) => {
+    loadedMarkdown = new MarkdownItCtor({ html: false });
+    return loadedMarkdown;
+  });
+  return markdownPromise;
+}
+
 const PAGE_SIZE = 200;
 interface SearchLocation {
   seq: number;
@@ -22,7 +32,7 @@ interface SearchInput {
 // source is never searched whole, because a match the client cannot highlight — across
 // a block boundary, or on syntax the reader never sees — still inflates the total until
 // navigation reaches that message and drops it.
-function searchableBlocks(text: string): string[] {
+function searchableBlocks(markdown: MarkdownIt, text: string): string[] {
   return markdown
     .parse(text, {})
     .map((token) => {
@@ -66,7 +76,10 @@ export async function searchTimeline({ rows, query, cursor = 0 }: SearchInput) {
     const item = entry.item;
     if (item.type !== "user_message" && item.type !== "assistant_message") continue;
     const raw = item.text.replace(/\r/g, "");
-    const blocks = item.type === "assistant_message" ? searchableBlocks(raw) : [raw];
+    const blocks =
+      item.type === "assistant_message"
+        ? searchableBlocks(loadedMarkdown ?? (await loadMarkdown()), raw)
+        : [raw];
     const count = blocks.reduce((sum, block) => sum + countMatches(block, pattern), 0);
     if (count) {
       if (locations.length === PAGE_SIZE) {
