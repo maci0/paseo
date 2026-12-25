@@ -1,6 +1,13 @@
 import type { SessionInboundMessage, SessionOutboundMessage } from "../../messages.js";
 import type { OwnedOperation, SessionDelivery } from "../owned-subscriptions/index.js";
-import { VoiceSession, type VoiceSessionOptions } from "./voice-session.js";
+import type { VoiceSession, VoiceSessionOptions } from "./voice-session.js";
+
+let voiceSessionModulePromise: Promise<typeof import("./voice-session.js")> | undefined;
+
+function loadVoiceSessionModule(): Promise<typeof import("./voice-session.js")> {
+  voiceSessionModulePromise ??= import("./voice-session.js");
+  return voiceSessionModulePromise;
+}
 
 type VoiceMessage = Extract<
   SessionInboundMessage,
@@ -18,7 +25,8 @@ type VoiceMessage = Extract<
 >;
 
 interface ActiveVoiceSource {
-  voice: VoiceSession;
+  voice: VoiceSession | null;
+  voicePromise: Promise<VoiceSession>;
   owner: OwnedOperation;
   pending: Set<Promise<void>>;
   closing: boolean;
@@ -44,8 +52,8 @@ export class VoiceSessions {
     const existing = this.sources.get(source);
     if (existing?.closing) return existing.owner.release().then(() => this.handleMessage(message));
     const active = existing ?? this.startSource(source);
-    const pending = Promise.resolve().then(() => {
-      return active.closing ? undefined : this.dispatch(active.voice, message);
+    const pending = active.voicePromise.then((voice) => {
+      return active.closing ? undefined : this.dispatch(voice, message);
     });
     active.pending.add(pending);
     const finished = () => {
@@ -63,10 +71,14 @@ export class VoiceSessions {
       this.demandChanged();
       // Cancel input immediately; restore agent configuration after bootstrap has settled.
       try {
-        active.voice.cancel();
+        active.voice?.cancel();
       } finally {
         await Promise.allSettled(active.pending);
-        await active.voice.cleanup();
+        const voice = active.voice ?? (await active.voicePromise.catch(() => null));
+        if (voice) {
+          voice.cancel();
+          await voice.cleanup();
+        }
       }
       if (this.sources.get(source) === active) this.sources.delete(source);
     });
@@ -74,10 +86,15 @@ export class VoiceSessions {
       owner,
       pending: new Set(),
       closing: false,
-      voice: new VoiceSession({
-        ...this.options,
-        host: { ...this.options.host, emit: (message) => owner.emit(message) },
-        onIdle: () => this.releaseIdle(active),
+      voice: null,
+      voicePromise: loadVoiceSessionModule().then(({ VoiceSession: VoiceSessionCtor }) => {
+        const voice = new VoiceSessionCtor({
+          ...this.options,
+          host: { ...this.options.host, emit: (message) => owner.emit(message) },
+          onIdle: () => this.releaseIdle(active),
+        });
+        active.voice = voice;
+        return voice;
       }),
     };
     this.sources.set(source, active);
@@ -86,7 +103,7 @@ export class VoiceSessions {
   }
 
   private releaseIdle(source: ActiveVoiceSource): void {
-    if (source.closing || source.pending.size > 0 || source.voice.hasDemand) return;
+    if (source.closing || source.pending.size > 0 || source.voice?.hasDemand) return;
     void source.owner
       .release()
       .catch((error) =>

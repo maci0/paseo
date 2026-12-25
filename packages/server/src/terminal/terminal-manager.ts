@@ -5,11 +5,10 @@ import {
   type TerminalReplayOptions,
 } from "./terminal-replay.js";
 import { TerminalWorkspaceIndex } from "./terminal-workspace-index.js";
-import {
-  createTerminal,
-  type LocalTerminalSession,
-  type TerminalActivityTransition,
-  type TerminalSession,
+import type {
+  LocalTerminalSession,
+  TerminalActivityTransition,
+  TerminalSession,
 } from "./terminal.js";
 import { type CaptureTerminalLinesResult } from "./terminal-capture.js";
 import { randomBytes, randomUUID } from "node:crypto";
@@ -18,6 +17,13 @@ import { assertAbsolutePath, isSameOrDescendantPath } from "../server/path-utils
 import type { TerminalDefaultColors } from "@getpaseo/protocol/messages";
 import type { TerminalActivity, TerminalActivityState } from "@getpaseo/protocol/terminal-activity";
 import { deriveTerminalActivityStatusBucket } from "@getpaseo/protocol/terminal-activity";
+
+let terminalModulePromise: Promise<typeof import("./terminal.js")> | undefined;
+
+function loadTerminalModule(): Promise<typeof import("./terminal.js")> {
+  terminalModulePromise ??= import("./terminal.js");
+  return terminalModulePromise;
+}
 
 export interface TerminalListItem {
   id: string;
@@ -413,6 +419,7 @@ export function createTerminalManager(
       terminalActivityTokenById.set(terminalId, activityToken);
       let session: LocalTerminalSession;
       try {
+        const { createTerminal } = await loadTerminalModule();
         session = registerSession(
           await createTerminal({
             id: terminalId,

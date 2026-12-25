@@ -23,7 +23,7 @@ import {
   type HelloClientPlatform,
   type WSHelloMessage,
 } from "@getpaseo/protocol/messages";
-import { webSocketProxyAgent } from "../network/index.js";
+import { webSocketProxyAgent } from "../network/proxy-environment.js";
 
 type ClientNodeModule = typeof import("@getpaseo/client/node");
 let clientNodeModulePromise: Promise<ClientNodeModule> | null = null;

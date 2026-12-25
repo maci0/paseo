@@ -608,6 +608,31 @@ it("checkpoints the WAL off the daemon thread with a 10,000-page writer backstop
   });
 });
 
+it("keeps checkpointing on-thread without warnings on Porffor native binaries", () => {
+  const warnings: string[] = [];
+  const logger = pino(
+    { level: "warn" },
+    { write: (line: string) => void warnings.push(JSON.parse(line).msg) },
+  );
+  const originalV8 = Object.getOwnPropertyDescriptor(process.versions, "v8");
+  Object.defineProperty(process.versions, "v8", { value: "0.0.0", configurable: true });
+  try {
+    const database = openDaemonDatabase({ path: databasePath, modules: [notes], logger });
+    opened.push(database);
+    database.write((sql) => insert(sql, "porffor"));
+    expect(
+      database.read((sql) => ({
+        journalMode: sql.get<{ journal_mode: string }>("PRAGMA journal_mode")!.journal_mode,
+        walAutocheckpoint: sql.get<{ wal_autocheckpoint: number }>("PRAGMA wal_autocheckpoint")!
+          .wal_autocheckpoint,
+      })),
+    ).toEqual({ journalMode: "wal", walAutocheckpoint: 1000 });
+    expect(warnings).toEqual([]);
+  } finally {
+    if (originalV8) Object.defineProperty(process.versions, "v8", originalV8);
+  }
+});
+
 it("keeps checkpointing on-thread when the database does not enter WAL mode", () => {
   const database = openDaemonDatabase({
     path: ":memory:",

@@ -1,10 +1,19 @@
-import MarkdownIt from "markdown-it";
+import type MarkdownIt from "markdown-it";
 import { setImmediate } from "node:timers/promises";
 import { normalizeSearchText, stripSearchCarriageReturns } from "./search-text.js";
 import type { AgentTimelineRow } from "../agent-timeline-store-types.js";
 import { projectTimelineRows, type TimelineSearchPage } from "../timeline-projection.js";
 
-const markdown = new MarkdownIt({ html: false });
+let loadedMarkdown: MarkdownIt | undefined;
+let markdownPromise: Promise<MarkdownIt> | undefined;
+
+function loadMarkdown(): Promise<MarkdownIt> {
+  markdownPromise ??= import("markdown-it").then(({ default: MarkdownItCtor }) => {
+    loadedMarkdown = new MarkdownItCtor({ html: false });
+    return loadedMarkdown;
+  });
+  return markdownPromise;
+}
 const PAGE_SIZE = 200;
 export interface SearchLocation {
   seq: number;
@@ -45,7 +54,7 @@ const WHITESPACE_RE = /\s+/;
 // source is never searched whole, because a match the client cannot highlight — across
 // a block boundary, or on syntax the reader never sees — still inflates the total until
 // navigation reaches that message and drops it.
-function searchableBlocks(text: string): string[] {
+function searchableBlocks(markdown: MarkdownIt, text: string): string[] {
   const tokens = markdown.parse(text, {});
   const blocks: string[] = [];
   for (let i = 0; i < tokens.length; i++) {
@@ -160,11 +169,23 @@ function countMatches(text: string, compiled: CompiledSearchQuery): number {
   return count;
 }
 
-function countMessageMatches(raw: string, type: string, compiled: CompiledSearchQuery): number {
+function resolveMessageMarkdown(
+  raw: string,
+  type: string,
+): MarkdownIt | Promise<MarkdownIt> | undefined {
   // Single-line letters, digits, and spaces cannot introduce markup, and
   // stripping an indented code block's leading spaces cannot change a trimmed query.
-  if (type === "assistant_message" && NON_PLAIN_TEXT_RE.test(raw)) {
-    const blocks = searchableBlocks(raw);
+  if (type !== "assistant_message" || !NON_PLAIN_TEXT_RE.test(raw)) return undefined;
+  return loadedMarkdown ?? loadMarkdown();
+}
+
+function countMessageMatches(
+  raw: string,
+  compiled: CompiledSearchQuery,
+  markdown: MarkdownIt | undefined,
+): number {
+  if (markdown !== undefined) {
+    const blocks = searchableBlocks(markdown, raw);
     let count = 0;
     for (let i = 0; i < blocks.length; i++) {
       count += countMatches(blocks[i]!, compiled);
@@ -202,7 +223,10 @@ export async function searchTimeline(input: SearchInput) {
         lastYield = performance.now();
       }
       if (!candidate) continue;
-      const count = countMessageMatches(raw, item.type, compiled);
+      const resolvedMarkdown = resolveMessageMarkdown(raw, item.type);
+      const markdown =
+        resolvedMarkdown instanceof Promise ? await resolvedMarkdown : resolvedMarkdown;
+      const count = countMessageMatches(raw, compiled, markdown);
       if (!count) continue;
       if (locations.length === pageSize) {
         return { locations, nextCursor: locations[pageSize - 1]!.seq };

@@ -837,7 +837,36 @@ async function assemblePaseoDaemon({
   });
 
   const serverId = getOrCreateServerId(config.paseoHome, { logger });
-  const daemonKeyPair = await loadOrCreateDaemonKeyPair(config.paseoHome, logger);
+  let boundListenTarget: ListenTarget | null = null;
+  let loopbackAgentEndpoint: LoopbackAgentEndpoint | null = null;
+  let workspaceRegistry: FileBackedWorkspaceRegistry | null = null;
+  let terminalWorkerReady: Promise<void> = Promise.resolve();
+  const terminalManagerPromise = startWorkerTerminalManager({
+    paseoHome: config.paseoHome,
+    paseoVersion: daemonVersion,
+    logger,
+    getTerminalActivityUrl: () => loopbackAgentEndpoint?.getTerminalActivityUrl() ?? null,
+    eagerLaunch: dependencies.lazyTerminalWorker ? false : "background",
+    onEagerLaunchPromise: (ready) => {
+      terminalWorkerReady = ready;
+    },
+  }).then((manager) => {
+    const hooked = withTerminalCreateHook(manager, pluginRuntime);
+    onTerminalManagerCreated(hooked);
+    return hooked;
+  });
+  const [keyPairResult, terminalManagerResult] = await Promise.allSettled([
+    loadOrCreateDaemonKeyPair(config.paseoHome, logger),
+    terminalManagerPromise,
+  ]);
+  if (keyPairResult.status === "rejected") {
+    throw keyPairResult.reason;
+  }
+  if (terminalManagerResult.status === "rejected") {
+    throw terminalManagerResult.reason;
+  }
+  const daemonKeyPair = keyPairResult.value;
+  const terminalManager = terminalManagerResult.value;
   const managedProcesses = createBootstrapManagedProcessRegistry(config, logger);
   // Reconcile the helper-process ledger in the background so it never blocks the
   // daemon from coming up; terminating a live leftover can take a few seconds.
@@ -865,24 +894,6 @@ async function assemblePaseoDaemon({
   daemonConfigStore.onFieldChange("trustedProxies", (value) => {
     app.set("trust proxy", value ?? ["loopback"]);
   });
-  let boundListenTarget: ListenTarget | null = null;
-  let loopbackAgentEndpoint: LoopbackAgentEndpoint | null = null;
-  let workspaceRegistry: FileBackedWorkspaceRegistry | null = null;
-  let terminalWorkerReady: Promise<void> = Promise.resolve();
-  const terminalManager = withTerminalCreateHook(
-    await startWorkerTerminalManager({
-      paseoHome: config.paseoHome,
-      paseoVersion: daemonVersion,
-      logger,
-      getTerminalActivityUrl: () => loopbackAgentEndpoint?.getTerminalActivityUrl() ?? null,
-      eagerLaunch: dependencies.lazyTerminalWorker ? false : "background",
-      onEagerLaunchPromise: (ready) => {
-        terminalWorkerReady = ready;
-      },
-    }),
-    pluginRuntime,
-  );
-  onTerminalManagerCreated(terminalManager);
   applyTerminalAgentHookSetting({ store: daemonConfigStore, logger });
 
   const scriptRuntimeStore = new WorkspaceScriptRuntimeStore();

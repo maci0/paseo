@@ -172,17 +172,38 @@ export function prepareTerminalWorkerRuntime(input: {
   });
 }
 
-function hashRuntimeTree(source: string, hash: ReturnType<typeof createHash>): void {
+interface StagedFile {
+  relativePath: string;
+  data: Buffer;
+  mode: number;
+}
+
+function hashAndCollectRuntimeTree(
+  source: string,
+  relativePath: string,
+  hash: ReturnType<typeof createHash>,
+  files: StagedFile[],
+  directories: string[],
+): void {
   const stat = statSync(source);
   if (stat.isDirectory()) {
+    directories.push(relativePath);
     for (const name of readdirSync(source).sort()) {
       hash.update(`${name.length}:${name}`);
-      hashRuntimeTree(path.join(source, name), hash);
+      hashAndCollectRuntimeTree(
+        path.join(source, name),
+        path.join(relativePath, name),
+        hash,
+        files,
+        directories,
+      );
     }
     return;
   }
+  const data = readFileSync(source);
   hash.update(`${stat.size}:`);
-  hash.update(readFileSync(source));
+  hash.update(data);
+  files.push({ relativePath, data, mode: stat.mode & 0o777 });
 }
 
 export function preparePorfforTerminalWorkerRuntime(input: {
@@ -192,10 +213,20 @@ export function preparePorfforTerminalWorkerRuntime(input: {
 }): TerminalWorkerEntry {
   const bundleName = "paseo-terminal-worker";
   const library = process.platform === "darwin" ? "libpaseo-pty.dylib" : "libpaseo-pty.so";
-  const files = [bundleName, library, "shell-integration"];
+  const entries = [bundleName, library, "shell-integration"];
   const hash = createHash("sha256");
+  const stagedFiles: StagedFile[] = [];
+  const stagedDirs: string[] = [];
   hash.update(`porffor-${process.platform}-${process.arch}`);
-  for (const file of files) hashRuntimeTree(path.join(input.bundleDirectory, file), hash);
+  for (const entry of entries) {
+    hashAndCollectRuntimeTree(
+      path.join(input.bundleDirectory, entry),
+      entry,
+      hash,
+      stagedFiles,
+      stagedDirs,
+    );
+  }
   const version = input.paseoVersion.replace(/[^A-Za-z0-9._-]/g, "_");
   return stageTerminalWorkerRuntime({
     paseoHome: input.paseoHome,
@@ -203,8 +234,13 @@ export function preparePorfforTerminalWorkerRuntime(input: {
     name: `${version}-porffor-${hash.digest("hex").slice(0, 12)}`,
     bundleName,
     copy(temporary) {
-      for (const file of files) {
-        copyTree(path.join(input.bundleDirectory, file), path.join(temporary, file));
+      for (const dir of stagedDirs) {
+        mkdirSync(path.join(temporary, dir), { recursive: true });
+      }
+      for (const file of stagedFiles) {
+        const destination = path.join(temporary, file.relativePath);
+        writeFileSync(destination, file.data);
+        chmodSync(destination, file.mode);
       }
     },
   });

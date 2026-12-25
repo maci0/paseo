@@ -1,7 +1,7 @@
 import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 import type { McpServerConfig } from "./agent-sdk-types.js";
-import { interpretingMcpJsonSchemaValidator } from "./json-schema-validator.js";
+import { interpretingMcpJsonSchemaValidator } from "./json-schema-interpreter.js";
 import type { PaseoToolResult } from "./tools/types.js";
 import { applyLaunchWrap, type LaunchWrap } from "../../utils/launch-wrap.js";
 
