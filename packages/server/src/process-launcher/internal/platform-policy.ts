@@ -27,9 +27,16 @@ export function resolveProcessLauncherMode(options?: {
   readonly mode?: ProcessLauncherMode;
   readonly platform?: NodeJS.Platform;
   readonly uvVersion?: string;
+  readonly v8Version?: string;
 }): ResolvedProcessLauncherMode {
   const mode = options?.mode ?? "auto";
   if (mode === "direct") {
+    return "direct";
+  }
+
+  // Native Porffor binaries use posix_spawn directly and cannot run `process.execPath -e`.
+  const v8Version = options?.v8Version ?? process.versions.v8;
+  if (v8Version === "0.0.0") {
     return "direct";
   }
 

@@ -73,9 +73,10 @@ export interface CreateProcessLauncherOptions {
    * - `"direct"`: pure pass-through to `node:child_process`.
    */
   readonly mode?: ProcessLauncherMode;
-  /** Override platform/libuv detection for deterministic unit tests. */
+  /** Override runtime detection for deterministic unit tests. */
   readonly platform?: NodeJS.Platform;
   readonly uvVersion?: string;
+  readonly v8Version?: string;
   /**
    * Optional base directory for private `0700` Unix socket folders (e.g. `$PASEO_HOME/run`).
    * Automatically falls back to `os.tmpdir()` / `/tmp` if the resulting socket path would
@@ -504,6 +505,7 @@ export function createProcessLauncher(options?: CreateProcessLauncherOptions): P
     mode: options?.mode,
     platform: options?.platform,
     uvVersion: options?.uvVersion,
+    v8Version: options?.v8Version,
   });
 
   if (resolvedMode === "direct") {

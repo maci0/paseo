@@ -109,6 +109,48 @@ describe("platform & libuv policy", () => {
       createProcessLauncher({ mode: "proxy", platform: "linux", uvVersion: "1.54.0" }).mode,
     ).toBe("proxy");
   });
+
+  test("resolves to direct on native Porffor binaries (v8 === 0.0.0) even when uv < 1.53.0", () => {
+    expect(
+      createProcessLauncher({
+        mode: "auto",
+        platform: "linux",
+        uvVersion: "1.48.0",
+        v8Version: "0.0.0",
+      }).mode,
+    ).toBe("direct");
+    expect(
+      createProcessLauncher({
+        mode: "proxy",
+        platform: "linux",
+        uvVersion: "1.48.0",
+        v8Version: "0.0.0",
+      }).mode,
+    ).toBe("direct");
+
+    const originalV8 = Object.getOwnPropertyDescriptor(process.versions, "v8");
+    Object.defineProperty(process.versions, "v8", {
+      value: "0.0.0",
+      configurable: true,
+      enumerable: true,
+      writable: false,
+    });
+    try {
+      expect(
+        createProcessLauncher({ mode: "auto", platform: "linux", uvVersion: "1.48.0" }).mode,
+      ).toBe("direct");
+    } finally {
+      if (originalV8) {
+        Object.defineProperty(process.versions, "v8", originalV8);
+      } else {
+        Reflect.deleteProperty(process.versions, "v8");
+      }
+    }
+
+    expect(
+      createProcessLauncher({ mode: "auto", platform: "linux", uvVersion: "1.48.0" }).mode,
+    ).toBe("proxy");
+  });
 });
 
 function listProductionSourceFiles(dir: string): string[] {
