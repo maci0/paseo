@@ -42,10 +42,26 @@ import {
 import { getHostName } from "./host-name.js";
 import { applyWindowsNoDefaultCurrentDirectoryInExePath } from "./paseo-env.js";
 import path from "node:path";
-import { createMcpHandler } from "@modelcontextprotocol/server";
-import { toNodeHandler } from "@modelcontextprotocol/node";
 import type { Logger } from "pino";
 import { z } from "zod";
+
+interface AgentMcpHttpModules {
+  createMcpHandler: typeof import("@modelcontextprotocol/server").createMcpHandler;
+  toNodeHandler: typeof import("@modelcontextprotocol/node").toNodeHandler;
+}
+
+let agentMcpHttpModulesPromise: Promise<AgentMcpHttpModules> | null = null;
+
+function loadAgentMcpHttpModules(): Promise<AgentMcpHttpModules> {
+  agentMcpHttpModulesPromise ??= Promise.all([
+    import("@modelcontextprotocol/server"),
+    import("@modelcontextprotocol/node"),
+  ]).then(([serverMod, nodeMod]) => ({
+    createMcpHandler: serverMod.createMcpHandler,
+    toNodeHandler: nodeMod.toNodeHandler,
+  }));
+  return agentMcpHttpModulesPromise;
+}
 
 import {
   createDaemonListeners,
@@ -2135,23 +2151,26 @@ async function assemblePaseoDaemon({
       if (callerAgentId && !options?.voiceOnly) {
         await agentManager.refreshPluginTools(callerAgentId);
       }
-      const agentMcpServer = await createAgentMcpServer(
-        createAgentToolHostDependencies({
-          callerAgentId,
-          paseoToolPolicy: callerAgentId
-            ? agentManager.getPaseoToolPolicy(callerAgentId)
-            : undefined,
-          voiceOnly: options?.voiceOnly,
-        }),
-      );
+      const [agentMcpServer, mcpHttp] = await Promise.all([
+        createAgentMcpServer(
+          createAgentToolHostDependencies({
+            callerAgentId,
+            paseoToolPolicy: callerAgentId
+              ? agentManager.getPaseoToolPolicy(callerAgentId)
+              : undefined,
+            voiceOnly: options?.voiceOnly,
+          }),
+        ),
+        loadAgentMcpHttpModules(),
+      ]);
 
-      const handler = createMcpHandler(() => agentMcpServer, {
+      const handler = mcpHttp.createMcpHandler(() => agentMcpServer, {
         legacy: "stateless",
         onerror: (err: Error) => {
           logger.error({ err }, "Agent MCP transport error");
         },
       });
-      return { handler };
+      return { handler, toNodeHandler: mcpHttp.toNodeHandler };
     };
 
     const parseQueryCallerAgentId = (raw: unknown): string | undefined => {
@@ -2236,7 +2255,9 @@ async function assemblePaseoDaemon({
         const generalPaseoToolsEnabled =
           mcpEnabled && agentManager.isPaseoToolsEnabled() && isPaseoToolPolicyEnabled(policy);
         const voiceOnly = voiceActive && !generalPaseoToolsEnabled;
-        const { handler } = await createAgentMcpSession(callerAgentId, { voiceOnly });
+        const { handler, toNodeHandler } = await createAgentMcpSession(callerAgentId, {
+          voiceOnly,
+        });
         try {
           // express.json() already consumed the stream, so hand the parsed body over.
           await toNodeHandler(handler)(

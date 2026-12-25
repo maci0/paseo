@@ -5,13 +5,7 @@ import { mkdir, readFile, rename, writeFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
 import type { Logger } from "pino";
-import {
-  createHostClient,
-  createHostChannelTransport,
-  createHostTransportFactory,
-  parseHostTarget,
-  HostTransportBudget,
-} from "@getpaseo/client/node";
+import type { HostTransportBudget } from "@getpaseo/client/node";
 import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import type { DaemonTransportFactory } from "@getpaseo/client/internal/daemon-client-transport-types";
 import {
@@ -30,6 +24,14 @@ import {
   type WSHelloMessage,
 } from "@getpaseo/protocol/messages";
 import { webSocketProxyAgent } from "../network/index.js";
+
+type ClientNodeModule = typeof import("@getpaseo/client/node");
+let clientNodeModulePromise: Promise<ClientNodeModule> | null = null;
+
+function loadClientNodeModule(): Promise<ClientNodeModule> {
+  clientNodeModulePromise ??= import("@getpaseo/client/node");
+  return clientNodeModulePromise;
+}
 
 function resolveNodeHostOs(platform: NodeJS.Platform): {
   platform: HelloClientPlatform;
@@ -77,7 +79,7 @@ export interface ConnectedHostsOptions {
 }
 
 export class ConnectedHosts {
-  private readonly budget = new HostTransportBudget();
+  private budget: HostTransportBudget | null = null;
   private rows: Saved[] = [];
   private readonly live = new Map<string, Live>();
   private readonly routes = new Set<Route>();
@@ -105,10 +107,13 @@ export class ConnectedHosts {
         throw new Error("Cannot read saved connected hosts", { cause: error });
     }
     if (this.closed) return;
+    const hasEnabled = this.rows.some((row) => row.enabled);
+    const clientNode = hasEnabled ? await loadClientNodeModule() : null;
+    if (this.closed) return;
     for (const row of this.rows) {
       row.status = row.enabled ? "connecting" : "disabled";
       row.nextRetryAt = null;
-      this.start(row);
+      if (clientNode) this.start(row, clientNode);
     }
   }
   async list(): Promise<HostDirectory> {
@@ -161,7 +166,8 @@ export class ConnectedHosts {
   add(input: HostAdd, actor: HostActor): Promise<HostSummary> {
     return this.mutate(async () => {
       input = HostAddSchema.parse(input);
-      const target = parseHostTarget(input.connection);
+      const clientNode = await loadClientNodeModule();
+      const target = clientNode.parseHostTarget(input.connection);
       const source = { id: actor.sourceId, key: input.sourceKey ?? randomUUID() };
       const existing = this.rows.find(
         (row) => row.source.id === source.id && row.source.key === source.key,
@@ -197,10 +203,40 @@ export class ConnectedHosts {
       };
       await this.persist([...this.rows, row]);
       this.rows.push(row);
-      this.start(row);
+      this.start(row, clientNode);
       this.changed();
       return this.summary(row);
     });
+  }
+  private async applyUpdatePatch(
+    previous: Saved,
+    patch: HostUpdate,
+  ): Promise<{ row: Saved; restart: boolean; clientNode: ClientNodeModule | null }> {
+    const row: Saved = {
+      ...previous,
+      ...(patch.label !== undefined ? { label: patch.label } : {}),
+      ...(patch.metadata !== undefined ? { metadata: patch.metadata } : {}),
+      ...(patch.enabled !== undefined ? { enabled: patch.enabled } : {}),
+    };
+    const restart =
+      patch.connection !== undefined ||
+      patch.enabled !== undefined ||
+      Boolean(patch.replaceIdentity);
+    const clientNode =
+      patch.connection !== undefined || (restart && row.enabled)
+        ? await loadClientNodeModule()
+        : null;
+    if (patch.connection !== undefined) {
+      row.connection = patch.connection;
+      row.targetDescription = clientNode!.parseHostTarget(patch.connection).description;
+    }
+    if (patch.replaceIdentity) row.serverId = null;
+    if (restart) {
+      row.status = row.enabled ? "connecting" : "disabled";
+      row.error = null;
+      row.nextRetryAt = null;
+    }
+    return { row, restart, clientNode };
   }
   update(id: string, patch: HostUpdate, actor: HostActor): Promise<HostSummary> {
     return this.mutate(async () => {
@@ -220,30 +256,13 @@ export class ConnectedHosts {
           "invalid_connection",
           "Identity replacement requires a replacement connection",
         );
-      const row: Saved = {
-        ...previous,
-        ...(patch.label !== undefined ? { label: patch.label } : {}),
-        ...(patch.metadata !== undefined ? { metadata: patch.metadata } : {}),
-        ...(patch.enabled !== undefined ? { enabled: patch.enabled } : {}),
-      };
-      if (patch.connection !== undefined) {
-        row.connection = patch.connection;
-        row.targetDescription = parseHostTarget(patch.connection).description;
-      }
-      if (patch.replaceIdentity) row.serverId = null;
-      const restart =
-        patch.connection !== undefined || patch.enabled !== undefined || patch.replaceIdentity;
-      if (restart) {
-        row.status = row.enabled ? "connecting" : "disabled";
-        row.error = null;
-        row.nextRetryAt = null;
-      }
+      const { row, restart, clientNode } = await this.applyUpdatePatch(previous, patch);
       const rows = this.rows.map((entry) => (entry === previous ? row : entry));
       await this.persist(rows);
       if (restart) this.stop(id, row.enabled ? "host_offline" : "host_disabled");
       Object.assign(previous, row);
       this.rows = rows.map((entry) => (entry === row ? previous : entry));
-      if (restart) this.start(previous);
+      if (restart && clientNode) this.start(previous, clientNode);
       this.changed();
       return this.summary(previous);
     });
@@ -277,19 +296,21 @@ export class ConnectedHosts {
   }
   private start(
     row: Saved,
+    clientNode: ClientNodeModule,
     resume?: { failures: number; transports: DaemonTransportFactory },
   ): void {
     if (!row.enabled || this.closed) return;
+    this.budget ??= new clientNode.HostTransportBudget();
     const transports =
       resume?.transports ??
-      createHostTransportFactory(row.connection, this.budget, {
+      clientNode.createHostTransportFactory(row.connection, this.budget, {
         webSocketAgent: webSocketProxyAgent,
       });
     let stopped = false;
     let attempts = resume?.failures ?? 0;
     let retry: ReturnType<typeof setTimeout> | undefined;
     const { platform: hostPlatform, osName: hostOsName } = resolveNodeHostOs(process.platform);
-    const client = createHostClient(row.connection, {
+    const client = clientNode.createHostClient(row.connection, {
       clientId: `host-link-${this.self.serverId}-${row.registrationId}`,
       connectTimeoutMs: 10000,
       transportFactory: transports,
@@ -380,7 +401,7 @@ export class ConnectedHosts {
           row.nextRetryAt = null;
         } else {
           stopped = true;
-          retry = this.scheduleAcceptanceRetry(row, attempts, transports);
+          retry = this.scheduleAcceptanceRetry(row, attempts, transports, clientNode);
         }
         this.changed();
         await client.close();
@@ -433,11 +454,15 @@ export class ConnectedHosts {
     row: Saved,
     failures: number,
     transports: DaemonTransportFactory,
+    clientNode: ClientNodeModule,
   ): ReturnType<typeof setTimeout> {
     const delay = acceptanceRetryDelayMs(failures);
     row.status = "offline";
     row.nextRetryAt = new Date(Date.now() + delay).toISOString();
-    const retry = setTimeout(() => this.start(row, { failures: failures + 1, transports }), delay);
+    const retry = setTimeout(
+      () => this.start(row, clientNode, { failures: failures + 1, transports }),
+      delay,
+    );
     retry.unref();
     return retry;
   }
@@ -471,6 +496,7 @@ export class ConnectedHosts {
     const client = live?.client;
     if (!live?.accepted || !client?.isConnected)
       throw new HostError("host_offline", "Host is offline", input.serverId);
+    const { createHostChannelTransport } = await loadClientNodeModule();
     const transport = createHostChannelTransport(
       client,
       input.serverId,

@@ -4892,7 +4892,7 @@ class ClaudeAgentSession implements AgentSession {
 
     let paseoMcpServer: McpServer | null = null;
     if (this.paseoTools && !(PASEO_MCP_SERVER_NAME in configuredExternal)) {
-      paseoMcpServer = createPaseoMcpServer(this.paseoTools, {
+      paseoMcpServer = await createPaseoMcpServer(this.paseoTools, {
         name: PASEO_MCP_SERVER_NAME,
         version: "2.0.0",
       });

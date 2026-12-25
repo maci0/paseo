@@ -8,7 +8,6 @@ import type {
   PluginHookAgent,
 } from "@getpaseo/plugin/server";
 import type { DaemonCaller } from "../authorization/index.js";
-import { toJsonSchemaCompat } from "@modelcontextprotocol/sdk/server/zod-json-schema-compat.js";
 
 export const agentToolMetadataSchema = z
   .object({
@@ -87,7 +86,7 @@ export function serializeAgentTool(tool: AgentToolDefinition): AgentToolMetadata
     name: tool.name,
     title: tool.title,
     description: tool.description,
-    inputSchema: toJsonSchemaCompat(tool.input, { strictUnions: true, pipeStrategy: "input" }),
+    inputSchema: z.toJSONSchema(tool.input, { target: "draft-7", io: "input" }),
   });
 }
 

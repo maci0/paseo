@@ -1,8 +1,16 @@
-import {
-  type DaemonClient,
+import type {
+  DaemonClient,
   DaemonConnectionError,
-  type FetchAgentTimelinePayload,
+  FetchAgentTimelinePayload,
 } from "@getpaseo/client/internal/daemon-client";
+
+type DaemonClientModule = typeof import("@getpaseo/client/internal/daemon-client");
+let daemonClientModulePromise: Promise<DaemonClientModule> | null = null;
+
+function loadDaemonClientModule(): Promise<DaemonClientModule> {
+  daemonClientModulePromise ??= import("@getpaseo/client/internal/daemon-client");
+  return daemonClientModulePromise;
+}
 import type { AgentSnapshotPayload } from "@getpaseo/protocol/messages";
 import {
   getAgentStreamEventTurnId,
@@ -123,6 +131,7 @@ async function readTurnReply(
 export function remoteObservation(client: DaemonClient): HostObservation {
   return {
     async observe(agentId, handler, signal, onError) {
+      const { DaemonConnectionError } = await loadDaemonClientModule();
       let ready = false;
       let latest: AgentSnapshotPayload | null = null;
       let legacy: ReturnType<typeof createLegacySettlement> | null = null;

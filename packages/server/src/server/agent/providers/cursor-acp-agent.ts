@@ -1,4 +1,3 @@
-import { zSessionConfigOption } from "@agentclientprotocol/sdk/dist/schema/zod.gen.js";
 import type { Logger } from "pino";
 import { z } from "zod";
 
@@ -32,15 +31,31 @@ export const CURSOR_FAST_FEATURE_OPTION: ACPConfigFeatureOption = {
   icon: "zap",
 };
 
-const CursorModelCatalogSchema = z.object({
-  models: z.array(
-    z.object({
-      value: z.string().min(1),
-      name: z.string(),
-      configOptions: z.array(zSessionConfigOption),
-    }),
-  ),
-});
+type CursorModelCatalogSchemaType = ReturnType<typeof createCursorModelCatalogSchema>;
+
+function createCursorModelCatalogSchema(
+  zSessionConfigOption: typeof import("@agentclientprotocol/sdk/dist/schema/zod.gen.js").zSessionConfigOption,
+) {
+  return z.object({
+    models: z.array(
+      z.object({
+        value: z.string().min(1),
+        name: z.string(),
+        configOptions: z.array(zSessionConfigOption),
+      }),
+    ),
+  });
+}
+
+let cursorModelCatalogSchemaPromise: Promise<CursorModelCatalogSchemaType> | null = null;
+
+function loadCursorModelCatalogSchema(): Promise<CursorModelCatalogSchemaType> {
+  cursorModelCatalogSchemaPromise ??=
+    import("@agentclientprotocol/sdk/dist/schema/zod.gen.js").then(({ zSessionConfigOption }) =>
+      createCursorModelCatalogSchema(zSessionConfigOption),
+    );
+  return cursorModelCatalogSchemaPromise;
+}
 
 // Cursor model switches persist CLI preferences, even in a throwaway probe session.
 // Its extension returns each model's parameter definitions without selecting it.
@@ -69,8 +84,11 @@ export async function resolveCursorCatalogModels({
 
 async function fetchCursorModelCatalog(connection: ACPCatalogModelResolverContext["connection"]) {
   try {
-    const response = await connection.extMethod("cursor/list_available_models", {});
-    return CursorModelCatalogSchema.parse(response);
+    const [response, schema] = await Promise.all([
+      connection.extMethod("cursor/list_available_models", {}),
+      loadCursorModelCatalogSchema(),
+    ]);
+    return schema.parse(response);
   } catch (error) {
     const extensionUnavailable =
       typeof error === "object" && error !== null && "code" in error && error.code === -32601;

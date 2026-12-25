@@ -63,8 +63,8 @@ import {
   ProviderUpdateReportSchema,
   ProviderUpdateResultSchema,
 } from "@getpaseo/plugin/server/provider";
-import { createPaseoApi, type PaseoApi } from "@getpaseo/client";
-import { DaemonClient } from "@getpaseo/client/internal/daemon-client";
+import type { PaseoApi } from "@getpaseo/client";
+import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import { CLIENT_CAPS } from "@getpaseo/protocol/client-capabilities";
 import { createPluginDaemonTransportFactory } from "./daemon-transport.js";
 import { createPluginClientId } from "./plugin-session-identity.js";
@@ -72,6 +72,24 @@ import { createPluginClientId } from "./plugin-session-identity.js";
 import { PluginSettingsStore } from "./settings/index.js";
 import { readPluginProviderIcon } from "./provider-icon.js";
 import { initializeEnvironmentProxy } from "../network/index.js";
+
+interface PluginClientRuntime {
+  createPaseoApi: typeof import("@getpaseo/client").createPaseoApi;
+  DaemonClient: typeof import("@getpaseo/client/internal/daemon-client").DaemonClient;
+}
+
+let pluginClientRuntimePromise: Promise<PluginClientRuntime> | null = null;
+
+function loadPluginClientRuntime(): Promise<PluginClientRuntime> {
+  pluginClientRuntimePromise ??= Promise.all([
+    import("@getpaseo/client"),
+    import("@getpaseo/client/internal/daemon-client"),
+  ]).then(([clientMod, daemonClientMod]) => ({
+    createPaseoApi: clientMod.createPaseoApi,
+    DaemonClient: daemonClientMod.DaemonClient,
+  }));
+  return pluginClientRuntimePromise;
+}
 function describeError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -710,15 +728,18 @@ export function createPluginWorker(options: {
     },
   });
 
-  function createPluginDaemonClient(clientOptions: {
-    url: string;
-    clientId: string;
-    appVersion: string;
-    reconnect: boolean;
-    transportFactory: typeof transportFactory;
-    closedMessage?: string;
-  }): DaemonClient {
-    return new DaemonClient({
+  function createPluginDaemonClient(
+    DaemonClientCtor: PluginClientRuntime["DaemonClient"],
+    clientOptions: {
+      url: string;
+      clientId: string;
+      appVersion: string;
+      reconnect: boolean;
+      transportFactory: typeof transportFactory;
+      closedMessage?: string;
+    },
+  ): DaemonClient {
+    return new DaemonClientCtor({
       url: clientOptions.url,
       clientId: clientOptions.clientId,
       clientType: "cli",
@@ -738,8 +759,9 @@ export function createPluginWorker(options: {
     paseo: PaseoApi;
     dispose(): Promise<void>;
   }> {
+    const { DaemonClient: DaemonClientCtor, createPaseoApi } = await loadPluginClientRuntime();
     let closePromise: Promise<void> | null = null;
-    const client = createPluginDaemonClient({
+    const client = createPluginDaemonClient(DaemonClientCtor, {
       url: `ipc://plugin/${encodeURIComponent(initializedPluginId)}/scope/${encodeURIComponent(callScopeId)}`,
       clientId: `${createPluginClientId(initializedPluginId)}:scope:${callScopeId}`,
       appVersion: initializedAppVersion,
@@ -790,9 +812,10 @@ export function createPluginWorker(options: {
   }
 
   async function initialize(message: Extract<PluginProcessRequest, { type: "initialize" }>) {
+    const { DaemonClient: DaemonClientCtor, createPaseoApi } = await loadPluginClientRuntime();
     initializedPluginId = message.pluginId;
     initializedAppVersion = message.appVersion;
-    daemonClient = createPluginDaemonClient({
+    daemonClient = createPluginDaemonClient(DaemonClientCtor, {
       url: `ipc://plugin/${encodeURIComponent(message.pluginId)}`,
       clientId: createPluginClientId(message.pluginId),
       appVersion: message.appVersion,

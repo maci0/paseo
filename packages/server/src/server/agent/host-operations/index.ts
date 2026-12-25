@@ -10,11 +10,11 @@ import { resolveWorkspaceIsolation } from "@getpaseo/protocol/workspace-isolatio
 import { randomUUID } from "node:crypto";
 import { posix, win32 } from "node:path";
 import { z } from "zod";
-import {
+import type {
   DaemonClient,
   DaemonConnectionError,
-  type FetchAgentsEntry,
-  type FetchWorkspacesEntry,
+  FetchAgentsEntry,
+  FetchWorkspacesEntry,
 } from "@getpaseo/client/internal/daemon-client";
 import type { DaemonTransportFactory } from "@getpaseo/client/internal/daemon-client-transport-types";
 import type { HostDirectory } from "@getpaseo/protocol/hosts";
@@ -51,6 +51,57 @@ import {
 import type { AgentFrame, ObservedAgent } from "./internal/agent-frame.js";
 import { remoteObservation } from "./internal/remote-observation.js";
 
+type DaemonClientModule = typeof import("@getpaseo/client/internal/daemon-client");
+type RoutedToolClientInstance = DaemonClient & { disconnectRoute(message: string): void };
+type RoutedToolClientConstructor = new (
+  ...args: ConstructorParameters<DaemonClientModule["DaemonClient"]>
+) => RoutedToolClientInstance;
+
+let daemonClientModulePromise: Promise<DaemonClientModule> | null = null;
+let loadedDaemonClientModule: DaemonClientModule | null = null;
+let routedToolClientClassPromise: Promise<RoutedToolClientConstructor> | null = null;
+
+function loadDaemonClientModule(): Promise<DaemonClientModule> {
+  daemonClientModulePromise ??= import("@getpaseo/client/internal/daemon-client").then((mod) => {
+    loadedDaemonClientModule = mod;
+    return mod;
+  });
+  return daemonClientModulePromise;
+}
+
+// A creation normally survives a disconnect until the client reconnects.
+// MCP routes are single-use and replaying a creation could duplicate it.
+function loadRoutedToolClientClass(): Promise<RoutedToolClientConstructor> {
+  routedToolClientClassPromise ??= loadDaemonClientModule().then(
+    ({ DaemonClient: BaseDaemonClient, DaemonConnectionError: ConnectionError }) =>
+      class RoutedToolClient extends BaseDaemonClient {
+        private resolveLoss!: (error: DaemonConnectionError) => void;
+        private readonly loss = new Promise<DaemonConnectionError>((resolve) => {
+          this.resolveLoss = resolve;
+        });
+
+        disconnectRoute(message: string) {
+          this.resolveLoss(new ConnectionError(message, "DAEMON_CONNECTION_LOST"));
+        }
+
+        private async untilDisconnected<T>(creation: Promise<T>): Promise<T> {
+          const result = await Promise.race([creation, this.loss]);
+          if (result instanceof ConnectionError) throw result;
+          return result;
+        }
+
+        override createAgent(...args: Parameters<DaemonClient["createAgent"]>) {
+          return this.untilDisconnected(super.createAgent(...args));
+        }
+
+        override createWorkspace(...args: Parameters<DaemonClient["createWorkspace"]>) {
+          return this.untilDisconnected(super.createWorkspace(...args));
+        }
+      },
+  );
+  return routedToolClientClassPromise;
+}
+
 export {
   type AgentFrame,
   type ObservedAgent,
@@ -73,7 +124,13 @@ export class HostOperationRejectedError extends Error {
   }
 }
 function isAmbiguousPromptFailure(error: unknown): boolean {
-  if (error instanceof DaemonConnectionError) return true;
+  if (
+    loadedDaemonClientModule !== null &&
+    error instanceof loadedDaemonClientModule.DaemonConnectionError
+  ) {
+    return true;
+  }
+  if (error instanceof Error && error.name === "DaemonConnectionError") return true;
   return error instanceof Error && error.message.startsWith("Timeout waiting for message");
 }
 export interface HostOperationContext extends PaseoToolExecutionContext {
@@ -135,33 +192,6 @@ export interface ToolHosts {
   ): Promise<T>;
 }
 
-// A creation normally survives a disconnect until the client reconnects.
-// MCP routes are single-use and replaying a creation could duplicate it.
-class RoutedToolClient extends DaemonClient {
-  private resolveLoss!: (error: DaemonConnectionError) => void;
-  private readonly loss = new Promise<DaemonConnectionError>((resolve) => {
-    this.resolveLoss = resolve;
-  });
-
-  disconnectRoute(message: string) {
-    this.resolveLoss(new DaemonConnectionError(message, "DAEMON_CONNECTION_LOST"));
-  }
-
-  private async untilDisconnected<T>(creation: Promise<T>): Promise<T> {
-    const result = await Promise.race([creation, this.loss]);
-    if (result instanceof DaemonConnectionError) throw result;
-    return result;
-  }
-
-  override createAgent(...args: Parameters<DaemonClient["createAgent"]>) {
-    return this.untilDisconnected(super.createAgent(...args));
-  }
-
-  override createWorkspace(...args: Parameters<DaemonClient["createWorkspace"]>) {
-    return this.untilDisconnected(super.createWorkspace(...args));
-  }
-}
-
 /**
  * Routes MCP tool calls to connected hosts with the caller's authority. The destination then
  * bounds it further by its admission of the link. Agent MCP holds every permission; MCP Server
@@ -174,6 +204,7 @@ export function createToolHosts(
   return {
     directory: () => hosts.list(),
     async use(serverId, action, signal) {
+      const RoutedToolClient = await loadRoutedToolClientClass();
       const lifetime = new AbortController();
       let routeFailure: unknown;
       const transportFactory: DaemonTransportFactory = () => {

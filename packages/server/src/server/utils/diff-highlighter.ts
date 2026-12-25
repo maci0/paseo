@@ -2,16 +2,20 @@ import { open } from "node:fs/promises";
 import { constants } from "node:fs";
 import { setImmediate } from "node:timers/promises";
 import { resolve } from "node:path";
-import {
-  highlightCode,
-  highlightCodeWithBudget,
-  HIGHLIGHT_MAX_SOURCE_BYTES,
-  isLanguageSupported,
-  type HighlightToken,
-} from "@getpaseo/highlight";
+import type { HighlightToken } from "@getpaseo/highlight";
 import { unquoteGitPath } from "../../utils/git-quoted-path.js";
 
+// Mirrors @getpaseo/highlight HIGHLIGHT_MAX_SOURCE_BYTES without eagerly loading grammars at boot.
+export const HIGHLIGHT_MAX_SOURCE_BYTES = 768 * 1024;
 const MAX_DIFF_HIGHLIGHT_LINE_CHARS = 10_000;
+
+type HighlightModule = typeof import("@getpaseo/highlight");
+let highlightModulePromise: Promise<HighlightModule> | null = null;
+
+export function loadHighlightModule(): Promise<HighlightModule> {
+  highlightModulePromise ??= import("@getpaseo/highlight");
+  return highlightModulePromise;
+}
 
 export interface DiffLine {
   type: "add" | "remove" | "context" | "header";
@@ -286,11 +290,12 @@ function buildTokenLookup(
 }
 
 async function buildFullFileTokenLookup(
+  highlight: HighlightModule,
   fileContent: string,
   path: string,
   signal?: AbortSignal,
 ): Promise<Map<number, HighlightToken[]> | null> {
-  const highlighted = await highlightCodeWithBudget(fileContent, path, {
+  const highlighted = await highlight.highlightCodeWithBudget(fileContent, path, {
     yieldToEventLoop: setImmediate,
     signal,
   });
@@ -327,7 +332,11 @@ function exceedsSourceBudget(content: string): boolean {
   );
 }
 
-async function buildBudgetedReconstructedTokens(file: ParsedDiffFile, signal?: AbortSignal) {
+async function buildBudgetedReconstructedTokens(
+  highlight: HighlightModule,
+  file: ParsedDiffFile,
+  signal?: AbortSignal,
+) {
   const newLines = reconstructNewFile(file.hunks);
   const oldLines = reconstructOldFile(file.hunks);
   const build = async (lines: Map<number, string>) => {
@@ -340,10 +349,14 @@ async function buildBudgetedReconstructedTokens(file: ParsedDiffFile, signal?: A
       bytes += Buffer.byteLength(line) + 1;
       if (bytes > HIGHLIGHT_MAX_SOURCE_BYTES) return null;
     }
-    const highlighted = await highlightCodeWithBudget(buildFileContent(lines), file.path, {
-      yieldToEventLoop: setImmediate,
-      signal,
-    });
+    const highlighted = await highlight.highlightCodeWithBudget(
+      buildFileContent(lines),
+      file.path,
+      {
+        yieldToEventLoop: setImmediate,
+        signal,
+      },
+    );
     return highlighted ? buildTokenLookup(lines, highlighted) : null;
   };
   const newTokensByLine = await build(newLines);
@@ -352,7 +365,10 @@ async function buildBudgetedReconstructedTokens(file: ParsedDiffFile, signal?: A
   return oldTokensByLine ? { newTokensByLine, oldTokensByLine } : null;
 }
 
-function buildReconstructedTokenLookups(file: ParsedDiffFile): {
+function buildReconstructedTokenLookups(
+  highlight: HighlightModule,
+  file: ParsedDiffFile,
+): {
   newTokensByLine: Map<number, HighlightToken[]>;
   oldTokensByLine: Map<number, HighlightToken[]>;
 } {
@@ -360,8 +376,8 @@ function buildReconstructedTokenLookups(file: ParsedDiffFile): {
   const oldFileLines = reconstructOldFile(file.hunks);
   const newFileContent = buildFileContent(newFileLines);
   const oldFileContent = buildFileContent(oldFileLines);
-  const newHighlighted = highlightCode(newFileContent, file.path);
-  const oldHighlighted = highlightCode(oldFileContent, file.path);
+  const newHighlighted = highlight.highlightCode(newFileContent, file.path);
+  const oldHighlighted = highlight.highlightCode(oldFileContent, file.path);
 
   return {
     newTokensByLine: buildTokenLookup(newFileLines, newHighlighted),
@@ -373,17 +389,31 @@ function buildReconstructedTokenLookups(file: ParsedDiffFile): {
  * Apply syntax highlighting to diff hunks using reconstructed file content.
  * This is the fallback when actual file content is not available.
  */
-export function highlightDiffFromHunks(file: ParsedDiffFile): ParsedDiffFile {
-  if (!isLanguageSupported(file.path) || hasOversizedDiffLine(file)) {
+export async function highlightDiffFromHunks(file: ParsedDiffFile): Promise<ParsedDiffFile> {
+  if (hasOversizedDiffLine(file)) {
+    return file;
+  }
+  const highlight = await loadHighlightModule();
+  if (!highlight.isLanguageSupported(file.path)) {
     return file;
   }
 
-  const reconstructedTokens = buildReconstructedTokenLookups(file);
+  const reconstructedTokens = buildReconstructedTokenLookups(highlight, file);
   return applyTokensToHunks(
     file,
     reconstructedTokens.newTokensByLine,
     reconstructedTokens.oldTokensByLine,
   );
+}
+
+async function resolveDiffHighlightModule(
+  file: ParsedDiffFile,
+  options: HighlightDiffWithFileContentOptions,
+): Promise<HighlightModule | null> {
+  if (options.signal?.aborted || hasOversizedDiffLine(file)) return null;
+  const highlight = await loadHighlightModule();
+  if (options.signal?.aborted || !highlight.isLanguageSupported(file.path)) return null;
+  return highlight;
 }
 
 /**
@@ -395,7 +425,8 @@ export async function highlightDiffWithFileContent(
   cwd: string,
   options: HighlightDiffWithFileContentOptions = {},
 ): Promise<ParsedDiffFile> {
-  if (!isDiffHighlightEligible(file, options)) return file;
+  const highlight = await resolveDiffHighlightModule(file, options);
+  if (!highlight) return file;
 
   const newContent =
     typeof options.newFileContent === "string"
@@ -404,15 +435,21 @@ export async function highlightDiffWithFileContent(
   if (options.signal?.aborted) return file;
 
   const oldTokens = await highlightAvailableSource(
+    highlight,
     options.oldFileContent,
     file.path,
     options.signal,
   );
   if (options.signal?.aborted) return file;
-  const newTokens = await highlightAvailableSource(newContent, file.path, options.signal);
+  const newTokens = await highlightAvailableSource(
+    highlight,
+    newContent,
+    file.path,
+    options.signal,
+  );
   if (options.signal?.aborted) return file;
   if (oldTokens && newTokens) return applyTokensToHunks(file, newTokens, oldTokens);
-  const reconstructed = await buildBudgetedReconstructedTokens(file, options.signal);
+  const reconstructed = await buildBudgetedReconstructedTokens(highlight, file, options.signal);
   if (!reconstructed || options.signal?.aborted) return file;
   return applyTokensToHunks(
     file,
@@ -421,14 +458,8 @@ export async function highlightDiffWithFileContent(
   );
 }
 
-function isDiffHighlightEligible(
-  file: ParsedDiffFile,
-  options: HighlightDiffWithFileContentOptions,
-): boolean {
-  return !options.signal?.aborted && isLanguageSupported(file.path) && !hasOversizedDiffLine(file);
-}
-
 async function highlightAvailableSource(
+  highlight: HighlightModule,
   content: string | null | undefined,
   path: string,
   signal?: AbortSignal,
@@ -436,7 +467,7 @@ async function highlightAvailableSource(
   // Preserve the existing hunk-context fallback for oversized individual lines.
   if (typeof content !== "string" || exceedsSourceBudget(content) || hasOversizedLine(content))
     return null;
-  return buildFullFileTokenLookup(content, path, signal);
+  return buildFullFileTokenLookup(highlight, content, path, signal);
 }
 
 function applyTokensToHunks(

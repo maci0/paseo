@@ -19,9 +19,16 @@ import type {
   ProviderTimelineItem,
   ProviderToolCallDetail,
 } from "./provider.js";
-import { createAcpProviderConnection } from "./acp-internal/connection.js";
 
 export { parseMcpToolName } from "@getpaseo/protocol/mcp-tool-name";
+
+type AcpConnectionModule = typeof import("./acp-internal/connection.js");
+let acpConnectionModulePromise: Promise<AcpConnectionModule> | null = null;
+
+function loadAcpConnectionModule(): Promise<AcpConnectionModule> {
+  acpConnectionModulePromise ??= import("./acp-internal/connection.js");
+  return acpConnectionModulePromise;
+}
 
 interface RunAcpProviderBaseOptions {
   id: string;
@@ -366,7 +373,8 @@ export function runAcpProvider(options: RunAcpProviderOptions): ProviderRegistra
         }),
     // Each command-based session spawns its own process, so it can run behind that session's wrap.
     ...(hasCommand ? { launchWrap: true } : {}),
-    connect(request) {
+    async connect(request) {
+      const { createAcpProviderConnection } = await loadAcpConnectionModule();
       return createAcpProviderConnection(options, request);
     },
   };

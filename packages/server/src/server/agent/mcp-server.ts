@@ -1,6 +1,6 @@
-import { McpServer } from "@modelcontextprotocol/server";
 import type {
   CallToolResult,
+  McpServer,
   ServerContext,
   StandardSchemaWithJSON,
 } from "@modelcontextprotocol/server";
@@ -8,6 +8,14 @@ import type {
 import { addModelVisibleStructuredContent } from "./tools/paseo-tool-serialization.js";
 import { createPaseoToolCatalog, type PaseoToolHostDependencies } from "./tools/paseo-tools.js";
 import type { PaseoToolCatalog, PaseoToolResult } from "./tools/types.js";
+
+type McpServerModule = typeof import("@modelcontextprotocol/server");
+let mcpServerModulePromise: Promise<McpServerModule> | null = null;
+
+function loadMcpServerModule(): Promise<McpServerModule> {
+  mcpServerModulePromise ??= import("@modelcontextprotocol/server");
+  return mcpServerModulePromise;
+}
 
 export type AgentMcpServerOptions = PaseoToolHostDependencies;
 
@@ -49,12 +57,13 @@ export async function createAgentMcpServer(options: AgentMcpServerOptions): Prom
 }
 
 /** An MCP server that serves exactly the tools in `catalog`, even when it has none. */
-export function createPaseoMcpServer(
+export async function createPaseoMcpServer(
   catalog: PaseoToolCatalog,
   info: { name: string; version: string },
-): McpServer {
+): Promise<McpServer> {
+  const { McpServer: McpServerCtor } = await loadMcpServerModule();
   // Declaring the capability up front keeps tools/list answering with an empty list.
-  const server = new McpServer(info, { capabilities: { tools: {} } });
+  const server = new McpServerCtor(info, { capabilities: { tools: {} } });
 
   for (const tool of catalog.tools.values()) {
     server.registerTool(
