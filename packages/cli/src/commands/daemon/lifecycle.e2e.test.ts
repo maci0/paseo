@@ -13,6 +13,11 @@ import { connectToDaemon } from "../../utils/client.js";
 const repo = fileURLToPath(new URL("../../../../..", import.meta.url));
 const cli = path.join(repo, "packages/cli/dist/index.js");
 
+function cliInvocation(args: string[]): [string, string[]] {
+  const nativeCli = process.env.PASEO_TEST_CLI;
+  return nativeCli ? [nativeCli, args] : [process.execPath, [cli, ...args]];
+}
+
 // Reserved ports come from below every OS's ephemeral range (Linux starts at
 // 32768, macOS and Windows at 49152). A port from port 0 is ephemeral, and the
 // OS may give it to another process between the reservation and the daemon's
@@ -78,7 +83,7 @@ async function fixture() {
   const homes = [path.join(root, "a"), path.join(root, "b")];
   const owned = new Map<string, { pid: number; startedAt: string }>();
   async function run(args: string[], overrides: NodeJS.ProcessEnv = {}) {
-    const child = spawn(process.execPath, [cli, ...args], {
+    const child = spawn(...cliInvocation([...args]), {
       cwd: root,
       env: { ...env, ...overrides },
       stdio: ["ignore", "pipe", "pipe"],
@@ -489,7 +494,7 @@ runSupervisor({
           preload,
           'if (process.argv[1]?.endsWith("daemon-worker.js")) await new Promise(resolve => setTimeout(resolve, 30000));',
         );
-        child = spawn(process.execPath, [cli, ...launchArgs, "--home", home], {
+        child = spawn(...cliInvocation([...launchArgs, "--home", home]), {
           cwd: repo,
           env: { ...f.env, NODE_OPTIONS: `--import=${pathToFileURL(preload).href}` },
           stdio: "ignore",
@@ -645,8 +650,7 @@ runSupervisor({
       const absent = await f.run(["logs", agentId, "--home", a]);
       expect(absent.stderr).toContain(`No agent found matching: ${agentId}`);
       follower = spawn(
-        process.execPath,
-        [cli, "logs", agentId, "--follow", "--tail", "0", "--home", b],
+        ...cliInvocation(["logs", agentId, "--follow", "--tail", "0", "--home", b]),
         {
           cwd: f.root,
           env: { ...f.env, PASEO_HOME: a, PASEO_HOST: launchA.listen },
@@ -706,7 +710,7 @@ runSupervisor({
     let deployment: ReturnType<typeof spawn> | undefined;
     try {
       await f.configure(home, fileEndpoint);
-      deployment = spawn(process.execPath, [cli, "daemon", "run", "--home", home], {
+      deployment = spawn(...cliInvocation(["daemon", "run", "--home", home]), {
         cwd: f.root,
         env: { ...f.env, PASEO_LISTEN: deploymentEndpoint, PASEO_RELAY_ENABLED: "false" },
         stdio: "ignore",
@@ -763,15 +767,11 @@ runSupervisor({
         preload,
         'if (process.argv[1]?.endsWith("daemon-worker.js")) await new Promise(resolve => setTimeout(resolve, 30000));',
       );
-      starter = spawn(
-        process.execPath,
-        [cli, "--json", "start", "--home", home, "--timeout", "2"],
-        {
-          cwd: f.root,
-          env: { ...f.env, NODE_OPTIONS: `--import=${pathToFileURL(preload).href}` },
-          stdio: ["ignore", "pipe", "pipe"],
-        },
-      );
+      starter = spawn(...cliInvocation(["--json", "start", "--home", home, "--timeout", "2"]), {
+        cwd: f.root,
+        env: { ...f.env, NODE_OPTIONS: `--import=${pathToFileURL(preload).href}` },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
       let errors = "";
       starter.stderr!.on("data", (data) => {
         errors += data;

@@ -1,5 +1,10 @@
 import type { Socket } from "node:net";
 import { deserialize, serialize } from "node:v8";
+import { deserializeV8, serializeV8 } from "./terminal-worker-v8-codec.js";
+
+const native = process.versions.v8 === "0.0.0";
+const serializePayload = native ? serializeV8 : serialize;
+const deserializePayload = native ? deserializeV8 : deserialize;
 
 // Frames on the terminal worker socket: a 4-byte big-endian length, then a v8-serialized
 // payload (the same structured-clone semantics the old fork IPC used with
@@ -16,7 +21,7 @@ export class TerminalWorkerFrameError extends Error {
 }
 
 export function encodeFrame(value: unknown): Buffer {
-  const payload = serialize(value);
+  const payload = serializePayload(value);
   if (payload.length > MAX_FRAME_BYTES) {
     throw new TerminalWorkerFrameError(
       `Terminal worker frame of ${payload.length} bytes is too large`,
@@ -61,7 +66,7 @@ export class FrameDecoder {
       }
       const remaining = this.length - this.payloadUsed;
       if (!this.payload && chunk.length - offset >= remaining) {
-        messages.push(deserialize(chunk.subarray(offset, offset + remaining)));
+        messages.push(deserializePayload(chunk.subarray(offset, offset + remaining)));
         offset += remaining;
         this.length = null;
         continue;
@@ -71,7 +76,7 @@ export class FrameDecoder {
       this.appendPayload(chunk, offset, copied, this.length);
       offset += copied;
       if (this.payloadUsed === this.length) {
-        messages.push(deserialize(this.payload!.subarray(0, this.length)));
+        messages.push(deserializePayload(this.payload!.subarray(0, this.length)));
         this.length = null;
         this.payload = null;
         this.payloadUsed = 0;

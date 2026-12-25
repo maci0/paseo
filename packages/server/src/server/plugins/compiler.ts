@@ -50,6 +50,14 @@ export class PluginCompiler {
     task: T,
     onLog?: (data: Record<string, unknown>, message: string) => void,
   ): Promise<TaskResult[T["kind"]]> {
+    // Porffor binaries cannot evaluate plugin code, and forking would start a second daemon.
+    if (process.versions.v8 === "0.0.0") {
+      return Promise.reject(
+        new Error(
+          "This native Paseo build runs only built-in plugins. Use Paseo on Node for others.",
+        ),
+      );
+    }
     return this.queue(async () => {
       if (this.idleTimer) clearTimeout(this.idleTimer);
       this.idleTimer = null;

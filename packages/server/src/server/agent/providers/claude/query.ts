@@ -130,7 +130,10 @@ function applyRuntimeSettingsToClaudeOptions(
       // PATH lookup failures in the managed runtime bundle.
       // When the SDK passes a native binary path (from pathToClaudeCodeExecutable)
       // or the user overrides the command via runtime settings, use that directly.
-      const isDefaultRuntime = resolved.command === "node" || resolved.command === "bun";
+      // A Porffor binary is not a JS runtime, so it leaves the command to PATH.
+      const isDefaultRuntime =
+        process.versions.v8 !== "0.0.0" &&
+        (resolved.command === "node" || resolved.command === "bun");
       const providerEnvSpec = createClaudeSpawnEnvSpec(spawnOptions.env, context);
       // Keep the SDK's own version marker. Without it and without an entrypoint, Claude Code
       // labels the process a bare `claude -p` run (`sdk-cli`) and never writes the automatic

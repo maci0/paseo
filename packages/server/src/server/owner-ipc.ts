@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import { chmod, lstat, mkdir, unlink } from "node:fs/promises";
-import type { Server as HttpServer } from "node:http";
+import { createServer as createHttpServer, type Server as HttpServer } from "node:http";
 import { createConnection, createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
@@ -144,8 +144,27 @@ export async function startOwnerListener(
     await removeStaleUnixSocket(endpoint);
   }
 
-  const makeServer = options?.createServer ?? createServer;
+  // Porffor's HTTP server cannot adopt a socket from another listener, so there the owner
+  // endpoint is an HTTP server of its own that hands requests and upgrades over.
+  const native = process.versions.v8 === "0.0.0";
   let ready = windows;
+  const makeServer =
+    options?.createServer ??
+    (native
+      ? (onSocket: (socket: Socket) => void) =>
+          createHttpServer()
+            .on("connection", onSocket)
+            .on("request", (request, response) => httpServer.emit("request", request, response))
+            .on("upgrade", (request, socket, head) => {
+              if (!ready) {
+                socket.destroy();
+                return;
+              }
+              // An upgraded connection arrives as a new socket object.
+              ownerSockets.add(request.socket);
+              httpServer.emit("upgrade", request, socket, head);
+            })
+      : createServer);
   const clients = new Set<Socket>();
   const server = makeServer((socket) => {
     clients.add(socket);
@@ -156,7 +175,7 @@ export async function startOwnerListener(
       return;
     }
     ownerSockets.add(socket);
-    httpServer.emit("connection", socket);
+    if (!native) httpServer.emit("connection", socket);
   });
 
   await new Promise<void>((ok, fail) => {

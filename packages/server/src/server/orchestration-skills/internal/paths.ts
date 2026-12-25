@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import type { SkillTargets } from "./operations.js";
 
 export function resolveBundledSkillsDir(moduleUrl: string | URL = import.meta.url): string {
+  if (process.versions.v8 === "0.0.0") return path.join(path.dirname(process.execPath), "skills");
   const moduleDir = path.dirname(fileURLToPath(moduleUrl));
   const candidates = [
     path.resolve(moduleDir, "..", "..", "..", "skills"),

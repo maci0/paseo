@@ -18,6 +18,11 @@ import {
 } from "../../tools/types.js";
 import type { McpClientTool } from "../../mcp-client-connection.js";
 
+const bridgeFilesUrl =
+  process.versions.v8 === "0.0.0"
+    ? pathToFileURL(path.join(path.dirname(process.execPath), "opencode", "bridge.js")).href
+    : import.meta.url;
+
 const INTERNAL_PREFIX = "/_internal/opencode";
 const CONTEXT_PATH_PATTERN = new RegExp(`^${INTERNAL_PREFIX}/sessions/([^/]+)/context$`);
 const MCP_TOOL_PATH_PATTERN = new RegExp(`^${INTERNAL_PREFIX}/sessions/([^/]+)/mcp-tools/([^/]+)$`);
@@ -191,7 +196,7 @@ export class OpenCodeBridge {
 
   private async materializePlugin(version: 1 | 2 = 1): Promise<string> {
     if (version === 2) return materializeOpenCodeV2Plugin(this.paseoHome);
-    const artifact = await loadOpenCodeBridgePluginArtifact(import.meta.url);
+    const artifact = await loadOpenCodeBridgePluginArtifact(bridgeFilesUrl);
     const digest = createHash("sha256").update(artifact).digest("hex");
     const destination = path.join(this.paseoHome, "runtime", "opencode", `paseo-${digest}.mjs`);
     await writeFileAtomic(destination, artifact);
@@ -353,12 +358,12 @@ export class OpenCodeBridge {
 }
 
 export async function materializeOpenCodeV2Plugin(paseoHome: string): Promise<string> {
-  const artifact = await loadOpenCodeBridgePluginArtifact(import.meta.url, undefined, 2);
+  const artifact = await loadOpenCodeBridgePluginArtifact(bridgeFilesUrl, undefined, 2);
   const digest = createHash("sha256").update(artifact).digest("hex");
   // V2 ignores configured file paths; it loads a package directory's server entry point.
   const directory = path.join(paseoHome, "runtime", "opencode", `paseo-v2-${digest}`);
   await writeFileAtomic(path.join(directory, "server.js"), artifact);
-  const state = await readFile(new URL("./v2/state.mjs", import.meta.url));
+  const state = await readFile(new URL("./v2/state.mjs", bridgeFilesUrl));
   await writeFileAtomic(path.join(directory, "state.mjs"), state);
   await writeFileAtomic(
     path.join(directory, "package.json"),

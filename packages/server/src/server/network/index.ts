@@ -1,6 +1,8 @@
 import type { Agent } from "node:http";
-import { EnvHttpProxyAgent, Pool, setGlobalDispatcher } from "undici";
+import * as undici from "undici";
 import { HttpsProxyAgent } from "https-proxy-agent";
+
+const { EnvHttpProxyAgent, Pool, setGlobalDispatcher } = undici;
 
 interface ProxyEnvironment {
   httpProxy: string;
@@ -82,6 +84,17 @@ export function initializeEnvironmentProxy(
 ): string[] {
   const resolved = readEnvironment(env, platform);
   environment = resolved.environment;
+  if (process.versions.v8 === "0.0.0") {
+    const setFetchProxyAgent = (
+      undici as typeof undici & {
+        setFetchProxyAgent?: (select: typeof webSocketProxyAgent) => void;
+      }
+    ).setFetchProxyAgent;
+    if (setFetchProxyAgent) {
+      setFetchProxyAgent(webSocketProxyAgent);
+      return resolved.ignored;
+    }
+  }
   setGlobalDispatcher(
     new EnvHttpProxyAgent({
       httpProxy: environment.httpProxy,
@@ -97,7 +110,9 @@ export function initializeEnvironmentProxy(
 export function webSocketProxyAgent(address: string): Agent | undefined {
   const url = new URL(address);
   const hostname = url.hostname.toLowerCase();
-  const port = url.port || (url.protocol === "wss:" ? "443" : "80");
+  const secure =
+    url.protocol === "wss:" || (process.versions.v8 === "0.0.0" && url.protocol === "https:");
+  const port = url.port || (secure ? "443" : "80");
   const entries = bypassList(environment.noProxy)
     .toLowerCase()
     .split(/[,\s]+/);
@@ -111,6 +126,6 @@ export function webSocketProxyAgent(address: string): Agent | undefined {
     })
   )
     return undefined;
-  const proxy = url.protocol === "wss:" ? environment.httpsProxy : environment.httpProxy;
+  const proxy = secure ? environment.httpsProxy : environment.httpProxy;
   return proxy ? new HttpsProxyAgent(proxy) : undefined;
 }

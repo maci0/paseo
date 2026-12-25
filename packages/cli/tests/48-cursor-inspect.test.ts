@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { writeFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { connectToDaemon } from "../src/utils/client.ts";
 import { createTempDirs, runPaseoCli, startTestDaemon } from "./helpers/test-daemon.ts";
@@ -77,6 +77,10 @@ try {
       namedProvider: "cursor/composer-2.5",
     },
   );
+} catch (error) {
+  const log = await readFile(join(daemon.paseoHome, "daemon.log"), "utf8").catch(() => "");
+  if (log) console.error(log.split("\n").slice(-30).join("\n"));
+  throw error;
 } finally {
   await daemon.stop();
 }

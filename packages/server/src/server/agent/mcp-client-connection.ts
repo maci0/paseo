@@ -7,6 +7,7 @@ import {
 } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { CallToolResultSchema, type Tool } from "@modelcontextprotocol/sdk/types.js";
 import type { McpServerConfig } from "./agent-sdk-types.js";
+import { interpretingMcpJsonSchemaValidator } from "./json-schema-validator.js";
 import type { PaseoToolResult } from "./tools/types.js";
 import { applyLaunchWrap, type LaunchWrap } from "../../utils/launch-wrap.js";
 
@@ -50,7 +51,13 @@ export async function connectMcpServer(input: ConnectMcpServerInput): Promise<Mc
 async function openClient(
   input: ConnectMcpServerInput,
 ): Promise<{ client: Client; tools: McpClientTool[] }> {
-  const client = new Client({ name: input.clientName, version: "1.0.0" });
+  const client = new Client(
+    { name: input.clientName, version: "1.0.0" },
+    // The SDK's default validator is ajv, which a Porffor binary cannot run.
+    process.versions.v8 === "0.0.0"
+      ? { jsonSchemaValidator: interpretingMcpJsonSchemaValidator }
+      : undefined,
+  );
   try {
     // The SDK times out only the `initialize` request, not the `initialized` notification after it.
     return await withDeadline(

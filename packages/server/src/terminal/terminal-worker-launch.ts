@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { dirname } from "node:path";
 import { randomUUID } from "node:crypto";
 import { buildSelfNodeCommand } from "../server/paseo-env.js";
 import { ensurePrivateDirectory } from "../server/private-files.js";
@@ -8,7 +9,11 @@ import {
   terminalWorkerRecordPath,
   type TerminalWorkerRecord,
 } from "./terminal-worker-record.js";
-import { resolveTerminalWorkerEntry, type TerminalWorkerEntry } from "./terminal-worker-runtime.js";
+import {
+  preparePorfforTerminalWorkerRuntime,
+  resolveTerminalWorkerEntry,
+  type TerminalWorkerEntry,
+} from "./terminal-worker-runtime.js";
 
 const LAUNCH_TIMEOUT_MS = 20_000;
 
@@ -33,10 +38,11 @@ export async function launchTerminalWorker(input: {
 }): Promise<{ record: TerminalWorkerRecord; recordPath: string }> {
   const recordId = randomUUID();
   ensurePrivateDirectory(terminalWorkerDirectory(input.paseoHome));
-  const entry = input.entry ?? resolveTerminalWorkerEntry(input);
-  const launch = buildSelfNodeCommand([
-    ...entry.execArgv,
-    entry.scriptPath,
+  const native = process.versions.v8 === "0.0.0";
+  const entry = native
+    ? preparePorfforTerminalWorkerRuntime({ ...input, bundleDirectory: dirname(process.execPath) })
+    : (input.entry ?? resolveTerminalWorkerEntry(input));
+  const args = [
     "--launch",
     "--record-id",
     recordId,
@@ -45,7 +51,10 @@ export async function launchTerminalWorker(input: {
     "--paseo-version",
     input.paseoVersion,
     ...(entry.runtime ? ["--runtime", entry.runtime] : []),
-  ]);
+  ];
+  const launch = native
+    ? { command: entry.scriptPath, args, env: process.env }
+    : buildSelfNodeCommand([...entry.execArgv, entry.scriptPath, ...args]);
   const stdout = await new Promise<string>((resolve, reject) => {
     execFile(
       launch.command,

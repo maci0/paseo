@@ -1,4 +1,5 @@
 import { EventEmitter } from "node:events";
+import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { pcm16leToFloat32 } from "../../../audio.js";
@@ -42,6 +43,9 @@ interface SherpaVadModule {
 }
 
 export function resolveBundledSileroVadModelPath(): string {
+  if (process.versions.v8 === "0.0.0") {
+    return path.join(path.dirname(process.execPath), "assets", "silero_vad.onnx");
+  }
   return fileURLToPath(new URL("./assets/silero_vad.onnx", import.meta.url));
 }
 

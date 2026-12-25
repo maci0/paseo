@@ -28,7 +28,7 @@ const ZOD_AOT_TYPE_IMPORT = 'import type { CompiledSchema as __CompiledSchema } 
 const LOCAL_COMPILED_SCHEMA_TYPE = [
   "interface __ZodIssueLike { code: string; path: (string | number)[]; message: string; [key: string]: unknown }",
   "type __SafeParseResult<T> = { success: true; data: T } | { success: false; error: { issues: __ZodIssueLike[] } };",
-  "interface __CompiledSchema<T> {",
+  "export interface __CompiledSchema<T> {",
   "  parse(input: unknown): T;",
   "  parseAsync(input: unknown): Promise<T>;",
   "  safeParse(input: unknown): __SafeParseResult<T>;",

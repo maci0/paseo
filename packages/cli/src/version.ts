@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { createRequire } from "node:module";
 
 declare const __PASEO_CLI_VERSION__: string | undefined;
@@ -11,7 +13,11 @@ export function resolveCliVersion(): string {
     return __PASEO_CLI_VERSION__;
   }
   const require = createRequire(import.meta.url);
-  const packageJson = require("../package.json") as CliPackageJson;
+  const packageJson = (
+    process.versions.v8 === "0.0.0"
+      ? JSON.parse(readFileSync(join(dirname(process.execPath), "package.json"), "utf8"))
+      : require("../package.json")
+  ) as CliPackageJson;
   if (typeof packageJson.version === "string" && packageJson.version.trim().length > 0) {
     return packageJson.version.trim();
   }

@@ -1,3 +1,7 @@
+import { readPluginManifest } from "./manifest.js";
+import { assertPluginCompatibility } from "@getpaseo/protocol/plugin-requirements";
+import type { PluginServerContribution } from "@getpaseo/plugin/server";
+
 import { validateWorktreePath } from "../../utils/worktree-path.js";
 import type { PluginHookPayload } from "@getpaseo/plugin/server";
 import type { PluginLifecycleBeforeName, PluginWireBeforeRequests } from "./lifecycle/index.js";
@@ -550,17 +554,36 @@ export class PluginRuntime {
     if (this.plugins.has(input.id)) throw new Error(`Plugin is already running: ${input.id}`);
     this.appendLog(input.id, "stdout", "[paseo] Loading plugin");
     const directory = path.resolve(input.directory);
-    const bundles = await compileDirectoryPlugin(directory, this.daemonVersion, input.id);
-    const { manifest } = bundles;
-    if (!bundles.serverBundle) throw new Error(`Built-in plugin ${input.id} needs a server entry`);
+    const native = process.versions.v8 === "0.0.0";
+    const bundles = native
+      ? null
+      : await compileDirectoryPlugin(directory, this.daemonVersion, input.id);
+    const manifest = bundles?.manifest ?? (await readPluginManifest(directory));
+    let contribution: PluginServerContribution;
+    const clientBundle = bundles?.clientBundle ?? "";
+    if (native) {
+      if (manifest.id !== input.id)
+        throw new Error(`Built-in plugin ${input.id} has manifest ID ${manifest.id}`);
+      assertPluginCompatibility({ ...manifest, version: this.daemonVersion, runtime: "daemon" });
+      const registry: { builtinPluginContributions: Record<string, PluginServerContribution> } =
+        await import("./native-registry-loader.mjs");
+      const registered = registry.builtinPluginContributions[input.id];
+      if (!registered)
+        throw new Error(`Built-in plugin ${input.id} is missing from the native registry`);
+      contribution = registered;
+    } else {
+      if (!bundles?.serverBundle)
+        throw new Error(`Built-in plugin ${input.id} needs a server entry`);
+      contribution = evaluateBundle(bundles.serverBundle);
+    }
     const loaded = await this.launchPlugin({
       pluginId: input.id,
       name: manifest.name ?? input.id,
       pluginDirectory: directory,
       requirements: manifest.requirements,
-      child: new InternalPluginChild(evaluateBundle(bundles.serverBundle)),
+      child: new InternalPluginChild(contribution),
       bundle: "",
-      clientBundle: bundles.clientBundle ?? "",
+      clientBundle,
     });
     this.registerPlugin(loaded);
     this.appendLog(input.id, "stdout", "[paseo] Plugin ready");

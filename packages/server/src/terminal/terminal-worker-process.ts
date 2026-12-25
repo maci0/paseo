@@ -102,7 +102,7 @@ function runLauncher(argv: string[]): void {
     process.execPath,
     [
       ...process.execArgv,
-      fileURLToPath(import.meta.url),
+      ...(process.versions.v8 === "0.0.0" ? [] : [fileURLToPath(import.meta.url)]),
       TERMINAL_WORKER_MARKER_ARG,
       args.recordId,
       "--paseo-home",

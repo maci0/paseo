@@ -217,7 +217,7 @@ function loadSqlite(): typeof import("node:sqlite") {
   // CLI commands import this package without opening a database.
   // Node before 20.16 has no getBuiltinModule; the engines field does not stop a global install.
   const sqlite =
-    typeof process.getBuiltinModule === "function"
+    process.versions.v8 === "0.0.0" || typeof process.getBuiltinModule === "function"
       ? process.getBuiltinModule("node:sqlite")
       : undefined;
   if (!sqlite) {

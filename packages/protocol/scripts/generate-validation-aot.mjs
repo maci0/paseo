@@ -79,7 +79,8 @@ const runtimeImportPath = relative(dirname(output), runtimeSchemaMetadata)
   .split(sep)
   .join("/");
 // Uses getpaseo/zod-aot v0.21.9-paseo.1 (dedupe + lazy) until upstream PRs wakita181009/zod-aot#330, #331, #332 land.
-const content = await compileValidationAot(schemas, runtimeImportPath);
+// Split the validators across modules so no generated C unit exhausts the compiler's memory.
+const VALIDATORS_PER_MODULE = 24;
 const sessionMessageValidators = [
   "export const SessionOutboundMessageValidators = {",
   ...sessionTags.map((tag, index) => `  ${JSON.stringify(tag)}: ${sessionExport(index)},`),
@@ -88,7 +89,18 @@ const sessionMessageValidators = [
 ].join("\n");
 
 await mkdir(dirname(output), { recursive: true });
-await writeFile(output, `${content}\n${sessionMessageValidators}`);
+const moduleExports = [];
+for (let offset = 0; offset < schemas.length; offset += VALIDATORS_PER_MODULE) {
+  const batch = schemas.slice(offset, offset + VALIDATORS_PER_MODULE);
+  const module = `ws-outbound.aot-${offset / VALIDATORS_PER_MODULE}`;
+  await writeFile(
+    resolve(dirname(output), `${module}.ts`),
+    await compileValidationAot(batch, runtimeImportPath),
+  );
+  const names = batch.map((schema) => schema.exportName).join(", ");
+  moduleExports.push(`import { ${names} } from "./${module}.js";`, `export { ${names} };`);
+}
+await writeFile(output, `${moduleExports.join("\n")}\n${sessionMessageValidators}`);
 
 const generatedDefaults = generateMessageDefaultsModule({
   sessionOutboundMessageOptions,

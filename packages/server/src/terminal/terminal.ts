@@ -354,7 +354,9 @@ export async function resolveTerminalSpawnCommand(
 export { resolvePaseoCliBinDir, resolvePaseoCliExecutablePath };
 
 export function resolveZshShellIntegrationDir(): string {
-  return fileURLToPath(new URL("./shell-integration/zsh", import.meta.url));
+  return process.versions.v8 === "0.0.0"
+    ? join(dirname(process.execPath), "shell-integration", "zsh")
+    : fileURLToPath(new URL("./shell-integration/zsh", import.meta.url));
 }
 
 function resolveZshShellIntegrationRuntimeDir(): string {

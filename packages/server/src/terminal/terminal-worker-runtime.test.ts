@@ -16,6 +16,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { isPlatform } from "../test-utils/platform.js";
 import {
+  preparePorfforTerminalWorkerRuntime,
   prepareTerminalWorkerRuntime,
   pruneTerminalWorkerRuntimes,
   TerminalWorkerRuntimeError,
@@ -114,6 +115,31 @@ describe("terminal worker runtime copy", () => {
       const helper = path.join(nodePty, "prebuilds", `${process.platform}-${process.arch}`);
       expect(statSync(path.join(helper, "spawn-helper")).mode & 0o111).toBe(0o111);
     }
+  });
+
+  it("copies the native executable and preserves earlier native runtime versions", () => {
+    const paseoHome = makeDir("tw-porffor-home-");
+    const { bundleDirectory } = makeSources();
+    const library = process.platform === "darwin" ? "libpaseo-pty.dylib" : "libpaseo-pty.so";
+    writeFileSync(path.join(bundleDirectory, "paseo-terminal-worker"), "native worker", {
+      mode: 0o755,
+    });
+    writeFileSync(path.join(bundleDirectory, library), "library v1");
+    const input = { paseoHome, paseoVersion: "1.0.0", bundleDirectory };
+    const first = preparePorfforTerminalWorkerRuntime(input);
+    expect(preparePorfforTerminalWorkerRuntime(input)).toEqual(first);
+    writeFileSync(path.join(bundleDirectory, library), "library v2");
+    const second = preparePorfforTerminalWorkerRuntime(input);
+    expect(second.runtime).not.toBe(first.runtime);
+    expect(readFileSync(path.join(path.dirname(first.scriptPath), library), "utf8")).toBe(
+      "library v1",
+    );
+    expect(readFileSync(path.join(path.dirname(second.scriptPath), library), "utf8")).toBe(
+      "library v2",
+    );
+    expect(
+      existsSync(path.join(path.dirname(second.scriptPath), "shell-integration", "zsh", ".zshenv")),
+    ).toBe(true);
   });
 
   it("reuses a finished copy of the same content and makes a new one for a different build", () => {

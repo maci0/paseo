@@ -1,4 +1,5 @@
 import { fork, spawn } from "node:child_process";
+import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { Readable } from "node:stream";
@@ -93,6 +94,13 @@ function resolveWorkerExecArgv(): string[] {
 
 export function forkLocalSpeechWorker(forkChild: typeof fork = fork): LocalSpeechWorkerProcess {
   const env = { ...process.env };
+  if (process.versions.v8 === "0.0.0" && process.platform === "linux") {
+    return spawn(path.join(path.dirname(process.execPath), "paseo-speech-worker"), [], {
+      env,
+      serialization: "advanced",
+      stdio: ["ignore", "ignore", "pipe", "ipc"],
+    }) as LocalSpeechWorkerProcess;
+  }
   applySherpaLoaderEnv(env);
   const workerPath = fileURLToPath(resolveWorkerUrl());
   if ("paseoAot" in globalThis) {

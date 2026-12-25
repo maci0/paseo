@@ -1,3 +1,5 @@
+import type { Dirent, Stats } from "node:fs";
+import * as fs from "node:fs/promises";
 import { Worker } from "node:worker_threads";
 import pLimit from "p-limit";
 
@@ -113,7 +115,35 @@ function startWorker(): SearchWorker {
   return worker;
 }
 
+function kindOf(item: Dirent | Stats): FilesystemEntry["kind"] {
+  if (item.isDirectory()) return "directory";
+  if (item.isFile()) return "file";
+  return item.isSymbolicLink() ? "symlink" : "other";
+}
+
+function infoOf(stats: Stats): FilesystemInfo {
+  return { kind: kindOf(stats), mtimeMs: stats.mtimeMs, ctimeMs: stats.ctimeMs };
+}
+
+// Porffor cannot start a worker from source text. The daemon's own pool serves the calls there,
+// so each stuck call holds one of its threads.
+async function askPool(operation: Operation, target: string): Promise<unknown> {
+  switch (operation) {
+    case "readdir": {
+      const entries = await fs.readdir(target, { withFileTypes: true });
+      return entries.map((entry) => ({ name: entry.name, kind: kindOf(entry) }));
+    }
+    case "stat":
+      return infoOf(await fs.stat(target));
+    case "lstat":
+      return infoOf(await fs.lstat(target));
+    case "realpath":
+      return fs.realpath(target);
+  }
+}
+
 async function askWorker(operation: Operation, target: string): Promise<unknown> {
+  if (process.versions.v8 === "0.0.0") return askPool(operation, target);
   const worker = idleWorkers.pop() ?? (workers.size < MAX_WORKERS ? startWorker() : null);
   // Every worker is stuck.
   if (!worker) throw new StalledFilesystemCallError(target);

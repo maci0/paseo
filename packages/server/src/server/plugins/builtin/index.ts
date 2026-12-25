@@ -27,6 +27,8 @@ export const builtinPlugins = [
 ] as const;
 
 export function resolveBuiltinPluginsRoot(moduleUrl: string | URL = import.meta.url): string {
+  if (process.versions.v8 === "0.0.0")
+    return path.join(path.dirname(process.execPath), "builtin-plugins");
   const moduleDir = path.dirname(fileURLToPath(moduleUrl));
   const archiveSegment = `${path.sep}app.asar${path.sep}`;
   const archiveIndex = moduleDir.indexOf(archiveSegment);

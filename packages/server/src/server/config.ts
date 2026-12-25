@@ -48,6 +48,7 @@ interface ResolveBundledWebUiDistDirInput {
 }
 
 export function resolveBundledWebUiDistDir(input: ResolveBundledWebUiDistDirInput = {}): string {
+  if (process.versions.v8 === "0.0.0") return path.join(path.dirname(process.execPath), "web-ui");
   const moduleUrl = input.moduleUrl ?? import.meta.url;
   const moduleDir = path.dirname(fileURLToPath(moduleUrl));
 

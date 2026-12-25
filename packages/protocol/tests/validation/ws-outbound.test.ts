@@ -18,6 +18,23 @@ const generatedWSOutboundPath = resolve(
   "src/generated/validation/ws-outbound.aot.ts",
 );
 
+function validatorFunctionSizes(generated: string): number[] {
+  const starts = [...generated.matchAll(/function safeParse_\w+\(/g)].map((match) => match.index);
+  return starts.map((start, index) => (starts[index + 1] ?? generated.length) - start);
+}
+
+async function readGeneratedValidatorModules(): Promise<string[]> {
+  const entry = await readFile(generatedWSOutboundPath, "utf8");
+  const imports = [...entry.matchAll(/from "(\.\/ws-outbound\.aot-\d+)\.js"/g)];
+  return imports.length
+    ? Promise.all(
+        imports.map((match) =>
+          readFile(resolve(dirname(generatedWSOutboundPath), `${match[1]}.ts`), "utf8"),
+        ),
+      )
+    : [entry];
+}
+
 async function compileInlineSchema(sourceSchema: string): Promise<GeneratedSchema> {
   const scratchRoot = resolve(protocolRoot, "codegen/generated");
   await mkdir(scratchRoot, { recursive: true });
@@ -315,8 +332,8 @@ const SourceSchema = z.object({
   });
 
   it("emits runtime imports with .js extensions", async () => {
-    const generated = await readFile(generatedWSOutboundPath, "utf8");
-    expect(generated).toContain('from "./ws-outbound-schema-metadata.js"');
+    const modules = await readGeneratedValidatorModules();
+    expect(modules.join("\n")).toContain('from "./ws-outbound-schema-metadata.js"');
   });
 
   it("accepts a forge.search.response envelope", () => {
@@ -375,9 +392,8 @@ const SourceSchema = z.object({
 
   it("keeps each generated validator function small", async () => {
     // A single function for the whole protocol made V8's Maglev tier spend ~800 MB and seconds compiling it.
-    const generated = await readFile(generatedWSOutboundPath, "utf8");
-    const starts = [...generated.matchAll(/function safeParse_\w+\(/g)].map((match) => match.index);
-    const sizes = starts.map((start, index) => (starts[index + 1] ?? generated.length) - start);
+    const modules = await readGeneratedValidatorModules();
+    const sizes = modules.flatMap(validatorFunctionSizes);
 
     expect(Math.max(...sizes)).toBeLessThan(1_000_000);
     expect(sizes.length).toBeGreaterThan(1);

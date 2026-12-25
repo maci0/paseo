@@ -59,11 +59,14 @@ export async function launchLocalDaemon(options: {
   process.once("SIGINT", cancel);
   process.once("SIGTERM", cancel);
   try {
-    const entry = resolveDaemonRunnerEntry();
+    const native = process.versions.v8 === "0.0.0";
+    const entry = native ? "" : resolveDaemonRunnerEntry();
     return await startDaemonInstance({
       home: resolvePaseoHome({ PASEO_HOME: options.home }),
-      command: process.execPath,
-      args: [...sourceLoaderExecArgv(entry), entry],
+      command: native
+        ? path.join(path.dirname(process.execPath), "paseo-daemon")
+        : process.execPath,
+      args: native ? [] : [...sourceLoaderExecArgv(entry), entry],
       env: process.env,
       mode: options.foreground ? "deployment" : "managed",
       foreground: options.foreground,

@@ -259,9 +259,16 @@ export async function startIsolatedHostDaemon(
     const useBuiltSupervisor = Boolean(
       publishedPackageRoot || (process.env.CI && existsSync(builtSupervisor)),
     );
-    const spawned = useBuiltSupervisor
-      ? spawn(process.execPath, ["dist/scripts/supervisor-entrypoint.js"], spawnOptions)
-      : spawnTsx("scripts/supervisor-entrypoint.ts", ["--dev"], spawnOptions);
+    // A native paseo-daemon binary to test instead of the source tree.
+    const nativeDaemon = publishedPackageRoot ? undefined : process.env.PASEO_TEST_DAEMON;
+    let spawned: ChildProcess;
+    if (nativeDaemon) {
+      spawned = spawn(nativeDaemon, [], spawnOptions);
+    } else if (useBuiltSupervisor) {
+      spawned = spawn(process.execPath, ["dist/scripts/supervisor-entrypoint.js"], spawnOptions);
+    } else {
+      spawned = spawnTsx("scripts/supervisor-entrypoint.ts", ["--dev"], spawnOptions);
+    }
 
     child = spawned;
     let stderr = "";
