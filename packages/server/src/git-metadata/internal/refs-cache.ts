@@ -12,6 +12,7 @@ import {
 } from "./config-snapshot.js";
 import type { ValidatedGitDirs } from "./git-dir-layout.js";
 import {
+  type GitMetadataReadScope,
   hasGitConfigFileEnvOverride,
   hasUnsignableGitConfigEnv,
 } from "./global-config-signature.js";
@@ -65,6 +66,7 @@ export interface RefsReadOptions {
   readonly runGit: RunGitCommand;
   readonly force?: boolean;
   readonly config?: GitConfigSnapshot | null;
+  readonly readScope?: GitMetadataReadScope;
 }
 
 export interface RefsCache {
@@ -271,11 +273,17 @@ export function createRefsCache(options: RefsCacheOptions): RefsCache {
       let canCoalesceAtRepoLevel = false;
 
       if (watchState !== null) {
-        const configSig = await options.configSigner.computeSignature(dirs);
+        const configSig = await options.configSigner.computeSignature(
+          dirs,
+          readOptions.readScope ? { readScope: readOptions.readScope } : undefined,
+        );
         watchColdScope = configSig ? configSig.scope : null;
         canCoalesceAtRepoLevel = watchColdScope === "shared";
       } else {
-        initialSig = await options.refsSigner.computeSignature(dirs);
+        initialSig = await options.refsSigner.computeSignature(
+          dirs,
+          readOptions.readScope ? { readScope: readOptions.readScope } : undefined,
+        );
         if (initialSig.kind === "signed") {
           const stampHit = await matchStampedRefsEntry({
             entries,

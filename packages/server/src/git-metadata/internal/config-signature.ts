@@ -5,6 +5,7 @@ import type { ParsedGitConfigWithOrigin } from "./config-snapshot.js";
 import { stampFile } from "./file-stamp.js";
 import type { ValidatedGitDirs } from "./git-dir-layout.js";
 import {
+  type GitMetadataReadScope,
   type GlobalConfigSigner,
   isPathWithinConfigDirectory,
   normalizeConfigContainmentKey,
@@ -39,6 +40,7 @@ export interface ComputeConfigSignatureOptions {
   readonly extraPaths?: readonly string[];
   readonly racyAnchorMs?: number;
   readonly stampedAtMs?: number;
+  readonly readScope?: GitMetadataReadScope;
 }
 
 export interface ConfigSigner {
@@ -298,6 +300,111 @@ export function createConfigSigner(options: ConfigSignerOptions): ConfigSigner {
     };
   };
 
+  const computeSignatureUncached = async (
+    dirs: ValidatedGitDirs,
+    computeOptions: ComputeConfigSignatureOptions,
+  ): Promise<ConfigSignatureResult | null> => {
+    const stampedAtMs = computeOptions.stampedAtMs ?? now();
+    const racyAnchorMs = computeOptions.racyAnchorMs;
+    const worktreeConfigPath = join(dirs.gitDir, "config.worktree");
+    const [globalResult, worktreeConfigStatus] = await Promise.all([
+      globalConfigSigner.readGlobalAndSystemStamp({
+        stampedAtMs,
+        racyAnchorMs,
+        readScope: computeOptions.readScope,
+      }),
+      isWorktreeConfigMissing(dirs.gitDir, { stampedAtMs }),
+    ]);
+    if (globalResult === null) {
+      return null;
+    }
+    if (worktreeConfigStatus === "unsignable") {
+      return null;
+    }
+    const worktreeConfigPresent = worktreeConfigStatus === "present";
+
+    const visited = new Set<string>(globalResult.visitedKeys);
+    const entries = [...globalResult.entries];
+    const repoResult = await appendConfigPaths({
+      paths: [join(dirs.commonDir, "config")],
+      home: globalResult.home,
+      visited,
+      entries,
+      stampedAtMs,
+      racyAnchorMs,
+    });
+    if (repoResult === null) {
+      return null;
+    }
+
+    const flags: MutableConfigFlags = {
+      hasConditionalInclude: globalResult.hasConditionalInclude,
+      hasOnBranchInclude: globalResult.hasOnBranch,
+      hasRacyHash: globalResult.hasRacyHash,
+    };
+    mergeConfigTreeFlags(flags, repoResult);
+
+    const scope: ConfigSignatureScope =
+      computeOptions.requireWorktreeScope || worktreeConfigPresent || flags.hasConditionalInclude
+        ? "worktree"
+        : "shared";
+
+    if (scope === "worktree") {
+      const wtResult = await appendWorktreeConfigEntries({
+        worktreeConfigPath,
+        worktreeConfigPresent,
+        home: globalResult.home,
+        visited,
+        entries,
+        stampedAtMs,
+        racyAnchorMs,
+      });
+      if (wtResult === null) {
+        return null;
+      }
+      mergeConfigTreeFlags(flags, wtResult);
+    }
+
+    const extraResult = await appendConfigPaths({
+      paths: computeOptions.extraPaths,
+      home: globalResult.home,
+      visited,
+      entries,
+      stampedAtMs,
+      racyAnchorMs,
+    });
+    if (extraResult === null) {
+      return null;
+    }
+    mergeConfigTreeFlags(flags, extraResult);
+
+    const headPart = await resolveOptionalHeadPart({
+      scope,
+      hasOnBranchInclude: flags.hasOnBranchInclude,
+      forceOnBranchHead: computeOptions.forceOnBranchHead,
+      dirs,
+      env: getEnv(),
+    });
+    if (headPart === null) {
+      return null;
+    }
+
+    entries.sort();
+    const stamp = `${globalResult.envKey}\0${scope}\0${headPart}\0${entries.join("\0")}`;
+    return {
+      stamp,
+      scope,
+      home: globalResult.home,
+      stampedAtMs,
+      hasRacyHash: flags.hasRacyHash,
+      worktreeConfigPresent,
+      hasConditionalInclude: flags.hasConditionalInclude,
+      hasOnBranchInclude: flags.hasOnBranchInclude,
+      visitedKeys: visited,
+      candidateKeys: globalResult.candidateKeys,
+    };
+  };
+
   return {
     isWorktreeConfigMissing,
 
@@ -305,103 +412,26 @@ export function createConfigSigner(options: ConfigSignerOptions): ConfigSigner {
       dirs: ValidatedGitDirs,
       computeOptions: ComputeConfigSignatureOptions = {},
     ): Promise<ConfigSignatureResult | null> {
-      const stampedAtMs = computeOptions.stampedAtMs ?? now();
-      const racyAnchorMs = computeOptions.racyAnchorMs;
-      const globalResult = await globalConfigSigner.readGlobalAndSystemStamp({
-        stampedAtMs,
-        racyAnchorMs,
-      });
-      if (globalResult === null) {
-        return null;
-      }
-
-      const worktreeConfigPath = join(dirs.gitDir, "config.worktree");
-      const worktreeConfigStatus = await isWorktreeConfigMissing(dirs.gitDir, { stampedAtMs });
-      if (worktreeConfigStatus === "unsignable") {
-        return null;
-      }
-      const worktreeConfigPresent = worktreeConfigStatus === "present";
-
-      const visited = new Set<string>(globalResult.visitedKeys);
-      const entries = [...globalResult.entries];
-      const repoResult = await appendConfigPaths({
-        paths: [join(dirs.commonDir, "config")],
-        home: globalResult.home,
-        visited,
-        entries,
-        stampedAtMs,
-        racyAnchorMs,
-      });
-      if (repoResult === null) {
-        return null;
-      }
-
-      const flags: MutableConfigFlags = {
-        hasConditionalInclude: globalResult.hasConditionalInclude,
-        hasOnBranchInclude: globalResult.hasOnBranch,
-        hasRacyHash: globalResult.hasRacyHash,
-      };
-      mergeConfigTreeFlags(flags, repoResult);
-
-      const scope: ConfigSignatureScope =
-        computeOptions.requireWorktreeScope || worktreeConfigPresent || flags.hasConditionalInclude
-          ? "worktree"
-          : "shared";
-
-      if (scope === "worktree") {
-        const wtResult = await appendWorktreeConfigEntries({
-          worktreeConfigPath,
-          worktreeConfigPresent,
-          home: globalResult.home,
-          visited,
-          entries,
-          stampedAtMs,
-          racyAnchorMs,
-        });
-        if (wtResult === null) {
-          return null;
+      const scope = computeOptions.readScope;
+      if (
+        scope &&
+        !computeOptions.requireWorktreeScope &&
+        !computeOptions.forceOnBranchHead &&
+        (!computeOptions.extraPaths || computeOptions.extraPaths.length === 0) &&
+        computeOptions.racyAnchorMs === undefined
+      ) {
+        const key = `${dirs.commonDir}\0${dirs.gitDir}`;
+        const existing = scope.configSignatures.get(key) as
+          | Promise<ConfigSignatureResult | null>
+          | undefined;
+        if (existing) {
+          return existing;
         }
-        mergeConfigTreeFlags(flags, wtResult);
+        const pending = computeSignatureUncached(dirs, computeOptions);
+        scope.configSignatures.set(key, pending);
+        return pending;
       }
-
-      const extraResult = await appendConfigPaths({
-        paths: computeOptions.extraPaths,
-        home: globalResult.home,
-        visited,
-        entries,
-        stampedAtMs,
-        racyAnchorMs,
-      });
-      if (extraResult === null) {
-        return null;
-      }
-      mergeConfigTreeFlags(flags, extraResult);
-
-      const headPart = await resolveOptionalHeadPart({
-        scope,
-        hasOnBranchInclude: flags.hasOnBranchInclude,
-        forceOnBranchHead: computeOptions.forceOnBranchHead,
-        dirs,
-        env: getEnv(),
-      });
-      if (headPart === null) {
-        return null;
-      }
-
-      entries.sort();
-      const stamp = `${globalResult.envKey}\0${scope}\0${headPart}\0${entries.join("\0")}`;
-      return {
-        stamp,
-        scope,
-        home: globalResult.home,
-        stampedAtMs,
-        hasRacyHash: flags.hasRacyHash,
-        worktreeConfigPresent,
-        hasConditionalInclude: flags.hasConditionalInclude,
-        hasOnBranchInclude: flags.hasOnBranchInclude,
-        visitedKeys: visited,
-        candidateKeys: globalResult.candidateKeys,
-      };
+      return computeSignatureUncached(dirs, computeOptions);
     },
 
     recordDiscoveredSystemConfigFiles(input): void {

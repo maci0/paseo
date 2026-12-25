@@ -81,6 +81,9 @@ const DAEMON_SUBCOMMAND_MANIFEST: readonly DaemonSubcommandManifestEntry[] = [
 ];
 
 const KNOWN_DAEMON_SUBCOMMANDS = DAEMON_SUBCOMMAND_MANIFEST.map((entry) => entry.name);
+const DAEMON_SUBCOMMAND_BY_NAME: ReadonlyMap<string, DaemonSubcommandManifestEntry> = new Map(
+  DAEMON_SUBCOMMAND_MANIFEST.map((entry) => [entry.name, entry]),
+);
 const VERSION = resolveCliVersion();
 
 function resolveTargetSubcommand(subArgv: readonly string[]): string | null {
@@ -125,6 +128,14 @@ function attachDaemonSubcommands(daemon: Command, commands: readonly Command[]):
 
 export async function createDaemonCommandForArgv(subArgv: readonly string[]): Promise<Command> {
   const daemon = new Command("daemon").description("Manage the Paseo daemon");
+  const targetName = resolveTargetSubcommand(subArgv);
+  if (targetName) {
+    const entry = DAEMON_SUBCOMMAND_BY_NAME.get(targetName)!;
+    const command = await entry.load();
+    enforceExactLeafArguments(command);
+    daemon.addCommand(command);
+    return daemon;
+  }
   daemon.configureHelp({
     subcommandTerm(cmd) {
       const hasOptions = cmd.options.length > 0 || SUBCOMMANDS_WITH_OPTIONS.has(cmd.name());
@@ -134,13 +145,10 @@ export async function createDaemonCommandForArgv(subArgv: readonly string[]): Pr
       return cmd.name() + (hasOptions ? " [options]" : "") + (args ? ` ${args}` : "");
     },
   });
-  const targetName = resolveTargetSubcommand(subArgv);
-  const commands = await Promise.all(
-    DAEMON_SUBCOMMAND_MANIFEST.map((entry) =>
-      entry.name === targetName ? entry.load() : createSubcommandStub(entry),
-    ),
+  attachDaemonSubcommands(
+    daemon,
+    DAEMON_SUBCOMMAND_MANIFEST.map((entry) => createSubcommandStub(entry)),
   );
-  attachDaemonSubcommands(daemon, commands);
   return daemon;
 }
 

@@ -507,7 +507,7 @@ export class AgentDirectory {
 
   constructor(
     private readonly deps: {
-      manager: Pick<AgentManager, "listAgents">;
+      manager: Pick<AgentManager, "listAgents"> & Partial<Pick<AgentManager, "listAgentsReadonly">>;
       storage: Pick<
         AgentStorage,
         "get" | "listActive" | "listByWorkspaces" | "listOrdered" | "lastUserMessageAtByWorkspace"
@@ -527,12 +527,19 @@ export class AgentDirectory {
     },
   ) {}
 
+  private listLiveAgents(): ManagedAgent[] {
+    if ("listAgentsReadonly" in this.deps.manager && this.deps.manager.listAgentsReadonly) {
+      return this.deps.manager.listAgentsReadonly();
+    }
+    return this.deps.manager.listAgents();
+  }
+
   /** Human prompt recency includes archived/unavailable agents without projecting their UI payloads. */
   async workspaceLastUserMessageTimes(
     workspaceIds?: Iterable<string>,
   ): Promise<Map<string, string>> {
     const requested = workspaceIds ? new Set(workspaceIds) : undefined;
-    const live = this.deps.manager.listAgents();
+    const live = this.listLiveAgents();
     const times = new Map(
       await this.deps.storage.lastUserMessageAtByWorkspace(requested, {
         excludeAgentIds: live.map((agent) => agent.id),
@@ -588,7 +595,7 @@ export class AgentDirectory {
 
   async listCandidates(filter?: AgentDirectoryFilter): Promise<AgentDirectoryCandidate[]> {
     const requested = filter?.workspaceIds ? new Set(filter.workspaceIds) : null;
-    const live = this.deps.manager.listAgents();
+    const live = this.listLiveAgents();
     const liveIds = new Set(live.map((agent) => agent.id));
     const visibility = filter?.includeBackground ?? false;
     const records = requested
@@ -689,7 +696,7 @@ export class AgentDirectory {
     const orderedSort = [order];
     const direction = order.direction === "asc" ? 1 : -1;
     const orderedCursor = cursor && { ...cursor, sort: orderedSort };
-    const live = this.deps.manager.listAgents();
+    const live = this.listLiveAgents();
     const liveIds = new Set(live.map((agent) => agent.id));
     const selectedLive = filter.workspaceId
       ? live.filter((agent) => agent.workspaceId === filter.workspaceId)

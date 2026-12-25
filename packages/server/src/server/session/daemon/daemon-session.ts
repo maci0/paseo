@@ -289,53 +289,91 @@ export class DaemonSession {
     }
   }
 
+  private async readDaemonStatusDetails(
+    msg: Extract<SessionInboundMessage, { type: "daemon.get_status.request" }>,
+    pidInfoPromise: Promise<
+      | { ok: true; value: Awaited<ReturnType<typeof getPidLockInfo>> }
+      | { ok: false; error: unknown }
+    >,
+    availabilityPromise: Promise<
+      { ok: true; value: ProviderAvailability[] } | { ok: false; error: unknown }
+    >,
+  ) {
+    const [pidInfoResult, availabilityResult] = await Promise.all([
+      pidInfoPromise,
+      availabilityPromise,
+    ]);
+    if (!pidInfoResult.ok) throw pidInfoResult.error;
+    if (!availabilityResult.ok) throw availabilityResult.error;
+    return {
+      startedAt: pidInfoResult.value?.startedAt ?? null,
+      providers: availabilityResult.value.map((p) => ({
+        provider: p.provider,
+        available: p.available,
+        error: p.error ?? null,
+      })),
+      listen: this.daemonRuntimeConfig?.listen ?? null,
+      relay: this.daemonRuntimeConfig?.getRelayConfig() ?? null,
+      requestId: msg.requestId,
+    };
+  }
+
   async handleGetStatusRequest(
     msg: Extract<SessionInboundMessage, { type: "daemon.get_status.request" }>,
     localEndpoint?: string,
   ): Promise<void> {
+    const pidInfoPromise = getPidLockInfo(this.paseoHome).then(
+      (value) => ({ ok: true as const, value }),
+      (error) => ({ ok: false as const, error }),
+    );
+    const availabilityPromise =
+      msg.includeProviders === false
+        ? Promise.resolve({ ok: true as const, value: [] as ProviderAvailability[] })
+        : this.listProviderAvailability(msg.forceRefresh ? { forceRefresh: true } : undefined).then(
+            (value) => ({ ok: true as const, value }),
+            (error) => ({ ok: false as const, error }),
+          );
+
     // Read outside the degraded-status fallback below: a status that cannot say whether
     // terminal cleanup finished must fail the request, not report that nothing is left.
-    const terminalCleanupUnconfirmed = (await readUnconfirmedTerminalCleanup(this.paseoHome)).map(
-      ({ pid, role, reason, detail }) => ({ pid, role, reason, detail }),
-    );
+    const [unconfirmedRecords, listenStatus] = await Promise.all([
+      readUnconfirmedTerminalCleanup(this.paseoHome),
+      this.daemonRuntimeConfig?.getListenStatus?.(localEndpoint),
+    ]);
+    const terminalCleanupUnconfirmed = unconfirmedRecords.map(({ pid, role, reason, detail }) => ({
+      pid,
+      role,
+      reason,
+      detail,
+    }));
     const terminalsUnavailable = this.getTerminalsUnavailable();
-    const listenStatus = await this.daemonRuntimeConfig?.getListenStatus?.(localEndpoint);
     const passwordStatus = this.getPasswordStatus?.();
-    const passwordFields = passwordStatus
-      ? {
-          passwordConfigured: passwordStatus.configured,
-          passwordManagedByEnv: passwordStatus.managedByEnv,
-        }
-      : {};
+    const sharedFields = {
+      requestId: msg.requestId,
+      serverId: this.serverId ?? "",
+      version: this.daemonVersion ?? null,
+      pid: process.pid,
+      nodePath: process.execPath,
+      terminalCleanupUnconfirmed,
+      ...listenStatus,
+      ...(passwordStatus
+        ? {
+            passwordConfigured: passwordStatus.configured,
+            passwordManagedByEnv: passwordStatus.managedByEnv,
+          }
+        : {}),
+      ...(terminalsUnavailable ? { terminalsUnavailable } : {}),
+    };
     try {
-      const pidInfo = await getPidLockInfo(this.paseoHome);
-      const availability =
-        msg.includeProviders === false
-          ? []
-          : await this.listProviderAvailability(
-              msg.forceRefresh ? { forceRefresh: true } : undefined,
-            );
-      const providers = availability.map((p) => ({
-        provider: p.provider,
-        available: p.available,
-        error: p.error ?? null,
-      }));
+      const details = await this.readDaemonStatusDetails(msg, pidInfoPromise, availabilityPromise);
       this.host.emit({
         type: "daemon.get_status.response",
         payload: {
-          requestId: msg.requestId,
-          serverId: this.serverId ?? "",
-          version: this.daemonVersion ?? null,
-          pid: process.pid,
-          nodePath: process.execPath,
-          startedAt: pidInfo?.startedAt ?? null,
-          listen: this.daemonRuntimeConfig?.listen ?? null,
-          relay: this.daemonRuntimeConfig?.getRelayConfig() ?? null,
-          providers,
-          terminalCleanupUnconfirmed,
-          ...listenStatus,
-          ...passwordFields,
-          ...(terminalsUnavailable ? { terminalsUnavailable } : {}),
+          ...sharedFields,
+          startedAt: details.startedAt,
+          listen: details.listen,
+          relay: details.relay,
+          providers: details.providers,
         },
       });
     } catch (error) {
@@ -343,19 +381,11 @@ export class DaemonSession {
       this.host.emit({
         type: "daemon.get_status.response",
         payload: {
-          requestId: msg.requestId,
-          serverId: this.serverId ?? "",
-          version: this.daemonVersion ?? null,
-          pid: process.pid,
-          nodePath: process.execPath,
+          ...sharedFields,
           startedAt: null,
           listen: null,
           relay: null,
           providers: [],
-          terminalCleanupUnconfirmed,
-          ...listenStatus,
-          ...passwordFields,
-          ...(terminalsUnavailable ? { terminalsUnavailable } : {}),
         },
       });
     }

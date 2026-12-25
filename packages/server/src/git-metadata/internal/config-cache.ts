@@ -15,7 +15,11 @@ import {
 } from "./config-snapshot.js";
 import { getRacyAnchorMs, matchOrUpgradeAnchoredStamp } from "./file-stamp.js";
 import type { ValidatedGitDirs } from "./git-dir-layout.js";
-import { hasUnsignableGitConfigEnv, resolveGitHomeDirectories } from "./global-config-signature.js";
+import {
+  type GitMetadataReadScope,
+  hasUnsignableGitConfigEnv,
+  resolveGitHomeDirectories,
+} from "./global-config-signature.js";
 import {
   createBoundedLruCache,
   evictRepoCacheEntries,
@@ -55,6 +59,7 @@ export interface ConfigCacheOptions {
 export interface ConfigReadOptions {
   readonly runGit: RunGitCommand;
   readonly force?: boolean;
+  readonly readScope?: GitMetadataReadScope;
 }
 
 export interface ConfigCache {
@@ -370,7 +375,10 @@ export function createConfigCache(options: ConfigCacheOptions): ConfigCache {
         });
       }
 
-      const initialSig = await options.configSigner.computeSignature(dirs);
+      const initialSig = await options.configSigner.computeSignature(
+        dirs,
+        readOptions.readScope ? { readScope: readOptions.readScope } : undefined,
+      );
       if (initialSig !== null) {
         const hit = await tryMatchCachedEntry({
           dirs,
