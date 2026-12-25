@@ -37,9 +37,11 @@ import {
   type WorkflowIR,
 } from "../ir.js";
 import {
+  cloneJsonStripUndefined,
   evaluateExpression,
   evaluateStringExpression,
   isJsonObject,
+  jsonEquals,
   type ExpressionContext,
   type StepEvalState,
 } from "./expression.js";
@@ -165,7 +167,7 @@ export function createWorkflowEngineImpl(options: WorkflowEngineOptions): Workfl
   const advancingRuns = new Set<string>();
 
   const registerWorkflow = (workflow: WorkflowIR): void => {
-    const validated = validateWorkflowIR(JSON.parse(JSON.stringify(workflow)));
+    const validated = validateWorkflowIR(cloneJsonStripUndefined(workflow));
     workflows.set(validated.id, validated);
   };
 
@@ -1585,7 +1587,7 @@ function matchPayloadField(actual: JsonValue | undefined, expected: JsonValue): 
   if (Array.isArray(actual)) {
     return actual.includes(expected);
   }
-  return JSON.stringify(actual) === JSON.stringify(expected);
+  return jsonEquals(actual, expected);
 }
 
 const patternCacheStore = new Map<string, RegExp>();

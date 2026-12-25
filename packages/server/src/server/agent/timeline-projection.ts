@@ -1065,27 +1065,75 @@ export function selectTimelineWindowByProjectedLimit(input: {
   };
 
   let { minSeq, maxSeq } = computeWindowBounds(projectedEntries);
-  let expandedEntries = projectedEntries;
+  let expandedEntries: typeof projectedAll;
 
   // Expand to include any projected entries that overlap the selected canonical
   // range. Tool lifecycle collapse can produce non-monotonic seqEnd values,
   // which would otherwise create cursor gaps.
-  for (let iteration = 0; iteration < projectedAll.length + 1; iteration += 1) {
-    const overlapping = projectedAll.filter(
-      (entry) => entry.seqStart <= maxSeq && entry.seqEnd >= minSeq,
-    );
-    const nextBounds = computeWindowBounds(overlapping);
-    if (
-      overlapping.length === expandedEntries.length &&
-      nextBounds.minSeq === minSeq &&
-      nextBounds.maxSeq === maxSeq
-    ) {
-      expandedEntries = overlapping;
+  // Because projectedAll is ordered by seqStart, maximal overlapping intervals
+  // form contiguous components that can be merged in a single O(N) pass.
+  let sorted = true;
+  for (let i = 1; i < projectedAll.length; i += 1) {
+    if (projectedAll[i].seqStart < projectedAll[i - 1].seqStart) {
+      sorted = false;
       break;
     }
-    expandedEntries = overlapping;
-    minSeq = nextBounds.minSeq;
-    maxSeq = nextBounds.maxSeq;
+  }
+
+  if (sorted) {
+    let rangeStart = -1;
+    let rangeEnd = -1;
+    let compStart = 0;
+    let compMin = projectedAll[0].seqStart;
+    let compMax = projectedAll[0].seqEnd;
+
+    const flushComponent = (compEnd: number) => {
+      if (compMin <= maxSeq && compMax >= minSeq) {
+        if (rangeStart === -1) {
+          rangeStart = compStart;
+          minSeq = compMin;
+        }
+        rangeEnd = compEnd;
+        if (compMax > maxSeq) {
+          maxSeq = compMax;
+        }
+      }
+    };
+
+    for (let i = 1; i < projectedAll.length; i += 1) {
+      const entry = projectedAll[i];
+      if (entry.seqStart <= compMax) {
+        if (entry.seqEnd > compMax) {
+          compMax = entry.seqEnd;
+        }
+      } else {
+        flushComponent(i);
+        compStart = i;
+        compMin = entry.seqStart;
+        compMax = entry.seqEnd;
+      }
+    }
+    flushComponent(projectedAll.length);
+    expandedEntries = rangeStart === -1 ? [] : projectedAll.slice(rangeStart, rangeEnd);
+  } else {
+    expandedEntries = projectedEntries;
+    for (let iteration = 0; iteration < projectedAll.length + 1; iteration += 1) {
+      const overlapping = projectedAll.filter(
+        (entry) => entry.seqStart <= maxSeq && entry.seqEnd >= minSeq,
+      );
+      const nextBounds = computeWindowBounds(overlapping);
+      if (
+        overlapping.length === expandedEntries.length &&
+        nextBounds.minSeq === minSeq &&
+        nextBounds.maxSeq === maxSeq
+      ) {
+        expandedEntries = overlapping;
+        break;
+      }
+      expandedEntries = overlapping;
+      minSeq = nextBounds.minSeq;
+      maxSeq = nextBounds.maxSeq;
+    }
   }
 
   const selectedRows = rows.filter((row) => row.seq >= minSeq && row.seq <= maxSeq);

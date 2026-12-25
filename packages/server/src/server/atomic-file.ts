@@ -137,6 +137,8 @@ export async function writeJsonFileAtomic(
   await writeFileAtomic(filePath, JSON.stringify(value, null, 2), operations);
 }
 
+const JSON_ARRAY_FLUSH_THRESHOLD = 2 * 1024 * 1024;
+
 /** Writes a JSON array without constructing a string the size of the registry. */
 export async function writeJsonArrayFileAtomic(
   filePath: string,
@@ -145,9 +147,9 @@ export async function writeJsonArrayFileAtomic(
   function* chunks(): Iterable<string> {
     let buffered = "[";
     for (let i = 0; i < records.length; i++) {
-      const record = JSON.stringify(records[i], null, 2) ?? "null";
-      buffered += `${i === 0 ? "\n" : ",\n"}  ${record.replaceAll("\n", "\n  ")}`;
-      if (buffered.length >= 64 * 1024) {
+      const record = JSON.stringify(records[i]) ?? "null";
+      buffered += i === 0 ? `\n  ${record}` : `,\n  ${record}`;
+      if (buffered.length >= JSON_ARRAY_FLUSH_THRESHOLD) {
         yield buffered;
         buffered = "";
       }

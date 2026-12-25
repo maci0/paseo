@@ -192,3 +192,93 @@ export function initializeOpenAiSpeechServices(params: {
     dictationSttService,
   };
 }
+
+function computeOpenAiNeeds(
+  providers: RequestedSpeechProviders,
+  existing: SpeechServices,
+  credentials: OpenAiCredentialState,
+): { stt: boolean; tts: boolean; dictation: boolean } {
+  return {
+    stt:
+      !existing.sttService &&
+      providers.voiceStt.enabled !== false &&
+      providers.voiceStt.provider === "openai" &&
+      Boolean(credentials.openaiSttApiKey),
+    tts:
+      !existing.ttsService &&
+      providers.voiceTts.enabled !== false &&
+      providers.voiceTts.provider === "openai" &&
+      Boolean(credentials.openaiTtsApiKey),
+    dictation:
+      !existing.dictationSttService &&
+      providers.dictationStt.enabled !== false &&
+      providers.dictationStt.provider === "openai" &&
+      Boolean(credentials.openaiDictationApiKey),
+  };
+}
+
+export async function initializeOpenAiSpeechServicesAsync(params: {
+  providers: RequestedSpeechProviders;
+  openaiConfig: OpenAiSpeechProviderConfig | undefined;
+  existing: SpeechServices;
+  logger: Logger;
+}): Promise<SpeechServices> {
+  const { providers, openaiConfig, existing, logger } = params;
+  const credentials = resolveOpenAiCredentials(openaiConfig);
+  const needs = computeOpenAiNeeds(providers, existing, credentials);
+  if (!needs.stt && !needs.tts && !needs.dictation) {
+    return { ...existing };
+  }
+
+  const [sttMod, ttsMod] = await Promise.all([
+    needs.stt || needs.dictation ? import("./stt.js") : null,
+    needs.tts ? import("./tts.js") : null,
+  ]);
+  logger.info("OpenAI speech provider initialized");
+
+  const sttService =
+    needs.stt && sttMod
+      ? new sttMod.OpenAISTT(
+          { ...stripApiKey(openaiConfig?.stt), apiKey: credentials.openaiSttApiKey! },
+          logger,
+        )
+      : existing.sttService;
+  const ttsService =
+    needs.tts && ttsMod
+      ? new ttsMod.OpenAITTS(
+          {
+            voice: "alloy",
+            model: DEFAULT_OPENAI_TTS_MODEL,
+            responseFormat: "pcm",
+            ...stripApiKey(openaiConfig?.tts),
+            apiKey: credentials.openaiTtsApiKey!,
+          },
+          logger,
+        )
+      : existing.ttsService;
+  const dictationSttService =
+    needs.dictation && sttMod
+      ? new sttMod.OpenAISTT(
+          {
+            ...stripApiKey(openaiConfig?.dictationStt),
+            apiKey: credentials.openaiDictationApiKey!,
+          },
+          logger,
+        )
+      : existing.dictationSttService;
+
+  return {
+    turnDetectionService: existing.turnDetectionService,
+    sttService,
+    ttsService,
+    dictationSttService,
+  };
+}
+
+function stripApiKey<T extends { apiKey?: string }>(
+  config: T | undefined,
+): Omit<T, "apiKey"> | undefined {
+  if (!config) return undefined;
+  const { apiKey: _apiKey, ...rest } = config;
+  return rest;
+}

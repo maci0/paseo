@@ -8,7 +8,8 @@ export class MermaidRuntimeRequestDriver {
   private readyState = false;
   private renderedOnce = false;
   private inFlight: MermaidRenderRequest | null = null;
-  private queued: MermaidRenderRequest[] = [];
+  private queued: Array<MermaidRenderRequest | undefined> = [];
+  private queueHead = 0;
 
   update(request: MermaidRenderRequest | null): MermaidRenderRequest | null {
     if (!request || this.hasRevision(request.revision)) {
@@ -16,7 +17,8 @@ export class MermaidRuntimeRequestDriver {
     }
     if (this.renderedOnce) {
       this.queued = [request];
-    } else {
+      this.queueHead = 0;
+    } else if (this.queueHead < this.queued.length) {
       const lastIndex = this.queued.length - 1;
       const last = this.queued[lastIndex];
       if (last && !isCompletedLineCandidate(last.source)) {
@@ -24,6 +26,8 @@ export class MermaidRuntimeRequestDriver {
       } else {
         this.queued.push(request);
       }
+    } else {
+      this.queued.push(request);
     }
     return this.takeNext();
   }
@@ -40,24 +44,41 @@ export class MermaidRuntimeRequestDriver {
     this.inFlight = null;
     if (rendered) {
       this.renderedOnce = true;
-      const latest = this.queued.at(-1);
+      const latest =
+        this.queueHead < this.queued.length ? this.queued[this.queued.length - 1] : undefined;
       this.queued = latest ? [latest] : [];
+      this.queueHead = 0;
     }
     return this.takeNext();
   }
 
   private hasRevision(revision: number): boolean {
-    return (
-      this.inFlight?.revision === revision ||
-      this.queued.some((request) => request.revision === revision)
-    );
+    if (this.inFlight?.revision === revision) {
+      return true;
+    }
+    for (let index = this.queueHead; index < this.queued.length; index += 1) {
+      if (this.queued[index]?.revision === revision) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private takeNext(): MermaidRenderRequest | null {
-    if (!this.readyState || this.inFlight || this.queued.length === 0) {
+    if (!this.readyState || this.inFlight || this.queueHead >= this.queued.length) {
       return null;
     }
-    this.inFlight = this.queued.shift() ?? null;
+    const next = this.queued[this.queueHead] ?? null;
+    this.queued[this.queueHead] = undefined;
+    this.queueHead += 1;
+    if (this.queueHead === this.queued.length) {
+      this.queued.length = 0;
+      this.queueHead = 0;
+    } else if (this.queueHead >= 64 && this.queueHead * 2 >= this.queued.length) {
+      this.queued = this.queued.slice(this.queueHead);
+      this.queueHead = 0;
+    }
+    this.inFlight = next;
     return this.inFlight;
   }
 }

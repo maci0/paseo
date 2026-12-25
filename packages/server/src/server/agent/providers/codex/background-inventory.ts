@@ -21,6 +21,54 @@ interface ReadInventoriesInput {
   foreground: ReadonlyMap<string, ForegroundCommands>;
 }
 
+const TerminateResultSchema = z.object({ terminated: z.boolean() });
+const BackgroundTerminalsPageSchema = z.object({
+  data: z.array(
+    z.object({ itemId: z.string().optional(), processId: z.string(), command: z.string() }),
+  ),
+  nextCursor: z.string().nullable(),
+});
+const INVENTORY_CONCURRENCY = 8;
+
+type BackgroundTerminalsPage = z.infer<typeof BackgroundTerminalsPageSchema>;
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function parseTerminateResult(value: unknown): { terminated: boolean } {
+  if (isPlainRecord(value) && typeof value.terminated === "boolean") {
+    return { terminated: value.terminated };
+  }
+  return TerminateResultSchema.parse(value);
+}
+
+function parseBackgroundTerminalsPage(value: unknown): BackgroundTerminalsPage {
+  if (
+    isPlainRecord(value) &&
+    Array.isArray(value.data) &&
+    (value.nextCursor === null || typeof value.nextCursor === "string")
+  ) {
+    let valid = true;
+    for (let i = 0; i < value.data.length; i += 1) {
+      const row = value.data[i];
+      if (
+        !isPlainRecord(row) ||
+        (row.itemId !== undefined && typeof row.itemId !== "string") ||
+        typeof row.processId !== "string" ||
+        typeof row.command !== "string"
+      ) {
+        valid = false;
+        break;
+      }
+    }
+    if (valid) {
+      return value as BackgroundTerminalsPage;
+    }
+  }
+  return BackgroundTerminalsPageSchema.parse(value);
+}
+
 export class CodexBackgroundInventory {
   private generation = 0;
   private client: Client | null = null;
@@ -42,15 +90,13 @@ export class CodexBackgroundInventory {
     const generation = this.generation;
     if (!client || !origin || !this.current?.items?.some((item) => item.id === id))
       throw new Error("Background terminal is no longer available");
-    const result = z
-      .object({ terminated: z.boolean() })
-      .parse(
-        await client.request(
-          "thread/backgroundTerminals/terminate",
-          { threadId: origin.threadId, processId: origin.processId },
-          10000,
-        ),
-      );
+    const result = parseTerminateResult(
+      await client.request(
+        "thread/backgroundTerminals/terminate",
+        { threadId: origin.threadId, processId: origin.processId },
+        10000,
+      ),
+    );
     if (generation !== this.generation) throw new Error("Background terminal connection changed");
     if (!result.terminated) throw new Error("Background terminal was not terminated");
     await this.waitUntilAbsent(id, generation);
@@ -188,48 +234,71 @@ export class CodexBackgroundInventory {
 }
 
 async function readInventories({ client, threads, foreground }: ReadInventoriesInput) {
+  const perThread: Array<
+    Array<{
+      id: string;
+      threadId: string;
+      processId: string;
+      command: string;
+    }>
+  > = Array.from({ length: threads.length });
+  const activeThreads = new Set<string>();
+  let nextIndex = 0;
+  const workerCount = Math.min(INVENTORY_CONCURRENCY, threads.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIndex < threads.length) {
+        const index = nextIndex++;
+        const threadId = threads[index]!;
+        const threadItems: (typeof perThread)[number] = [];
+        let cursor: string | null = null;
+        do {
+          const page = parseBackgroundTerminalsPage(
+            await client.request(
+              "thread/backgroundTerminals/list",
+              { threadId, ...(cursor ? { cursor } : {}) },
+              10_000,
+            ),
+          );
+          for (let i = 0; i < page.data.length; i += 1) {
+            const row = page.data[i]!;
+            activeThreads.add(threadId);
+            // Codex registers processes before the initial tool call returns. Only commands
+            // surviving their owning turn belong in the background-work presentation.
+            const turn = foreground.get(threadId);
+            if (
+              turn &&
+              ((row.itemId && turn.items.has(row.itemId)) || turn.processes.has(row.processId))
+            )
+              continue;
+            threadItems.push({
+              id: `${threadId}\0${row.processId}`,
+              threadId,
+              processId: row.processId,
+              command: row.command,
+            });
+          }
+          cursor = page.nextCursor;
+        } while (cursor);
+        perThread[index] = threadItems;
+      }
+    }),
+  );
   const items: NonNullable<InventoryEvent["items"]> = [];
   const origins = new Map<string, { threadId: string; processId: string }>();
-  const activeThreads = new Set<string>();
-  for (const threadId of threads) {
-    let cursor: string | null = null;
-    do {
-      const page = z
-        .object({
-          data: z.array(
-            z.object({ itemId: z.string().optional(), processId: z.string(), command: z.string() }),
-          ),
-          nextCursor: z.string().nullable(),
-        })
-        .parse(
-          await client.request(
-            "thread/backgroundTerminals/list",
-            { threadId, ...(cursor ? { cursor } : {}) },
-            10_000,
-          ),
-        );
-      for (const row of page.data) {
-        activeThreads.add(threadId);
-        // Codex registers processes before the initial tool call returns. Only commands
-        // surviving their owning turn belong in the background-work presentation.
-        const turn = foreground.get(threadId);
-        if (
-          turn &&
-          ((row.itemId && turn.items.has(row.itemId)) || turn.processes.has(row.processId))
-        )
-          continue;
-        const id = JSON.stringify([threadId, row.processId]);
-        origins.set(id, { threadId, processId: row.processId });
-        items.push({
-          id,
-          kind: "shell",
-          canStop: true,
-          description: null,
-          ...(row.command ? { command: row.command } : {}),
-        });
-      }
-      cursor = page.nextCursor;
-    } while (cursor);
+  for (let t = 0; t < perThread.length; t += 1) {
+    const threadItems = perThread[t]!;
+    for (let i = 0; i < threadItems.length; i += 1) {
+      const entry = threadItems[i]!;
+      origins.set(entry.id, { threadId: entry.threadId, processId: entry.processId });
+      items.push({
+        id: entry.id,
+        kind: "shell",
+        canStop: true,
+        description: null,
+        ...(entry.command ? { command: entry.command } : {}),
+      });
+    }
   }
   return { items, origins, activeThreads };
 }

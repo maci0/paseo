@@ -10,6 +10,7 @@ interface Patch {
 // Acquire one bounded page lazily. Highlighting and delivery remain per file.
 export class Patches {
   private files: ListedFile[];
+  private fileIndexByRef = new Map<ListedFile, number>();
   private pending = new Map<string, Promise<Map<string, Patch>>>();
   constructor(
     private args: string[],
@@ -17,17 +18,25 @@ export class Patches {
     files: ListedFile[],
   ) {
     this.files = files;
+    this.rebuildIndex();
+  }
+  private rebuildIndex(): void {
+    this.fileIndexByRef.clear();
+    for (let i = 0; i < this.files.length; i += 1) {
+      this.fileIndexByRef.set(this.files[i]!, i);
+    }
   }
   select(paths: ReadonlySet<string>): void {
     this.files = this.files.filter(
       (file) => paths.has(file.entry.path) && file.source.kind === "tracked" && file.entry.body,
     );
+    this.rebuildIndex();
   }
   async read(file: ListedFile, maxBytes: number): Promise<Patch> {
     const existing = this.pending.get(file.entry.path);
     if (existing) return (await existing).get(file.entry.path) ?? { stdout: "", truncated: false };
     const renamed = file.entry.oldPath !== null;
-    const index = this.files.indexOf(file);
+    const index = this.fileIndexByRef.get(file) ?? -1;
     const page: ListedFile[] = [file];
     if (!renamed && index >= 0 && file.source.kind === "tracked" && file.entry.body) {
       for (let next = index + 1; next < this.files.length && page.length < 64; next++) {
@@ -67,10 +76,13 @@ export class Patches {
     if (files.length === 1) return new Map([[files[0].entry.path, result]]);
     if (result.truncated) {
       const middle = Math.ceil(files.length / 2);
-      return new Map([
-        ...(await this.load(files.slice(0, middle), maxBytes)),
-        ...(await this.load(files.slice(middle), maxBytes)),
+      const [left, right] = await Promise.all([
+        this.load(files.slice(0, middle), maxBytes),
+        this.load(files.slice(middle), maxBytes),
       ]);
+      const merged = new Map(left);
+      for (const [key, value] of right) merged.set(key, value);
+      return merged;
     }
     return splitGitPatchSections(result.stdout, maxBytes);
   }

@@ -17,6 +17,9 @@ export type TerminalStreamEvent = { terminalId: string; subscriptionId: string }
   | { type: "replay"; replay: TerminalReplayEvent }
 );
 
+const REPLAY_BEGIN_EVENT: TerminalReplayEvent = { type: "begin" };
+const REPLAY_END_EVENT: TerminalReplayEvent = { type: "end" };
+
 export class TerminalStreamRouter {
   private readonly slots = new Map<
     number,
@@ -60,24 +63,38 @@ export class TerminalStreamRouter {
   handleFrame(frame: TerminalStreamFrame): void {
     const registrations = this.slots.get(frame.slot);
     if (!registrations) return;
+    const opcode = frame.opcode;
     for (const registration of registrations) {
-      const identity = {
-        subscriptionId: registration.subscriptionId,
-        terminalId: registration.terminalId,
-      };
-      let event: TerminalStreamEvent;
-      if (frame.opcode === TerminalStreamOpcode.Output)
-        event = { ...identity, type: "output", data: frame.payload };
-      else if (frame.opcode === TerminalStreamOpcode.Restore) {
+      const subscriptionId = registration.subscriptionId;
+      const terminalId = registration.terminalId;
+      if (opcode === TerminalStreamOpcode.Output) {
+        this.deliver(registration.receive, {
+          subscriptionId,
+          terminalId,
+          type: "output",
+          data: frame.payload,
+        });
+      } else if (opcode === TerminalStreamOpcode.Restore) {
         // COMPAT(terminalSingleRestore): added after v0.14.0; remove when ANSI host floor supports chunked replay after 2027-04-30.
-        for (const replay of [
-          { type: "begin" },
-          { type: "data", data: frame.payload },
-          { type: "end" },
-        ] as TerminalReplayEvent[])
-          this.deliver(registration.receive, { ...identity, type: "replay", replay });
-        continue;
-      } else if (frame.opcode === TerminalStreamOpcode.ReplayBegin) {
+        this.deliver(registration.receive, {
+          subscriptionId,
+          terminalId,
+          type: "replay",
+          replay: REPLAY_BEGIN_EVENT,
+        });
+        this.deliver(registration.receive, {
+          subscriptionId,
+          terminalId,
+          type: "replay",
+          replay: { type: "data", data: frame.payload },
+        });
+        this.deliver(registration.receive, {
+          subscriptionId,
+          terminalId,
+          type: "replay",
+          replay: REPLAY_END_EVENT,
+        });
+      } else if (opcode === TerminalStreamOpcode.ReplayBegin) {
         let raw: unknown;
         try {
           raw = JSON.parse(UTF8_DECODER.decode(frame.payload));
@@ -86,13 +103,29 @@ export class TerminalStreamRouter {
         }
         const metadata = parseTerminalReplayMetadata(raw);
         if (!metadata) return;
-        event = { ...identity, type: "replay", replay: { type: "begin", ...metadata } };
-      } else if (frame.opcode === TerminalStreamOpcode.ReplayData)
-        event = { ...identity, type: "replay", replay: { type: "data", data: frame.payload } };
-      else if (frame.opcode === TerminalStreamOpcode.ReplayEnd)
-        event = { ...identity, type: "replay", replay: { type: "end" } };
-      else return;
-      this.deliver(registration.receive, event);
+        this.deliver(registration.receive, {
+          subscriptionId,
+          terminalId,
+          type: "replay",
+          replay: { type: "begin", ...metadata },
+        });
+      } else if (opcode === TerminalStreamOpcode.ReplayData) {
+        this.deliver(registration.receive, {
+          subscriptionId,
+          terminalId,
+          type: "replay",
+          replay: { type: "data", data: frame.payload },
+        });
+      } else if (opcode === TerminalStreamOpcode.ReplayEnd) {
+        this.deliver(registration.receive, {
+          subscriptionId,
+          terminalId,
+          type: "replay",
+          replay: REPLAY_END_EVENT,
+        });
+      } else {
+        return;
+      }
     }
   }
 

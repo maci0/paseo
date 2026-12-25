@@ -77,7 +77,8 @@ interface InFlightHostFileRead {
 
 interface HostQueueState {
   active: number;
-  queue: Array<() => void>;
+  queue: Array<(() => void) | undefined>;
+  head: number;
 }
 
 const DEFAULT_MAX_CONCURRENT_READS_PER_HOST = 2;
@@ -151,7 +152,7 @@ export function createWorkspaceImageReadCoordinator(options?: {
   function runWithHostConcurrency<T>(hostKey: string, task: () => Promise<T>): Promise<T> {
     let state = hostQueues.get(hostKey);
     if (!state) {
-      state = { active: 0, queue: [] };
+      state = { active: 0, queue: [], head: 0 };
       hostQueues.set(hostKey, state);
     }
     const hostState = state;
@@ -163,7 +164,19 @@ export function createWorkspaceImageReadCoordinator(options?: {
 
     const runInReservedSlot = (work: () => Promise<T>): Promise<T> =>
       work().finally(() => {
-        const next = hostState.queue.shift();
+        let next: (() => void) | undefined;
+        if (hostState.head < hostState.queue.length) {
+          next = hostState.queue[hostState.head];
+          hostState.queue[hostState.head] = undefined;
+          hostState.head += 1;
+          if (hostState.head === hostState.queue.length) {
+            hostState.queue.length = 0;
+            hostState.head = 0;
+          } else if (hostState.head >= 64 && hostState.head * 2 >= hostState.queue.length) {
+            hostState.queue = hostState.queue.slice(hostState.head);
+            hostState.head = 0;
+          }
+        }
         if (next) {
           // Keep the slot reserved across yieldTurn so arrivals cannot exceed maxConcurrent.
           void scheduleNext(next);

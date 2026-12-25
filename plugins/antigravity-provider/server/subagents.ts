@@ -87,6 +87,7 @@ interface TranscriptOwnerState {
   transcriptPath: string;
   reader: JsonlFileReader;
   pendingToolCalls: PendingTranscriptToolCall[];
+  pendingToolCallHead: number;
   fallbackStepIndex: number;
   depth: number;
 }
@@ -176,12 +177,39 @@ function isOpenChild(child: ChildState): boolean {
   return child.lifecycle.phase === "idle" || child.lifecycle.phase === "running";
 }
 
+function hasPendingToolCalls(owner: TranscriptOwnerState): boolean {
+  return owner.pendingToolCallHead < owner.pendingToolCalls.length;
+}
+
+function clearPendingToolCalls(owner: TranscriptOwnerState): void {
+  owner.pendingToolCalls.length = 0;
+  owner.pendingToolCallHead = 0;
+}
+
+function shiftPendingToolCall(owner: TranscriptOwnerState): PendingTranscriptToolCall | undefined {
+  if (owner.pendingToolCallHead >= owner.pendingToolCalls.length) {
+    return undefined;
+  }
+  const pending = owner.pendingToolCalls[owner.pendingToolCallHead++];
+  if (owner.pendingToolCallHead >= owner.pendingToolCalls.length) {
+    owner.pendingToolCalls.length = 0;
+    owner.pendingToolCallHead = 0;
+  } else if (
+    owner.pendingToolCallHead >= 64 &&
+    owner.pendingToolCallHead * 2 >= owner.pendingToolCalls.length
+  ) {
+    owner.pendingToolCalls.splice(0, owner.pendingToolCallHead);
+    owner.pendingToolCallHead = 0;
+  }
+  return pending;
+}
+
 function isTurnSettled(child: ChildState): boolean {
   return (
     child.lifecycle.phase === "running" &&
     child.lifecycle.sawPlannerResponse &&
     !child.lifecycle.lastPlannerHadToolCalls &&
-    child.pendingToolCalls.length === 0
+    !hasPendingToolCalls(child)
   );
 }
 
@@ -211,6 +239,7 @@ class AntigravitySubagentObserver implements AcpSessionObserver {
       transcriptPath: rootTranscriptPath,
       reader: new JsonlFileReader(rootTranscriptPath),
       pendingToolCalls: [],
+      pendingToolCallHead: 0,
       fallbackStepIndex: 0,
       depth: 0,
     };
@@ -622,12 +651,12 @@ class AntigravitySubagentObserver implements AcpSessionObserver {
   private finishReplayTurns(): void {
     for (const child of this.children.values()) {
       if (!isOpenChild(child)) continue;
-      if (child.pendingToolCalls.length > 0) {
+      if (hasPendingToolCalls(child)) {
         // A transcript can end between a planner tool call and its GENERIC result (for example
         // an interrupted CLI run). Replay does not poll again once the child stops running, so
         // settle admitted rows before closing the turn.
         this.cancelPendingToolCalls(child);
-        child.pendingToolCalls.length = 0;
+        clearPendingToolCalls(child);
       }
       if (child.lifecycle.phase === "running") {
         this.finishChildTurn(
@@ -731,7 +760,7 @@ class AntigravitySubagentObserver implements AcpSessionObserver {
     ) {
       return;
     }
-    if (target.pendingToolCalls.length > 0) return;
+    if (hasPendingToolCalls(target)) return;
     this.finishChildTurn(
       target,
       plannerTerminalState(target.lifecycle.lastPlannerStatus),
@@ -831,7 +860,8 @@ class AntigravitySubagentObserver implements AcpSessionObserver {
   /** Flushes trailing running calls from an earlier planner step that produced no GENERIC line. */
   private flushTrailingToolCalls({ owner, childOwner, timestamp, emit }: StepContext): void {
     if (childOwner && emit) {
-      for (const pending of owner.pendingToolCalls) {
+      for (let i = owner.pendingToolCallHead; i < owner.pendingToolCalls.length; i += 1) {
+        const pending = owner.pendingToolCalls[i]!;
         if (!pending.emittedRunning) continue;
         this.emitChildItem(
           childOwner,
@@ -845,7 +875,7 @@ class AntigravitySubagentObserver implements AcpSessionObserver {
         );
       }
     }
-    owner.pendingToolCalls.length = 0;
+    clearPendingToolCalls(owner);
   }
 
   private recordPlannerState(ctx: StepContext, hadToolCalls: boolean): void {
@@ -917,7 +947,7 @@ class AntigravitySubagentObserver implements AcpSessionObserver {
 
   private async processGenericStep(ctx: StepContext): Promise<void> {
     const { owner, childOwner, step, stepStatus, timestamp, emit } = ctx;
-    const pending = owner.pendingToolCalls.shift();
+    const pending = shiftPendingToolCall(owner);
     const rawContent = typeof step.content === "string" ? stripTimestampHeaders(step.content) : "";
     const outputText = rawContent.trim().length > 0 ? rawContent : undefined;
 
@@ -1148,6 +1178,7 @@ class AntigravitySubagentObserver implements AcpSessionObserver {
       transcriptPath,
       reader: new JsonlFileReader(transcriptPath),
       pendingToolCalls: [],
+      pendingToolCallHead: 0,
       fallbackStepIndex: 0,
       depth: owner.depth + 1,
       lifecycle: { phase: "hidden" },
@@ -1281,7 +1312,7 @@ class AntigravitySubagentObserver implements AcpSessionObserver {
       this.cancelPendingToolCalls(child);
       this.emitEvent({ type: "session.closed", sessionId: child.id }, options);
     }
-    child.pendingToolCalls.length = 0;
+    clearPendingToolCalls(child);
     child.lifecycle = { phase: "closed" };
   }
 
@@ -1293,7 +1324,8 @@ class AntigravitySubagentObserver implements AcpSessionObserver {
 
   /** Closed children are never polled again, so their running rows need a terminal state here. */
   private cancelPendingToolCalls(child: ChildState): void {
-    for (const pending of child.pendingToolCalls) {
+    for (let i = child.pendingToolCallHead; i < child.pendingToolCalls.length; i += 1) {
+      const pending = child.pendingToolCalls[i]!;
       if (!pending.emittedRunning) continue;
       // Teardown sets `closed` before this runs on shutdown, so use the close-safe path; it still
       // enforces the emitted-item and payload budgets.

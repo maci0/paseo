@@ -779,6 +779,16 @@ function isGiteaRunAwaitingApproval(run: z.infer<typeof GiteaActionRunMetadataSc
 function deriveGiteaActionRequiredRunIds(runs: unknown[], sha: string): Set<number> {
   const runIds = new Set<number>();
   for (const raw of runs) {
+    if (typeof raw !== "object" || raw === null) continue;
+    const candidate = raw as { head_sha?: unknown; commit_sha?: unknown; id?: unknown };
+    if (typeof candidate.id !== "number") continue;
+    let runSha: string | undefined;
+    if (typeof candidate.head_sha === "string") {
+      runSha = candidate.head_sha;
+    } else if (typeof candidate.commit_sha === "string") {
+      runSha = candidate.commit_sha;
+    }
+    if (runSha !== sha) continue;
     const parsed = GiteaActionRunMetadataSchema.safeParse(raw);
     if (!parsed.success) continue;
     const run = parsed.data;
@@ -807,27 +817,31 @@ function combineGiteaChecks(
   actionTasks: GiteaActionTask[],
   actionRequiredRunIds: ReadonlySet<number> = new Set(),
 ): PullRequestCheck[] {
-  const nativeOrigins = new Set(
-    actionTasks
-      .map((task) => getUrlOrigin(task.url))
-      .filter((origin): origin is string => !!origin),
-  );
+  const nativeOrigins = new Set<string>();
   // Shadow target_urls and task urls both embed run.ID (run.Link() upstream);
   // run_number is the unrelated per-repo run.Index, so only URL-derived ids can
   // match here.
-  const nativeRunIds = new Set(
-    actionTasks
-      .map((task) => getGiteaActionRunIdFromUrl(task.url))
-      .filter((runId): runId is number => runId !== null),
-  );
-  const checks = commitStatuses
-    .filter((status) => !isGiteaActionShadowStatus(status, nativeOrigins, nativeRunIds))
-    .map((status) => toGiteaPullRequestCheck(status, actionRequiredRunIds));
+  const nativeRunIds = new Set<number>();
   const seenTaskIds = new Set<number>();
+  const taskChecks: PullRequestCheck[] = [];
   for (const task of actionTasks) {
-    if (seenTaskIds.has(task.id)) continue;
-    checks.push(toGiteaActionTaskCheck(task));
-    seenTaskIds.add(task.id);
+    const origin = getUrlOrigin(task.url);
+    if (origin) nativeOrigins.add(origin);
+    const runId = getGiteaActionRunIdFromUrl(task.url);
+    if (runId !== null) nativeRunIds.add(runId);
+    if (!seenTaskIds.has(task.id)) {
+      seenTaskIds.add(task.id);
+      taskChecks.push(toGiteaActionTaskCheck(task));
+    }
+  }
+  const checks: PullRequestCheck[] = [];
+  for (const status of commitStatuses) {
+    if (!isGiteaActionShadowStatus(status, nativeOrigins, nativeRunIds)) {
+      checks.push(toGiteaPullRequestCheck(status, actionRequiredRunIds));
+    }
+  }
+  for (const check of taskChecks) {
+    checks.push(check);
   }
   return checks;
 }

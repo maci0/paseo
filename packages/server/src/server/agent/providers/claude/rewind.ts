@@ -1,13 +1,17 @@
 import { createReadStream } from "node:fs";
-import { appendFile, readFile } from "node:fs/promises";
+import { appendFile } from "node:fs/promises";
 import path from "node:path";
 import { createInterface } from "node:readline";
-import {
-  forkSession as claudeForkSession,
-  type Query,
-  type SessionStore,
-  type SessionStoreEntry,
-} from "@anthropic-ai/claude-agent-sdk";
+import type { Query, SessionStore, SessionStoreEntry } from "@anthropic-ai/claude-agent-sdk";
+
+type ClaudeAgentSdkModule = typeof import("@anthropic-ai/claude-agent-sdk");
+
+let cachedSdkPromise: Promise<ClaudeAgentSdkModule> | null = null;
+
+function loadClaudeSdk(): Promise<ClaudeAgentSdkModule> {
+  cachedSdkPromise ??= import("@anthropic-ai/claude-agent-sdk");
+  return cachedSdkPromise;
+}
 
 export interface ClaudeRewindSdk {
   forkSession(
@@ -20,47 +24,51 @@ export interface ClaudeRewindSdk {
 // provider can point Claude Code at another one. Forking through a store rooted at the
 // transcript's folder reads the session where Claude Code wrote it and writes the fork beside it.
 export const realClaudeRewindSdk: ClaudeRewindSdk = {
-  forkSession: (sessionId, options) =>
-    claudeForkSession(sessionId, {
+  forkSession: async (sessionId, options) => {
+    const { forkSession: claudeForkSession } = await loadClaudeSdk();
+    return claudeForkSession(sessionId, {
       upToMessageId: options.upToMessageId,
       sessionStore: projectFolderSessionStore(path.dirname(options.transcriptPath)),
-    }),
+    });
+  },
 };
 
 function projectFolderSessionStore(projectFolder: string): SessionStore {
   const transcriptPath = (sessionId: string) => path.join(projectFolder, `${sessionId}.jsonl`);
   return {
     async load({ sessionId }) {
-      let text: string;
+      const entries: SessionStoreEntry[] = [];
+      const input = createReadStream(transcriptPath(sessionId), { encoding: "utf8" });
+      const lines = createInterface({
+        input,
+        crlfDelay: Infinity,
+      });
       try {
-        text = await readFile(transcriptPath(sessionId), "utf8");
+        for await (const line of lines) {
+          if (!line.trim()) continue;
+          let parsed: unknown;
+          try {
+            parsed = JSON.parse(line);
+          } catch {
+            // Skip a line that is not JSON, as the SDK's own transcript reader does.
+            continue;
+          }
+          if (isSessionStoreEntry(parsed)) entries.push(parsed);
+        }
+        return entries;
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
         throw error;
+      } finally {
+        lines.close();
+        input.destroy();
       }
-      return parseTranscriptEntries(text);
     },
     async append({ sessionId }, entries) {
       const lines = entries.map((entry) => `${JSON.stringify(entry)}\n`).join("");
       await appendFile(transcriptPath(sessionId), lines, "utf8");
     },
   };
-}
-
-function parseTranscriptEntries(text: string): SessionStoreEntry[] {
-  const entries: SessionStoreEntry[] = [];
-  for (const line of text.split("\n")) {
-    if (!line.trim()) continue;
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(line);
-    } catch {
-      // Skip a line that is not JSON, as the SDK's own transcript reader does.
-      continue;
-    }
-    if (isSessionStoreEntry(parsed)) entries.push(parsed);
-  }
-  return entries;
 }
 
 function isSessionStoreEntry(value: unknown): value is SessionStoreEntry {

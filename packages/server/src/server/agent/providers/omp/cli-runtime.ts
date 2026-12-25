@@ -34,7 +34,6 @@ import {
   OmpModelSchema,
   OmpModelsResultSchema,
   OmpPromptAckSchema,
-  OmpRpcCommandSchema,
   parseOmpRuntimeEvent,
   OmpSessionStateSchema,
   OmpSessionStatsSchema,
@@ -55,6 +54,72 @@ import {
 
 const DEFAULT_OMP_COMMAND: [string, ...string[]] = [process.env.OMP_COMMAND ?? "omp"];
 const DEFAULT_COMMANDS_RPC_NAME = "get_available_commands";
+const OmpFastModeResultSchema = z.object({ enabled: z.boolean(), active: z.boolean() });
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function parseFastModeResult(value: unknown): { enabled: boolean; active: boolean } {
+  if (isRecord(value) && typeof value.enabled === "boolean" && typeof value.active === "boolean") {
+    return { enabled: value.enabled, active: value.active };
+  }
+  return OmpFastModeResultSchema.parse(value);
+}
+
+function parsePromptAck(value: unknown): Omit<OmpPromptAck, "requestId"> {
+  if (value === undefined || value === null) {
+    return {};
+  }
+  if (isRecord(value)) {
+    const disposition = value.disposition;
+    const agentInvoked = value.agentInvoked;
+    const validDisposition =
+      disposition === undefined ||
+      disposition === "handled" ||
+      disposition === "started" ||
+      disposition === "queued";
+    const validAgentInvoked = agentInvoked === undefined || typeof agentInvoked === "boolean";
+    if (validDisposition && validAgentInvoked) {
+      return value as Omit<OmpPromptAck, "requestId">;
+    }
+  }
+  return OmpPromptAckSchema.parse(value) ?? {};
+}
+
+function isNonNegInt(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0;
+}
+
+function parseSessionState(value: unknown): OmpSessionState {
+  if (
+    isRecord(value) &&
+    typeof value.isStreaming === "boolean" &&
+    typeof value.isCompacting === "boolean" &&
+    typeof value.sessionId === "string" &&
+    isNonNegInt(value.messageCount) &&
+    isNonNegInt(value.queuedMessageCount) &&
+    value.model === undefined &&
+    value.thinkingLevel === undefined &&
+    value.contextUsage === undefined
+  ) {
+    return value as OmpSessionState;
+  }
+  return OmpSessionStateSchema.parse(value);
+}
+
+function parseEventFilterResult(value: unknown): OmpEventFilterResult {
+  const input = value ?? {};
+  if (
+    isRecord(input) &&
+    input.supported === undefined &&
+    input.dropped === undefined &&
+    input.applied === undefined
+  ) {
+    return input as OmpEventFilterResult;
+  }
+  return OmpEventFilterResultSchema.parse(input);
+}
 
 export interface OmpCliRuntimeOptions {
   logger: Logger;
@@ -197,7 +262,7 @@ class OmpCliRuntimeSession implements OmpRuntimeSession {
       ...(images?.length ? { images } : {}),
       ...(streamingBehavior ? { streamingBehavior: streamingBehavior } : {}),
     });
-    const ack = OmpPromptAckSchema.parse(await promise) ?? {};
+    const ack = parsePromptAck(await promise);
     return { requestId, ...ack };
   }
 
@@ -220,12 +285,11 @@ class OmpCliRuntimeSession implements OmpRuntimeSession {
   }
 
   async getState(): Promise<OmpSessionState> {
-    return OmpSessionStateSchema.parse(await this.request({ type: "get_state" }));
+    return parseSessionState(await this.request({ type: "get_state" }));
   }
 
   async setFastMode(enabled: boolean): Promise<{ enabled: boolean; active: boolean }> {
-    const result = await this.request({ type: "set_fast_mode", enabled });
-    return z.object({ enabled: z.boolean(), active: z.boolean() }).parse(result);
+    return parseFastModeResult(await this.request({ type: "set_fast_mode", enabled }));
   }
 
   async getMessages(): Promise<OmpAgentMessage[]> {
@@ -261,7 +325,7 @@ class OmpCliRuntimeSession implements OmpRuntimeSession {
     }
     if (stats?.tokens == null && stats?.cost == null && stats?.contextUsage == null) {
       try {
-        const state = OmpSessionStateSchema.parse(await this.request({ type: "get_state" }));
+        const state = parseSessionState(await this.request({ type: "get_state" }));
         const ctx = state.contextUsage;
         if (ctx) {
           return {
@@ -288,9 +352,7 @@ class OmpCliRuntimeSession implements OmpRuntimeSession {
   }
 
   async setEventFilter(filter: OmpEventFilter): Promise<OmpEventFilterResult> {
-    return OmpEventFilterResultSchema.parse(
-      (await this.request({ type: "set_event_filter", ...filter })) ?? {},
-    );
+    return parseEventFilterResult(await this.request({ type: "set_event_filter", ...filter }));
   }
 
   async setHostTools(tools: OmpRpcHostToolDefinition[]): Promise<string[]> {
@@ -358,11 +420,11 @@ class OmpCliRuntimeSession implements OmpRuntimeSession {
   }
 
   private request(command: OmpRpcCommand, timeoutMs?: number | null): Promise<unknown> {
-    return this.process.request(OmpRpcCommandSchema.parse(command), timeoutMs);
+    return this.process.request(command, timeoutMs);
   }
 
   private requestStopWork(command: OmpRpcCommand, canRetire?: () => boolean): Promise<void> {
-    return this.process.requestStopWork(OmpRpcCommandSchema.parse(command), { canRetire });
+    return this.process.requestStopWork(command, { canRetire });
   }
 
   private emit(event: OmpRuntimeEvent): void {

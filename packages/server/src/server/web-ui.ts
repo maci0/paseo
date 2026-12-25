@@ -315,6 +315,30 @@ function serveStaticFile(res: Response, filePath: string): void {
   stream.pipe(res);
 }
 
+interface CachedIndexHtml {
+  mtimeMs: number;
+  size: number;
+  html: string;
+}
+
+const indexHtmlCache = new Map<string, CachedIndexHtml>();
+
+const bunGzipSync: ((input: Uint8Array) => Uint8Array) | null = (() => {
+  const runtime = (globalThis as { Bun?: { gzipSync?: (input: Uint8Array) => Uint8Array } }).Bun;
+  return typeof runtime?.gzipSync === "function" ? runtime.gzipSync.bind(runtime) : null;
+})();
+
+function readIndexHtmlCached(filePath: string): string {
+  const stats = statSync(filePath);
+  const cached = indexHtmlCache.get(filePath);
+  if (cached && cached.mtimeMs === stats.mtimeMs && cached.size === stats.size) {
+    return cached.html;
+  }
+  const html = readFileSync(filePath, "utf-8");
+  indexHtmlCache.set(filePath, { mtimeMs: stats.mtimeMs, size: stats.size, html });
+  return html;
+}
+
 function sendIndexHtml(
   res: Response,
   filePath: string,
@@ -323,7 +347,7 @@ function sendIndexHtml(
   contentEncoding: string | null,
 ): void {
   try {
-    const html = readFileSync(filePath, "utf-8");
+    const html = readIndexHtmlCached(filePath);
     const injected = injectConnectionHint(html, req, label);
     // The hint is per-request, so the precompressed bytes on disk cannot be
     // reused. Compress the injected body instead of sending it identity:
@@ -333,8 +357,15 @@ function sendIndexHtml(
     if (contentEncoding === "br" || contentEncoding === "gzip") {
       const encoding = contentEncoding === "br" ? "br" : "gzip";
       res.setHeader("Content-Encoding", encoding);
+      const raw = Buffer.from(injected, "utf-8");
+      if (encoding === "gzip" && bunGzipSync) {
+        const body = bunGzipSync(raw);
+        res.setHeader("Content-Length", String(body.byteLength));
+        res.status(200).send(Buffer.from(body.buffer, body.byteOffset, body.byteLength));
+        return;
+      }
       const compress = contentEncoding === "br" ? brotliCompress : gzip;
-      compress(Buffer.from(injected, "utf-8"), (error, body) => {
+      compress(raw, (error, body) => {
         if (error) {
           res.status(200).send(injected);
           return;

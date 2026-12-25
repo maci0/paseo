@@ -160,20 +160,27 @@ function toPreferences(
   const preferences: SidebarNavPreference[] = [];
   const seenPrevious = new Set<string>();
 
+  let remainingHead = 0;
+
   for (const preference of previous) {
     if (seenPrevious.has(preference.key)) continue;
     seenPrevious.add(preference.key);
 
     if (availableKeys.has(preference.key)) {
-      const next = remaining.shift();
-      if (next) preferences.push(next);
+      const next = remaining[remainingHead];
+      if (next) {
+        remainingHead += 1;
+        preferences.push(next);
+      }
       continue;
     }
 
     preferences.push({ key: preference.key, visible: preference.visible });
   }
 
-  preferences.push(...remaining);
+  for (let index = remainingHead; index < remaining.length; index += 1) {
+    preferences.push(remaining[index]!);
+  }
   return preferences;
 }
 

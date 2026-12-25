@@ -82,9 +82,22 @@ export class AgentStoreProjection {
     options?: { cleanDirectorySideEffects?: boolean },
   ): void {
     const store = useSessionStore.getState();
-    store.setAgents(
-      this.serverId,
-      (current) => {
+    const shouldCleanSideEffects = !projected.active && Boolean(options?.cleanDirectorySideEffects);
+    const permissionsAgent = projected.active ?? projected.detail;
+
+    let pendingPermissions:
+      | ((current: Map<string, PendingPermissionEntry>) => Map<string, PendingPermissionEntry>)
+      | undefined;
+    if (permissionsAgent) {
+      pendingPermissions = (current) =>
+        replacePendingPermissionsForAgent(current, permissionsAgent);
+    } else if (shouldCleanSideEffects) {
+      pendingPermissions = (current) => removePendingPermissionsForAgent(current, agentId);
+    }
+
+    store.commitAgentDirectoryProjection(this.serverId, {
+      changedAgentId: agentId,
+      agents: (current) => {
         const previous = current.get(agentId);
         if (projected.active) {
           if (previous === projected.active) return current;
@@ -97,35 +110,38 @@ export class AgentStoreProjection {
         next.delete(agentId);
         return next;
       },
-      agentId,
-    );
-
-    store.setAgentDetails(this.serverId, (current) => {
-      const previous = current.get(agentId);
-      if (projected.detail) {
-        if (previous === projected.detail) return current;
+      agentDetails: (current) => {
+        const previous = current.get(agentId);
+        if (projected.detail) {
+          if (previous === projected.detail) return current;
+          const next = new Map(current);
+          next.set(agentId, projected.detail);
+          return next;
+        }
+        if (!previous) return current;
         const next = new Map(current);
-        next.set(agentId, projected.detail);
+        next.delete(agentId);
         return next;
-      }
-      if (!previous) return current;
-      const next = new Map(current);
-      next.delete(agentId);
-      return next;
+      },
+      ...(pendingPermissions ? { pendingPermissions } : {}),
+      ...(shouldCleanSideEffects
+        ? {
+            initializingAgents: withoutAgent(agentId),
+            deleteAgentLastActivityId: agentId,
+          }
+        : {}),
     });
 
     if (projected.active) {
-      this.replacePendingPermissions(projected.active);
       this.publishActivity(projected.active);
       return;
     }
 
-    if (projected.detail) {
-      this.replacePendingPermissions(projected.detail);
-    }
-
-    if (options?.cleanDirectorySideEffects) {
-      this.clearDirectorySideEffects(agentId);
+    if (shouldCleanSideEffects) {
+      const initKey = getInitKey(this.serverId, agentId);
+      if (getInitDeferred(initKey)) {
+        rejectInitDeferred(initKey, new Error("Agent was removed during initialization"));
+      }
     }
   }
 
@@ -136,51 +152,22 @@ export class AgentStoreProjection {
     pendingPermissions: Map<string, PendingPermissionEntry>;
     markHydrated: boolean;
   }): void {
-    const store = useSessionStore.getState();
-    store.setAgents(this.serverId, input.agents);
-    store.setAgentDetails(this.serverId, input.details);
-    store.setAgentLastActivityBatch(
-      new Map(Array.from(input.agents.values(), (agent) => [agent.id, agent.lastActivityAt])),
-    );
-    store.setPendingPermissions(this.serverId, input.pendingPermissions);
-    if (input.markHydrated) {
-      store.setHasHydratedAgents(this.serverId, true);
-    }
-  }
-
-  /** Most agent updates carry the same permissions; those leave the store untouched. */
-  private replacePendingPermissions(agent: Agent): void {
-    useSessionStore.getState().setPendingPermissions(this.serverId, (current) => {
-      if (holdsExactly(current, agent)) return current;
-      const pending = new Map(current);
-      for (const [key, entry] of pending) if (entry.agentId === agent.id) pending.delete(key);
-      for (const request of agent.pendingPermissions) {
-        const key = derivePendingPermissionKey(agent.id, request);
-        pending.set(key, { key, agentId: agent.id, request });
-      }
-      return pending;
+    useSessionStore.getState().commitAgentDirectoryProjection(this.serverId, {
+      agents: input.agents,
+      agentDetails: input.details,
+      agentLastActivity: new Map(
+        Array.from(input.agents.values(), (agent) => [agent.id, agent.lastActivityAt]),
+      ),
+      pendingPermissions: input.pendingPermissions,
+      ...(input.markHydrated ? { hasHydratedAgents: true } : {}),
     });
   }
 
   clearDirectorySideEffects(agentId: string): void {
-    const store = useSessionStore.getState();
-    const removeKey = withoutAgent(agentId);
-    store.setInitializingAgents(this.serverId, removeKey);
-    store.setPendingPermissions(this.serverId, (current) => {
-      let next: Map<string, PendingPermissionEntry> | undefined;
-      for (const [key, pending] of current) {
-        if (pending.agentId === agentId) {
-          next ??= new Map(current);
-          next.delete(key);
-        }
-      }
-      return next ?? current;
-    });
-    useSessionStore.setState((state) => {
-      if (!state.agentLastActivity.has(agentId)) return state;
-      const agentLastActivity = new Map(state.agentLastActivity);
-      agentLastActivity.delete(agentId);
-      return { ...state, agentLastActivity };
+    useSessionStore.getState().commitAgentDirectoryProjection(this.serverId, {
+      initializingAgents: withoutAgent(agentId),
+      pendingPermissions: (current) => removePendingPermissionsForAgent(current, agentId),
+      deleteAgentLastActivityId: agentId,
     });
     const initKey = getInitKey(this.serverId, agentId);
     if (getInitDeferred(initKey)) {
@@ -215,6 +202,35 @@ export class AgentStoreProjection {
     // History stays readable. The viewed timeline owner releases it once nobody shows it.
     useSessionStore.getState().releaseAgentTimeline(this.serverId, agentId);
   }
+}
+
+/** Most agent updates carry the same permissions; those leave the store untouched. */
+function replacePendingPermissionsForAgent(
+  current: Map<string, PendingPermissionEntry>,
+  agent: Agent,
+): Map<string, PendingPermissionEntry> {
+  if (holdsExactly(current, agent)) return current;
+  const pending = new Map(current);
+  for (const [key, entry] of pending) if (entry.agentId === agent.id) pending.delete(key);
+  for (const request of agent.pendingPermissions) {
+    const key = derivePendingPermissionKey(agent.id, request);
+    pending.set(key, { key, agentId: agent.id, request });
+  }
+  return pending;
+}
+
+function removePendingPermissionsForAgent(
+  current: Map<string, PendingPermissionEntry>,
+  agentId: string,
+): Map<string, PendingPermissionEntry> {
+  let next: Map<string, PendingPermissionEntry> | undefined;
+  for (const [key, pending] of current) {
+    if (pending.agentId === agentId) {
+      next ??= new Map(current);
+      next.delete(key);
+    }
+  }
+  return next ?? current;
 }
 
 /** Whether the store's pending permissions for the agent are exactly the ones it carries. */

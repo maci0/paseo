@@ -120,14 +120,38 @@ function toSendableCloseCode(code: number | undefined): number {
   return 1000;
 }
 
+const CLOSE_REASON_ENCODER = new TextEncoder();
+
+function utf8ByteLength(value: string): number {
+  let bytes = 0;
+  for (let i = 0, len = value.length; i < len; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code < 0x80) {
+      bytes += 1;
+    } else if (code < 0x800) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < len) {
+      const next = value.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        i += 1;
+      } else {
+        bytes += 3;
+      }
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
 function toSendableCloseReason(reason: string | undefined): string | undefined {
   if (reason === undefined) return undefined;
-  const encoder = new TextEncoder();
-  if (encoder.encode(reason).byteLength <= MAX_CLOSE_REASON_BYTES) return reason;
+  if (utf8ByteLength(reason) <= MAX_CLOSE_REASON_BYTES) return reason;
   let truncated = "";
   let bytes = 0;
   for (const character of reason) {
-    bytes += encoder.encode(character).byteLength;
+    bytes += CLOSE_REASON_ENCODER.encode(character).byteLength;
     if (bytes > MAX_CLOSE_REASON_BYTES) break;
     truncated += character;
   }

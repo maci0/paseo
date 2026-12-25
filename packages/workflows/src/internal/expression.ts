@@ -738,11 +738,73 @@ function isTruthy(value: JsonValue): boolean {
   return value !== false && value !== null && value !== 0 && value !== "";
 }
 
+export function jsonEquals(left: unknown, right: unknown): boolean {
+  if (left === right) {
+    return true;
+  }
+  if (left === null || right === null || typeof left !== "object" || typeof right !== "object") {
+    return false;
+  }
+  if (Array.isArray(left)) {
+    if (!Array.isArray(right) || left.length !== right.length) {
+      return false;
+    }
+    for (let i = 0; i < left.length; i += 1) {
+      if (!jsonEquals(left[i], right[i])) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (Array.isArray(right)) {
+    return false;
+  }
+  const leftKeys = Object.keys(left);
+  const rightKeys = Object.keys(right);
+  if (leftKeys.length !== rightKeys.length) {
+    return false;
+  }
+  const leftObj = left as Record<string, unknown>;
+  const rightObj = right as Record<string, unknown>;
+  for (let i = 0; i < leftKeys.length; i += 1) {
+    const key = leftKeys[i]!;
+    if (key !== rightKeys[i] || !jsonEquals(leftObj[key], rightObj[key])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function cloneJsonStripUndefined<T>(value: T): T {
+  if (value === null || typeof value !== "object") {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    const out: unknown[] = Array.from({ length: value.length });
+    for (let i = 0; i < value.length; i += 1) {
+      const item = value[i];
+      out[i] = item === undefined ? null : cloneJsonStripUndefined(item);
+    }
+    return out as unknown as T;
+  }
+  const out: Record<string, unknown> = {};
+  const src = value as Record<string, unknown>;
+  const keys = Object.keys(src);
+  for (let i = 0; i < keys.length; i += 1) {
+    const key = keys[i]!;
+    const entry = src[key];
+    if (entry !== undefined) {
+      out[key] = cloneJsonStripUndefined(entry);
+    }
+  }
+  return out as T;
+}
+
 function sameJsonValue(left: JsonValue, right: JsonValue): boolean {
   if (typeof left !== typeof right) {
     return false;
   }
-  return JSON.stringify(left) === JSON.stringify(right);
+  return jsonEquals(left, right);
 }
 
 function formatInterpolatedValue(value: JsonValue): string {

@@ -693,14 +693,34 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
     // Chat find and the chat outline address messages, and an assistant message is a
     // group of block rows, so these hold message ids and never row ids. Only the head
     // changes per streamed delta, so the history set is keyed on mounted history alone.
-    const mountedHistoryMessageIds = useMemo(
-      () => new Set(baseRenderModel.history.map(getStreamItemMessageId)),
-      [baseRenderModel.history],
-    );
+    const mountedHistoryMessageIds = useMemo(() => {
+      const ids = new Set<string>();
+      const history = baseRenderModel.history;
+      for (let i = 0; i < history.length; i += 1) {
+        ids.add(getStreamItemMessageId(history[i]!));
+      }
+      return ids;
+    }, [baseRenderModel.history]);
     const mountedMessageIds = useMemo(() => {
-      const liveHeadMessageIds = new Set(
-        baseRenderModel.segments.liveHead.map(getStreamItemMessageId),
-      );
+      const liveHead = baseRenderModel.segments.liveHead;
+      if (liveHead.length === 0) {
+        return mountedHistoryMessageIds;
+      }
+      if (liveHead.length <= 4) {
+        return {
+          has: (messageId: string) => {
+            if (mountedHistoryMessageIds.has(messageId)) return true;
+            for (let i = 0; i < liveHead.length; i += 1) {
+              if (getStreamItemMessageId(liveHead[i]!) === messageId) return true;
+            }
+            return false;
+          },
+        };
+      }
+      const liveHeadMessageIds = new Set<string>();
+      for (let i = 0; i < liveHead.length; i += 1) {
+        liveHeadMessageIds.add(getStreamItemMessageId(liveHead[i]!));
+      }
       return {
         has: (messageId: string) =>
           mountedHistoryMessageIds.has(messageId) || liveHeadMessageIds.has(messageId),

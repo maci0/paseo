@@ -8,7 +8,6 @@ import {
   parseMixed,
   type SyntaxNode,
   type SyntaxNodeRef,
-  type Tree,
   type TreeFragment,
 } from "@lezer/common";
 import { parser as cssParser } from "@lezer/css";
@@ -41,19 +40,18 @@ export function maskExpressions(text: string): string {
   const ranges = findExpressions(text);
   if (ranges.length === 0) return text;
 
-  let result = "";
+  const parts: string[] = [];
   let cursor = 0;
   for (let i = 0; i < ranges.length; i++) {
     const { from, to } = ranges[i];
     const maskLength = to - from - 1;
     if (maskLength <= 0) continue;
-    result += text.slice(cursor, from + 1);
-    result += "a".repeat(maskLength);
+    parts.push(text.slice(cursor, from + 1), "a".repeat(maskLength));
     cursor = to;
   }
   if (cursor === 0) return text;
-  if (cursor < text.length) result += text.slice(cursor);
-  return result;
+  if (cursor < text.length) parts.push(text.slice(cursor));
+  return parts.join("");
 }
 
 function expressionOverlays(node: SyntaxNodeRef, input: Input): Range[] | null {
@@ -145,28 +143,6 @@ function nestedLanguage(node: SyntaxNodeRef, input: Input): NestedParse | null {
   return { parser: jsParser };
 }
 
-class CompletedParse implements PartialParse {
-  private isDone = false;
-
-  constructor(private readonly tree: Tree) {}
-
-  advance(): Tree | null {
-    if (this.isDone) return null;
-    this.isDone = true;
-    return this.tree;
-  }
-
-  get parsedPos(): number {
-    return this.tree.length;
-  }
-
-  stopAt(): void {}
-
-  get stoppedAt(): null {
-    return null;
-  }
-}
-
 const mountNestedLanguages = parseMixed(nestedLanguage);
 
 class AstroParser extends Parser {
@@ -178,8 +154,9 @@ class AstroParser extends Parser {
     const from = ranges[0]?.from ?? 0;
     const to = ranges[0]?.to ?? input.length;
     const text = input.read(from, to);
-    const tree = htmlParser.parse(maskDocument(text, findFrontmatter(text)));
-    return mountNestedLanguages(new CompletedParse(tree), input, fragments, ranges);
+    const masked = maskDocument(text, findFrontmatter(text));
+    const htmlParse = htmlParser.startParse(masked, fragments, ranges);
+    return mountNestedLanguages(htmlParse, input, fragments, ranges);
   }
 }
 

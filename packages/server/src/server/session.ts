@@ -1149,6 +1149,15 @@ export class Session {
     string,
     { owner: OwnedSubscription; events: Set<SessionEventSubscription>; notifications: boolean }
   >();
+  private readonly eventSubscribersByEvent = new Map<
+    SessionEventSubscription,
+    | { owner: OwnedSubscription; events: Set<SessionEventSubscription>; notifications: boolean }
+    | Set<{
+        owner: OwnedSubscription;
+        events: Set<SessionEventSubscription>;
+        notifications: boolean;
+      }>
+  >();
   private readonly terminalManager: TerminalManager | null;
   private readonly providerSnapshotManager: ProviderSnapshotManager;
   private readonly tunnelManager: TunnelManager | null;
@@ -4112,16 +4121,12 @@ export class Session {
         return this.handleProviderSubagentTimelineRequest(msg, source);
       case "session.events.set_subscription.request": {
         const owner = this.delivery.begin("events", undefined, async (id) => {
-          this.eventSubscriptions.delete(id);
+          this.removeEventSubscription(id);
           this.refreshObservationProducers();
           if (msg.events.includes("checkout_status_update"))
             await this.workspaceObservation.reconcileNow();
         });
-        this.eventSubscriptions.set(owner.id, {
-          owner,
-          events: new Set(msg.events),
-          notifications: msg.notifications === true,
-        });
+        this.addEventSubscription(owner, msg.events, msg.notifications === true);
         this.emitForSource(
           {
             type: "session.events.set_subscription.response",
@@ -12054,6 +12059,63 @@ export class Session {
   /**
    * Emit a message to the client
    */
+  private addEventSubscription(
+    owner: OwnedSubscription,
+    events: readonly SessionEventSubscription[],
+    notifications: boolean,
+  ): void {
+    const record = { owner, events: new Set(events), notifications };
+    this.eventSubscriptions.set(owner.id, record);
+    for (const eventName of record.events) {
+      const existing = this.eventSubscribersByEvent.get(eventName);
+      if (!existing) {
+        this.eventSubscribersByEvent.set(eventName, record);
+      } else if (existing instanceof Set) {
+        existing.add(record);
+      } else {
+        this.eventSubscribersByEvent.set(eventName, new Set([existing, record]));
+      }
+    }
+  }
+
+  private removeEventSubscription(id: string): void {
+    const removed = this.eventSubscriptions.get(id);
+    if (!removed) return;
+    this.eventSubscriptions.delete(id);
+    for (const eventName of removed.events) {
+      const bucket = this.eventSubscribersByEvent.get(eventName);
+      if (bucket === removed) {
+        this.eventSubscribersByEvent.delete(eventName);
+      } else if (bucket instanceof Set) {
+        bucket.delete(removed);
+        if (bucket.size === 1) {
+          const remaining = bucket.values().next().value;
+          if (remaining) this.eventSubscribersByEvent.set(eventName, remaining);
+        } else if (bucket.size === 0) {
+          this.eventSubscribersByEvent.delete(eventName);
+        }
+      }
+    }
+  }
+
+  private hasMatchingEventSubscriber(event: SessionEventSubscription, source?: object): boolean {
+    const bucket = this.eventSubscribersByEvent.get(event);
+    if (!bucket) return false;
+    const isAllowed = (subscriptionSource: object) =>
+      (!source || subscriptionSource === source) &&
+      !(
+        event === "workspace_setup_progress" &&
+        this.supportsForSource(CLIENT_CAPS.workspaceSetupObservation, subscriptionSource)
+      );
+    if (!(bucket instanceof Set)) {
+      return isAllowed(bucket.owner.source);
+    }
+    for (const subscription of bucket) {
+      if (isAllowed(subscription.owner.source)) return true;
+    }
+    return false;
+  }
+
   // COMPAT(explicitEventSubscriptions): added in v0.8.0, remove legacy broadcasts after 2027-03-08.
   private wantsEvent(event: SessionEventSubscription, source?: object): boolean {
     // COMPAT(workspaceSetupObservation): added in v0.12.0, remove global setup delivery after 2027-04-19 once client floor >= v0.12.0.
@@ -12063,16 +12125,8 @@ export class Session {
       this.supportsForSource(CLIENT_CAPS.workspaceSetupObservation, source)
     )
       return false;
-    for (const subscription of this.eventSubscriptions.values()) {
-      if (
-        (!source || subscription.owner.source === source) &&
-        subscription.events.has(event) &&
-        !(
-          event === "workspace_setup_progress" &&
-          this.supportsForSource(CLIENT_CAPS.workspaceSetupObservation, subscription.owner.source)
-        )
-      )
-        return true;
+    if (this.hasMatchingEventSubscriber(event, source)) {
+      return true;
     }
     if (!source && this.clientSources.size > 0) {
       return [...this.clientSources.keys()].some((candidate) => this.wantsEvent(event, candidate));
@@ -12089,7 +12143,7 @@ export class Session {
   private emitEventToOwner(
     subscription: { owner: OwnedSubscription; notifications: boolean },
     message: SessionOutboundMessage,
-    notified: Set<object>,
+    notified: Set<object> | null,
   ): void {
     if (
       message.type !== "agent_attention_required" &&
@@ -12102,7 +12156,7 @@ export class Session {
     const shouldNotify =
       message.payload.shouldNotify &&
       subscription.notifications &&
-      !notified.has(subscription.owner.source);
+      !(notified !== null && notified.has(subscription.owner.source));
     if (message.type === "agent_attention_required") {
       subscription.owner.emit({ ...message, payload: { ...message.payload, shouldNotify } });
     } else if (message.type === "terminal_attention_required") {
@@ -12110,7 +12164,7 @@ export class Session {
     } else {
       subscription.owner.emit({ ...message, payload: { ...message.payload, shouldNotify } });
     }
-    if (shouldNotify) notified.add(subscription.owner.source);
+    if (shouldNotify) notified?.add(subscription.owner.source);
   }
 
   private hasAnyLegacyProjectlessSource(): boolean {
@@ -12173,7 +12227,8 @@ export class Session {
     event: SessionEventSubscription,
     message: SessionOutboundMessage,
     deliveredCount: number,
-    delivered: ReadonlySet<object>,
+    delivered: ReadonlySet<object> | null,
+    deliveredSingleSource: object | undefined,
     isProjectlessAgent: boolean,
     onlySource?: object,
   ): void {
@@ -12182,7 +12237,8 @@ export class Session {
       for (const source of this.clientSources.keys()) {
         if (
           (onlySource && source !== onlySource) ||
-          delivered.has(source) ||
+          source === deliveredSingleSource ||
+          (delivered !== null && delivered.has(source)) ||
           this.delivery.isModern(source) ||
           !this.shouldDeliverSubscribedEventToSource(event, source, isProjectlessAgent) ||
           !this.wantsEvent(event, source)
@@ -12221,11 +12277,53 @@ export class Session {
       isProjectlessAgent = state === true;
     }
 
+    const bucket = this.eventSubscribersByEvent.get(event);
+    if (!bucket) {
+      this.deliverSubscribedEventToLegacySources(
+        event,
+        message,
+        0,
+        null,
+        undefined,
+        isProjectlessAgent,
+        onlySource,
+      );
+      return true;
+    }
+
+    if (!(bucket instanceof Set)) {
+      if (
+        (!onlySource || bucket.owner.source === onlySource) &&
+        this.shouldDeliverSubscribedEventToSource(event, bucket.owner.source, isProjectlessAgent)
+      ) {
+        this.emitEventToOwner(bucket, message, null);
+        this.deliverSubscribedEventToLegacySources(
+          event,
+          message,
+          1,
+          null,
+          bucket.owner.source,
+          isProjectlessAgent,
+          onlySource,
+        );
+      } else {
+        this.deliverSubscribedEventToLegacySources(
+          event,
+          message,
+          0,
+          null,
+          undefined,
+          isProjectlessAgent,
+          onlySource,
+        );
+      }
+      return true;
+    }
+
     const delivered = new Set<object>();
     const notified = new Set<object>();
-    for (const subscription of this.eventSubscriptions.values()) {
+    for (const subscription of bucket) {
       if (
-        !subscription.events.has(event) ||
         (onlySource && subscription.owner.source !== onlySource) ||
         !this.shouldDeliverSubscribedEventToSource(
           event,
@@ -12242,6 +12340,7 @@ export class Session {
       message,
       delivered.size,
       delivered,
+      undefined,
       isProjectlessAgent,
       onlySource,
     );

@@ -1070,11 +1070,98 @@ interface ToolDetailEnvelope {
   output: unknown;
 }
 
+type FastSchemaParser = (value: unknown) => { ok: true; data: unknown } | { ok: false };
+
+function wrapFastParser<T>(parser: (value: unknown) => T | undefined): FastSchemaParser {
+  return (value: unknown) => {
+    const data = parser(value);
+    return data !== undefined ? { ok: true, data } : { ok: false };
+  };
+}
+
+function parseToolPathInput(value: unknown): { filePath: string } | undefined {
+  if (!isRecord(value)) {
+    return undefined;
+  }
+  const filePath = extractPathField(value);
+  return filePath !== undefined ? { filePath } : undefined;
+}
+
+const FAST_SCHEMA_PARSERS = new WeakMap<object, FastSchemaParser>([
+  [ToolShellInputSchema, wrapFastParser(parseToolShellInput)],
+  [ToolShellOutputSchema, wrapFastParser(parseToolShellOutput)],
+  [ToolPathInputSchema, wrapFastParser(parseToolPathInput)],
+  [ToolReadInputSchema, wrapFastParser(parseToolReadInput)],
+  [ToolReadOutputSchema, wrapFastParser(parseToolReadOutput)],
+  [ToolReadOutputWithPathSchema, wrapFastParser(parseToolReadOutputWithPath)],
+  [ToolWriteInputSchema, wrapFastParser(parseToolWriteInput)],
+  [ToolWriteOutputSchema, wrapFastParser(parseToolWriteOutput)],
+  [ToolEditInputSchema, wrapFastParser(parseToolEditInput)],
+  [ToolEditOutputSchema, wrapFastParser(parseToolEditOutput)],
+  [ToolSearchInputSchema, wrapFastParser(parseToolSearchInput)],
+  [ToolGlobOutputSchema, wrapFastParser(parseToolGlobOutput)],
+  [ToolGrepOutputSchema, wrapFastParser(parseToolGrepOutput)],
+  [ToolWebFetchInputSchema, wrapFastParser(parseToolWebFetchInput)],
+  [ToolWebFetchOutputSchema, wrapFastParser(parseToolWebFetchOutput)],
+  [ToolWebSearchOutputSchema, wrapFastParser(parseToolWebSearchOutput)],
+]);
+
+function getFastSchemaParser(schema: z.ZodType): FastSchemaParser | null {
+  const direct = FAST_SCHEMA_PARSERS.get(schema);
+  if (direct) {
+    return direct;
+  }
+  const def = getZodDef(schema);
+  if (!def) {
+    return null;
+  }
+  let compiled: FastSchemaParser | null = null;
+  if (def.type === "unknown" || def.type === "any") {
+    compiled = (value: unknown) => ({ ok: true, data: value });
+  } else if (def.type === "never") {
+    compiled = () => ({ ok: false });
+  } else if (def.type === "null") {
+    compiled = (value: unknown) => (value === null ? { ok: true, data: null } : { ok: false });
+  } else if (def.type === "string" && (!Array.isArray(def.checks) || def.checks.length === 0)) {
+    compiled = (value: unknown) =>
+      typeof value === "string" ? { ok: true, data: value } : { ok: false };
+  } else if (def.type === "nullable" && def.innerType) {
+    const inner = getFastSchemaParser(def.innerType as z.ZodType);
+    if (inner) {
+      compiled = (value: unknown) => (value === null ? { ok: true, data: null } : inner(value));
+    }
+  } else if (def.type === "union" && Array.isArray(def.options) && def.options.length > 0) {
+    const optionParsers: FastSchemaParser[] = [];
+    for (let i = 0; i < def.options.length; i += 1) {
+      const parser = getFastSchemaParser(def.options[i] as z.ZodType);
+      if (!parser) {
+        return null;
+      }
+      optionParsers.push(parser);
+    }
+    compiled = (value: unknown) => {
+      for (let i = 0; i < optionParsers.length; i += 1) {
+        const res = optionParsers[i]!(value);
+        if (res.ok) {
+          return res;
+        }
+      }
+      return { ok: false };
+    };
+  }
+  if (compiled) {
+    FAST_SCHEMA_PARSERS.set(schema, compiled);
+  }
+  return compiled;
+}
+
 interface CompiledToolDetailBranch {
   discriminatorKey: "name" | "toolName";
   hasCwd: boolean;
   inputSchema: z.ZodType;
   outputSchema: z.ZodType;
+  inputParser: FastSchemaParser | null;
+  outputParser: FastSchemaParser | null;
   transform: (value: Record<string, unknown>) => ToolCallDetail | null | undefined;
 }
 
@@ -1190,6 +1277,8 @@ function compileSingleToolDetailBranch(
       hasCwd: disc.hasCwd,
       inputSchema,
       outputSchema,
+      inputParser: getFastSchemaParser(inputSchema),
+      outputParser: getFastSchemaParser(outputSchema),
       transform: pipeInfo.transform,
     },
   };
@@ -1276,6 +1365,21 @@ function isValidBranchCwd(branch: CompiledToolDetailBranch, rawCwd: unknown): bo
   return !branch.hasCwd || rawCwd === undefined || rawCwd === null || typeof rawCwd === "string";
 }
 
+function runBranchFieldParser(
+  parser: FastSchemaParser | null,
+  schema: z.ZodType,
+  value: unknown,
+): { ok: true; data: unknown } | { ok: false } {
+  if (value === null) {
+    return { ok: true, data: null };
+  }
+  if (parser) {
+    return parser(value);
+  }
+  const parsed = schema.safeParse(value);
+  return parsed.success ? { ok: true, data: parsed.data } : { ok: false };
+}
+
 function parseCompiledToolDetail(
   compiled: CompiledToolDetailBranches,
   envelope: unknown,
@@ -1303,21 +1407,15 @@ function parseCompiledToolDetail(
     if (!isValidBranchCwd(branch, rawCwd)) {
       continue;
     }
-    const outputParsed =
-      rawOutput === null
-        ? { success: true as const, data: null }
-        : branch.outputSchema.safeParse(rawOutput);
-    if (!outputParsed.success) {
+    const outputParsed = runBranchFieldParser(branch.outputParser, branch.outputSchema, rawOutput);
+    if (!outputParsed.ok) {
       continue;
     }
     if (awaitingEntries) {
       awaitingEntries.push({ branch, output: outputParsed.data });
     }
-    const inputParsed =
-      rawInput === null
-        ? { success: true as const, data: null }
-        : branch.inputSchema.safeParse(rawInput);
-    if (!inputParsed.success) {
+    const inputParsed = runBranchFieldParser(branch.inputParser, branch.inputSchema, rawInput);
+    if (!inputParsed.ok) {
       continue;
     }
     const result = branch.transform(

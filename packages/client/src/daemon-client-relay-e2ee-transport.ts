@@ -189,6 +189,10 @@ export function createEncryptedTransport(
     void startHandshake();
   });
   base.onMessage((data, isBinary) => {
+    if (typeof data === "string" || data instanceof ArrayBuffer) {
+      relayTransport.onmessage?.({ data, isBinary });
+      return;
+    }
     relayTransport.onmessage?.(extractRelayMessage(data, isBinary));
   });
   base.onClose((event) => {

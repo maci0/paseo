@@ -1,4 +1,4 @@
-import type { Parser, Tree } from "@lezer/common";
+import { type Parser, type Tree, TreeFragment } from "@lezer/common";
 import { highlightTree } from "@lezer/highlight";
 import type { HighlightStyle, HighlightToken } from "./types.js";
 import { getParserForFile } from "./parsers.js";
@@ -22,11 +22,30 @@ export interface HighlightStepsOptions {
 export type HighlightStep = HighlightToken[][] | undefined;
 
 export function highlightCode(code: string, filename: string): HighlightToken[][] {
-  const steps = highlightCodeInSteps(code, filename);
-  for (;;) {
-    const step = steps.next();
-    if (step.done) return step.value;
+  const parser = getParserForFile(filename);
+  if (!parser) return code.split("\n").map(plainLine);
+
+  const lineStarts = getLineStarts(code);
+  const lineCount = lineStarts.length;
+  const tree = parser.parse(code);
+  const result: HighlightToken[][] = [];
+  for (let i = 0; i < lineCount; i++) result.push([]);
+
+  const tokens = new LineTokenWriter(code, lineStarts, result);
+  let cursor = 0;
+  highlightTree(tree, staticSyntaxHighlighter, (from, to, classes) => {
+    tokens.write(cursor, from, null);
+    tokens.write(from, to, classes as HighlightStyle);
+    cursor = to;
+  });
+  tokens.write(cursor, code.length, null);
+  tokens.flush();
+
+  for (let i = 0; i < lineCount; i++) {
+    const line = result[i];
+    if (line.length === 0) line.push({ text: "", style: null });
   }
+  return result;
 }
 
 /**
@@ -41,27 +60,35 @@ export function* highlightCodeInSteps(
   filename: string,
   options: HighlightStepsOptions = {},
 ): Generator<HighlightStep, HighlightToken[][], void> {
-  const lines = code.split("\n");
   const parser = getParserForFile(filename);
-  if (!parser) return lines.map(plainLine);
+  if (!parser) return code.split("\n").map(plainLine);
 
+  const lineStarts = getLineStarts(code);
+  const lineCount = lineStarts.length;
   const firstLines = options.firstLines ?? 0;
+  let fragments: readonly TreeFragment[] | undefined;
   // Highlighting the first lines first costs their parse twice; it pays only for a small share.
-  if (firstLines > 0 && firstLines < lines.length / 2) {
-    const firstTree = yield* parseInSteps(parser, code, lineOffset(lines, firstLines));
-    const first = yield* highlightLinesInSteps(code, lines, firstTree, firstLines);
-    yield [...first, ...lines.slice(firstLines).map(plainLine)];
+  if (firstLines > 0 && firstLines < lineCount / 2) {
+    const firstTree = yield* parseInSteps(parser, code, lineStarts[firstLines]);
+    const first = yield* highlightLinesInSteps(code, lineStarts, firstTree, firstLines);
+    const tail: HighlightToken[][] = [];
+    for (let i = firstLines; i < lineCount; i++) {
+      tail.push([{ text: lineSlice(code, lineStarts, i), style: null }]);
+    }
+    yield [...first, ...tail];
+    fragments = TreeFragment.addTree(firstTree, [], true);
   }
-  const tree = yield* parseInSteps(parser, code);
-  return yield* highlightLinesInSteps(code, lines, tree, lines.length);
+  const tree = yield* parseInSteps(parser, code, undefined, fragments);
+  return yield* highlightLinesInSteps(code, lineStarts, tree, lineCount);
 }
 
 function* parseInSteps(
   parser: Parser,
   code: string,
   stopAt?: number,
+  fragments?: readonly TreeFragment[],
 ): Generator<undefined, Tree, void> {
-  const parse = parser.startParse(code);
+  const parse = parser.startParse(code, fragments);
   if (stopAt !== undefined) parse.stopAt(stopAt);
   for (let step = 1; ; step++) {
     const tree = parse.advance();
@@ -73,18 +100,17 @@ function* parseInSteps(
 /** Highlights the first `lineCount` lines of `code` from its parse `tree`. */
 function* highlightLinesInSteps(
   code: string,
-  lines: string[],
+  lineStarts: number[],
   tree: Tree,
   lineCount: number,
 ): Generator<undefined, HighlightToken[][], void> {
-  const result: HighlightToken[][] = lines.slice(0, lineCount).map(() => []);
-  const tokens = new LineTokenWriter(code, lines, result);
+  const result: HighlightToken[][] = [];
+  for (let i = 0; i < lineCount; i++) result.push([]);
+  const tokens = new LineTokenWriter(code, lineStarts, result);
   let chunkFrom = 0;
   for (let first = 0; first < lineCount; first += LINES_PER_UNIT) {
     const last = Math.min(first + LINES_PER_UNIT, lineCount);
-    let chunkTo = chunkFrom;
-    for (let line = first; line < last; line++) chunkTo += lines[line].length + 1;
-    chunkTo = Math.min(chunkTo, code.length);
+    const chunkTo = last < lineStarts.length ? lineStarts[last] : code.length;
 
     let cursor = chunkFrom;
     highlightTree(
@@ -102,18 +128,31 @@ function* highlightLinesInSteps(
     chunkFrom = chunkTo;
     yield;
   }
+  tokens.flush();
 
-  for (const line of result) {
+  for (let i = 0; i < lineCount; i++) {
+    const line = result[i];
     if (line.length === 0) line.push({ text: "", style: null });
   }
   return result;
 }
 
-/** The offset where line `lineIndex` starts: past each earlier line and its newline. */
-function lineOffset(lines: string[], lineIndex: number): number {
-  let offset = 0;
-  for (let line = 0; line < lineIndex; line++) offset += lines[line].length + 1;
-  return offset;
+/** Computes the start offset of every line in `code` using `indexOf("\n")`. */
+function getLineStarts(code: string): number[] {
+  const starts: number[] = [0];
+  let idx = code.indexOf("\n");
+  while (idx !== -1) {
+    starts.push(idx + 1);
+    idx = code.indexOf("\n", idx + 1);
+  }
+  return starts;
+}
+
+/** Slices a single line (without trailing `\n`) given precomputed `lineStarts`. */
+function lineSlice(code: string, lineStarts: number[], lineIndex: number): string {
+  const start = lineStarts[lineIndex];
+  const end = lineIndex + 1 < lineStarts.length ? lineStarts[lineIndex + 1] - 1 : code.length;
+  return code.slice(start, end);
 }
 
 function plainLine(line: string): HighlightToken[] {
@@ -123,33 +162,58 @@ function plainLine(line: string): HighlightToken[] {
 /** Splits styled ranges of the code into per-line tokens, written in order. */
 class LineTokenWriter {
   private line = 0;
-  private lineFrom = 0;
+  private pendingStart = -1;
+  private pendingEnd = -1;
+  private pendingStyle: HighlightStyle | null = null;
+  private pendingLine = -1;
 
   constructor(
     private readonly code: string,
-    private readonly lines: string[],
+    private readonly lineStarts: number[],
     private readonly result: HighlightToken[][],
   ) {}
 
   write(from: number, to: number, style: HighlightStyle | null): void {
+    const lineStarts = this.lineStarts;
+    const totalLines = lineStarts.length;
+    const codeLen = this.code.length;
     while (from < to) {
-      let lineEnd = this.lineFrom + this.lines[this.line].length;
+      let lineEnd = this.line + 1 < totalLines ? lineStarts[this.line + 1] - 1 : codeLen;
       while (from > lineEnd) {
         this.line++;
-        this.lineFrom = lineEnd + 1;
-        lineEnd = this.lineFrom + this.lines[this.line].length;
+        lineEnd = this.line + 1 < totalLines ? lineStarts[this.line + 1] - 1 : codeLen;
       }
       const end = Math.min(to, lineEnd);
-      if (end > from) this.append(this.code.slice(from, end), style);
+      if (end > from) this.append(from, end, style);
       from = end === lineEnd ? lineEnd + 1 : end;
     }
   }
 
-  private append(text: string, style: HighlightStyle | null): void {
-    const tokens = this.result[this.line];
-    const last = tokens[tokens.length - 1];
-    if (last && last.style === style) last.text += text;
-    else tokens.push({ text, style });
+  flush(): void {
+    if (this.pendingStart >= 0) {
+      this.result[this.pendingLine].push({
+        text: this.code.slice(this.pendingStart, this.pendingEnd),
+        style: this.pendingStyle,
+      });
+      this.pendingStart = -1;
+    }
+  }
+
+  private append(from: number, to: number, style: HighlightStyle | null): void {
+    if (
+      this.pendingStart >= 0 &&
+      this.pendingLine === this.line &&
+      this.pendingStyle === style &&
+      this.pendingEnd === from
+    ) {
+      this.pendingEnd = to;
+      return;
+    }
+    this.flush();
+    this.pendingLine = this.line;
+    this.pendingStart = from;
+    this.pendingEnd = to;
+    this.pendingStyle = style;
   }
 }
 

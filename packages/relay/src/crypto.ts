@@ -190,13 +190,18 @@ export function deriveSharedKey(ourSecretKey: Uint8Array, peerPublicKey: Uint8Ar
  */
 export function encrypt(sharedKey: SharedKey, data: string | ArrayBuffer): ArrayBuffer {
   ensurePrng();
-  const nonce = nacl.randomBytes(NONCE_LENGTH);
   const plaintext = toUint8(data);
-  const ciphertext = nacl.box.after(plaintext, nonce, sharedKey);
-  const out = new Uint8Array(nonce.byteLength + ciphertext.byteLength);
-  out.set(nonce, 0);
-  out.set(ciphertext, nonce.byteLength);
-  return toArrayBuffer(out);
+  const out = new Uint8Array(NONCE_LENGTH + plaintext.byteLength + nacl.box.overheadLength);
+  const nonceView = out.subarray(0, NONCE_LENGTH);
+  const cryptoObj = getGlobalCrypto();
+  if (cryptoObj?.getRandomValues) {
+    cryptoObj.getRandomValues(nonceView);
+  } else {
+    nonceView.set(nacl.randomBytes(NONCE_LENGTH), 0);
+  }
+  const ciphertext = nacl.box.after(plaintext, nonceView, sharedKey);
+  out.set(ciphertext, NONCE_LENGTH);
+  return out.buffer;
 }
 
 export function decrypt(sharedKey: SharedKey, data: ArrayBuffer): ArrayBuffer {

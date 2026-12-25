@@ -102,6 +102,13 @@ export async function handleSyncRequest<TArgs, TSnapshot, TDelta, TLive, TPage>(
   }
 }
 
+let cachedLiveFrame: object | undefined;
+let cachedLiveType = "";
+let cachedLiveEpoch = "";
+let cachedLivePrevSeq = -1;
+let cachedLiveSeq = -1;
+let cachedLiveMessage: SessionOutboundMessage | undefined;
+
 function createLiveRelay<TLive>(
   owner: OwnedSubscription,
   updateType: string,
@@ -114,7 +121,39 @@ function createLiveRelay<TLive>(
 
   const send = (frame: SyncLiveFrame<TLive>): void => {
     if (frame.epoch === lastEpoch && frame.seq <= lastSentSeq) return;
-    const event = projectLive ? projectLive(frame.event) : frame.event;
+    if (!projectLive) {
+      if (
+        frame === cachedLiveFrame &&
+        cachedLiveMessage !== undefined &&
+        cachedLiveType === updateType &&
+        cachedLivePrevSeq === lastSentSeq &&
+        cachedLiveEpoch === frame.epoch &&
+        cachedLiveSeq === frame.seq
+      ) {
+        owner.emit(cachedLiveMessage);
+        lastEpoch = frame.epoch;
+        lastSentSeq = frame.seq;
+        return;
+      }
+      const payload: SyncUpdatePayload<TLive> = {
+        epoch: frame.epoch,
+        prevSeq: lastSentSeq,
+        seq: frame.seq,
+        event: frame.event,
+      };
+      const message = outbound(updateType, payload);
+      cachedLiveFrame = frame;
+      cachedLiveType = updateType;
+      cachedLiveEpoch = frame.epoch;
+      cachedLivePrevSeq = lastSentSeq;
+      cachedLiveSeq = frame.seq;
+      cachedLiveMessage = message;
+      owner.emit(message);
+      lastEpoch = frame.epoch;
+      lastSentSeq = frame.seq;
+      return;
+    }
+    const event = projectLive(frame.event);
     if (event === null) return;
     const payload: SyncUpdatePayload<TLive> = {
       epoch: frame.epoch,

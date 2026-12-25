@@ -10,6 +10,7 @@ import type {
 import type { SyncBackend, SyncLiveFrame, SyncReadResult } from "./handler.js";
 import {
   type CollectionRead,
+  jsonStructurallyEqual,
   VersionedCollection,
   type VersionedValue,
 } from "./versioned-collection.js";
@@ -107,12 +108,18 @@ export function createMemoryCollectionBackend<TArgs, TItem, TMeta>(
   });
   const entryId = (entry: Entry<TItem, TMeta>): string =>
     entry.kind === "meta" ? META_ID : `${ITEM_PREFIX}${entry.id}`;
-  const entryFingerprint = (entry: Entry<TItem, TMeta>): string =>
-    entry.kind === "meta" ? JSON.stringify(entry.meta) : JSON.stringify(entry.item);
   const isSameEntry = (previous: Entry<TItem, TMeta>, next: Entry<TItem, TMeta>): boolean => {
     if (previous === next) return true;
-    if (previous.kind === "meta") return next.kind === "meta" && previous.meta === next.meta;
-    return next.kind === "item" && previous.item === next.item;
+    if (previous.kind === "meta") {
+      return (
+        next.kind === "meta" &&
+        (previous.meta === next.meta || jsonStructurallyEqual(previous.meta, next.meta))
+      );
+    }
+    return (
+      next.kind === "item" &&
+      (previous.item === next.item || jsonStructurallyEqual(previous.item, next.item))
+    );
   };
 
   const createPartition = (key: string, args: TArgs): Part => ({
@@ -121,7 +128,6 @@ export function createMemoryCollectionBackend<TArgs, TItem, TMeta>(
     epoch: randomUUID(),
     entries: new VersionedCollection({
       getId: entryId,
-      fingerprint: entryFingerprint,
       isSameValue: isSameEntry,
       maxTombstones: options.maxTombstones,
     }),

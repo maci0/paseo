@@ -16,6 +16,8 @@ interface Range {
 }
 
 const typescriptParser = jsParser.configure({ dialect: "ts" });
+const tsxParser = jsParser.configure({ dialect: "ts jsx" });
+const jsxOnlyParser = jsParser.configure({ dialect: "jsx" });
 const expressionParser = jsParser.configure({ top: "SingleExpression" });
 
 function findInterpolationEnd(text: string, start: number): number {
@@ -109,9 +111,9 @@ function scriptLanguage(attributes: Record<string, string>): NestedParse | null 
   if (attributes.src) return null;
 
   const language = (attributes.lang || attributes.type || "").toLowerCase();
-  if (language.includes("tsx")) return { parser: jsParser.configure({ dialect: "ts jsx" }) };
+  if (language.includes("tsx")) return { parser: tsxParser };
   if (language.includes("typescript") || language === "ts") return { parser: typescriptParser };
-  if (language.includes("jsx")) return { parser: jsParser.configure({ dialect: "jsx" }) };
+  if (language.includes("jsx")) return { parser: jsxOnlyParser };
   return { parser: jsParser };
 }
 

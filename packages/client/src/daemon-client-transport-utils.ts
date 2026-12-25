@@ -1,4 +1,7 @@
 export function copyArrayBufferViewToBuffer(data: ArrayBufferView): ArrayBuffer {
+  if (data.buffer instanceof ArrayBuffer) {
+    return data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
+  }
   const view = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
   const out = new Uint8Array(view.byteLength);
   out.set(view);

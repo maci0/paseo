@@ -217,6 +217,15 @@ const pullRequestResult = z
   .object({ pullRequest: z.unknown() })
   .transform((result) => result.pullRequest);
 const threadResult = z.object({ comments: pageSchema });
+const statusCheckRollupPageSchema = prSchema.pick({ headRefOid: true, statusCheckRollup: true });
+const threadWithIdResult = threadResult.extend({ id: z.string() });
+const threadWithIdArraySchema = z.array(threadWithIdResult);
+const commentsPageResult = z.object({ comments: pageSchema });
+const checkArraySchema = z.array(checkSchema);
+const commentArraySchema = z.array(commentSchema);
+const reviewArraySchema = z.array(reviewSchema);
+const inlineArraySchema = z.array(inlineSchema);
+const recordPageSchema = z.record(z.string(), pageSchema);
 const reviewFields = "id url submittedAt lastEditedAt";
 const inlineFields = "id url publishedAt lastEditedAt";
 const threadFields = `id ${connection("comments", inlineFields, undefined, 10)}`;
@@ -226,6 +235,7 @@ export async function readGitHubChangeRequests(
   { read, batchSize, firstBatchSize, onChecks, isObserved, knownActivityRevisions }: ReadOptions,
 ): Promise<Map<string, ChangeRequestSnapshot | Error>> {
   const snapshots = new Map<string, ChangeRequestSnapshot>();
+  const latestRunsByUrl = new Map<string, Map<string, z.infer<typeof checkSchema>>>();
   const failed = new Map<string, Error>();
   const pending: PageRead[] = [];
 
@@ -262,7 +272,7 @@ export async function readGitHubChangeRequests(
       page,
       consume,
       (cursor) => pullRequest(url, connection(name, fields, cursor, size)),
-      (value) => z.record(z.string(), pageSchema).parse(pullRequestResult.parse(value))[name]!,
+      (value) => recordPageSchema.parse(pullRequestResult.parse(value))[name]!,
     );
   }
 
@@ -303,16 +313,15 @@ export async function readGitHubChangeRequests(
         if (pr.statusCheckRollup) {
           // GitHub's rollup state also counts runs that a newer run of the same check replaced.
           const latestRuns = new Map<string, z.infer<typeof checkSchema>>();
+          latestRunsByUrl.set(url, latestRuns);
           schedulePages(
             url,
             pr.statusCheckRollup.contexts,
             (nodes) => {
-              for (const run of z.array(checkSchema).parse(nodes)) {
+              for (const run of checkArraySchema.parse(nodes)) {
                 const latest = latestRuns.get(run.check.name);
                 if (!latest || run.recency > latest.recency) latestRuns.set(run.check.name, run);
               }
-              snapshot.checks = [...latestRuns.values()].map(({ check }) => check);
-              snapshot.checksState = overallChecksState(snapshot.checks);
             },
             (cursor) =>
               pullRequest(
@@ -320,9 +329,7 @@ export async function readGitHubChangeRequests(
                 `headRefOid statusCheckRollup { state ${connection("contexts", GITHUB_POLL_CHECK_CONTEXT_FIELDS, cursor)} }`,
               ),
             (value) => {
-              const next = prSchema
-                .pick({ headRefOid: true, statusCheckRollup: true })
-                .parse(pullRequestResult.parse(value));
+              const next = statusCheckRollupPageSchema.parse(pullRequestResult.parse(value));
               if (
                 next.headRefOid !== pr.headRefOid ||
                 next.statusCheckRollup?.state !== pr.statusCheckRollup?.state ||
@@ -340,7 +347,7 @@ export async function readGitHubChangeRequests(
           url,
           pr.comments,
           (nodes) => {
-            const comments = z.array(commentSchema).parse(nodes);
+            const comments = commentArraySchema.parse(nodes);
             for (const { createdAt, lastEditedAt, updatedAt: _updatedAt, ...item } of comments) {
               snapshot.activity.push({
                 ...item,
@@ -360,11 +367,10 @@ export async function readGitHubChangeRequests(
             }
           },
           (cursor) => pullRequest(url, conversation(cursor)),
-          (value) =>
-            z.object({ comments: pageSchema }).parse(pullRequestResult.parse(value)).comments,
+          (value) => commentsPageResult.parse(pullRequestResult.parse(value)).comments,
         );
         schedulePullRequestPages(url, "reviews", reviewFields, pr.reviews, (nodes) => {
-          for (const { submittedAt, lastEditedAt, ...item } of z.array(reviewSchema).parse(nodes)) {
+          for (const { submittedAt, lastEditedAt, ...item } of reviewArraySchema.parse(nodes)) {
             if (submittedAt)
               snapshot.activity.push({
                 ...item,
@@ -379,9 +385,7 @@ export async function readGitHubChangeRequests(
           threadFields,
           pr.reviewThreads,
           (nodes) => {
-            for (const { id, comments } of z
-              .array(threadResult.extend({ id: z.string() }))
-              .parse(nodes)) {
+            for (const { id, comments } of threadWithIdArraySchema.parse(nodes)) {
               const select = (cursor?: string) =>
                 thread(id, connection("comments", inlineFields, cursor));
               const extract = (value: unknown) => threadResult.parse(value).comments;
@@ -389,9 +393,9 @@ export async function readGitHubChangeRequests(
                 url,
                 comments,
                 (inlineNodes) => {
-                  for (const { publishedAt, lastEditedAt, ...item } of z
-                    .array(inlineSchema)
-                    .parse(inlineNodes)) {
+                  for (const { publishedAt, lastEditedAt, ...item } of inlineArraySchema.parse(
+                    inlineNodes,
+                  )) {
                     if (publishedAt)
                       snapshot.activity.push({
                         ...item,
@@ -442,6 +446,15 @@ export async function readGitHubChangeRequests(
         );
       }
     }
+  }
+
+  for (const [url, latestRuns] of latestRunsByUrl) {
+    if (failed.has(url) || !isObserved(url)) continue;
+    const snapshot = snapshots.get(url);
+    if (!snapshot) continue;
+    const checks = Array.from(latestRuns.values(), ({ check }) => check);
+    snapshot.checks = checks;
+    snapshot.checksState = overallChecksState(checks);
   }
 
   return new Map(

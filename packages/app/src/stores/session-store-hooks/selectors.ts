@@ -197,6 +197,40 @@ export function selectWorkspaceStructure(
   return buildWorkspaceStructure({ sessions, workspaceSort });
 }
 
+function shallowEqualStringArray(a: readonly string[], b: readonly string[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function isWorkspaceStructureProjectEqual(
+  previous: WorkspaceStructureProject,
+  next: WorkspaceStructureProject,
+): boolean {
+  if (previous === next) return true;
+  const previousKeys = Object.keys(previous) as Array<keyof WorkspaceStructureProject>;
+  const nextKeys = Object.keys(next) as Array<keyof WorkspaceStructureProject>;
+  if (previousKeys.length !== nextKeys.length) return false;
+  for (let i = 0; i < previousKeys.length; i += 1) {
+    const key = previousKeys[i]!;
+    if (!Object.prototype.hasOwnProperty.call(next, key)) return false;
+    const prevVal = previous[key];
+    const nextVal = next[key];
+    if (prevVal === nextVal) continue;
+    if (
+      key === "workspaceKeys" &&
+      shallowEqualStringArray(previous.workspaceKeys, next.workspaceKeys)
+    ) {
+      continue;
+    }
+    return equal(previous, next);
+  }
+  return true;
+}
+
 export function createWorkspaceStructureSelector(
   serverIds: readonly string[],
   workspaceSort?: WorkspaceSort,
@@ -226,17 +260,33 @@ export function createWorkspaceStructureSelector(
 
     previousInputs = inputs;
     const next = selectWorkspaceStructure(state, serverIds, workspaceSort);
-    const previousByKey = new Map(
-      previousStructure?.projects.map((project) => [project.viewKey, project]),
-    );
-    const projects = next.projects.map((project) => {
-      const previous = previousByKey.get(project.viewKey);
-      return previous && equal(previous, project) ? previous : project;
+    const previousProjects = previousStructure?.projects;
+    const previousByKey =
+      previousProjects && previousProjects.length > 0
+        ? new Map(previousProjects.map((project) => [project.viewKey, project]))
+        : null;
+    let projectsChanged = !previousProjects || previousProjects.length !== next.projects.length;
+    const projects = next.projects.map((project, index) => {
+      const previous = previousByKey?.get(project.viewKey);
+      const kept =
+        previous && isWorkspaceStructureProjectEqual(previous, project) ? previous : project;
+      if (!projectsChanged && previousProjects && kept !== previousProjects[index]) {
+        projectsChanged = true;
+      }
+      return kept;
     });
     const unownedWorkspaceKeys =
-      previousStructure && equal(previousStructure.unownedWorkspaceKeys, next.unownedWorkspaceKeys)
+      previousStructure &&
+      shallowEqualStringArray(previousStructure.unownedWorkspaceKeys, next.unownedWorkspaceKeys)
         ? previousStructure.unownedWorkspaceKeys
         : next.unownedWorkspaceKeys;
+    if (
+      previousStructure &&
+      !projectsChanged &&
+      unownedWorkspaceKeys === previousStructure.unownedWorkspaceKeys
+    ) {
+      return previousStructure;
+    }
     previousStructure = { projects, unownedWorkspaceKeys };
     return previousStructure;
   };
