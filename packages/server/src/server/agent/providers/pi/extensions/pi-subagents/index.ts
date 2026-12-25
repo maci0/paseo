@@ -1,22 +1,58 @@
-import { z } from "zod";
 // oxlint-disable-next-line paseo/no-sync-io -- gates readFileSync on unchanged status.json
 import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { extractTextFromToolResult } from "../../tool-call-mapper.js";
 import type { PiExtension, PiExtensionToolCall, PiExtensionToolMapping } from "../contract.js";
 
-const Args = z
-  .object({
-    agent: z.string().trim().min(1).optional(),
-    task: z.string().trim().min(1).optional(),
-    workflowScript: z.string().trim().min(1).optional(),
-    workflow: z.string().trim().min(1).optional(),
-    async: z.boolean().optional(),
-    action: z.unknown().optional(),
-    message: z.string().optional(),
-  })
-  .passthrough();
-function spawnTarget(args: z.infer<typeof Args>) {
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function readOptionalTrimmedNonEmpty(
+  record: Record<string, unknown>,
+  key: string,
+): string | null | undefined {
+  const value = record[key];
+  if (value === undefined) return undefined;
+  return readTrimmedNonEmpty(value) ?? null;
+}
+
+interface ParsedArgs {
+  agent?: string;
+  task?: string;
+  workflowScript?: string;
+  workflow?: string;
+  async?: boolean;
+  action?: unknown;
+  message?: string;
+}
+
+function parseArgs(value: unknown): ParsedArgs | undefined {
+  if (!isPlainRecord(value)) return undefined;
+  const agent = readOptionalTrimmedNonEmpty(value, "agent");
+  if (agent === null) return undefined;
+  const task = readOptionalTrimmedNonEmpty(value, "task");
+  if (task === null) return undefined;
+  const workflowScript = readOptionalTrimmedNonEmpty(value, "workflowScript");
+  if (workflowScript === null) return undefined;
+  const workflow = readOptionalTrimmedNonEmpty(value, "workflow");
+  if (workflow === null) return undefined;
+  const asyncValue = value.async;
+  if (asyncValue !== undefined && typeof asyncValue !== "boolean") return undefined;
+  const message = value.message;
+  if (message !== undefined && typeof message !== "string") return undefined;
+  return {
+    agent,
+    task,
+    workflowScript,
+    workflow,
+    async: asyncValue,
+    action: value.action,
+    message,
+  };
+}
+
+function spawnTarget(args: ParsedArgs) {
   if (args.action !== undefined) return undefined;
   if (args.async === false && (args.workflowScript || args.workflow)) {
     return { agent: "workflow", task: args.workflow ?? "Workflow", workflow: true };
@@ -25,20 +61,52 @@ function spawnTarget(args: z.infer<typeof Args>) {
   return { agent: args.agent, task: args.task, workflow: false };
 }
 
-const Row = z
-  .object({
-    index: z.number().int().nonnegative().optional(),
-    agent: z.string().trim().min(1),
-    interrupted: z.boolean().optional(),
-    detached: z.boolean().optional(),
-    exitCode: z.number().optional(),
-    success: z.boolean().optional(),
-    sessionFile: z.string().trim().min(1).optional(),
-  })
-  .passthrough();
+interface ParsedRow {
+  index?: number;
+  agent: string;
+  interrupted?: boolean;
+  detached?: boolean;
+  exitCode?: number;
+  success?: boolean;
+  sessionFile?: string;
+}
+
+function parseRow(value: unknown): ParsedRow | undefined {
+  if (!isPlainRecord(value)) return undefined;
+  const index = value.index;
+  if (index !== undefined && (typeof index !== "number" || !Number.isInteger(index) || index < 0)) {
+    return undefined;
+  }
+  const agent = readTrimmedNonEmpty(value.agent);
+  if (agent === undefined) return undefined;
+  const interrupted = value.interrupted;
+  if (interrupted !== undefined && typeof interrupted !== "boolean") return undefined;
+  const detached = value.detached;
+  if (detached !== undefined && typeof detached !== "boolean") return undefined;
+  const exitCode = value.exitCode;
+  if (exitCode !== undefined && (typeof exitCode !== "number" || !Number.isFinite(exitCode))) {
+    return undefined;
+  }
+  const success = value.success;
+  if (success !== undefined && typeof success !== "boolean") return undefined;
+  const sessionFile = readOptionalTrimmedNonEmpty(value, "sessionFile");
+  if (sessionFile === null) return undefined;
+  return { index, agent, interrupted, detached, exitCode, success, sessionFile };
+}
+
+function parseRows(value: unknown): ParsedRow[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const rows: ParsedRow[] = [];
+  for (let i = 0; i < value.length; i++) {
+    const row = parseRow(value[i]);
+    if (!row) return undefined;
+    rows.push(row);
+  }
+  return rows;
+}
 
 function resultStatus(
-  row: z.infer<typeof Row>,
+  row: ParsedRow,
   { workflow, failed }: { workflow: boolean; failed: boolean },
 ) {
   if (workflow && row.detached) return "running";
@@ -47,19 +115,53 @@ function resultStatus(
   return (row.success ?? row.exitCode === 0) ? "completed" : "failed";
 }
 
-const Completion = z
-  .object({ runId: z.string().trim().min(1), results: z.array(Row) })
-  .passthrough();
-const Details = z
-  .object({
-    mode: z.string(),
-    runId: z.string().optional(),
-    asyncId: z.string().optional(),
-    asyncDir: z.string().trim().min(1).optional(),
-    results: z.array(Row),
-    completions: z.array(Completion).optional(),
-  })
-  .passthrough();
+interface ParsedCompletion {
+  runId: string;
+  results: ParsedRow[];
+}
+
+interface ParsedDetails {
+  mode: string;
+  runId?: string;
+  asyncId?: string;
+  asyncDir?: string;
+  results: ParsedRow[];
+  completions?: ParsedCompletion[];
+}
+
+function parseCompletion(value: unknown): ParsedCompletion | undefined {
+  if (!isPlainRecord(value)) return undefined;
+  const runId = readTrimmedNonEmpty(value.runId);
+  if (runId === undefined) return undefined;
+  const results = parseRows(value.results);
+  if (!results) return undefined;
+  return { runId, results };
+}
+
+function parseDetails(value: unknown): ParsedDetails | undefined {
+  if (!isPlainRecord(value)) return undefined;
+  const mode = value.mode;
+  if (typeof mode !== "string") return undefined;
+  const runId = value.runId;
+  if (runId !== undefined && typeof runId !== "string") return undefined;
+  const asyncId = value.asyncId;
+  if (asyncId !== undefined && typeof asyncId !== "string") return undefined;
+  const asyncDir = readOptionalTrimmedNonEmpty(value, "asyncDir");
+  if (asyncDir === null) return undefined;
+  const results = parseRows(value.results);
+  if (!results) return undefined;
+  let completions: ParsedCompletion[] | undefined;
+  if (value.completions !== undefined) {
+    if (!Array.isArray(value.completions)) return undefined;
+    completions = [];
+    for (let i = 0; i < value.completions.length; i++) {
+      const completion = parseCompletion(value.completions[i]);
+      if (!completion) return undefined;
+      completions.push(completion);
+    }
+  }
+  return { mode, runId, asyncId, asyncDir, results, completions };
+}
 
 interface AsyncStatusStep {
   agent: string;
@@ -180,14 +282,14 @@ export const piSubagents: PiExtension = {
         lastStat?: { mtimeMs: number; size: number; ino: number };
       }
     >();
-    const rememberAsyncRun = (details: z.infer<typeof Details>, call: PiExtensionToolCall) => {
+    const rememberAsyncRun = (details: ParsedDetails, call: PiExtensionToolCall) => {
       if (details.asyncDir && call.status !== "failed") {
         asyncRuns.set(details.asyncDir, { owner: call.callId, polling: true });
       }
     };
     const collectRows = (
       owner: string,
-      rows: z.infer<typeof Row>[],
+      rows: ParsedRow[],
       description?: string,
       { failed = false, workflow = false } = {},
     ) => {
@@ -213,13 +315,11 @@ export const piSubagents: PiExtension = {
     };
     const mapWait = (call: PiExtensionToolCall) => {
       if (call.status === "running") return undefined;
-      const details = Details.safeParse(
-        typeof call.result === "object" ? call.result?.details : null,
-      );
-      if (!details.success || !details.data.completions) return undefined;
+      const details = parseDetails(typeof call.result === "object" ? call.result?.details : null);
+      if (!details || !details.completions) return undefined;
       const subagents: NonNullable<PiExtensionToolMapping["subagents"]> = [];
       const childSessions: NonNullable<PiExtensionToolMapping["childSessions"]> = [];
-      for (const completion of details.data.completions) {
+      for (const completion of details.completions) {
         const owner = callsByRun.get(completion.runId);
         if (!owner) continue;
         const mapped = collectRows(owner, completion.results);
@@ -232,19 +332,17 @@ export const piSubagents: PiExtension = {
       // A resume can reject or only reattach to existing work. Declare a new attempt only once
       // Pi confirms it launched an async single run; its new directory owns all later signals.
       if (call.status !== "completed") return undefined;
-      const details = Details.safeParse(
-        typeof call.result === "object" ? call.result?.details : null,
-      );
+      const details = parseDetails(typeof call.result === "object" ? call.result?.details : null);
       if (
-        !details.success ||
-        details.data.mode !== "single" ||
-        !details.data.asyncId ||
-        !details.data.asyncDir ||
-        details.data.results.length !== 0
+        !details ||
+        details.mode !== "single" ||
+        !details.asyncId ||
+        !details.asyncDir ||
+        details.results.length !== 0
       )
         return undefined;
-      callsByRun.set(details.data.runId ?? details.data.asyncId, call.callId);
-      rememberAsyncRun(details.data, call);
+      callsByRun.set(details.runId ?? details.asyncId, call.callId);
+      rememberAsyncRun(details, call);
       return {
         subagents: [
           {
@@ -259,11 +357,10 @@ export const piSubagents: PiExtension = {
       };
     };
     const mapSpawn = (call: PiExtensionToolCall) => {
-      const args = Args.safeParse(call.args);
-      if (!args.success) return undefined;
-      if (args.data.action === "resume")
-        return mapResume(call, args.data.message ?? args.data.task);
-      const target = spawnTarget(args.data);
+      const args = parseArgs(call.args);
+      if (!args) return undefined;
+      if (args.action === "resume") return mapResume(call, args.message ?? args.task);
+      const target = spawnTarget(args);
       if (!target) return undefined;
       const { agent, task, workflow } = target;
       const detail = {
@@ -282,16 +379,14 @@ export const piSubagents: PiExtension = {
       };
       if (call.status === "running")
         return { detail, subagents: [{ ...base, status: "running" as const }] };
-      const details = Details.safeParse(
-        typeof call.result === "object" ? call.result?.details : null,
-      );
-      if (!details.success || details.data.mode === "management")
+      const details = parseDetails(typeof call.result === "object" ? call.result?.details : null);
+      if (!details || details.mode === "management")
         return call.status === "failed"
           ? { detail, subagents: [{ ...base, status: "failed" as const }] }
           : { detail };
-      if (details.data.runId) callsByRun.set(details.data.runId, call.callId);
-      if (details.data.results.length === 0 && (details.data.asyncId || args.data.async)) {
-        rememberAsyncRun(details.data, call);
+      if (details.runId) callsByRun.set(details.runId, call.callId);
+      if (details.results.length === 0 && (details.asyncId || args.async)) {
+        rememberAsyncRun(details, call);
         return {
           detail,
           subagents: [
@@ -302,11 +397,11 @@ export const piSubagents: PiExtension = {
           ],
         };
       }
-      if (details.data.results.length === 0 && (workflow || call.status === "failed"))
+      if (details.results.length === 0 && (workflow || call.status === "failed"))
         return { detail, subagents: [{ ...base, status: call.status }] };
       return {
         detail,
-        ...collectRows(call.callId, details.data.results, task, {
+        ...collectRows(call.callId, details.results, task, {
           failed: call.status === "failed",
           workflow,
         }),

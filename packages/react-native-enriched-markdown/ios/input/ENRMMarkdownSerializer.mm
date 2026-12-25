@@ -1,4 +1,6 @@
 #import "ENRMMarkdownSerializer.h"
+#include <algorithm>
+#include <vector>
 
 static NSString *openingDelimiterForType(ENRMInputStyleType type)
 {
@@ -250,10 +252,12 @@ static NSArray<ENRMFormattingRange *> *splitRangesAtParagraphBreaks(NSArray<ENRM
     return inlineMarkdown;
   }
 
-  NSMutableArray<NSNumber *> *lineStartOffsets = [NSMutableArray arrayWithCapacity:plainLines.count];
+  const NSUInteger lineCount = plainLines.count;
+  std::vector<NSUInteger> lineStartOffsets;
+  lineStartOffsets.reserve(lineCount);
   NSUInteger runningOffset = 0;
   for (NSString *line in plainLines) {
-    [lineStartOffsets addObject:@(runningOffset)];
+    lineStartOffsets.push_back(runningOffset);
     runningOffset += line.length + 1; // +1 for the '\n' separator
   }
 
@@ -268,19 +272,36 @@ static NSArray<ENRMFormattingRange *> *splitRangesAtParagraphBreaks(NSArray<ENRM
     BOOL isZeroLength = blockRange.range.length == 0;
     BOOL isListItem = ENRMBlockTypeIsListItem(blockRange.type);
 
-    for (NSUInteger lineIndex = 0; lineIndex < plainLines.count; lineIndex++) {
-      NSUInteger lineStart = lineStartOffsets[lineIndex].unsignedIntegerValue;
-      NSUInteger lineEnd = lineStart + plainLines[lineIndex].length;
-      BOOL overlaps = isZeroLength ? (lineStart == blockStart) : (lineEnd >= blockStart && lineStart < blockEnd);
-      if (overlaps) {
-        // A marker-only list line ("- " with no content) re-parses as a setext
-        // underline for the previous line; emit an empty list line bare. An
-        // empty "# " heading is valid ATX and keeps its prefix.
-        if (isListItem && plainLines[lineIndex].length == 0) {
-          continue;
-        }
-        markdownLines[lineIndex] = [prefix stringByAppendingString:markdownLines[lineIndex]];
+    if (isZeroLength) {
+      auto it = std::lower_bound(lineStartOffsets.begin(), lineStartOffsets.end(), blockStart);
+      if (it == lineStartOffsets.end() || *it != blockStart) {
+        continue;
       }
+      NSUInteger lineIndex = static_cast<NSUInteger>(it - lineStartOffsets.begin());
+      if (isListItem && plainLines[lineIndex].length == 0) {
+        continue;
+      }
+      markdownLines[lineIndex] = [prefix stringByAppendingString:markdownLines[lineIndex]];
+      continue;
+    }
+
+    auto it = std::upper_bound(lineStartOffsets.begin(), lineStartOffsets.end(), blockStart);
+    NSUInteger firstLine =
+        (it == lineStartOffsets.begin()) ? 0 : static_cast<NSUInteger>(it - lineStartOffsets.begin() - 1);
+    for (NSUInteger lineIndex = firstLine; lineIndex < lineCount && lineStartOffsets[lineIndex] < blockEnd;
+         lineIndex++) {
+      NSUInteger lineStart = lineStartOffsets[lineIndex];
+      NSUInteger lineEnd = lineStart + plainLines[lineIndex].length;
+      if (lineEnd < blockStart) {
+        continue;
+      }
+      // A marker-only list line ("- " with no content) re-parses as a setext
+      // underline for the previous line; emit an empty list line bare. An
+      // empty "# " heading is valid ATX and keeps its prefix.
+      if (isListItem && plainLines[lineIndex].length == 0) {
+        continue;
+      }
+      markdownLines[lineIndex] = [prefix stringByAppendingString:markdownLines[lineIndex]];
     }
   }
 

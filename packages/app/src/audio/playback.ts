@@ -10,16 +10,31 @@ export function createPlaybackQueue<Source>(
     reject: (error: unknown) => void;
     release: () => void;
   }
-  const pending: Item[] = [];
+  const pending: Array<Item | undefined> = [];
+  let head = 0;
   let active: Item | null = null;
   let destroyed = false;
 
   async function drain() {
     if (active) return;
-    const item = pending.shift();
+    while (head < pending.length && pending[head] === undefined) {
+      head += 1;
+    }
+    const item = head < pending.length ? pending[head] : undefined;
     if (!item) {
+      pending.length = 0;
+      head = 0;
       onIdle();
       return;
+    }
+    pending[head] = undefined;
+    head += 1;
+    if (head === pending.length) {
+      pending.length = 0;
+      head = 0;
+    } else if (head >= 64 && head * 2 >= pending.length) {
+      pending.splice(0, head);
+      head = 0;
     }
     active = item;
     try {
@@ -43,9 +58,18 @@ export function createPlaybackQueue<Source>(
         const controller = new AbortController();
         const cancel = () => {
           controller.abort();
-          const index = pending.indexOf(item);
+          const index = pending.indexOf(item, head);
           if (index !== -1) {
-            pending.splice(index, 1);
+            pending[index] = undefined;
+            if (index === head) {
+              while (head < pending.length && pending[head] === undefined) {
+                head += 1;
+              }
+              if (head === pending.length) {
+                pending.length = 0;
+                head = 0;
+              }
+            }
             item.release();
             reject(new Error("Playback stopped"));
           }
@@ -66,7 +90,11 @@ export function createPlaybackQueue<Source>(
       active?.controller.abort();
     },
     clearQueue() {
-      for (const item of pending.splice(0)) {
+      const queued = pending.slice(head);
+      pending.length = 0;
+      head = 0;
+      for (const item of queued) {
+        if (!item) continue;
         item.release();
         item.reject(stopped());
       }

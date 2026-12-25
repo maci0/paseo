@@ -124,7 +124,12 @@ function NativeTerminalEmulator({
   const hasNotifiedMeasuredSizeRef = useRef(false);
   const outputDrainRef = useRef<NativeTerminalOutputDrain | null>(null);
   const screenModelRef = useRef<TerminalScreenModel | null>(null);
-  const selectionModelRef = useRef<TerminalSelectionModel>(createTerminalSelectionModel());
+  const selectionModelRef = useRef<TerminalSelectionModel>(
+    null as unknown as TerminalSelectionModel,
+  );
+  if (selectionModelRef.current === null) {
+    selectionModelRef.current = createTerminalSelectionModel();
+  }
   const selectionControllerRef = useRef<ReturnType<
     typeof createTerminalSelectionController
   > | null>(null);
@@ -132,12 +137,25 @@ function NativeTerminalEmulator({
   const [cellMetrics, setCellMetrics] = useState<TerminalGridCellMetrics | null>(null);
   const latestResolvedScreenRef = useRef<TerminalScreenState | null>(null);
   const paintFrameRef = useRef<number | null>(null);
-  const outputDecoderRef = useRef(new TextDecoder());
-  const inputModeTrackerRef = useRef(new TerminalInputModeTracker());
-  const lastInputModeStateRef = useRef<TerminalInputModeState>({
-    ...inputModeTrackerRef.current.getState(),
-    applicationCursorKeys: false,
-  });
+  const outputDecoderRef = useRef<TextDecoder>(null as unknown as TextDecoder);
+  if (outputDecoderRef.current === null) {
+    outputDecoderRef.current = new TextDecoder();
+  }
+  const inputModeTrackerRef = useRef<TerminalInputModeTracker>(
+    null as unknown as TerminalInputModeTracker,
+  );
+  if (inputModeTrackerRef.current === null) {
+    inputModeTrackerRef.current = new TerminalInputModeTracker();
+  }
+  const lastInputModeStateRef = useRef<TerminalInputModeState>(
+    null as unknown as TerminalInputModeState,
+  );
+  if (lastInputModeStateRef.current === null) {
+    lastInputModeStateRef.current = {
+      ...inputModeTrackerRef.current.getState(),
+      applicationCursorKeys: false,
+    };
+  }
   const [terminalScreen, setTerminalScreen] = useState<TerminalScreenState | null>(null);
   const [selectionRange, setSelectionRange] = useState<TerminalSelectionRange | null>(null);
   const selectionRangeRef = useRef<TerminalSelectionRange | null>(null);

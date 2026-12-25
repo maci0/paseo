@@ -167,6 +167,53 @@ export const PiProviderOptionsSchema = z
   })
   .strict();
 
+export type PiProviderOptions = z.infer<typeof PiProviderOptionsSchema>;
+
+function isPositiveInt(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value > 0;
+}
+
+function hasOnlyPiProviderOptionKeys(record: Record<string, unknown>): boolean {
+  for (const key in record) {
+    if (
+      key !== "sessionDir" &&
+      key !== "rpcTimeoutMs" &&
+      key !== "extensionTimeoutMs" &&
+      Object.prototype.hasOwnProperty.call(record, key)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function parsePiProviderOptions(value: unknown): PiProviderOptions {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return PiProviderOptionsSchema.parse(value);
+  }
+  const record = value as Record<string, unknown>;
+  if (!hasOnlyPiProviderOptionKeys(record)) {
+    return PiProviderOptionsSchema.parse(value);
+  }
+  const sessionDir = record.sessionDir;
+  if (sessionDir !== undefined && (typeof sessionDir !== "string" || sessionDir.length === 0)) {
+    return PiProviderOptionsSchema.parse(value);
+  }
+  const rpcTimeoutMs = record.rpcTimeoutMs;
+  if (rpcTimeoutMs !== undefined && !isPositiveInt(rpcTimeoutMs)) {
+    return PiProviderOptionsSchema.parse(value);
+  }
+  const extensionTimeoutMs = record.extensionTimeoutMs;
+  if (extensionTimeoutMs !== undefined && !isPositiveInt(extensionTimeoutMs)) {
+    return PiProviderOptionsSchema.parse(value);
+  }
+  return {
+    ...(sessionDir !== undefined ? { sessionDir } : {}),
+    rpcTimeoutMs: rpcTimeoutMs ?? DEFAULT_PI_RPC_TIMEOUT_MS,
+    extensionTimeoutMs: extensionTimeoutMs ?? DEFAULT_PI_EXTENSION_RESULT_TIMEOUT_MS,
+  };
+}
+
 const PI_HANDLED_BUILTIN_SLASH_COMMANDS: AgentSlashCommand[] = [
   {
     name: "compact",
@@ -3049,7 +3096,7 @@ export class PiRpcAgentClient implements AgentClient {
     config: AgentSessionConfig,
     launchContext?: AgentLaunchContext,
   ): Promise<AgentSession> {
-    const providerOptions = PiProviderOptionsSchema.parse(config.providerOptions ?? {});
+    const providerOptions = parsePiProviderOptions(config.providerOptions ?? {});
     const runtime = this.resolveRuntime(providerOptions.rpcTimeoutMs);
     const { env, wrap } = launchContext ?? {};
     const mcpEnv = { ...this.runtimeSettings?.env, ...env };
@@ -3109,9 +3156,7 @@ export class PiRpcAgentClient implements AgentClient {
     const resumeConfig = buildResumeConfig(persistenceMetadata, overrides, this.provider);
     const processCwd = await resolveResumeProcessCwd(resumeConfig.cwd, options?.purpose);
 
-    const providerOptions = PiProviderOptionsSchema.parse(
-      resumeConfig.config.providerOptions ?? {},
-    );
+    const providerOptions = parsePiProviderOptions(resumeConfig.config.providerOptions ?? {});
     const runtime = this.resolveRuntime(providerOptions.rpcTimeoutMs);
     const mcpEnv = {
       ...this.runtimeSettings?.env,
@@ -3210,7 +3255,7 @@ export class PiRpcAgentClient implements AgentClient {
     options: FetchCatalogOptions,
     context?: ProviderRefreshContext,
   ): Promise<ProviderCatalog> {
-    const providerOptions = PiProviderOptionsSchema.parse(options.providerOptions ?? {});
+    const providerOptions = parsePiProviderOptions(options.providerOptions ?? {});
     const runtime = this.resolveRuntime(providerOptions.rpcTimeoutMs);
     let runtimeSession: PiRuntimeSession | undefined;
     let closePromise: Promise<void> | undefined;
@@ -3263,7 +3308,7 @@ export class PiRpcAgentClient implements AgentClient {
   ): Promise<ImportableProviderSession[]> {
     return await listPiImportableSessions({
       ...options,
-      sessionDir: PiProviderOptionsSchema.parse(options?.providerOptions ?? {}).sessionDir,
+      sessionDir: parsePiProviderOptions(options?.providerOptions ?? {}).sessionDir,
       runtimeSettings: this.runtimeSettings,
     });
   }

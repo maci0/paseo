@@ -1,30 +1,115 @@
-import { z } from "zod";
 import type { PiChildSessionFile, PiExtension } from "../contract.js";
 import type { ProviderSubagentInputEvent } from "../../../../provider-subagents/store.js";
 
-const Run = z
-  .object({
-    id: z.string().trim().min(1),
-    name: z.string().trim().min(1),
-    agent: z.string().trim().min(1).optional(),
-    task: z.string().optional(),
-    status: z.enum(["started", "completed", "failed", "cancelled", "pinged"]),
-    sessionFile: z.string().trim().min(1).optional(),
-  })
-  .passthrough();
-const Args = z.object({ task: z.string().optional() }).passthrough();
-const Batch = z.object({ status: z.enum(["started", "batch"]), children: z.array(Run).min(1) });
-const Completion = z
-  .object({
-    id: z.string().trim().min(1),
-    status: z.enum(["completed", "failed", "cancelled", "pinged"]).optional(),
-    error: z.string().optional(),
-    sessionFile: z.string().trim().min(1).optional(),
-  })
-  .passthrough();
-const Ping = Completion.extend({ message: z.string() });
+type RunStatus = "started" | "completed" | "failed" | "cancelled" | "pinged";
+type CompletionStatus = "completed" | "failed" | "cancelled" | "pinged";
 
-function childStatus(status: z.infer<typeof Run>["status"]) {
+interface ParsedRun {
+  id: string;
+  name: string;
+  agent?: string;
+  task?: string;
+  status: RunStatus;
+  sessionFile?: string;
+}
+
+interface ParsedCompletion {
+  id: string;
+  status?: CompletionStatus;
+  error?: string;
+  sessionFile?: string;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function readTrimmedNonEmpty(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function readOptionalTrimmedNonEmpty(
+  record: Record<string, unknown>,
+  key: string,
+): string | null | undefined {
+  const value = record[key];
+  if (value === undefined) return undefined;
+  return readTrimmedNonEmpty(value) ?? null;
+}
+
+function isCompletionStatus(value: unknown): value is CompletionStatus {
+  return value === "completed" || value === "failed" || value === "cancelled" || value === "pinged";
+}
+
+function isRunStatus(value: unknown): value is RunStatus {
+  return value === "started" || isCompletionStatus(value);
+}
+
+function parseRun(value: unknown): ParsedRun | undefined {
+  if (!isPlainRecord(value)) return undefined;
+  const id = readTrimmedNonEmpty(value.id);
+  if (id === undefined) return undefined;
+  const name = readTrimmedNonEmpty(value.name);
+  if (name === undefined) return undefined;
+  const agent = readOptionalTrimmedNonEmpty(value, "agent");
+  if (agent === null) return undefined;
+  const task = value.task;
+  if (task !== undefined && typeof task !== "string") return undefined;
+  const status = value.status;
+  if (!isRunStatus(status)) return undefined;
+  const sessionFile = readOptionalTrimmedNonEmpty(value, "sessionFile");
+  if (sessionFile === null) return undefined;
+  return { id, name, agent, task, status, sessionFile };
+}
+
+function parseArgs(value: unknown): { task?: string } | undefined {
+  if (!isPlainRecord(value)) return undefined;
+  const task = value.task;
+  if (task !== undefined && typeof task !== "string") return undefined;
+  return { task };
+}
+
+function parseBatch(
+  value: unknown,
+): { status: "started" | "batch"; children: ParsedRun[] } | undefined {
+  if (!isPlainRecord(value)) return undefined;
+  const status = value.status;
+  if (status !== "started" && status !== "batch") return undefined;
+  const rawChildren = value.children;
+  if (!Array.isArray(rawChildren) || rawChildren.length === 0) return undefined;
+  const children: ParsedRun[] = [];
+  for (let i = 0; i < rawChildren.length; i++) {
+    const child = parseRun(rawChildren[i]);
+    if (!child) return undefined;
+    children.push(child);
+  }
+  return { status, children };
+}
+
+function parseCompletion(value: unknown): ParsedCompletion | undefined {
+  if (!isPlainRecord(value)) return undefined;
+  const id = readTrimmedNonEmpty(value.id);
+  if (id === undefined) return undefined;
+  const status = value.status;
+  if (status !== undefined && !isCompletionStatus(status)) return undefined;
+  const error = value.error;
+  if (error !== undefined && typeof error !== "string") return undefined;
+  const sessionFile = readOptionalTrimmedNonEmpty(value, "sessionFile");
+  if (sessionFile === null) return undefined;
+  return { id, status, error, sessionFile };
+}
+
+function parsePing(value: unknown): (ParsedCompletion & { message: string }) | undefined {
+  const base = parseCompletion(value);
+  if (!base) return undefined;
+  const message = (value as Record<string, unknown>).message;
+  if (typeof message !== "string") return undefined;
+  return { ...base, message };
+}
+
+function childStatus(status: RunStatus) {
   if (status === "started") return "running";
   // A ping ends the child process and needs a new resume run. It is not success.
   if (status === "cancelled" || status === "pinged") return "canceled";
@@ -35,14 +120,14 @@ export const edxethPiSubagents: PiExtension = {
   id: "edxeth/pi-subagents",
   createSession: () => {
     const callsByRun = new Map<string, string>();
-    const completions = new Map<string, z.infer<typeof Completion>>();
+    const completions = new Map<string, ParsedCompletion>();
     const readSessions = new Map<string, string>();
     const childSession = (id: string, file: string | undefined): PiChildSessionFile[] => {
       if (!file || readSessions.get(id) === file) return [];
       readSessions.set(id, file);
       return [{ id, file }];
     };
-    const completeRun = (result: z.infer<typeof Completion>) => {
+    const completeRun = (result: ParsedCompletion) => {
       const status = result.status ?? (result.error === undefined ? undefined : "failed");
       if (!status) return undefined;
       // A fast child can finish before the tool returns its run id. Keep the
@@ -65,17 +150,17 @@ export const edxethPiSubagents: PiExtension = {
         const isLaunch = call.toolName === "subagent" || call.toolName === "subagent_resume";
         if (!isLaunch || call.status === "running") return undefined;
         const details = typeof call.result === "object" ? call.result?.details : null;
-        const single = Run.safeParse(details);
-        let runs: z.infer<typeof Run>[];
-        if (single.success) {
-          runs = [single.data];
+        const single = parseRun(details);
+        let runs: ParsedRun[];
+        if (single) {
+          runs = [single];
         } else {
-          const batch = Batch.safeParse(details);
-          if (!batch.success) return undefined;
-          runs = batch.data.children;
+          const batch = parseBatch(details);
+          if (!batch) return undefined;
+          runs = batch.children;
         }
-        const args = Args.safeParse(call.args);
-        const description = args.success ? args.data.task : undefined;
+        const args = parseArgs(call.args);
+        const description = args ? args.task : undefined;
         const subagents: ProviderSubagentInputEvent[] = [];
         const childSessions: PiChildSessionFile[] = [];
         for (const [index, run] of runs.entries()) {
@@ -107,12 +192,12 @@ export const edxethPiSubagents: PiExtension = {
       },
       mapCustomMessage(message) {
         if (message.customType === "subagent_ping") {
-          const ping = Ping.safeParse(message.details);
-          return ping.success ? completeRun({ ...ping.data, status: "pinged" }) : undefined;
+          const ping = parsePing(message.details);
+          return ping ? completeRun({ ...ping, status: "pinged" }) : undefined;
         }
         if (message.customType !== "subagent_result") return undefined;
-        const parsed = Completion.safeParse(message.details);
-        return parsed.success ? completeRun(parsed.data) : undefined;
+        const parsed = parseCompletion(message.details);
+        return parsed ? completeRun(parsed) : undefined;
       },
     };
   },

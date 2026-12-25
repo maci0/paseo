@@ -188,7 +188,6 @@ import { withTimeout } from "../../../../utils/promise-timeout.js";
 import { terminateWithTreeKill } from "../../../../utils/tree-kill.js";
 import { execCommand } from "../../../../utils/spawn.js";
 import { composeSystemPromptParts } from "../../system-prompt.js";
-import { createPaseoMcpServer } from "../../mcp-server.js";
 import { PASEO_MCP_SERVER_NAME } from "../../runtime-mcp-config.js";
 import type { PaseoToolCatalog } from "../../tools/types.js";
 
@@ -4769,6 +4768,7 @@ class ClaudeAgentSession implements AgentSession {
 
     let paseoMcpServer: McpServer | null = null;
     if (this.paseoTools && !(PASEO_MCP_SERVER_NAME in configuredExternal)) {
+      const { createPaseoMcpServer } = await import("../../mcp-server-core.js");
       paseoMcpServer = createPaseoMcpServer(this.paseoTools, {
         name: PASEO_MCP_SERVER_NAME,
         version: "2.0.0",

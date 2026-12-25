@@ -123,13 +123,9 @@ export class CreationClient {
   ): Promise<CreationResult> {
     const key =
       typeof input.idempotencyKey === "string" ? input.idempotencyKey : this.deps.requestId();
-    const identity = JSON.stringify([kind, key]);
+    const identity = operationIdentity(kind, key);
     const { requestId: _requestId, ...intent } = input;
-    const fingerprint = JSON.stringify(intent, (_key, value: unknown) =>
-      value && typeof value === "object" && !Array.isArray(value)
-        ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b)))
-        : value,
-    );
+    const fingerprint = canonicalKey(intent);
     const previous = this.operations.get(identity);
     if (previous) {
       if (previous.fingerprint !== fingerprint)
@@ -187,7 +183,9 @@ export class CreationClient {
     }
   }
   receive(snapshot: CreationSnapshot): void {
-    const operation = this.operations.get(JSON.stringify([snapshot.kind, snapshot.idempotencyKey]));
+    const operation = this.operations.get(
+      operationIdentity(snapshot.kind, snapshot.idempotencyKey),
+    );
     if (!operation || (operation.snapshot && operation.snapshot.revision > snapshot.revision))
       return;
     if (operation.snapshot?.revision !== snapshot.revision) {
@@ -234,7 +232,7 @@ export class CreationClient {
     operation.stopObserving?.();
     operation.resolve(result);
     operation.observers.clear();
-    this.operations.delete(JSON.stringify([operation.kind, operation.key]));
+    this.operations.delete(operationIdentity(operation.kind, operation.key));
   }
   private fail(operation: Operation, error: unknown): void {
     if (operation.settled) return;
@@ -242,7 +240,7 @@ export class CreationClient {
     operation.stopObserving?.();
     operation.reject(error instanceof Error ? error : new Error(String(error)));
     operation.observers.clear();
-    this.operations.delete(JSON.stringify([operation.kind, operation.key]));
+    this.operations.delete(operationIdentity(operation.kind, operation.key));
   }
   private notify(observer: Observer, snapshot: CreationSnapshot): void {
     try {
@@ -251,6 +249,49 @@ export class CreationClient {
       /* Observation does not control execution. */
     }
   }
+}
+
+function operationIdentity(kind: Kind, key: string): string {
+  return `${kind.length}:${kind}:${key}`;
+}
+
+function canonicalKey(value: unknown): string {
+  if (value === null) return "null";
+  const type = typeof value;
+  if (type === "boolean") return value ? "true" : "false";
+  if (type === "number") return Number.isFinite(value as number) ? String(value) : "null";
+  if (type === "string") return JSON.stringify(value);
+  if (type !== "object") return "undefined";
+  const toJSON = (value as { toJSON?: unknown }).toJSON;
+  if (typeof toJSON === "function") {
+    return canonicalKey(toJSON.call(value));
+  }
+  if (Array.isArray(value)) {
+    let out = "[";
+    for (let i = 0; i < value.length; i += 1) {
+      if (i > 0) out += ",";
+      const item = value[i];
+      out +=
+        item === undefined || typeof item === "function" || typeof item === "symbol"
+          ? "null"
+          : canonicalKey(item);
+    }
+    return `${out}]`;
+  }
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj);
+  keys.sort();
+  let out = "{";
+  let first = true;
+  for (let i = 0; i < keys.length; i += 1) {
+    const k = keys[i]!;
+    const v = obj[k];
+    if (v === undefined || typeof v === "function" || typeof v === "symbol") continue;
+    if (!first) out += ",";
+    first = false;
+    out += `${JSON.stringify(k)}:${canonicalKey(v)}`;
+  }
+  return `${out}}`;
 }
 
 function relativeDirectory(cwd: string, source: string): string {

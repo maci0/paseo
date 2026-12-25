@@ -155,16 +155,203 @@ export const agentCatalogSchema: SchemaModule = {
         sql.exec(`CREATE INDEX agent_catalog_history_unordered_id ON agent_catalog_records (position)
           WHERE ${UNORDERED_HISTORY_ID}`),
     },
+    {
+      up: (sql) => {
+        sql.exec(`
+          DROP INDEX IF EXISTS agent_catalog_workspace;
+          DROP INDEX IF EXISTS agent_catalog_active_workspace;
+          DROP INDEX IF EXISTS agent_catalog_active;
+          DROP INDEX IF EXISTS agent_catalog_restart;
+          DROP INDEX IF EXISTS agent_catalog_workspace_prompt;
+          DROP INDEX IF EXISTS agent_catalog_daemon_execution;
+          DROP INDEX IF EXISTS agent_catalog_history_updated;
+          DROP INDEX IF EXISTS agent_catalog_history_legacy_dates;
+          DROP INDEX IF EXISTS agent_catalog_history_non_uuid;
+          DROP INDEX IF EXISTS agent_catalog_titled;
+          DROP INDEX IF EXISTS agent_catalog_history_unordered_id;
+          ALTER TABLE agent_catalog_records DROP COLUMN history_updated;
+          ALTER TABLE agent_catalog_records ADD COLUMN workspace_id TEXT NOT NULL DEFAULT '';
+          ALTER TABLE agent_catalog_records ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1;
+          ALTER TABLE agent_catalog_records ADD COLUMN is_titled INTEGER NOT NULL DEFAULT 0;
+          ALTER TABLE agent_catalog_records ADD COLUMN is_restart INTEGER NOT NULL DEFAULT 0;
+          ALTER TABLE agent_catalog_records ADD COLUMN prompt_time TEXT;
+          ALTER TABLE agent_catalog_records ADD COLUMN is_visible_prompt INTEGER NOT NULL DEFAULT 0;
+          ALTER TABLE agent_catalog_records ADD COLUMN is_daemon_owner INTEGER NOT NULL DEFAULT 0;
+          ALTER TABLE agent_catalog_records ADD COLUMN owner_daemon_id TEXT;
+          ALTER TABLE agent_catalog_records ADD COLUMN owner_execution_id TEXT;
+          ALTER TABLE agent_catalog_records ADD COLUMN history_updated TEXT NOT NULL DEFAULT '';
+          ALTER TABLE agent_catalog_records ADD COLUMN is_legacy_history_date INTEGER NOT NULL DEFAULT 0;
+          ALTER TABLE agent_catalog_records ADD COLUMN is_non_uuid_id INTEGER NOT NULL DEFAULT 0;
+          ALTER TABLE agent_catalog_records ADD COLUMN is_unordered_history_id INTEGER NOT NULL DEFAULT 0;
+          UPDATE agent_catalog_records SET
+            workspace_id = ${WORKSPACE},
+            is_active = CASE WHEN ${ACTIVE} THEN 1 ELSE 0 END,
+            is_titled = CASE WHEN ${TITLED} THEN 1 ELSE 0 END,
+            is_restart = CASE WHEN ${RESTART} THEN 1 ELSE 0 END,
+            prompt_time = ${PROMPT_TIME},
+            is_visible_prompt = CASE WHEN ${VISIBLE_PROMPT} THEN 1 ELSE 0 END,
+            is_daemon_owner = CASE WHEN ${DAEMON_OWNER} THEN 1 ELSE 0 END,
+            owner_daemon_id = ${OWNER_DAEMON},
+            owner_execution_id = ${OWNER_EXECUTION},
+            history_updated = ${HISTORY_UPDATED},
+            is_legacy_history_date = CASE WHEN ${LEGACY_HISTORY_DATE} THEN 1 ELSE 0 END,
+            is_non_uuid_id = CASE WHEN ${NON_UUID_HISTORY_ID} THEN 1 ELSE 0 END,
+            is_unordered_history_id = CASE WHEN ${UNORDERED_HISTORY_ID} THEN 1 ELSE 0 END;
+          CREATE INDEX agent_catalog_workspace ON agent_catalog_records (workspace_id);
+          CREATE INDEX agent_catalog_active_workspace ON agent_catalog_records (workspace_id)
+            WHERE is_active = 1;
+          CREATE INDEX agent_catalog_active ON agent_catalog_records (position)
+            WHERE is_active = 1;
+          CREATE INDEX agent_catalog_restart ON agent_catalog_records (position)
+            WHERE is_restart = 1;
+          CREATE INDEX agent_catalog_workspace_prompt ON agent_catalog_records
+            (workspace_id, prompt_time DESC) WHERE is_visible_prompt = 1;
+          CREATE INDEX agent_catalog_daemon_execution ON agent_catalog_records
+            (owner_daemon_id, owner_execution_id, position DESC) WHERE is_daemon_owner = 1;
+          CREATE INDEX agent_catalog_history_updated ON agent_catalog_records
+            (history_updated DESC, id ASC);
+          CREATE INDEX agent_catalog_history_legacy_dates ON agent_catalog_records (position)
+            WHERE is_legacy_history_date = 1;
+          CREATE INDEX agent_catalog_history_non_uuid ON agent_catalog_records (position)
+            WHERE is_non_uuid_id = 1;
+          CREATE INDEX agent_catalog_titled ON agent_catalog_records (position)
+            WHERE is_titled = 1;
+          CREATE INDEX agent_catalog_history_unordered_id ON agent_catalog_records (position)
+            WHERE is_unordered_history_id = 1;
+        `);
+      },
+    },
   ],
 };
 
-const UPSERT_PREFIX = "INSERT INTO agent_catalog_records (id, record) VALUES ";
-const UPSERT_SUFFIX = " ON CONFLICT (id) DO UPDATE SET record = excluded.record";
-const UPSERT = UPSERT_PREFIX + "(?, ?)" + UPSERT_SUFFIX;
+const CANONICAL_UTC_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/;
+const UUID_HISTORY_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const DIGITS_ONLY_RE = /^[0-9]+$/;
+
+function normalizeUtcIso(value: string): string {
+  return value.length === 20 ? `${value.slice(0, 19)}.000Z` : value;
+}
+
+function isCanonicalUtcIso(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  const len = value.length;
+  if (len !== 20 && len !== 24) return false;
+  if (!CANONICAL_UTC_RE.test(value)) return false;
+  const ms = Date.parse(value);
+  if (Number.isNaN(ms)) return false;
+  return new Date(ms).toISOString() === normalizeUtcIso(value);
+}
+
+function isNonUuidId(id: string): number {
+  return id.length !== 36 || !UUID_HISTORY_ID_RE.test(id) ? 1 : 0;
+}
+
+function isUnorderedId(id: string, nonUuid: number): number {
+  return nonUuid === 1 && (id.length === 0 || !DIGITS_ONLY_RE.test(id)) ? 1 : 0;
+}
+
+const UPSERT_COLUMNS =
+  "(id, record, workspace_id, is_active, is_titled, is_restart, prompt_time, is_visible_prompt, " +
+  "is_daemon_owner, owner_daemon_id, owner_execution_id, history_updated, is_legacy_history_date, " +
+  "is_non_uuid_id, is_unordered_history_id)";
+const UPSERT_ROW = "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+const UPSERT_PARAM_COUNT = 15;
+const UPSERT_PREFIX = `INSERT INTO agent_catalog_records ${UPSERT_COLUMNS} VALUES `;
+const UPSERT_SUFFIX =
+  " ON CONFLICT (id) DO UPDATE SET " +
+  "record = excluded.record, " +
+  "workspace_id = excluded.workspace_id, " +
+  "is_active = excluded.is_active, " +
+  "is_titled = excluded.is_titled, " +
+  "is_restart = excluded.is_restart, " +
+  "prompt_time = excluded.prompt_time, " +
+  "is_visible_prompt = excluded.is_visible_prompt, " +
+  "is_daemon_owner = excluded.is_daemon_owner, " +
+  "owner_daemon_id = excluded.owner_daemon_id, " +
+  "owner_execution_id = excluded.owner_execution_id, " +
+  "history_updated = excluded.history_updated, " +
+  "is_legacy_history_date = excluded.is_legacy_history_date";
+const UPSERT = UPSERT_PREFIX + UPSERT_ROW + UPSERT_SUFFIX;
 const IMPORT_BATCH_SIZE = 256;
 const IMPORT_BATCH_CODE_UNITS = 1_048_576;
 const IMPORT_BATCH_UPSERT =
-  UPSERT_PREFIX + Array<string>(IMPORT_BATCH_SIZE).fill("(?, ?)").join(", ") + UPSERT_SUFFIX;
+  UPSERT_PREFIX + Array<string>(IMPORT_BATCH_SIZE).fill(UPSERT_ROW).join(", ") + UPSERT_SUFFIX;
+
+function resolveDaemonOwnerFields(
+  record: StoredAgentRecord,
+): [number, string | null, string | null] {
+  if (record.owner?.kind !== "daemon") return [0, null, null];
+  return [
+    1,
+    typeof record.owner.daemonId === "string" ? record.owner.daemonId : null,
+    typeof record.owner.executionId === "string" ? record.owner.executionId : null,
+  ];
+}
+
+function resolveHistoryFields(record: StoredAgentRecord): [string, number] {
+  const normUpdated = typeof record.updatedAt === "string" ? normalizeUtcIso(record.updatedAt) : "";
+  const normActivity =
+    typeof record.lastActivityAt === "string" ? normalizeUtcIso(record.lastActivityAt) : "";
+  const historyUpdated = normUpdated >= normActivity ? normUpdated : normActivity;
+  const activityValid =
+    record.lastActivityAt == null ||
+    record.lastActivityAt === "" ||
+    isCanonicalUtcIso(record.lastActivityAt);
+  const isLegacyHistoryDate = isCanonicalUtcIso(record.updatedAt) && activityValid ? 0 : 1;
+  return [historyUpdated, isLegacyHistoryDate];
+}
+
+function isRestartCandidate(record: StoredAgentRecord): number {
+  return record.resumeOnStartup === true ||
+    record.lastStatus === "running" ||
+    record.lastStatus === "initializing"
+    ? 1
+    : 0;
+}
+
+function pushCatalogRowParams(
+  params: (string | number | null)[],
+  record: StoredAgentRecord,
+  serialized: string,
+): void {
+  const workspaceId = typeof record.workspaceId === "string" ? record.workspaceId : "";
+  const isActive = !record.archivedAt ? 1 : 0;
+  const isTitled = typeof record.title === "string" && record.title.length > 0 ? 1 : 0;
+  const isRestart = isRestartCandidate(record);
+  const promptTime = typeof record.lastUserMessageAt === "string" ? record.lastUserMessageAt : null;
+  const isVisiblePrompt =
+    promptTime !== null && promptTime.length > 0 && !record.internal && !record.background ? 1 : 0;
+  const [isDaemonOwner, ownerDaemonId, ownerExecutionId] = resolveDaemonOwnerFields(record);
+  const [historyUpdated, isLegacyHistoryDate] = resolveHistoryFields(record);
+  const nonUuid = isNonUuidId(record.id);
+  const unordered = isUnorderedId(record.id, nonUuid);
+
+  params.push(
+    record.id,
+    serialized,
+    workspaceId,
+    isActive,
+    isTitled,
+    isRestart,
+    promptTime,
+    isVisiblePrompt,
+    isDaemonOwner,
+    ownerDaemonId,
+    ownerExecutionId,
+    historyUpdated,
+    isLegacyHistoryDate,
+    nonUuid,
+    unordered,
+  );
+}
+
+const LEGACY_UPSERT_PREFIX = "INSERT INTO agent_catalog_records (id, record) VALUES ";
+const LEGACY_UPSERT_SUFFIX = " ON CONFLICT (id) DO UPDATE SET record = excluded.record";
+const LEGACY_UPSERT = LEGACY_UPSERT_PREFIX + "(?, ?)" + LEGACY_UPSERT_SUFFIX;
+const LEGACY_IMPORT_BATCH_UPSERT =
+  LEGACY_UPSERT_PREFIX +
+  Array<string>(IMPORT_BATCH_SIZE).fill("(?, ?)").join(", ") +
+  LEGACY_UPSERT_SUFFIX;
 
 interface HistoryCatalogRow {
   id: string;
@@ -174,8 +361,20 @@ interface HistoryCatalogRow {
 
 export class SqliteAgentCatalog {
   mutationVersion = 0;
+  private materializedColumns?: boolean;
 
   constructor(private readonly database: DaemonDatabase) {}
+
+  private hasMaterializedColumns(sql: ReadSql): boolean {
+    if (this.materializedColumns === true) return true;
+    const exists = Boolean(
+      sql.get(
+        "SELECT 1 FROM pragma_table_info('agent_catalog_records') WHERE name = 'workspace_id' LIMIT 1",
+      ),
+    );
+    if (exists) this.materializedColumns = true;
+    return exists;
+  }
 
   exists(): boolean {
     return this.database.read((sql) => Boolean(sql.get("SELECT 1 FROM agent_catalog_state")));
@@ -184,27 +383,57 @@ export class SqliteAgentCatalog {
   importSnapshot(records: Iterable<StoredAgentRecord>): boolean {
     return this.database.write((sql) => {
       if (sql.get("SELECT 1 FROM agent_catalog_state")) return false;
-      const params: string[] = [];
-      let codeUnits = 0;
-      const flushBatch = () => {
-        const rows = params.length / 2;
-        const statement =
-          rows === IMPORT_BATCH_SIZE
-            ? IMPORT_BATCH_UPSERT
-            : UPSERT_PREFIX + Array<string>(rows).fill("(?, ?)").join(", ") + UPSERT_SUFFIX;
-        sql.run(statement, ...params);
-        params.length = 0;
-        codeUnits = 0;
-      };
-      for (const record of records) {
-        const serialized = JSON.stringify(record);
-        params.push(record.id, serialized);
-        codeUnits += record.id.length + serialized.length;
-        if (params.length === IMPORT_BATCH_SIZE * 2 || codeUnits >= IMPORT_BATCH_CODE_UNITS) {
-          flushBatch();
+      const useMaterialized = this.hasMaterializedColumns(sql);
+      if (useMaterialized) {
+        const params: (string | number | null)[] = [];
+        let codeUnits = 0;
+        const flushBatch = () => {
+          const rows = params.length / UPSERT_PARAM_COUNT;
+          const statement =
+            rows === IMPORT_BATCH_SIZE
+              ? IMPORT_BATCH_UPSERT
+              : UPSERT_PREFIX + Array<string>(rows).fill(UPSERT_ROW).join(", ") + UPSERT_SUFFIX;
+          sql.run(statement, ...params);
+          params.length = 0;
+          codeUnits = 0;
+        };
+        for (const record of records) {
+          const serialized = JSON.stringify(record);
+          pushCatalogRowParams(params, record, serialized);
+          codeUnits += record.id.length + serialized.length;
+          if (
+            params.length === IMPORT_BATCH_SIZE * UPSERT_PARAM_COUNT ||
+            codeUnits >= IMPORT_BATCH_CODE_UNITS
+          ) {
+            flushBatch();
+          }
         }
+        if (params.length > 0) flushBatch();
+      } else {
+        const params: string[] = [];
+        let codeUnits = 0;
+        const flushBatch = () => {
+          const rows = params.length / 2;
+          const statement =
+            rows === IMPORT_BATCH_SIZE
+              ? LEGACY_IMPORT_BATCH_UPSERT
+              : LEGACY_UPSERT_PREFIX +
+                Array<string>(rows).fill("(?, ?)").join(", ") +
+                LEGACY_UPSERT_SUFFIX;
+          sql.run(statement, ...params);
+          params.length = 0;
+          codeUnits = 0;
+        };
+        for (const record of records) {
+          const serialized = JSON.stringify(record);
+          params.push(record.id, serialized);
+          codeUnits += record.id.length + serialized.length;
+          if (params.length === IMPORT_BATCH_SIZE * 2 || codeUnits >= IMPORT_BATCH_CODE_UNITS) {
+            flushBatch();
+          }
+        }
+        if (params.length > 0) flushBatch();
       }
-      if (params.length > 0) flushBatch();
       sql.run("INSERT INTO agent_catalog_state VALUES (1)");
       // Older daemons only read the legacy JSON files, which now hold the pre-migration state.
       sql.run(
@@ -236,8 +465,8 @@ export class SqliteAgentCatalog {
     return this.database.read(
       (sql) =>
         sql.get<{ record: string }>(
-          `SELECT record FROM agent_catalog_records WHERE ${DAEMON_OWNER}
-            AND ${OWNER_DAEMON} = ? AND ${OWNER_EXECUTION} = ?
+          `SELECT record FROM agent_catalog_records WHERE is_daemon_owner = 1
+            AND owner_daemon_id = ? AND owner_execution_id = ?
             ORDER BY position DESC LIMIT 1`,
           daemonId,
           executionId,
@@ -280,7 +509,7 @@ export class SqliteAgentCatalog {
         sql.all<{ position: number; record: string }>(
           `SELECT position, record FROM agent_catalog_records WHERE position IN (
             SELECT position FROM agent_catalog_records INDEXED BY agent_catalog_titled
-              WHERE position > ? AND position <= ? AND ${TITLED}
+              WHERE position > ? AND position <= ? AND is_titled = 1
             UNION SELECT value FROM json_each(?) WHERE value > ?
           ) ORDER BY position LIMIT ?`,
           after,
@@ -294,7 +523,7 @@ export class SqliteAgentCatalog {
     return this.database.read((sql) =>
       sql.all<{ position: number; record: string }>(
         `SELECT position, record FROM agent_catalog_records INDEXED BY agent_catalog_titled
-          WHERE position > ? AND position <= ? AND ${TITLED} ORDER BY position LIMIT ?`,
+          WHERE position > ? AND position <= ? AND is_titled = 1 ORDER BY position LIMIT ?`,
         after,
         through,
         limit,
@@ -307,7 +536,7 @@ export class SqliteAgentCatalog {
       (sql) =>
         !sql.get(
           `SELECT 1 FROM agent_catalog_records INDEXED BY agent_catalog_titled
-          WHERE position <= ? AND ${TITLED} ORDER BY position LIMIT 1 OFFSET 4096`,
+          WHERE position <= ? AND is_titled = 1 ORDER BY position LIMIT 1 OFFSET 4096`,
           through,
         ),
     );
@@ -319,9 +548,9 @@ export class SqliteAgentCatalog {
       let previous: string | undefined;
       while (ids.length <= limit) {
         const row = sql.get<{ workspaceId: string }>(
-          `SELECT ${WORKSPACE} AS workspaceId FROM agent_catalog_records INDEXED BY agent_catalog_workspace
-            WHERE ${WORKSPACE} ${previous === undefined ? ">=" : ">"} ?
-              AND position <= ? ORDER BY ${WORKSPACE} LIMIT 1`,
+          `SELECT workspace_id AS workspaceId FROM agent_catalog_records INDEXED BY agent_catalog_workspace
+            WHERE workspace_id ${previous === undefined ? ">=" : ">"} ?
+              AND position <= ? ORDER BY workspace_id LIMIT 1`,
           previous ?? "",
           through,
         );
@@ -338,7 +567,7 @@ export class SqliteAgentCatalog {
       sql
         .all<{ position: number }>(
           `SELECT position FROM agent_catalog_records INDEXED BY agent_catalog_workspace
-            WHERE ${WORKSPACE} = ? AND position <= ? ORDER BY position LIMIT ?`,
+            WHERE workspace_id = ? AND position <= ? ORDER BY position LIMIT ?`,
           workspaceId,
           through,
           limit,
@@ -351,7 +580,7 @@ export class SqliteAgentCatalog {
     return this.database.read((sql) =>
       Boolean(
         sql.get(
-          `SELECT 1 FROM agent_catalog_records INDEXED BY agent_catalog_history_legacy_dates WHERE ${LEGACY_HISTORY_DATE} LIMIT 1`,
+          "SELECT 1 FROM agent_catalog_records INDEXED BY agent_catalog_history_legacy_dates WHERE is_legacy_history_date = 1 LIMIT 1",
         ),
       ),
     );
@@ -360,8 +589,9 @@ export class SqliteAgentCatalog {
   hasUnorderedHistoryIds(): boolean {
     return this.database.read((sql) =>
       Boolean(
-        sql.get(`SELECT 1 FROM agent_catalog_records INDEXED BY agent_catalog_history_unordered_id
-        WHERE ${UNORDERED_HISTORY_ID} LIMIT 1`),
+        sql.get(
+          "SELECT 1 FROM agent_catalog_records INDEXED BY agent_catalog_history_unordered_id WHERE is_unordered_history_id = 1 LIMIT 1",
+        ),
       ),
     );
   }
@@ -392,7 +622,7 @@ export class SqliteAgentCatalog {
   }
 
   readActive(visit: (value: unknown) => void): void {
-    this.readWhere(visit, ACTIVE);
+    this.readWhere(visit, "is_active = 1");
   }
 
   readActivePersistence(visit: (value: unknown) => void, providers?: ReadonlySet<string>): void {
@@ -412,7 +642,7 @@ export class SqliteAgentCatalog {
           'provider', json_extract(record, '$.provider'),
           'persistence', json_extract(record, '$.persistence'),
           'previousSessions', coalesce(json_extract(record, '$.previousSessions'), json('[]'))
-        ) AS persistence FROM agent_catalog_records WHERE ${ACTIVE} ${filter}`,
+        ) AS persistence FROM agent_catalog_records WHERE is_active = 1 ${filter}`,
         ...providerIds,
         ...providerIds,
       )) {
@@ -424,12 +654,12 @@ export class SqliteAgentCatalog {
   hasAtMostActive(limit: number): boolean {
     return this.database.read(
       (sql) =>
-        !sql.get(`SELECT 1 FROM agent_catalog_records WHERE ${ACTIVE} LIMIT 1 OFFSET ?`, limit),
+        !sql.get("SELECT 1 FROM agent_catalog_records WHERE is_active = 1 LIMIT 1 OFFSET ?", limit),
     );
   }
 
   readRestartCandidates(visit: (value: unknown) => void): void {
-    this.readWhere(visit, RESTART);
+    this.readWhere(visit, "is_restart = 1");
   }
 
   readWorkspace(
@@ -439,7 +669,7 @@ export class SqliteAgentCatalog {
   ): void {
     this.readWhere(
       visit,
-      includeArchived ? `${WORKSPACE} = ?` : `${WORKSPACE} = ? AND ${ACTIVE}`,
+      includeArchived ? "workspace_id = ?" : "workspace_id = ? AND is_active = 1",
       workspaceId,
     );
   }
@@ -511,9 +741,9 @@ export class SqliteAgentCatalog {
     // Seek past the entire previous workspace, even when it has many archived prompts.
     for (;;) {
       const row = sql.get<{ workspaceId: string; id: string; at: string }>(
-        `SELECT ${WORKSPACE} AS workspaceId, id, ${PROMPT_TIME} AS at FROM agent_catalog_records
-          WHERE ${WORKSPACE} > ? AND ${VISIBLE_PROMPT}
-          ORDER BY ${WORKSPACE}, ${PROMPT_TIME} DESC LIMIT 1`,
+        `SELECT workspace_id AS workspaceId, id, prompt_time AS at FROM agent_catalog_records
+          WHERE workspace_id > ? AND is_visible_prompt = 1
+          ORDER BY workspace_id, prompt_time DESC LIMIT 1`,
         previous,
       );
       if (!row) return times;
@@ -532,8 +762,8 @@ export class SqliteAgentCatalog {
   ): string | undefined {
     if (!workspaceId) return undefined;
     for (const row of sql.iterate<{ id: string; at: string }>(
-      `SELECT id, ${PROMPT_TIME} AS at FROM agent_catalog_records
-        WHERE ${WORKSPACE} = ? AND ${VISIBLE_PROMPT} ORDER BY ${PROMPT_TIME} DESC`,
+      `SELECT id, prompt_time AS at FROM agent_catalog_records
+        WHERE workspace_id = ? AND is_visible_prompt = 1 ORDER BY prompt_time DESC`,
       workspaceId,
     )) {
       if (!excluded.has(row.id)) return row.at;
@@ -553,7 +783,16 @@ export class SqliteAgentCatalog {
   }
 
   upsert(record: StoredAgentRecord): void {
-    this.database.write((sql) => sql.run(UPSERT, record.id, JSON.stringify(record)));
+    const serialized = JSON.stringify(record);
+    this.database.write((sql) => {
+      if (this.hasMaterializedColumns(sql)) {
+        const params: (string | number | null)[] = [];
+        pushCatalogRowParams(params, record, serialized);
+        sql.run(UPSERT, ...params);
+      } else {
+        sql.run(LEGACY_UPSERT, record.id, serialized);
+      }
+    });
     this.mutationVersion++;
   }
 

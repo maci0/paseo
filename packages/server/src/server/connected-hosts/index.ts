@@ -170,8 +170,7 @@ export class ConnectedHosts {
         if (
           existing.connection === input.connection &&
           existing.label === (input.label ?? null) &&
-          JSON.stringify(Object.entries(existing.metadata).sort()) ===
-            JSON.stringify(Object.entries(input.metadata ?? {}).sort())
+          metadataEqual(existing.metadata, input.metadata)
         )
           return this.summary(existing);
         throw new HostError(
@@ -654,4 +653,21 @@ function connectionFailure(error: unknown, authenticationFailed: boolean): HostS
       message: "Host rejected the credentials. Replace the connection credentials.",
     };
   return null;
+}
+
+function metadataEqual(a: Record<string, string>, b: Record<string, string> | undefined): boolean {
+  let countA = 0;
+  for (const key in a) {
+    if (!Object.hasOwn(a, key)) continue;
+    countA += 1;
+    if (!b || !Object.hasOwn(b, key) || a[key] !== b[key]) {
+      return false;
+    }
+  }
+  if (!b) return countA === 0;
+  let countB = 0;
+  for (const key in b) {
+    if (Object.hasOwn(b, key)) countB += 1;
+  }
+  return countA === countB;
 }

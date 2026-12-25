@@ -76,7 +76,8 @@ export class CheckoutDiffManager {
       resolveInitial = resolve;
     });
     let delivered = false;
-    let deliveredFingerprint = "";
+    let deliveredSnapshot: CheckoutDiffSnapshotPayload | null = null;
+    let fileByteCache = new Map<string, { file: ParsedDiffFile; bytes: number }>();
     let pending: DiffBegin | null = null;
     let files = new Map<string, ParsedDiffFile>();
     let bodies = new Map<string, DiffBody>();
@@ -103,6 +104,7 @@ export class CheckoutDiffManager {
           diffTooLarge: frame.diffTooLarge,
         };
         files.clear();
+        fileByteCache.clear();
       } else {
         const next = new Map<string, ParsedDiffFile>();
         const omitted = new Set(frame.omitted);
@@ -116,14 +118,15 @@ export class CheckoutDiffManager {
         }
         files = next;
         // Stream omissions remain file placeholders; the JSON budget rejects a legacy snapshot.
-        payload = legacySnapshot(cwd, [...next.values()]);
+        const nextByteCache = new Map<string, { file: ParsedDiffFile; bytes: number }>();
+        payload = legacySnapshot(cwd, [...next.values()], fileByteCache, nextByteCache);
+        fileByteCache = nextByteCache;
       }
       pending = null;
       // The engine commits a revision per observed input change, including ones that only move the
       // resolved SHAs this snapshot omits. Old clients get a snapshot only when it differs.
-      const fingerprint = JSON.stringify(payload);
-      if (fingerprint === deliveredFingerprint) return;
-      deliveredFingerprint = fingerprint;
+      if (deliveredSnapshot !== null && snapshotsEqual(deliveredSnapshot, payload)) return;
+      deliveredSnapshot = payload;
       if (delivered) listener(payload);
       else {
         delivered = true;
@@ -194,10 +197,22 @@ export class CheckoutDiffManager {
   }
 }
 
-function legacySnapshot(cwd: string, files: ParsedDiffFile[]): CheckoutDiffSnapshotPayload {
+function legacySnapshot(
+  cwd: string,
+  files: ParsedDiffFile[],
+  prevByteCache: Map<string, { file: ParsedDiffFile; bytes: number }>,
+  nextByteCache: Map<string, { file: ParsedDiffFile; bytes: number }>,
+): CheckoutDiffSnapshotPayload {
   let bytes = 2;
   for (let index = 0; index < files.length; index++) {
-    bytes += Buffer.byteLength(JSON.stringify(files[index])) + Number(index > 0);
+    const file = files[index]!;
+    const cached = prevByteCache.get(file.path);
+    const fileBytes =
+      cached && diffFilesEqual(cached.file, file)
+        ? cached.bytes
+        : Buffer.byteLength(JSON.stringify(file));
+    nextByteCache.set(file.path, { file, bytes: fileBytes });
+    bytes += fileBytes + Number(index > 0);
     if (bytes > CHECKOUT_DIFF_MAX_STRUCTURED_BYTES) {
       return legacyTooLarge(cwd);
     }
@@ -212,4 +227,87 @@ function legacyTooLarge(cwd: string): CheckoutDiffSnapshotPayload {
     diffTooLarge: true,
     error: toCheckoutError(new Error("Diff too large to display")),
   };
+}
+
+function snapshotsEqual(a: CheckoutDiffSnapshotPayload, b: CheckoutDiffSnapshotPayload): boolean {
+  if (a.cwd !== b.cwd) return false;
+  if (Boolean(a.diffTooLarge) !== Boolean(b.diffTooLarge)) return false;
+  if (a.diffTooLarge !== b.diffTooLarge) return false;
+  if (a.error !== b.error) {
+    if (!a.error || !b.error) return false;
+    if (a.error.code !== b.error.code || a.error.message !== b.error.message) return false;
+  }
+  const filesA = a.files;
+  const filesB = b.files;
+  if (filesA === filesB) return true;
+  if (filesA.length !== filesB.length) return false;
+  for (let i = 0; i < filesA.length; i += 1) {
+    if (!diffFilesEqual(filesA[i]!, filesB[i]!)) return false;
+  }
+  return true;
+}
+
+function diffFilesEqual(a: ParsedDiffFile, b: ParsedDiffFile): boolean {
+  if (a === b) return true;
+  if (
+    a.path !== b.path ||
+    a.oldPath !== b.oldPath ||
+    a.isNew !== b.isNew ||
+    a.isDeleted !== b.isDeleted ||
+    a.additions !== b.additions ||
+    a.deletions !== b.deletions ||
+    a.status !== b.status
+  ) {
+    return false;
+  }
+  return hunksEqual(a.hunks, b.hunks);
+}
+
+function hunksEqual(hunksA: ParsedDiffFile["hunks"], hunksB: ParsedDiffFile["hunks"]): boolean {
+  if (hunksA === hunksB) return true;
+  if (hunksA.length !== hunksB.length) return false;
+  for (let i = 0; i < hunksA.length; i += 1) {
+    const ha = hunksA[i]!;
+    const hb = hunksB[i]!;
+    if (ha === hb) continue;
+    if (
+      ha.oldStart !== hb.oldStart ||
+      ha.oldCount !== hb.oldCount ||
+      ha.newStart !== hb.newStart ||
+      ha.newCount !== hb.newCount ||
+      !linesEqual(ha.lines, hb.lines)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function linesEqual(
+  linesA: ParsedDiffFile["hunks"][number]["lines"],
+  linesB: ParsedDiffFile["hunks"][number]["lines"],
+): boolean {
+  if (linesA === linesB) return true;
+  if (linesA.length !== linesB.length) return false;
+  for (let j = 0; j < linesA.length; j += 1) {
+    const la = linesA[j]!;
+    const lb = linesB[j]!;
+    if (la === lb) continue;
+    if (la.type !== lb.type || la.content !== lb.content || !tokensEqual(la.tokens, lb.tokens)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function tokensEqual(
+  ta: ParsedDiffFile["hunks"][number]["lines"][number]["tokens"],
+  tb: ParsedDiffFile["hunks"][number]["lines"][number]["tokens"],
+): boolean {
+  if (ta === tb) return true;
+  if (!ta || !tb || ta.length !== tb.length) return false;
+  for (let k = 0; k < ta.length; k += 1) {
+    if (ta[k]!.text !== tb[k]!.text || ta[k]!.style !== tb[k]!.style) return false;
+  }
+  return true;
 }

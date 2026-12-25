@@ -37,10 +37,28 @@ export function piAuthPath(lookup: StoreLookup): string {
   return join(directory, "auth.json");
 }
 
+type HarnessOauth = z.infer<typeof oauthSchema> & { type: "oauth" };
+
+function parseHarnessOauth(raw: unknown): HarnessOauth | null {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
+  const entry = (raw as Record<string, unknown>).anthropic;
+  if (typeof entry !== "object" || entry === null || Array.isArray(entry)) return null;
+  const record = entry as Record<string, unknown>;
+  if (record.type !== "oauth") return null;
+  const access = record.access;
+  if (typeof access !== "string" || access.length === 0) return null;
+  const accountId = record.accountId;
+  if (accountId !== undefined && typeof accountId !== "string") return null;
+  const expires = record.expires;
+  if (expires !== undefined && (typeof expires !== "number" || !Number.isFinite(expires))) {
+    return null;
+  }
+  const result: HarnessOauth = { type: "oauth", access };
+  if (accountId !== undefined) result.accountId = accountId;
+  if (expires !== undefined) result.expires = expires;
+  return result;
+}
+
 export async function readHarness(route: Extract<Route, { path: string }>) {
-  const provider = "anthropic";
-  const parsed = z.record(z.string(), z.unknown()).safeParse(await readJson(route.path));
-  if (!parsed.success) return null;
-  const oauth = oauthSchema.extend({ type: z.literal("oauth") }).safeParse(parsed.data[provider]);
-  return oauth.success ? oauth.data : null;
+  return parseHarnessOauth(await readJson(route.path));
 }

@@ -1,6 +1,42 @@
-import { renderErrorAsync, toCommandError, defaultOutputOptions } from "./output/render-async.js";
-import { createCliForArgv, KNOWN_CLI_COMMANDS } from "./cli.js";
 import { classifyInvocation } from "./classify.js";
+
+const FALLBACK_KNOWN_CLI_COMMANDS: ReadonlySet<string> = new Set([
+  "host",
+  "ls",
+  "run",
+  "import",
+  "clone",
+  "attach",
+  "logs",
+  "stop",
+  "delete",
+  "send",
+  "inspect",
+  "wait",
+  "archive",
+  "onboard",
+  "start",
+  "hooks",
+  "status",
+  "restart",
+  "reload",
+  "pair",
+  "agent",
+  "daemon",
+  "hub",
+  "terminal",
+  "script",
+  "schedule",
+  "heartbeat",
+  "permit",
+  "provider",
+  "usage",
+  "plugin",
+  "speech",
+  "project",
+  "workspace",
+  "worktree",
+]);
 
 export interface RunCliOptions {
   cwd?: string;
@@ -11,10 +47,11 @@ export function createCliParseArgv(input: {
   argv: string[];
   cwd: string;
   nodeArgv?: [string, string];
+  knownCommands?: ReadonlySet<string>;
 }): string[] | { kind: "open-project"; resolvedPath: string } {
   const invocation = classifyInvocation({
     argv: input.argv,
-    knownCommands: KNOWN_CLI_COMMANDS,
+    knownCommands: input.knownCommands ?? FALLBACK_KNOWN_CLI_COMMANDS,
     cwd: input.cwd,
   });
 
@@ -48,10 +85,18 @@ export async function runCli(argv: string[], options: RunCliOptions = {}): Promi
     process.stdout.on("error", ignoreClosedStdout);
   }
 
+  if (argv.length === 1 && (argv[0] === "--version" || argv[0] === "-v" || argv[0] === "-V")) {
+    const { resolveCliVersion } = await import("./version.js");
+    process.stdout.write(`${resolveCliVersion()}\n`);
+    return typeof process.exitCode === "number" ? process.exitCode : 0;
+  }
+
+  const { createCliForArgv, KNOWN_CLI_COMMANDS } = await import("./cli.js");
   const parseArgv = createCliParseArgv({
     argv,
     cwd: options.cwd ?? process.cwd(),
     nodeArgv: options.nodeArgv,
+    knownCommands: KNOWN_CLI_COMMANDS,
   });
 
   if (!Array.isArray(parseArgv)) {
@@ -64,6 +109,8 @@ export async function runCli(argv: string[], options: RunCliOptions = {}): Promi
   try {
     await program.parseAsync(parseArgv, { from: "node" });
   } catch (error) {
+    const { renderErrorAsync, toCommandError, defaultOutputOptions } =
+      await import("./output/render-async.js");
     process.stderr.write(
       (await renderErrorAsync(toCommandError(error), {
         ...defaultOutputOptions,

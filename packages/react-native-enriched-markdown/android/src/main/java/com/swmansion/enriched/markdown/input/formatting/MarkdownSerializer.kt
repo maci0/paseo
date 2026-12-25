@@ -12,6 +12,7 @@ object MarkdownSerializer {
   // Zero-width space used by the editor to anchor an empty bullet line; it is an
   // internal editing aid and must never appear in serialized markdown.
   private const val ZWSP = "\u200B"
+  private const val ZWSP_CHAR = '\u200B'
 
   /**
    * Single choke point for scrubbing the empty-line ZWSP anchor out of anything
@@ -19,7 +20,29 @@ object MarkdownSerializer {
    * Route new output paths through this rather than scattering `replace(ZWSP, "")`
    * calls, so the anchor can never leak because one path forgot to strip.
    */
-  fun stripZwsp(text: String): String = text.replace(ZWSP, "")
+  fun stripZwsp(text: String): String = if (ZWSP !in text) text else text.replace(ZWSP, "")
+
+  private fun isBlankOrZwsp(text: String): Boolean {
+    for (i in text.indices) {
+      if (text[i] != ZWSP_CHAR) return false
+    }
+    return true
+  }
+
+  /** Returns the smallest index `i` in `array` such that `array[i] > target`, or `array.size`. */
+  private fun upperBound(array: IntArray, target: Int): Int {
+    var low = 0
+    var high = array.size
+    while (low < high) {
+      val mid = (low + high) ushr 1
+      if (array[mid] <= target) {
+        low = mid + 1
+      } else {
+        high = mid
+      }
+    }
+    return low
+  }
 
   /**
    * Block-aware serialization: serializes inline styles exactly as the inline-only
@@ -61,10 +84,11 @@ object MarkdownSerializer {
       return inlineMarkdown
     }
 
+    val lineCount = plainLines.size
     // Plain-text character offset at the start of each line.
-    val lineStartOffsets = IntArray(plainLines.size)
+    val lineStartOffsets = IntArray(lineCount)
     var runningOffset = 0
-    for (i in plainLines.indices) {
+    for (i in 0 until lineCount) {
       lineStartOffsets[i] = runningOffset
       runningOffset += plainLines[i].length + 1 // +1 for the '\n' separator
     }
@@ -73,19 +97,31 @@ object MarkdownSerializer {
       val prefix = blockPrefixProvider(blockRange)
       if (prefix.isEmpty()) continue
 
+      val blockStart = blockRange.start
+      val blockEnd = blockRange.end
       val isZeroLength = blockRange.length == 0
       val isListItem = blockRange.type in BlockType.LIST_ITEMS
-      for (lineIndex in plainLines.indices) {
+
+      if (isZeroLength) {
+        val lineIndex = lineStartOffsets.binarySearch(blockStart)
+        if (lineIndex < 0) continue
+        if (isListItem && isBlankOrZwsp(plainLines[lineIndex])) continue
+        markdownLines[lineIndex] = prefix + markdownLines[lineIndex]
+        continue
+      }
+
+      val upper = upperBound(lineStartOffsets, blockStart)
+      val firstLine = if (upper > 0) upper - 1 else 0
+      for (lineIndex in firstLine until lineCount) {
         val lineStart = lineStartOffsets[lineIndex]
+        if (lineStart >= blockEnd) break
         val lineEnd = lineStart + plainLines[lineIndex].length
-        val overlaps = if (isZeroLength) lineStart == blockRange.start else lineEnd >= blockRange.start && lineStart < blockRange.end
-        if (overlaps) {
-          // A marker-only list line ("- " with no content) re-parses as a setext
-          // underline for the previous line; emit an empty list line bare. An
-          // empty "# " heading is valid ATX and keeps its prefix.
-          if (isListItem && stripZwsp(plainLines[lineIndex]).isEmpty()) continue
-          markdownLines[lineIndex] = prefix + markdownLines[lineIndex]
-        }
+        if (lineEnd < blockStart) continue
+        // A marker-only list line ("- " with no content) re-parses as a setext
+        // underline for the previous line; emit an empty list line bare. An
+        // empty "# " heading is valid ATX and keeps its prefix.
+        if (isListItem && isBlankOrZwsp(plainLines[lineIndex])) continue
+        markdownLines[lineIndex] = prefix + markdownLines[lineIndex]
       }
     }
 
@@ -131,7 +167,7 @@ object MarkdownSerializer {
       if (event.isOpening) {
         markdown.append(openingDelimiter(event.type))
       } else {
-        markdown.append(closingDelimiter(event.type, event.url))
+        appendClosingDelimiter(markdown, event.type, event.url)
       }
     }
 
@@ -152,18 +188,24 @@ object MarkdownSerializer {
       StyleType.SPOILER -> "||"
     }
 
-  private fun closingDelimiter(
+  private fun appendClosingDelimiter(
+    markdown: StringBuilder,
     type: StyleType,
     url: String?,
-  ): String =
+  ) {
     when (type) {
-      StyleType.BOLD -> "**"
-      StyleType.ITALIC -> "*"
-      StyleType.UNDERLINE -> "_"
-      StyleType.STRIKETHROUGH -> "~~"
-      StyleType.LINK -> "](${url ?: ""})"
-      StyleType.SPOILER -> "||"
+      StyleType.BOLD -> markdown.append("**")
+      StyleType.ITALIC -> markdown.append('*')
+      StyleType.UNDERLINE -> markdown.append('_')
+      StyleType.STRIKETHROUGH -> markdown.append("~~")
+      StyleType.LINK -> {
+        markdown.append("](")
+        if (url != null) markdown.append(url)
+        markdown.append(')')
+      }
+      StyleType.SPOILER -> markdown.append("||")
     }
+  }
 
   // Lower value = outermost wrapper. Font styles wrap around structural styles (link).
   private fun nestingPriority(type: StyleType): Int =

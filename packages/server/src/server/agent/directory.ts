@@ -69,10 +69,44 @@ export function candidateSnapshot(candidate: AgentDirectoryCandidate): AgentSnap
   return "stored" in candidate ? candidate.snapshot() : candidate;
 }
 
+const CANONICAL_ISO_24_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
+
+function digitAt(value: string, index: number): number {
+  return value.charCodeAt(index) - 48;
+}
+
+function parseIsoTimestampMs(value: string): number {
+  if (value.length === 24 && CANONICAL_ISO_24_RE.test(value)) {
+    const year =
+      digitAt(value, 0) * 1000 +
+      digitAt(value, 1) * 100 +
+      digitAt(value, 2) * 10 +
+      digitAt(value, 3);
+    const month = digitAt(value, 5) * 10 + digitAt(value, 6);
+    const day = digitAt(value, 8) * 10 + digitAt(value, 9);
+    const hour = digitAt(value, 11) * 10 + digitAt(value, 12);
+    const minute = digitAt(value, 14) * 10 + digitAt(value, 15);
+    const second = digitAt(value, 17) * 10 + digitAt(value, 18);
+    const ms = digitAt(value, 20) * 100 + digitAt(value, 21) * 10 + digitAt(value, 22);
+    if (
+      month >= 1 &&
+      month <= 12 &&
+      day >= 1 &&
+      day <= 28 &&
+      hour <= 23 &&
+      minute <= 59 &&
+      second <= 59
+    ) {
+      return Date.UTC(year, month - 1, day, hour, minute, second, ms);
+    }
+  }
+  return Date.parse(value);
+}
+
 export function candidateUpdatedAtMs(candidate: AgentDirectoryCandidate): number {
   return "stored" in candidate
     ? resolveStoredAgentUpdatedAtMs(candidate.stored)
-    : Date.parse(candidate.updatedAt);
+    : parseIsoTimestampMs(candidate.updatedAt);
 }
 
 export function candidateStatusPriority(candidate: AgentDirectoryCandidate): number {
@@ -112,7 +146,35 @@ export const FETCH_AGENTS_SORT_KEYS = [
 
 export type FetchAgentsSortKey = (typeof FETCH_AGENTS_SORT_KEYS)[number];
 
+const TITLE_LOWER_CACHE_LIMIT = 4096;
+
 export function createFetchAgentsPager(): SortablePager<AgentSnapshotPayload, FetchAgentsSortKey> {
+  const lowerTitleCache = new Map<string, string>();
+  const timestampCache = new Map<string, number>();
+
+  const cachedTimestampMs = (value: string): number => {
+    const cached = timestampCache.get(value);
+    if (cached !== undefined) return cached;
+    const parsed = parseIsoTimestampMs(value);
+    if (timestampCache.size >= TITLE_LOWER_CACHE_LIMIT) {
+      timestampCache.clear();
+    }
+    timestampCache.set(value, parsed);
+    return parsed;
+  };
+
+  const cachedLowerTitle = (value: string | null | undefined): string => {
+    if (!value) return "";
+    const cached = lowerTitleCache.get(value);
+    if (cached !== undefined) return cached;
+    const lowered = value.toLocaleLowerCase();
+    if (lowerTitleCache.size >= TITLE_LOWER_CACHE_LIMIT) {
+      lowerTitleCache.clear();
+    }
+    lowerTitleCache.set(value, lowered);
+    return lowered;
+  };
+
   return new SortablePager<AgentSnapshotPayload, FetchAgentsSortKey>({
     validKeys: FETCH_AGENTS_SORT_KEYS,
     defaultSort: [{ key: "updated_at", direction: "desc" }],
@@ -130,13 +192,13 @@ export function createFetchAgentsPager(): SortablePager<AgentSnapshotPayload, Fe
             waitingOn: agent.waitingOn,
           });
         case "created_at":
-          return Date.parse(agent.createdAt);
+          return cachedTimestampMs(agent.createdAt);
         case "updated_at":
-          return Date.parse(agent.updatedAt);
+          return cachedTimestampMs(agent.updatedAt);
         case "title":
-          return agent.title?.toLocaleLowerCase() ?? "";
+          return cachedLowerTitle(agent.title);
         case "archived_at":
-          return agent.archivedAt ? Date.parse(agent.archivedAt) : 0;
+          return agent.archivedAt ? cachedTimestampMs(agent.archivedAt) : 0;
       }
     },
   });
@@ -179,9 +241,27 @@ export interface QueryAgentsResult {
 }
 
 const AGENT_ID_COLLATOR = new Intl.Collator();
+const RESOLVED_ID_COLLATION = AGENT_ID_COLLATOR.resolvedOptions();
+const CAN_USE_CODE_UNIT_AGENT_ID_SORT =
+  (RESOLVED_ID_COLLATION.locale === "en" ||
+    RESOLVED_ID_COLLATION.locale.startsWith("en-") ||
+    RESOLVED_ID_COLLATION.locale === "und") &&
+  RESOLVED_ID_COLLATION.usage === "sort" &&
+  RESOLVED_ID_COLLATION.sensitivity === "variant" &&
+  !RESOLVED_ID_COLLATION.ignorePunctuation &&
+  !RESOLVED_ID_COLLATION.numeric &&
+  RESOLVED_ID_COLLATION.collation === "default";
+const SIMPLE_AGENT_ID_RE = /^[-0-9a-z]+$/;
 
 function compareAgentIds(left: string, right: string): number {
   if (left === right) return 0;
+  if (
+    CAN_USE_CODE_UNIT_AGENT_ID_SORT &&
+    SIMPLE_AGENT_ID_RE.test(left) &&
+    SIMPLE_AGENT_ID_RE.test(right)
+  ) {
+    return left < right ? -1 : 1;
+  }
   return AGENT_ID_COLLATOR.compare(left, right);
 }
 
@@ -1230,7 +1310,7 @@ function hasAnyAfterDefaultCursor(
   if (!cursor) return eligible.length > 0;
   for (let index = 0; index < eligible.length; index++) {
     const agent = eligible[index]!;
-    const updatedAtMs = Date.parse(agent.updatedAt);
+    const updatedAtMs = parseIsoTimestampMs(agent.updatedAt);
     if (isAfterDefaultCursor(agent, updatedAtMs, cursor, cursorUpdatedAt, pager, sort)) {
       return true;
     }
@@ -1260,7 +1340,7 @@ function selectDefaultTopK(
   const heap: DefaultSortRow[] = [];
   for (let index = 0; index < eligible.length; index++) {
     const agent = eligible[index]!;
-    const updatedAtMs = Date.parse(agent.updatedAt);
+    const updatedAtMs = parseIsoTimestampMs(agent.updatedAt);
     if (cursor && !isAfterDefaultCursor(agent, updatedAtMs, cursor, cursorUpdatedAt, pager, sort)) {
       continue;
     }
@@ -1286,7 +1366,7 @@ function selectDefaultAll(
   const rows: DefaultSortRow[] = [];
   for (let index = 0; index < eligible.length; index++) {
     const agent = eligible[index]!;
-    const updatedAtMs = Date.parse(agent.updatedAt);
+    const updatedAtMs = parseIsoTimestampMs(agent.updatedAt);
     if (cursor && !isAfterDefaultCursor(agent, updatedAtMs, cursor, cursorUpdatedAt, pager, sort)) {
       continue;
     }

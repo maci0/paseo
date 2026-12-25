@@ -1,38 +1,94 @@
-import { z } from "zod";
 import { extractTextFromToolResult } from "../../tool-call-mapper.js";
 import { outputFileFromToolResult } from "../child-session.js";
 import { GOTGENES_CHILD_SESSION_MARKER, gotgenesRuntimeBridge } from "./runtime-bridge.js";
 import type { PiExtension, PiExtensionToolCall } from "../contract.js";
 
-const SpawnArgs = z
-  .object({
-    subagent_type: z.string().trim().min(1),
-    prompt: z.string().trim().min(1),
-    description: z.string().optional(),
-  })
-  .passthrough();
-const FollowupArgs = z.object({ agent_id: z.string().trim().min(1) }).passthrough();
-const Details = z
-  .object({
-    agentId: z.string().trim().min(1),
-    status: z.string(),
-    displayName: z.string().optional(),
-    description: z.string().optional(),
-    transcriptPath: z.string().trim().min(1).optional(),
-  })
-  .passthrough();
-const Notification = z
-  .object({
-    id: z.string().trim().min(1),
-    status: z.string().optional(),
-    description: z.string().optional(),
-    outputFile: z.string().trim().min(1).optional(),
-  })
-  .passthrough();
-const LiveSession = z.object({
-  agentId: z.string().trim().min(1),
-  file: z.string().trim().min(1),
-});
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function readTrimmedNonEmpty(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function readOptionalTrimmedNonEmpty(
+  record: Record<string, unknown>,
+  key: string,
+): string | null | undefined {
+  const value = record[key];
+  if (value === undefined) return undefined;
+  return readTrimmedNonEmpty(value) ?? null;
+}
+
+function parseSpawnArgs(
+  value: unknown,
+): { subagent_type: string; prompt: string; description?: string } | undefined {
+  if (!isPlainRecord(value)) return undefined;
+  const subagent_type = readTrimmedNonEmpty(value.subagent_type);
+  if (subagent_type === undefined) return undefined;
+  const prompt = readTrimmedNonEmpty(value.prompt);
+  if (prompt === undefined) return undefined;
+  const description = value.description;
+  if (description !== undefined && typeof description !== "string") return undefined;
+  return { subagent_type, prompt, description };
+}
+
+function parseFollowupArgs(value: unknown): { agent_id: string } | undefined {
+  if (!isPlainRecord(value)) return undefined;
+  const agent_id = readTrimmedNonEmpty(value.agent_id);
+  if (agent_id === undefined) return undefined;
+  return { agent_id };
+}
+
+function parseDetails(value: unknown):
+  | {
+      agentId: string;
+      status: string;
+      displayName?: string;
+      description?: string;
+      transcriptPath?: string;
+    }
+  | undefined {
+  if (!isPlainRecord(value)) return undefined;
+  const agentId = readTrimmedNonEmpty(value.agentId);
+  if (agentId === undefined) return undefined;
+  const statusValue = value.status;
+  if (typeof statusValue !== "string") return undefined;
+  const displayName = value.displayName;
+  if (displayName !== undefined && typeof displayName !== "string") return undefined;
+  const description = value.description;
+  if (description !== undefined && typeof description !== "string") return undefined;
+  const transcriptPath = readOptionalTrimmedNonEmpty(value, "transcriptPath");
+  if (transcriptPath === null) return undefined;
+  return { agentId, status: statusValue, displayName, description, transcriptPath };
+}
+
+function parseNotification(
+  value: unknown,
+): { id: string; status?: string; description?: string; outputFile?: string } | undefined {
+  if (!isPlainRecord(value)) return undefined;
+  const id = readTrimmedNonEmpty(value.id);
+  if (id === undefined) return undefined;
+  const statusValue = value.status;
+  if (statusValue !== undefined && typeof statusValue !== "string") return undefined;
+  const description = value.description;
+  if (description !== undefined && typeof description !== "string") return undefined;
+  const outputFile = readOptionalTrimmedNonEmpty(value, "outputFile");
+  if (outputFile === null) return undefined;
+  return { id, status: statusValue, description, outputFile };
+}
+
+function parseLiveSession(value: unknown): { agentId: string; file: string } | undefined {
+  if (!isPlainRecord(value)) return undefined;
+  const agentId = readTrimmedNonEmpty(value.agentId);
+  if (agentId === undefined) return undefined;
+  const file = readTrimmedNonEmpty(value.file);
+  if (file === undefined) return undefined;
+  return { agentId, file };
+}
+
 const status = (value: string): "running" | "completed" | "failed" | "canceled" => {
   if (value === "completed" || value === "steered") return "completed";
   if (value === "error") return "failed";
@@ -53,13 +109,11 @@ export const gotgenesPiSubagents: PiExtension = {
       return [{ id, file }];
     };
     const mapSpawn = (call: PiExtensionToolCall) => {
-      const args = SpawnArgs.safeParse(call.args);
-      if (!args.success) return undefined;
-      const details = Details.safeParse(
-        typeof call.result === "object" ? call.result?.details : null,
-      );
-      const title = args.data.subagent_type;
-      const description = args.data.description ?? args.data.prompt;
+      const args = parseSpawnArgs(call.args);
+      if (!args) return undefined;
+      const details = parseDetails(typeof call.result === "object" ? call.result?.details : null);
+      const title = args.subagent_type;
+      const description = args.description ?? args.prompt;
       const detail = {
         type: "sub_agent" as const,
         subAgentType: title,
@@ -81,19 +135,19 @@ export const gotgenesPiSubagents: PiExtension = {
             },
           ],
         };
-      if (!details.success)
+      if (!details)
         return call.status === "failed"
           ? {
               detail,
               subagents: [{ type: "upsert" as const, id: call.callId, status: "failed" as const }],
             }
           : { detail, subagents: [{ type: "remove" as const, id: call.callId }] };
-      callsByAgent.set(details.data.agentId, call.callId);
+      callsByAgent.set(details.agentId, call.callId);
       const file =
-        outputFileFromToolResult(call.result) ?? pendingFilesByAgent.get(details.data.agentId);
-      pendingFilesByAgent.delete(details.data.agentId);
+        outputFileFromToolResult(call.result) ?? pendingFilesByAgent.get(details.agentId);
+      pendingFilesByAgent.delete(details.agentId);
       const childSessions = childSession(call.callId, file);
-      const childStatus = status(details.data.status);
+      const childStatus = status(details.status);
       // Without a session file, as on replay, the child's answer is the tool result.
       const answer =
         !file && childStatus !== "running" ? extractTextFromToolResult(call.result)?.trim() : "";
@@ -122,25 +176,23 @@ export const gotgenesPiSubagents: PiExtension = {
       };
     };
     const mapFollowup = (call: PiExtensionToolCall) => {
-      const args = FollowupArgs.safeParse(call.args);
-      if (!args.success) return undefined;
-      const id = callsByAgent.get(args.data.agent_id);
+      const args = parseFollowupArgs(call.args);
+      if (!args) return undefined;
+      const id = callsByAgent.get(args.agent_id);
       if (!id) return undefined;
-      const details = Details.safeParse(
-        typeof call.result === "object" ? call.result?.details : null,
-      );
+      const details = parseDetails(typeof call.result === "object" ? call.result?.details : null);
       const detail = {
         type: "sub_agent" as const,
-        description: details.success ? details.data.description : undefined,
+        description: details ? details.description : undefined,
         // COMPAT(subagent-log): remove after 2027-04-30.
         log: "",
       };
-      if (call.status === "running" || !details.success) return { detail };
-      const file = details.data.transcriptPath;
+      if (call.status === "running" || !details) return { detail };
+      const file = details.transcriptPath;
       const childSessions = childSession(id, file);
       return {
         detail,
-        subagents: [{ type: "upsert" as const, id, status: status(details.data.status) }],
+        subagents: [{ type: "upsert" as const, id, status: status(details.status) }],
         childSessions,
       };
     };
@@ -159,19 +211,19 @@ export const gotgenesPiSubagents: PiExtension = {
           message.customType !== "subagent-update"
         )
           return undefined;
-        const details = Notification.safeParse(message.details);
-        if (!details.success) return undefined;
-        const id = callsByAgent.get(details.data.id);
+        const details = parseNotification(message.details);
+        if (!details) return undefined;
+        const id = callsByAgent.get(details.id);
         if (!id) return undefined;
-        const file = details.data.outputFile;
+        const file = details.outputFile;
         const childSessions = childSession(id, file);
         return {
           subagents: [
             {
               type: "upsert",
               id,
-              description: details.data.description,
-              status: details.data.status ? status(details.data.status) : "running",
+              description: details.description,
+              status: details.status ? status(details.status) : "running",
             },
           ],
           childSessions,
@@ -186,9 +238,9 @@ export const gotgenesPiSubagents: PiExtension = {
         } catch {
           return { subagents: [] };
         }
-        const parsed = LiveSession.safeParse(raw);
-        if (!parsed.success) return { subagents: [] };
-        const { agentId, file } = parsed.data;
+        const parsed = parseLiveSession(raw);
+        if (!parsed) return { subagents: [] };
+        const { agentId, file } = parsed;
         const id = callsByAgent.get(agentId);
         if (!id) {
           pendingFilesByAgent.set(agentId, file);

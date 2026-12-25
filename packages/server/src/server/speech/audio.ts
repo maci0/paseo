@@ -93,22 +93,52 @@ export function pcm16leToFloat32(pcm16le: Buffer, gain: number = 1): Float32Arra
   // fall back to unity and let the clamp below bound the result.
   const safeGain = Number.isFinite(gain) ? gain : 1;
   const int16 = new Int16Array(pcm16le.buffer, pcm16le.byteOffset, pcm16le.byteLength / 2);
-  const out = new Float32Array(int16.length);
-  for (let i = 0; i < int16.length; i += 1) {
-    const v = (int16[i] / 32768.0) * safeGain;
-    out[i] = Number.isFinite(v) ? Math.max(-1, Math.min(1, v)) : 0;
+  const len = int16.length;
+  const out = new Float32Array(len);
+  const scale = safeGain / 32768.0;
+  if (safeGain >= -1 && safeGain <= 1) {
+    for (let i = 0; i < len; i += 1) {
+      out[i] = int16[i] * scale;
+    }
+  } else if (safeGain >= -1e200 && safeGain <= 1e200) {
+    for (let i = 0; i < len; i += 1) {
+      const v = int16[i] * scale;
+      if (v < -1) {
+        out[i] = -1;
+      } else if (v > 1) {
+        out[i] = 1;
+      } else {
+        out[i] = v;
+      }
+    }
+  } else {
+    for (let i = 0; i < len; i += 1) {
+      const v = int16[i] * scale;
+      if (v >= -1 && v <= 1) {
+        out[i] = v;
+      } else if (Number.isFinite(v)) {
+        out[i] = v > 1 ? 1 : -1;
+      } else {
+        out[i] = 0;
+      }
+    }
   }
   return out;
 }
 
 export function float32ToPcm16le(samples: Float32Array): Buffer {
-  const out = new Int16Array(samples.length);
-  for (let i = 0; i < samples.length; i += 1) {
-    const v = Number.isFinite(samples[i]) ? samples[i] : 0;
-    const clamped = Math.max(-1, Math.min(1, v));
+  const len = samples.length;
+  const out = new Int16Array(len);
+  for (let i = 0; i < len; i += 1) {
+    const s = samples[i];
+    const v = Number.isFinite(s) ? s : 0;
+    let clamped = v;
+    if (clamped < -1) clamped = -1;
+    else if (clamped > 1) clamped = 1;
     // 32768 scale (same as pcm16leToFloat32 inverse) so -1 maps to -32768,
     // preserving the full-range asymmetry of signed 16-bit PCM.
-    out[i] = Math.round(clamped * 32768) === 32768 ? 32767 : Math.round(clamped * 32768);
+    const scaled = Math.round(clamped * 32768);
+    out[i] = scaled === 32768 ? 32767 : scaled;
   }
   return Buffer.from(out.buffer, out.byteOffset, out.byteLength);
 }

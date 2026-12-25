@@ -5129,6 +5129,8 @@ export async function resolveCheckoutDiffBase(
   return resolveBestComparisonBaseRef(cwd, exactComparisonBaseRef(resolution, baseRef));
 }
 
+const ALL_CHANGES_LS_TREE_CONCURRENCY = 8;
+
 // Git's working-tree diff ignores files absent from the index, even when they
 // exist in the comparison tree. Restore those entries only in a private index.
 export async function prepareAllChangesIndex(cwd: string, baseRef: string) {
@@ -5138,33 +5140,56 @@ export async function prepareAllChangesIndex(cwd: string, baseRef: string) {
   });
   const paths = untracked.stdout.split("\0").filter(Boolean);
   if (paths.length === 0) return null;
-  const entries: string[] = [];
-  let batch: string[] = [];
-  let argumentBytes = 0;
-  const readBatch = async () => {
-    const result = await runGitWithLiteralPaths(["ls-tree", "-r", "-z", baseRef], batch, {
-      cwd,
-      envOverlay: READ_ONLY_GIT_ENV,
-    });
-    if (result.truncated) throw new Error("Git tree lookup exceeded the output budget");
-    entries.push(result.stdout);
-    batch = [];
-    argumentBytes = 0;
-  };
   // Leave room for the executable, fixed arguments and Windows command-line quoting.
   const maxArgumentBytes = 24 * 1024;
+  const batches: string[][] = [];
+  let batch: string[] = [];
+  let argumentBytes = 0;
   for (const path of paths) {
     const pathspec = `:(literal)${path}`;
     const bytes = 2 * Buffer.byteLength(pathspec) + 3;
-    if (batch.length && argumentBytes + bytes > maxArgumentBytes) await readBatch();
+    if (batch.length && argumentBytes + bytes > maxArgumentBytes) {
+      batches.push(batch);
+      batch = [];
+      argumentBytes = 0;
+    }
     batch.push(path);
     argumentBytes += bytes;
   }
-  if (batch.length) await readBatch();
-  const indexEntries = entries.join("");
-  if (!indexEntries) return null;
-  const snapshot = await snapshotComparisonIndex(cwd);
+  if (batch.length) batches.push(batch);
+
+  const entries = Array.from<string>({ length: batches.length });
+  const snapshotPromise = snapshotComparisonIndex(cwd);
+  let nextBatch = 0;
+  const runWorker = async () => {
+    for (;;) {
+      const index = nextBatch++;
+      if (index >= batches.length) return;
+      const result = await runGitWithLiteralPaths(
+        ["ls-tree", "-r", "-z", baseRef],
+        batches[index]!,
+        {
+          cwd,
+          envOverlay: READ_ONLY_GIT_ENV,
+        },
+      );
+      if (result.truncated) throw new Error("Git tree lookup exceeded the output budget");
+      entries[index] = result.stdout;
+    }
+  };
+  const workerCount = Math.min(ALL_CHANGES_LS_TREE_CONCURRENCY, batches.length);
+  let snapshot: Awaited<ReturnType<typeof snapshotComparisonIndex>> | null = null;
   try {
+    const [resolvedSnapshot] = await Promise.all([
+      snapshotPromise,
+      ...Array.from({ length: workerCount }, () => runWorker()),
+    ]);
+    snapshot = resolvedSnapshot;
+    const indexEntries = entries.join("");
+    if (!indexEntries) {
+      await snapshot.cleanup();
+      return null;
+    }
     await runGitCommand(["update-index", "-z", "--index-info"], {
       cwd,
       input: indexEntries,
@@ -5172,7 +5197,12 @@ export async function prepareAllChangesIndex(cwd: string, baseRef: string) {
     });
     return snapshot;
   } catch (error) {
-    await snapshot.cleanup();
+    if (snapshot) {
+      await snapshot.cleanup();
+    } else {
+      const settled = await snapshotPromise.catch(() => null);
+      await settled?.cleanup();
+    }
     throw error;
   }
 }

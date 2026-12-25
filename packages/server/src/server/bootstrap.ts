@@ -35,8 +35,6 @@ import {
 import { getHostName } from "./host-name.js";
 import { applyWindowsNoDefaultCurrentDirectoryInExePath } from "./paseo-env.js";
 import path from "node:path";
-import { createMcpHandler } from "@modelcontextprotocol/server";
-import { toNodeHandler } from "@modelcontextprotocol/node";
 import type { Logger } from "pino";
 import { z } from "zod";
 
@@ -130,14 +128,9 @@ import { openDaemonDatabase, type DaemonDatabase } from "./database/index.js";
 import { AgentStorage } from "./agent/agent-storage.js";
 import { agentCatalogSchema, SqliteAgentCatalog } from "./agent/agent-catalog-storage.js";
 import { attachAgentStoragePersistence } from "./persistence-hooks.js";
-import { createAgentMcpServer, createPaseoMcpServer } from "./agent/mcp-server.js";
 import { mcpServerSchema, PaseoMcpServer } from "./mcp-server/index.js";
 import { OWNER_PERMISSIONS } from "./authorization/index.js";
-import {
-  createPaseoToolCatalog,
-  createPaseoAgentToolManifest,
-  type PaseoToolHostDependencies,
-} from "./agent/tools/paseo-tools.js";
+import type { PaseoToolHostDependencies } from "./agent/tools/paseo-tools.js";
 import type { PaseoToolRuntimeContext } from "./agent/tools/types.js";
 import { createAgentProviderRuntime } from "./agent/provider-runtime.js";
 import { PROVIDER_BACKGROUND_REFRESH_INTERVAL_MS } from "./agent/provider-refresh-schedule.js";
@@ -1939,8 +1932,45 @@ async function assemblePaseoDaemon({
     resolveCallerContext: (agentId) => wsServer?.resolveVoiceCallerContext(agentId) ?? null,
     logger,
   });
-  const createAgentToolCatalog = (runtime: PaseoToolRuntimeContext) =>
-    createPaseoToolCatalog(createAgentToolHostDependencies(runtime));
+  let paseoToolsModulePromise: Promise<typeof import("./agent/tools/paseo-tools.js")> | null = null;
+  let cachedPaseoToolsModule: typeof import("./agent/tools/paseo-tools.js") | null = null;
+  const loadPaseoToolsModule = () => {
+    if (!paseoToolsModulePromise) {
+      paseoToolsModulePromise = import("./agent/tools/paseo-tools.js").then((mod) => {
+        cachedPaseoToolsModule = mod;
+        return mod;
+      });
+    }
+    return paseoToolsModulePromise;
+  };
+  let agentMcpServerModulePromise: Promise<typeof import("./agent/mcp-server.js")> | null = null;
+  const loadAgentMcpServerModule = () => {
+    if (!agentMcpServerModulePromise) {
+      agentMcpServerModulePromise = import("./agent/mcp-server.js");
+    }
+    return agentMcpServerModulePromise;
+  };
+  let mcpHttpModulesPromise: Promise<{
+    createMcpHandler: typeof import("@modelcontextprotocol/server").createMcpHandler;
+    toNodeHandler: typeof import("@modelcontextprotocol/node").toNodeHandler;
+  }> | null = null;
+  const loadMcpHttpModules = () => {
+    if (!mcpHttpModulesPromise) {
+      mcpHttpModulesPromise = Promise.all([
+        import("@modelcontextprotocol/server"),
+        import("@modelcontextprotocol/node"),
+      ]).then(([serverMod, nodeMod]) => ({
+        createMcpHandler: serverMod.createMcpHandler,
+        toNodeHandler: nodeMod.toNodeHandler,
+      }));
+    }
+    return mcpHttpModulesPromise;
+  };
+
+  const createAgentToolCatalog = async (runtime: PaseoToolRuntimeContext) => {
+    const { createPaseoToolCatalog } = await loadPaseoToolsModule();
+    return createPaseoToolCatalog(createAgentToolHostDependencies(runtime));
+  };
   const getCurrentToolsConfig = () => resolveDaemonToolsFromMutableConfig(daemonConfigStore.get());
   const mcpServer = new PaseoMcpServer({
     database,
@@ -1953,8 +1983,12 @@ async function assemblePaseoDaemon({
         ? { host: boundListenTarget.host, port: boundListenTarget.port }
         : null,
     tunnels: tunnelManager,
-    createMcpServer: (permissions) =>
-      createPaseoMcpServer(
+    createMcpServer: async (permissions) => {
+      const [{ createPaseoMcpServer }, { createPaseoToolCatalog }] = await Promise.all([
+        loadAgentMcpServerModule(),
+        loadPaseoToolsModule(),
+      ]);
+      return createPaseoMcpServer(
         createPaseoToolCatalog({
           ...createAgentToolHostDependencies({}),
           toolsConfig: undefined,
@@ -1965,15 +1999,37 @@ async function assemblePaseoDaemon({
           },
         }),
         { name: "paseo", version: daemonVersion },
-      ),
+      );
+    },
     logger: logger.child({ module: "mcp-server" }),
   });
   mcpServerRoutes = mcpServer.routes;
   let mcpEnabled = config.mcpEnabled ?? true;
+  let agentProviderToolsEnabled = false;
   const setAgentProviderToolsEnabled = (enabled: boolean) => {
-    agentProviderRuntime.setPaseoToolCatalogFactory(
-      enabled ? () => createPaseoAgentToolManifest(createAgentToolHostDependencies({})) : null,
-    );
+    agentProviderToolsEnabled = enabled;
+    if (!enabled) {
+      agentProviderRuntime.setPaseoToolCatalogFactory(null);
+      return;
+    }
+    if (cachedPaseoToolsModule) {
+      const { createPaseoAgentToolManifest } = cachedPaseoToolsModule;
+      agentProviderRuntime.setPaseoToolCatalogFactory(() =>
+        createPaseoAgentToolManifest(createAgentToolHostDependencies({})),
+      );
+      return;
+    }
+    void (async () => {
+      try {
+        const { createPaseoAgentToolManifest } = await loadPaseoToolsModule();
+        if (!agentProviderToolsEnabled) return;
+        agentProviderRuntime.setPaseoToolCatalogFactory(() =>
+          createPaseoAgentToolManifest(createAgentToolHostDependencies({})),
+        );
+      } catch (err) {
+        logger.warn({ err }, "Failed to load Paseo tool manifest module");
+      }
+    })();
   };
   agentManager.setPaseoToolCatalogFactory(createAgentToolCatalog);
   const initialTools = getCurrentToolsConfig();
@@ -1996,6 +2052,10 @@ async function assemblePaseoDaemon({
       if (callerAgentId && !options?.voiceOnly) {
         await agentManager.refreshPluginTools(callerAgentId);
       }
+      const [{ createAgentMcpServer }, { createMcpHandler, toNodeHandler }] = await Promise.all([
+        loadAgentMcpServerModule(),
+        loadMcpHttpModules(),
+      ]);
       const agentMcpServer = await createAgentMcpServer(
         createAgentToolHostDependencies({
           callerAgentId,
@@ -2012,7 +2072,7 @@ async function assemblePaseoDaemon({
           logger.error({ err }, "Agent MCP transport error");
         },
       });
-      return { handler };
+      return { handler, toNodeHandler };
     };
 
     const parseQueryCallerAgentId = (raw: unknown): string | undefined => {
@@ -2096,7 +2156,9 @@ async function assemblePaseoDaemon({
         const generalPaseoToolsEnabled =
           mcpEnabled && agentManager.isPaseoToolsEnabled() && isPaseoToolPolicyEnabled(policy);
         const voiceOnly = voiceActive && !generalPaseoToolsEnabled;
-        const { handler } = await createAgentMcpSession(callerAgentId, { voiceOnly });
+        const { handler, toNodeHandler } = await createAgentMcpSession(callerAgentId, {
+          voiceOnly,
+        });
         try {
           // express.json() already consumed the stream, so hand the parsed body over.
           await toNodeHandler(handler)(

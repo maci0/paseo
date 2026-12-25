@@ -165,14 +165,29 @@ function extractSortedWorkspaceKeys(
   return workspaceKeys;
 }
 
+function needsJsonEscape(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code < 0x20 || code === 0x22 || code === 0x5c || (code >= 0xd800 && code <= 0xdfff)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function createProjectViewKey(
   identity:
     | { kind: "equivalence"; projectKey: string }
     | { kind: "placement"; serverId: string; projectId: string },
 ): string {
-  return identity.kind === "equivalence"
-    ? identity.projectKey
-    : JSON.stringify([identity.serverId, identity.projectId]);
+  if (identity.kind === "equivalence") {
+    return identity.projectKey;
+  }
+  const { serverId, projectId } = identity;
+  if (needsJsonEscape(serverId) || needsJsonEscape(projectId)) {
+    return JSON.stringify([serverId, projectId]);
+  }
+  return `["${serverId}","${projectId}"]`;
 }
 
 function allocatePlacementViewKey(
@@ -186,8 +201,11 @@ function allocatePlacementViewKey(
     return legacyKey;
   }
 
+  const escapeNeeded = needsJsonEscape(serverId) || needsJsonEscape(projectId);
   for (let suffix = 0; ; suffix += 1) {
-    const collisionKey = JSON.stringify(["placement", serverId, projectId, suffix]);
+    const collisionKey = escapeNeeded
+      ? JSON.stringify(["placement", serverId, projectId, suffix])
+      : `["placement","${serverId}","${projectId}",${suffix}]`;
     if (allocatedViewKeys.has(collisionKey)) continue;
     allocatedViewKeys.add(collisionKey);
     return collisionKey;

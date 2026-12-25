@@ -969,11 +969,13 @@ export class FileBackedProjectRegistry
         .filter(
           (project) => !project.archivedAt && areEquivalentPaths(project.rootPath, input.rootPath),
         )
-        .sort(
-          (left, right) =>
-            Date.parse(left.createdAt) - Date.parse(right.createdAt) ||
-            left.projectId.localeCompare(right.projectId),
-        )[0];
+        .sort((left, right) => {
+          const timeDelta = Date.parse(left.createdAt) - Date.parse(right.createdAt);
+          if (timeDelta !== 0) return timeDelta;
+          if (left.projectId < right.projectId) return -1;
+          if (left.projectId > right.projectId) return 1;
+          return 0;
+        })[0];
       if (active) {
         if (active.kind === input.kind && active.projectKey === (input.projectKey ?? null))
           return active;

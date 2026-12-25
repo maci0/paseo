@@ -1706,15 +1706,62 @@ export class AgentStorage {
     }
 
     await this.loadRecordFiles(this.baseDir, entries);
-    for (const entry of entries) {
-      if (!entry.isDirectory()) continue;
-      const projectDir = path.join(this.baseDir, entry.name);
-      const files = await fs.readdir(projectDir, { withFileTypes: true }).catch(() => {
-        this.incompleteScan = true;
-        return [];
-      });
-      await this.loadRecordFiles(projectDir, files);
+    const projectDirs = entries
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => path.join(this.baseDir, entry.name));
+    if (projectDirs.length === 0) return;
+
+    interface LoadedEntry {
+      filePath: string;
+      record: StoredAgentRecord;
     }
+    const loadedByDir = Array.from<LoadedEntry[]>({ length: projectDirs.length });
+    const concurrency = Math.min(8, projectDirs.length);
+    let nextIndex = 0;
+
+    const worker = async () => {
+      for (;;) {
+        const dirIndex = nextIndex++;
+        if (dirIndex >= projectDirs.length) return;
+        const projectDir = projectDirs[dirIndex]!;
+        const files = await fs.readdir(projectDir, { withFileTypes: true }).catch(() => {
+          this.incompleteScan = true;
+          return [];
+        });
+        const loaded: LoadedEntry[] = [];
+        for (let start = 0; start < files.length; start += 64) {
+          const paths = files
+            .slice(start, start + 64)
+            .filter((entry) => entry.isFile() && entry.name.endsWith(".json"))
+            .map((entry) => path.join(projectDir, entry.name));
+          const records = await Promise.all(paths.map((filePath) => this.readRecordFile(filePath)));
+          for (const [index, record] of records.entries()) {
+            if (!record) continue;
+            loaded.push({ filePath: paths[index]!, record });
+          }
+        }
+        loadedByDir[dirIndex] = loaded;
+      }
+    };
+
+    await Promise.all(Array.from({ length: concurrency }, () => worker()));
+    for (const loaded of loadedByDir) {
+      if (!loaded) continue;
+      for (const { filePath, record } of loaded) {
+        this.applyLoadedRecord(filePath, record);
+      }
+    }
+  }
+
+  private applyLoadedRecord(filePath: string, record: StoredAgentRecord): void {
+    this.cacheRecord(record);
+    const previousPath = this.pathById.get(record.id);
+    if (previousPath && previousPath !== filePath) {
+      const duplicates = this.duplicatePathsById.get(record.id) ?? new Set<string>();
+      duplicates.add(previousPath);
+      this.duplicatePathsById.set(record.id, duplicates);
+    }
+    this.pathById.set(record.id, filePath);
   }
 
   private async loadRecordFiles(directory: string, entries: readonly Dirent[]): Promise<void> {

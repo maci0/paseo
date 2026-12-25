@@ -255,7 +255,9 @@ function compareSessions(a: DaemonSessionSummary, b: DaemonSessionSummary): numb
   const aLive = a.socketCount > 0 ? 1 : 0;
   const bLive = b.socketCount > 0 ? 1 : 0;
   if (aLive !== bLive) return bLive - aLive;
-  return a.connectedAt.localeCompare(b.connectedAt);
+  if (a.connectedAt < b.connectedAt) return -1;
+  if (a.connectedAt > b.connectedAt) return 1;
+  return 0;
 }
 
 export function buildConnectedClientsSnapshot(

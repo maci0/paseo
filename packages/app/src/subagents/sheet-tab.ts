@@ -42,7 +42,7 @@ export function useSubagentSheetTab(
         layoutByWorkspace: layout ? { [workspaceKey]: layout } : {},
         sheetsByWorkspace: sheets ? { [workspaceKey]: sheets } : {},
       };
-      const key = JSON.stringify([workspaceKey, parentTabId, row.kind, row.id]);
+      const key = `${workspaceKey.length}:${workspaceKey}|${parentTabId.length}:${parentTabId}|${row.kind.length}:${row.kind}|${row.id}`;
       const known = answers.get(key);
       if (known !== undefined) return known;
       const target = subagentRowTarget(row);

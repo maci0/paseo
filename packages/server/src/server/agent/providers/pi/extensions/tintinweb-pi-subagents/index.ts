@@ -1,37 +1,100 @@
-import { z } from "zod";
 import { extractTextFromToolResult } from "../../tool-call-mapper.js";
 import { outputFileFromToolResult } from "../child-session.js";
 import type { PiExtension, PiExtensionToolCall } from "../contract.js";
 
-const SpawnArgs = z
-  .object({
-    subagent_type: z.string().trim().min(1),
-    prompt: z.string().trim().min(1),
-    description: z.string().optional(),
-  })
-  .passthrough();
-const FollowupArgs = z.object({ agent_id: z.string().trim().min(1) }).passthrough();
-const Details = z
-  .object({
-    agentId: z.string().trim().min(1),
-    status: z.string(),
-    displayName: z.string().optional(),
-    description: z.string().optional(),
-  })
-  .passthrough();
-const NotificationEntry = z
-  .object({
-    id: z.string().trim().min(1),
-    status: z.string(),
-    description: z.string().optional(),
-    outputFile: z.string().trim().min(1).optional(),
-  })
-  .passthrough();
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function readTrimmedNonEmpty(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function readOptionalTrimmedNonEmpty(
+  record: Record<string, unknown>,
+  key: string,
+): string | null | undefined {
+  const value = record[key];
+  if (value === undefined) return undefined;
+  return readTrimmedNonEmpty(value) ?? null;
+}
+
+function parseSpawnArgs(
+  value: unknown,
+): { subagent_type: string; prompt: string; description?: string } | undefined {
+  if (!isPlainRecord(value)) return undefined;
+  const subagent_type = readTrimmedNonEmpty(value.subagent_type);
+  if (subagent_type === undefined) return undefined;
+  const prompt = readTrimmedNonEmpty(value.prompt);
+  if (prompt === undefined) return undefined;
+  const description = value.description;
+  if (description !== undefined && typeof description !== "string") return undefined;
+  return { subagent_type, prompt, description };
+}
+
+function parseFollowupArgs(value: unknown): { agent_id: string } | undefined {
+  if (!isPlainRecord(value)) return undefined;
+  const agent_id = readTrimmedNonEmpty(value.agent_id);
+  if (agent_id === undefined) return undefined;
+  return { agent_id };
+}
+
+function parseDetails(
+  value: unknown,
+): { agentId: string; status: string; displayName?: string; description?: string } | undefined {
+  if (!isPlainRecord(value)) return undefined;
+  const agentId = readTrimmedNonEmpty(value.agentId);
+  if (agentId === undefined) return undefined;
+  const statusValue = value.status;
+  if (typeof statusValue !== "string") return undefined;
+  const displayName = value.displayName;
+  if (displayName !== undefined && typeof displayName !== "string") return undefined;
+  const description = value.description;
+  if (description !== undefined && typeof description !== "string") return undefined;
+  return { agentId, status: statusValue, displayName, description };
+}
+
+interface ParsedNotificationEntry {
+  id: string;
+  status: string;
+  description?: string;
+  outputFile?: string;
+}
+
+function parseNotificationEntry(value: unknown): ParsedNotificationEntry | undefined {
+  if (!isPlainRecord(value)) return undefined;
+  const id = readTrimmedNonEmpty(value.id);
+  if (id === undefined) return undefined;
+  const statusValue = value.status;
+  if (typeof statusValue !== "string") return undefined;
+  const description = value.description;
+  if (description !== undefined && typeof description !== "string") return undefined;
+  const outputFile = readOptionalTrimmedNonEmpty(value, "outputFile");
+  if (outputFile === null) return undefined;
+  return { id, status: statusValue, description, outputFile };
+}
+
 // Completions that land close together arrive as one notification: the first
 // agent at the top level and the rest in `others`.
-const Notification = NotificationEntry.extend({
-  others: z.array(NotificationEntry).optional(),
-});
+function parseNotification(
+  value: unknown,
+): (ParsedNotificationEntry & { others?: ParsedNotificationEntry[] }) | undefined {
+  const head = parseNotificationEntry(value);
+  if (!head) return undefined;
+  const rawOthers = (value as Record<string, unknown>).others;
+  if (rawOthers === undefined) return head;
+  if (!Array.isArray(rawOthers)) return undefined;
+  const others: ParsedNotificationEntry[] = [];
+  for (let i = 0; i < rawOthers.length; i++) {
+    const entry = parseNotificationEntry(rawOthers[i]);
+    if (!entry) return undefined;
+    others.push(entry);
+  }
+  return { ...head, others };
+}
+
 // get_subagent_result returns only text, opening with this header, and cancels the completion
 // notification. For a collected child it is the only record of the outcome.
 const RESULT_HEADER = /^Agent: (\S+)\nType: .*?\| Status: (\w+)/;
@@ -44,17 +107,35 @@ const statusFromLabel = (label: string): string => {
   return "completed";
 };
 const unescapeXml = (value: string) =>
-  value.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
-const TAG_PATTERNS = new Map(
-  ["task-id", "status", "tool-use-id", "output-file"].map((name) => [
-    name,
-    new RegExp(`^<${name}>(.*)</${name}>$`, "m"),
-  ]),
-);
+  value.includes("&")
+    ? value.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&")
+    : value;
 const tag = (block: string, name: string) => {
-  const pattern = TAG_PATTERNS.get(name) ?? new RegExp(`^<${name}>(.*)</${name}>$`, "m");
-  const value = pattern.exec(block)?.[1];
-  return value === undefined ? undefined : unescapeXml(value);
+  const openTag = `<${name}>`;
+  const closeTag = `</${name}>`;
+  const minLineLen = openTag.length + closeTag.length;
+  const len = block.length;
+  let lineStart = 0;
+  while (lineStart <= len) {
+    let lineEnd = len;
+    for (let i = lineStart; i < len; i++) {
+      const code = block.charCodeAt(i);
+      if (code === 10 || code === 13 || code === 8232 || code === 8233) {
+        lineEnd = i;
+        break;
+      }
+    }
+    if (
+      lineEnd - lineStart >= minLineLen &&
+      block.startsWith(openTag, lineStart) &&
+      block.startsWith(closeTag, lineEnd - closeTag.length)
+    ) {
+      return unescapeXml(block.slice(lineStart + openTag.length, lineEnd - closeTag.length));
+    }
+    if (lineEnd === len) break;
+    lineStart = lineEnd + 1;
+  }
+  return undefined;
 };
 interface TaskNotification {
   id: string;
@@ -66,22 +147,32 @@ interface TaskNotification {
 // Each finished agent is one `<task-notification>` block in the message content; a grouped
 // notification holds several. The block's `<tool-use-id>` names the spawn or resume call
 // whose run finished. `details` never carries that id, and some messages have no `details`.
-const parseTaskNotifications = (content: string): TaskNotification[] =>
-  [...content.matchAll(/<task-notification>\n([\s\S]*?)\n<\/task-notification>/g)].flatMap(
-    ([, block]) => {
-      const id = tag(block, "task-id");
-      const label = tag(block, "status");
-      if (!id || label === undefined) return [];
-      return [
-        {
-          id,
-          status: statusFromLabel(label),
-          toolUseId: tag(block, "tool-use-id"),
-          outputFile: tag(block, "output-file"),
-        },
-      ];
-    },
-  );
+const parseTaskNotifications = (content: string): TaskNotification[] => {
+  const startMarker = "<task-notification>\n";
+  const endMarker = "\n</task-notification>";
+  const notifications: TaskNotification[] = [];
+  let cursor = 0;
+  while (cursor < content.length) {
+    const start = content.indexOf(startMarker, cursor);
+    if (start === -1) break;
+    const blockStart = start + startMarker.length;
+    const end = content.indexOf(endMarker, blockStart);
+    if (end === -1) break;
+    const block = content.slice(blockStart, end);
+    const id = tag(block, "task-id");
+    const label = tag(block, "status");
+    if (id && label !== undefined) {
+      notifications.push({
+        id,
+        status: statusFromLabel(label),
+        toolUseId: tag(block, "tool-use-id"),
+        outputFile: tag(block, "output-file"),
+      });
+    }
+    cursor = end + endMarker.length;
+  }
+  return notifications;
+};
 const status = (value: string): "running" | "completed" | "failed" | "canceled" => {
   // A soft turn-limit wrap-up has finished; it is not an in-flight steering request.
   if (value === "completed" || value === "steered") return "completed";
@@ -157,13 +248,11 @@ export const tintinwebPiSubagents: PiExtension = {
     };
     const readSessions = new Set<string>();
     const mapSpawn = (call: PiExtensionToolCall) => {
-      const args = SpawnArgs.safeParse(call.args);
-      if (!args.success) return undefined;
-      const details = Details.safeParse(
-        typeof call.result === "object" ? call.result?.details : null,
-      );
-      const title = args.data.subagent_type;
-      const description = args.data.description ?? args.data.prompt;
+      const args = parseSpawnArgs(call.args);
+      if (!args) return undefined;
+      const details = parseDetails(typeof call.result === "object" ? call.result?.details : null);
+      const title = args.subagent_type;
+      const description = args.description ?? args.prompt;
       const detail = {
         type: "sub_agent" as const,
         subAgentType: title,
@@ -187,18 +276,18 @@ export const tintinwebPiSubagents: PiExtension = {
           ],
         };
       }
-      if (!details.success)
+      if (!details)
         return call.status === "failed"
           ? {
               detail,
               subagents: [{ type: "upsert" as const, id: call.callId, status: "failed" as const }],
             }
           : { detail };
-      setAttempt(call.callId, details.data.agentId);
+      setAttempt(call.callId, details.agentId);
       const file = outputFileFromToolResult(call.result);
       const childSessions = file && !readSessions.has(file) ? [{ id: call.callId, file }] : [];
       if (file) readSessions.add(file);
-      const childStatus = status(details.data.status);
+      const childStatus = status(details.status);
       // A foreground child has no session file; its answer is the tool result.
       const answer =
         !file && childStatus !== "running" ? extractTextFromToolResult(call.result)?.trim() : "";
@@ -227,26 +316,24 @@ export const tintinwebPiSubagents: PiExtension = {
       };
     };
     const mapFollowup = (call: PiExtensionToolCall) => {
-      const args = FollowupArgs.safeParse(call.args);
-      if (!args.success) return undefined;
-      const details = Details.safeParse(
-        typeof call.result === "object" ? call.result?.details : null,
-      );
+      const args = parseFollowupArgs(call.args);
+      if (!args) return undefined;
+      const details = parseDetails(typeof call.result === "object" ? call.result?.details : null);
       const text = extractTextFromToolResult(call.result)?.trim() ?? "";
       const header = call.toolName === "get_subagent_result" ? RESULT_HEADER.exec(text) : null;
       if (call.status === "running" && !followupStarts.has(call.callId))
         followupStarts.set(call.callId, attempts.size);
       // `agent_id` may be a handle such as the agent's name; the header names the real id.
-      const id = attempt(header?.[1] ?? args.data.agent_id, followupStarts.get(call.callId));
+      const id = attempt(header?.[1] ?? args.agent_id, followupStarts.get(call.callId));
       if (call.status !== "running") followupStarts.delete(call.callId);
       if (!id) return undefined;
       const detail = {
         type: "sub_agent" as const,
-        description: details.success ? details.data.description : undefined,
+        description: details ? details.description : undefined,
         // COMPAT(subagent-log): remove after 2027-04-30.
         log: "",
       };
-      const reported = details.success ? details.data.status : header?.[2];
+      const reported = details ? details.status : header?.[2];
       if (call.status === "running" || !reported) return { detail };
       return {
         detail,
@@ -271,8 +358,8 @@ export const tintinwebPiSubagents: PiExtension = {
             ? message.content
             : (extractTextFromToolResult({ content: message.content }) ?? "");
         const blocks = parseTaskNotifications(content);
-        const details = Notification.safeParse(message.details);
-        const entries = details.success ? [details.data, ...(details.data.others ?? [])] : blocks;
+        const details = parseNotification(message.details);
+        const entries = details ? [details, ...(details.others ?? [])] : blocks;
         const subagents = [];
         const childSessions = [];
         for (const entry of entries) {

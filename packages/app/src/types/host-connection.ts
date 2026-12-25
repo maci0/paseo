@@ -192,7 +192,24 @@ function remoteSshConnectionEquals(
 }
 
 function hostLifecycleEquals(left: HostLifecycle, right: HostLifecycle): boolean {
-  return JSON.stringify(left) === JSON.stringify(right);
+  if (left === right) return true;
+  let leftCount = 0;
+  for (const key in left) {
+    if (!Object.prototype.hasOwnProperty.call(left, key)) continue;
+    leftCount += 1;
+    if (
+      !Object.prototype.hasOwnProperty.call(right, key) ||
+      (left as Record<string, unknown>)[key] !== (right as Record<string, unknown>)[key]
+    ) {
+      return false;
+    }
+  }
+  let rightCount = 0;
+  for (const key in right) {
+    if (!Object.prototype.hasOwnProperty.call(right, key)) continue;
+    rightCount += 1;
+  }
+  return leftCount === rightCount;
 }
 
 function upsertHostConnectionById(
