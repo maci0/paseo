@@ -1,3 +1,4 @@
+import { HIGHLIGHT_MAX_SOURCE_BYTES } from "@getpaseo/highlight";
 import { parseGitRevParsePath } from "../../utils/git-rev-parse-path.js";
 import { readGitInputs } from "./inputs.js";
 import { Patches } from "./patches.js";
@@ -16,7 +17,13 @@ import { join, resolve } from "node:path";
 import type { DiffEndpoint, DiffSubscribeRequest } from "@getpaseo/protocol/messages";
 import type { DiffEntry, DiffBody } from "@getpaseo/protocol/binary-frames/index";
 import { runGitCommand, type GitCommandOptions } from "../../utils/run-git-command.js";
-import { parseDiff, highlightDiffWithFileContent } from "../utils/diff-highlighter.js";
+import {
+  parseDiff,
+  highlightDiffWithFileContent,
+  type DiffHunk,
+  type DiffLine,
+  type ParsedDiffFile,
+} from "../utils/diff-highlighter.js";
 
 export type Compare = Omit<DiffSubscribeRequest, "type" | "requestId"> & {
   checkoutBase?: { compare: CheckoutDiffCompare; paseoHome: string };
@@ -33,7 +40,9 @@ export function isMovingRevision(rev: string): boolean {
 export interface ListedFile {
   entry: DiffEntry;
   identity: string;
-  source: { kind: "tracked" } | { kind: "untracked"; size: number };
+  source:
+    | { kind: "tracked" }
+    | { kind: "untracked"; size: number; content?: Buffer; symlink?: boolean };
 }
 interface WorktreeInput {
   /** Comparison-side mode, or null when the file is added/untracked on this side. */
@@ -100,6 +109,7 @@ async function resolveEndpoint(
   endpoint: DiffEndpoint,
   indexFile: string | null,
   revisions?: ComparisonRevisions,
+  resolvedRefs?: Map<string, string>,
 ): Promise<string> {
   if (endpoint.kind === "empty") return EMPTY;
   if (endpoint.kind === "index") {
@@ -111,6 +121,8 @@ async function resolveEndpoint(
     return result.stdout.trim();
   }
   const ref = endpoint.kind === "rev" ? endpoint.rev : "HEAD";
+  const cached = resolvedRefs?.get(ref);
+  if (cached !== undefined) return cached;
   const result = await runGitCommand(
     ["rev-parse", "--verify", "--end-of-options", `${ref}^{commit}`],
     {
@@ -120,13 +132,19 @@ async function resolveEndpoint(
   );
   const sha = result.exitCode === 0 ? result.stdout.trim() : null;
   if (isMovingRevision(ref)) revisions?.refs.set(ref, sha);
-  if (sha !== null) return sha;
+  if (sha !== null) {
+    resolvedRefs?.set(ref, sha);
+    return sha;
+  }
   if (ref === "HEAD") {
     const unborn = await runGitCommand(["rev-parse", "--verify", "HEAD"], {
       cwd,
       acceptExitCodes: [0, 128],
     });
-    if (unborn.exitCode !== 0) return EMPTY;
+    if (unborn.exitCode !== 0) {
+      resolvedRefs?.set(ref, EMPTY);
+      return EMPTY;
+    }
   }
   throw new DiffReadError("REF_NOT_FOUND", `Revision not found: ${ref}`);
 }
@@ -154,9 +172,16 @@ function parseStats(
   }
   return stats;
 }
+
+export interface ListComparisonOptions {
+  /** Skip per-file worktree/attribute/blob identity hashing when callers do not cache bodies. */
+  skipIdentities?: boolean;
+}
+
 export async function listComparison(
   compare: Compare,
   revisions?: ComparisonRevisions,
+  listOptions?: ListComparisonOptions,
 ): Promise<Comparison> {
   if (compare.checkoutBase) {
     if (revisions) revisions.checkoutBase = null;
@@ -174,14 +199,21 @@ export async function listComparison(
     if (compare.base.kind === "index" || compare.head.kind === "index")
       privateIndex = await snapshotComparisonIndex(cwd);
     const indexFile = privateIndex ? privateIndex.indexFile : null;
-    const baseSha = await resolveEndpoint(cwd, compare.base, indexFile, revisions);
-    const headSha = await resolveEndpoint(cwd, compare.head, indexFile, revisions);
+    const resolvedRefs = new Map<string, string>();
+    const baseSha = await resolveEndpoint(cwd, compare.base, indexFile, revisions, resolvedRefs);
+    const headSha = await resolveEndpoint(cwd, compare.head, indexFile, revisions, resolvedRefs);
     let mergeBaseSha = "";
     let comparisonBaseSha = baseSha;
     if (compare.mergeBase) {
       const headCommit =
         compare.head.kind === "index"
-          ? await resolveEndpoint(cwd, { kind: "rev", rev: "HEAD" }, indexFile, revisions)
+          ? await resolveEndpoint(
+              cwd,
+              { kind: "rev", rev: "HEAD" },
+              indexFile,
+              revisions,
+              resolvedRefs,
+            )
           : headSha;
       if (headCommit === EMPTY) comparisonBaseSha = EMPTY;
       else if (baseSha !== EMPTY) {
@@ -193,12 +225,25 @@ export async function listComparison(
         if (mergeBaseSha) comparisonBaseSha = mergeBaseSha;
       }
     }
-    if (compare.head.kind === "worktree" && compare.base.kind !== "index")
-      privateIndex = await prepareAllChangesIndex(cwd, comparisonBaseSha);
+    let precomputedUntrackedPaths: string[] | undefined;
+    if (compare.head.kind === "worktree" && compare.base.kind !== "index") {
+      const untrackedPaths = await readUntrackedPaths({
+        cwd,
+        envOverlay: { GIT_OPTIONAL_LOCKS: "0" },
+      });
+      if (untrackedPaths.length > 0) {
+        privateIndex = await prepareAllChangesIndex(cwd, comparisonBaseSha, untrackedPaths);
+        // Only reuse untrackedPaths when no private index altered the tracked set.
+        if (privateIndex === null) precomputedUntrackedPaths = untrackedPaths;
+      } else {
+        precomputedUntrackedPaths = untrackedPaths;
+      }
+    }
     return await readComparisonList(
       compare,
       { baseSha, headSha, mergeBaseSha, comparisonBaseSha },
       privateIndex,
+      { skipIdentities: listOptions?.skipIdentities, precomputedUntrackedPaths },
     );
   } catch (error) {
     await privateIndex?.cleanup();
@@ -206,31 +251,132 @@ export async function listComparison(
   }
 }
 
-async function readComparisonList(
-  compare: Compare,
-  resolved: ResolvedComparison,
-  privateIndex: Awaited<ReturnType<typeof prepareAllChangesIndex>>,
-): Promise<Comparison> {
-  const { baseSha, headSha, mergeBaseSha, comparisonBaseSha } = resolved;
-  const cwd = compare.cwd;
-  const args = diffArguments(compare, comparisonBaseSha, headSha);
-  const options: GitCommandOptions = {
-    cwd,
-    envOverlay: {
-      GIT_OPTIONAL_LOCKS: "0",
-      ...(privateIndex ? { GIT_INDEX_FILE: privateIndex.indexFile } : {}),
-    },
-  };
-  const tracked = await readTrackedFiles(compare, args, options);
-  const files = tracked.files;
-  const worktreeInputs = tracked.worktreeInputs;
-  if (compare.head.kind === "worktree") {
-    const untracked = await listUntrackedFiles(options);
-    files.push(...untracked.files);
-    for (const [path, input] of untracked.worktreeInputs) worktreeInputs.set(path, input);
+const UNTRACKED_NO_NEWLINE_MARKER_BYTES = Buffer.byteLength("\\ No newline at end of file\n");
+
+function hasSpecialPatchPathChars(path: string): boolean {
+  for (let i = 0; i < path.length; i++) {
+    const code = path.charCodeAt(i);
+    if (code < 0x20 || code === 0x22 || code === 0x5c) return true;
   }
-  files.sort((a, b) => a.entry.path.localeCompare(b.entry.path));
-  for (const file of files) tracked.interpretationPaths.add(file.entry.path);
+  return false;
+}
+
+export function synthesizeUntrackedTextDiff(
+  path: string,
+  content: Buffer,
+  maxPatchBytes: number,
+  remainingBytes: number,
+): { kind: "too_large" } | { kind: "ready"; hunks: DiffHunk[]; bytes: number; text: string } {
+  const pathBytes = Buffer.byteLength(path);
+  // Matches `diff --git a/<p> b/<p>\nnew file mode 100644\nindex 0000000..0000000\n`
+  const baseHeaderBytes = 61 + 2 * pathBytes;
+  if (content.length === 0) {
+    if (baseHeaderBytes > remainingBytes || baseHeaderBytes > maxPatchBytes) {
+      return { kind: "too_large" };
+    }
+    return { kind: "ready", hunks: [], bytes: baseHeaderBytes, text: "" };
+  }
+  const endsWithNewline = content[content.length - 1] === 10;
+  let lineCount = endsWithNewline ? 0 : 1;
+  for (let i = 0; i < content.length; i++) {
+    if (content[i] === 10) lineCount++;
+  }
+  const hunkHeader = lineCount === 1 ? "@@ -0,0 +1 @@" : `@@ -0,0 +1,${lineCount} @@`;
+  // Git appends a trailing tab to `+++ b/<path>` when the path contains spaces.
+  const hasSpace = path.includes(" ");
+  const headerBytes =
+    baseHeaderBytes +
+    14 + // "--- /dev/null\n"
+    7 +
+    pathBytes +
+    (hasSpace ? 1 : 0) +
+    hunkHeader.length +
+    1;
+  const bodyBytes =
+    content.length + lineCount + (endsWithNewline ? 0 : 1 + UNTRACKED_NO_NEWLINE_MARKER_BYTES);
+  const bytes = headerBytes + bodyBytes;
+  if (bytes > remainingBytes || bytes > maxPatchBytes) {
+    return { kind: "too_large" };
+  }
+  const text = content.toString("utf8");
+  const rawLines = (endsWithNewline ? text.slice(0, -1) : text).split("\n");
+  const lines: DiffLine[] = [{ type: "header", content: hunkHeader }];
+  for (let i = 0; i < rawLines.length; i++) {
+    lines.push({ type: "add", content: rawLines[i]! });
+  }
+  return {
+    kind: "ready",
+    hunks: [
+      {
+        oldStart: 0,
+        oldCount: 0,
+        newStart: 1,
+        newCount: lineCount,
+        lines,
+      },
+    ],
+    bytes,
+    text,
+  };
+}
+
+function canSynthesizeUntracked(
+  file: ListedFile,
+  hasAttributes: boolean,
+): file is ListedFile & { source: { kind: "untracked"; size: number; content: Buffer } } {
+  return (
+    file.source.kind === "untracked" &&
+    !file.source.symlink &&
+    file.source.content !== undefined &&
+    file.source.content.indexOf(13) === -1 &&
+    !hasSpecialPatchPathChars(file.entry.path) &&
+    !hasAttributes
+  );
+}
+
+function buildParsedDiffFile(file: ListedFile, hunks: DiffHunk[]): ParsedDiffFile {
+  return {
+    path: file.entry.path,
+    isNew: file.entry.change === "added",
+    isDeleted: file.entry.change === "deleted",
+    additions: file.entry.additions,
+    deletions: file.entry.deletions,
+    hunks,
+  };
+}
+
+function formatDiffBodyHunks(hunks: DiffHunk[]): DiffBody["hunks"] {
+  return hunks.map((hunk) => ({
+    oldStart: hunk.oldStart,
+    oldCount: hunk.oldCount,
+    newStart: hunk.newStart,
+    newCount: hunk.newCount,
+    lines: hunk.lines.map((line) => {
+      if (!line.tokens) return { type: line.type, content: line.content };
+      return {
+        type: line.type,
+        content: line.content,
+        runs: line.tokens
+          .filter((token) => token.text.length > 0)
+          .map((token) => ({ style: token.style, length: token.text.length })),
+      };
+    }),
+  }));
+}
+
+interface ReadComparisonListOptions {
+  skipIdentities?: boolean;
+  precomputedUntrackedPaths?: readonly string[];
+}
+
+async function applyComparisonIdentities(
+  compare: Compare,
+  files: ListedFile[],
+  interpretationPaths: Set<string>,
+  worktreeInputs: Map<string, WorktreeInput>,
+  options: GitCommandOptions,
+): Promise<Awaited<ReturnType<typeof readGitInputs>>> {
+  for (const file of files) interpretationPaths.add(file.entry.path);
   const hashedPaths = new Set(
     [...worktreeInputs].filter(([, input]) => input.hashed).map(([path]) => path),
   );
@@ -240,7 +386,7 @@ async function readComparisonList(
     ),
   );
   const gitInputs = await readGitInputs({
-    paths: [...tracked.interpretationPaths].sort(),
+    paths: [...interpretationPaths].sort(),
     hashedPaths,
     options,
     literalContent,
@@ -262,6 +408,65 @@ async function readComparisonList(
       gitInputs.identities.get(file.entry.oldPath ?? file.entry.path),
     ]);
   }
+  return gitInputs;
+}
+
+function trackedFileChange(code: string | undefined, oldPath: string | null): DiffEntry["change"] {
+  if (code === "A") return "added";
+  if (code === "D") return "deleted";
+  if (oldPath !== null) return "renamed";
+  return "modified";
+}
+
+async function readComparisonList(
+  compare: Compare,
+  resolved: ResolvedComparison,
+  privateIndex: Awaited<ReturnType<typeof prepareAllChangesIndex>>,
+  listOptions?: ReadComparisonListOptions,
+): Promise<Comparison> {
+  const { baseSha, headSha, mergeBaseSha, comparisonBaseSha } = resolved;
+  const cwd = compare.cwd;
+  const skipIdentities = listOptions?.skipIdentities === true;
+  const args = diffArguments(compare, comparisonBaseSha, headSha);
+  const options: GitCommandOptions = {
+    cwd,
+    envOverlay: {
+      GIT_OPTIONAL_LOCKS: "0",
+      ...(privateIndex ? { GIT_INDEX_FILE: privateIndex.indexFile } : {}),
+    },
+  };
+  const trackedPromise = readTrackedFiles(compare, args, options, skipIdentities);
+  const untrackedPromise =
+    compare.head.kind === "worktree"
+      ? listUntrackedFiles(options, listOptions?.precomputedUntrackedPaths, skipIdentities)
+      : null;
+  const [trackedResult, untrackedResult] = await Promise.allSettled([
+    trackedPromise,
+    untrackedPromise ?? Promise.resolve(null),
+  ]);
+  if (trackedResult.status === "rejected") throw trackedResult.reason;
+  if (untrackedResult.status === "rejected") throw untrackedResult.reason;
+  const tracked = trackedResult.value;
+  const files = tracked.files;
+  const worktreeInputs = tracked.worktreeInputs;
+  if (untrackedResult.value) {
+    files.push(...untrackedResult.value.files);
+    if (!skipIdentities) {
+      for (const [path, input] of untrackedResult.value.worktreeInputs)
+        worktreeInputs.set(path, input);
+    }
+  }
+  files.sort((a, b) => a.entry.path.localeCompare(b.entry.path));
+  // One-shot reads never reuse file identities or poll interpretation changes.
+  const gitInputs = skipIdentities
+    ? null
+    : await applyComparisonIdentities(
+        compare,
+        files,
+        tracked.interpretationPaths,
+        worktreeInputs,
+        options,
+      );
   const metrics = { highlightCalls: 0 };
   const patches = new Patches(args, options, files);
   const sources = new HighlightSources({
@@ -270,6 +475,61 @@ async function readComparisonList(
     headSha: compare.head.kind === "worktree" ? null : headSha,
     files,
   });
+  async function readPatchForFile(
+    file: ListedFile,
+    maxPatchBytes: number,
+    remainingBytes: number,
+  ): Promise<
+    | { kind: "too_large" }
+    | { kind: "empty"; bytes: number }
+    | { kind: "parsed"; parsed: ParsedDiffFile; bytes: number; inMemoryNewContent?: string | null }
+  > {
+    if (canSynthesizeUntracked(file, Boolean(gitInputs?.hasAttributes(file.entry.path)))) {
+      const synthesized = synthesizeUntrackedTextDiff(
+        file.entry.path,
+        file.source.content,
+        maxPatchBytes,
+        remainingBytes,
+      );
+      if (synthesized.kind === "too_large") return { kind: "too_large" };
+      const inMemoryNewContent =
+        file.source.content.length <= HIGHLIGHT_MAX_SOURCE_BYTES ? synthesized.text : null;
+      return {
+        kind: "parsed",
+        parsed: buildParsedDiffFile(file, synthesized.hunks),
+        bytes: synthesized.bytes,
+        inMemoryNewContent,
+      };
+    }
+    const result =
+      file.source.kind === "untracked"
+        ? await runGitCommand(
+            buildGitPatchArgs("diff", ["--no-index", "--", "/dev/null", file.entry.path]),
+            {
+              ...options,
+              acceptExitCodes: [0, 1],
+              maxOutputBytes: maxPatchBytes + 1,
+            },
+          )
+        : await patches.read(file, maxPatchBytes);
+    const bytes = Buffer.byteLength(result.stdout);
+    if (result.truncated || bytes > remainingBytes || bytes > maxPatchBytes) {
+      return { kind: "too_large" };
+    }
+    // File-type changes have a deletion and addition section for the same path.
+    const sections = parseDiff(result.stdout).filter(
+      (candidate) => candidate.path === file.entry.path,
+    );
+    if (!sections.length) return { kind: "empty", bytes };
+    return {
+      kind: "parsed",
+      parsed: buildParsedDiffFile(
+        file,
+        sections.flatMap((section) => section.hunks),
+      ),
+      bytes,
+    };
+  }
   return {
     baseSha,
     headSha,
@@ -277,8 +537,11 @@ async function readComparisonList(
     files,
     metrics,
     selectBodies: (paths) => patches.select(paths),
-    hasInterpretationChanged: gitInputs.hasInterpretationChanged,
+    hasInterpretationChanged: gitInputs?.hasInterpretationChanged ?? (async () => false),
     close: async () => {
+      for (const file of files) {
+        if (file.source.kind === "untracked") file.source.content = undefined;
+      }
       await privateIndex?.cleanup();
     },
     async read(file, budget = {}) {
@@ -287,57 +550,27 @@ async function readComparisonList(
       if (file.source.kind === "untracked" && file.source.size > maxPatchBytes) {
         return { kind: "too_large" };
       }
-      const result =
-        file.source.kind === "untracked"
-          ? await runGitCommand(
-              buildGitPatchArgs("diff", ["--no-index", "--", "/dev/null", file.entry.path]),
-              {
-                ...options,
-                acceptExitCodes: [0, 1],
-                maxOutputBytes: maxPatchBytes + 1,
-              },
-            )
-          : await patches.read(file, maxPatchBytes);
-      const bytes = Buffer.byteLength(result.stdout);
-      if (result.truncated || bytes > remainingBytes || bytes > maxPatchBytes)
-        return { kind: "too_large" };
-      // File-type changes have a deletion and addition section for the same path.
-      const sections = parseDiff(result.stdout).filter(
-        (candidate) => candidate.path === file.entry.path,
-      );
-      if (!sections.length)
-        return { kind: "ready", body: { path: file.entry.path, hunks: [] }, bytes };
-      const parsed = {
-        path: file.entry.path,
-        isNew: file.entry.change === "added",
-        isDeleted: file.entry.change === "deleted",
-        additions: file.entry.additions,
-        deletions: file.entry.deletions,
-        hunks: sections.flatMap((section) => section.hunks),
-      };
-      let highlighted = parsed;
+      const patch = await readPatchForFile(file, maxPatchBytes, remainingBytes);
+      if (patch.kind === "too_large") return { kind: "too_large" };
+      if (patch.kind === "empty") {
+        return { kind: "ready", body: { path: file.entry.path, hunks: [] }, bytes: patch.bytes };
+      }
+      let highlighted = patch.parsed;
       if (compare.highlight !== false) {
         metrics.highlightCalls++;
-        const context = await sources.read(file);
-        highlighted = await highlightDiffWithFileContent(parsed, cwd, context);
+        const inMemory = patch.inMemoryNewContent;
+        highlighted = await highlightDiffWithFileContent(patch.parsed, cwd, {
+          loadSource:
+            inMemory !== undefined
+              ? async () => ({ oldFileContent: null, newFileContent: inMemory })
+              : (need) => sources.read(file, need),
+        });
       }
-      const hunks = highlighted.hunks.map((hunk) => ({
-        oldStart: hunk.oldStart,
-        oldCount: hunk.oldCount,
-        newStart: hunk.newStart,
-        newCount: hunk.newCount,
-        lines: hunk.lines.map((line) => {
-          if (!line.tokens) return { type: line.type, content: line.content };
-          return {
-            type: line.type,
-            content: line.content,
-            runs: line.tokens
-              .filter((token) => token.text.length > 0)
-              .map((token) => ({ style: token.style, length: token.text.length })),
-          };
-        }),
-      }));
-      return { kind: "ready", body: { path: file.entry.path, hunks }, bytes };
+      return {
+        kind: "ready",
+        body: { path: file.entry.path, hunks: formatDiffBodyHunks(highlighted.hunks) },
+        bytes: patch.bytes,
+      };
     },
   };
 }
@@ -346,6 +579,7 @@ async function readTrackedFiles(
   compare: Compare,
   args: string[],
   options: GitCommandOptions,
+  skipIdentities = false,
 ): Promise<{
   files: ListedFile[];
   worktreeInputs: Map<string, WorktreeInput>;
@@ -377,29 +611,28 @@ async function readTrackedFiles(
     // With -w, a raw metadata entry need not have a numstat record.
     if (!counts && compare.ignoreWhitespace) continue;
     if (!counts) throw new Error(`Missing diff statistics for ${path}`);
-    let change: DiffEntry["change"] = "modified";
-    if (code === "A") change = "added";
-    else if (code === "D") change = "deleted";
-    else if (oldPath !== null) change = "renamed";
+    const change = trackedFileChange(code, oldPath);
     let identity = header.join(" ");
     if (compare.head.kind === "worktree") {
-      const input: WorktreeInput = {
-        oldMode: code === "A" ? null : header[0],
-        oldBlob: code === "A" ? null : absentBlob(header[2]),
-        hashed: false,
-        literal: null,
-      };
-      if (code !== "D") {
-        const worktree = await readWorktreeContent({
-          path,
-          header,
-          text: !counts.binary,
-          options,
-        });
-        input.hashed = worktree.hashed;
-        input.literal = worktree.literal;
+      if (!skipIdentities) {
+        const input: WorktreeInput = {
+          oldMode: code === "A" ? null : header[0],
+          oldBlob: code === "A" ? null : absentBlob(header[2]),
+          hashed: false,
+          literal: null,
+        };
+        if (code !== "D") {
+          const worktree = await readWorktreeContent({
+            path,
+            header,
+            text: !counts.binary,
+            options,
+          });
+          input.hashed = worktree.hashed;
+          input.literal = worktree.literal;
+        }
+        worktreeInputs.set(path, input);
       }
-      worktreeInputs.set(path, input);
       identity = "";
     }
 
@@ -476,6 +709,23 @@ function diffArguments(compare: Compare, baseSha: string, headSha: string): stri
   return args;
 }
 
+async function readUntrackedPaths(options: GitCommandOptions): Promise<string[]> {
+  const untracked = await runGitCommand(
+    ["ls-files", "--others", "--exclude-standard", "-z"],
+    options,
+  );
+  return untracked.stdout.split("\0").filter(Boolean);
+}
+
+function countBufferLines(content: Buffer): number {
+  if (content.length === 0) return 0;
+  let count = content[content.length - 1] === 10 ? 0 : 1;
+  for (let i = 0; i < content.length; i++) {
+    if (content[i] === 10) count++;
+  }
+  return count;
+}
+
 async function readUntrackedText(
   path: string,
   symlink: boolean,
@@ -488,16 +738,17 @@ async function readUntrackedText(
 
 async function listUntrackedFiles(
   options: GitCommandOptions,
+  precomputedPaths?: readonly string[],
+  skipIdentities = false,
 ): Promise<{ files: ListedFile[]; worktreeInputs: Map<string, WorktreeInput> }> {
   const cwd = options.cwd;
   const files: ListedFile[] = [];
   const worktreeInputs = new Map<string, WorktreeInput>();
-  const untracked = await runGitCommand(
-    ["ls-files", "--others", "--exclude-standard", "-z"],
-    options,
-  );
-  for (const path of untracked.stdout.split("\0").filter(Boolean)) {
-    const value = await lstat(resolve(cwd, path), { bigint: true });
+  const paths = precomputedPaths ?? (await readUntrackedPaths(options));
+  if (paths.length === 0) return { files, worktreeInputs };
+  for (const path of paths) {
+    const fullPath = resolve(cwd, path);
+    const value = await lstat(fullPath, { bigint: true });
     if (!value.isFile() && !value.isSymbolicLink()) continue;
     const symlink = value.isSymbolicLink();
     let binary = false;
@@ -507,17 +758,17 @@ async function listUntrackedFiles(
       binary = inspected.stat?.isBinary === true;
       omitted = inspected.truncated;
     }
-    const content = await readUntrackedText(resolve(cwd, path), symlink, binary || omitted);
-    const additions =
-      binary || content.length === 0
-        ? 0
-        : content.toString("utf8").split("\n").length - Number(content.at(-1) === 10);
-    worktreeInputs.set(path, {
-      oldMode: null,
-      oldBlob: null,
-      hashed: !symlink && !binary && !omitted,
-      literal: symlink ? `symlink:${content.toString("utf8")}` : null,
-    });
+    const content = await readUntrackedText(fullPath, symlink, binary || omitted);
+    const keepContent = !symlink && !binary && !omitted;
+    const additions = binary ? 0 : countBufferLines(content);
+    if (!skipIdentities) {
+      worktreeInputs.set(path, {
+        oldMode: null,
+        oldBlob: null,
+        hashed: keepContent,
+        literal: symlink ? `symlink:${content.toString("utf8")}` : null,
+      });
+    }
     files.push({
       entry: {
         path,
@@ -529,7 +780,12 @@ async function listUntrackedFiles(
         body: !binary,
       },
       identity: "",
-      source: { kind: "untracked", size: Number(value.size) },
+      source: {
+        kind: "untracked",
+        size: Number(value.size),
+        content: keepContent ? content : undefined,
+        symlink,
+      },
     });
   }
   return { files, worktreeInputs };

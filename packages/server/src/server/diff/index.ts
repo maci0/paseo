@@ -121,6 +121,74 @@ export class DiffSubscriptions {
       await comparison.close();
     }
   }
+  async readOnce(
+    compare: Compare,
+    options?: { preResolvedCheckoutBase?: boolean },
+  ): Promise<
+    | { kind: "active_target" }
+    | { kind: "ready"; files: ParsedDiffFile[] }
+    | { kind: "error"; error: DiffError; diffTooLarge: boolean }
+  > {
+    validateCompare(compare);
+    const normalized: Compare = {
+      ...compare,
+      cwd: await worktreeRoot(expandTilde(compare.cwd)),
+      mergeBase: compare.mergeBase === true,
+      ignoreWhitespace: compare.ignoreWhitespace === true,
+      highlight: compare.highlight !== false,
+    };
+    const existing = this.targets.get(targetKey(normalized));
+    if (existing && !existing.closed) {
+      return { kind: "active_target" };
+    }
+    let comparison: Comparison | null = null;
+    try {
+      this.computations++;
+      const oneShotCompare: Compare =
+        options?.preResolvedCheckoutBase && normalized.checkoutBase
+          ? { ...normalized, checkoutBase: undefined }
+          : normalized;
+      comparison = await listComparison(oneShotCompare, undefined, { skipIdentities: true });
+      const files: ParsedDiffFile[] = [];
+      if (comparison.files.length > 10000) {
+        for (const file of comparison.files) {
+          files.push(materializeDiffFile(file.entry, null, file.entry.content === "text"));
+        }
+        return { kind: "ready", files };
+      }
+      comparison.selectBodies(
+        new Set(
+          comparison.files
+            .filter((file) => file.entry.content === "text")
+            .map((file) => file.entry.path),
+        ),
+      );
+      let total = 0;
+      for (let index = 0; index < comparison.files.length; index++) {
+        const file = comparison.files[index]!;
+        const entry = file.entry;
+        if (entry.content === "binary") {
+          files.push(materializeDiffFile(entry, null, false));
+          continue;
+        }
+        const read = await comparison.read(file, {
+          remainingBytes: TOTAL_DIFF_MAX_BYTES - total,
+        });
+        if (read.kind === "too_large" || exceedsBudget(total, read.bytes)) {
+          files.push(materializeDiffFile(entry, null, true));
+          continue;
+        }
+        total += read.bytes;
+        files.push(materializeDiffFile(entry, read.body, false));
+      }
+      return { kind: "ready", files };
+    } catch (error) {
+      return { kind: "error", error: diffError(error), diffTooLarge: false };
+    } finally {
+      if (comparison) this.highlightCalls += comparison.metrics.highlightCalls;
+      await comparison?.close();
+    }
+  }
   async subscribe(compare: Compare, emit: Listener["emit"]): Promise<DiffSubscription> {
     validateCompare(compare);
     compare = {
@@ -130,16 +198,7 @@ export class DiffSubscriptions {
       ignoreWhitespace: compare.ignoreWhitespace === true,
       highlight: compare.highlight !== false,
     };
-    const key = JSON.stringify([
-      compare.cwd,
-      compare.checkoutBase
-        ? ["checkout", JSON.stringify(compare.checkoutBase)]
-        : endpointKey(compare.base),
-      endpointKey(compare.head),
-      compare.mergeBase,
-      compare.ignoreWhitespace,
-      compare.highlight,
-    ]);
+    const key = targetKey(compare);
     let target = this.targets.get(key);
     if (!target) {
       target = {
@@ -490,6 +549,19 @@ function diffError(error: unknown): DiffError {
 
 export { DiffReadError } from "./git.js";
 export { DiffSession } from "./session.js";
+
+function targetKey(compare: Compare): string {
+  return JSON.stringify([
+    compare.cwd,
+    compare.checkoutBase
+      ? ["checkout", JSON.stringify(compare.checkoutBase)]
+      : endpointKey(compare.base),
+    endpointKey(compare.head),
+    compare.mergeBase,
+    compare.ignoreWhitespace,
+    compare.highlight,
+  ]);
+}
 
 function endpointKey(endpoint: DiffEndpoint): string[] {
   if (endpoint.kind === "rev") return [endpoint.kind, endpoint.rev];

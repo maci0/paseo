@@ -48,6 +48,9 @@ export async function readGitInputs({
   );
   return {
     identities,
+    hasAttributes(path: string) {
+      return interpretation.attributes.has(path);
+    },
     hasInterpretationChanged: interpretationCheck(paths, options.cwd, interpretation.fingerprint),
   };
 }

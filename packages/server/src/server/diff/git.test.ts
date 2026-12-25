@@ -854,3 +854,45 @@ test("an uninitialized submodule below a bare repository layout does not fail th
     await rm(cwd, { recursive: true, force: true });
   }
 });
+
+test("synthesizeUntrackedTextDiff matches git diff --no-index hunks and byte lengths", async () => {
+  const { synthesizeUntrackedTextDiff } = await import("./git.js");
+  const { parseDiff } = await import("../utils/diff-highlighter.js");
+  const { buildGitPatchArgs } = await import("../../utils/checkout-git.js");
+  const { runGitCommand } = await import("../../utils/run-git-command.js");
+  const cwd = await mkdtemp(join(tmpdir(), "diff-synth-untracked-"));
+  try {
+    execFileSync("git", ["init", "-b", "main"], { cwd });
+    const cases: Array<[string, string]> = [
+      ["multi.ts", "const a = 1;\nconst b = 2;\n"],
+      ["single.ts", "const a = 1;\n"],
+      ["single-nonl.ts", "const a = 1;"],
+      ["multi-nonl.ts", "const a = 1;\nconst b = 2;"],
+      ["empty.txt", ""],
+      ["only-nl.txt", "\n"],
+      ["two-nl.txt", "\n\n"],
+      ["space name.txt", "hello world\n"],
+      ["uni-测试.ts", "export const s = '你好';\n"],
+    ];
+    for (const [name, text] of cases) {
+      await writeFile(join(cwd, name), text, "utf8");
+      const gitResult = await runGitCommand(
+        buildGitPatchArgs("diff", ["--no-index", "--", "/dev/null", name]),
+        { cwd, acceptExitCodes: [0, 1] },
+      );
+      const expectedBytes = Buffer.byteLength(gitResult.stdout);
+      const expectedHunks = parseDiff(gitResult.stdout).flatMap((s) => s.hunks);
+      const buf = Buffer.from(text, "utf8");
+      const synth = synthesizeUntrackedTextDiff(name, buf, expectedBytes, expectedBytes);
+      expect(synth.kind).toBe("ready");
+      if (synth.kind === "ready") {
+        expect(synth.bytes).toBe(expectedBytes);
+        expect(synth.hunks).toEqual(expectedHunks);
+      }
+      const tooLarge = synthesizeUntrackedTextDiff(name, buf, expectedBytes - 1, expectedBytes - 1);
+      expect(tooLarge.kind).toBe("too_large");
+    }
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+}, 30_000);

@@ -715,4 +715,42 @@ describe("runGitCommand", () => {
       expect.objectContaining({ exitCode: 0, stdout: "fourth", truncated: false }),
     ]);
   });
+
+  it.skipIf(process.platform === "win32")(
+    "caches resolved POSIX git executable path and invalidates on ENOENT",
+    async () => {
+      const { chmodSync, unlinkSync, writeFileSync } = await import("node:fs");
+      const path = await import("node:path");
+      const { spawn } = await import("node:child_process");
+      const { createTempDirSync, removeTempDirSync } = await import("../test-utils/temp-dir.js");
+      const binDir = createTempDirSync("paseo-git-cache-");
+      const fakeGit = path.join(binDir, "git");
+      writeFileSync(fakeGit, "#!/bin/sh\nexit 0\n");
+      chmodSync(fakeGit, 0o755);
+      try {
+        const { runGitCommand, __resetGitExecutableCacheForTests } = await loadRunGitCommand(2);
+        __resetGitExecutableCacheForTests();
+        const spawnMock = vi.mocked(spawn);
+        spawnMock.mockClear();
+
+        enqueueSpawnBehaviors({ stdoutData: "ok" }, { stdoutData: "ok2" });
+        await runGitCommand(["--version"], { cwd: process.cwd(), envOverlay: { PATH: binDir } });
+        await runGitCommand(["--version"], { cwd: process.cwd(), envOverlay: { PATH: binDir } });
+        expect(spawnMock.mock.calls.at(-2)?.[0]).toBe(fakeGit);
+        expect(spawnMock.mock.calls.at(-1)?.[0]).toBe(fakeGit);
+
+        // Remove the binary and emit ENOENT so the cache invalidates; next lookup falls back to "git".
+        unlinkSync(fakeGit);
+        const enoent = Object.assign(new Error("spawn ENOENT"), { code: "ENOENT" });
+        enqueueSpawnBehaviors({ emitError: enoent }, { stdoutData: "fallback" });
+        await expect(
+          runGitCommand(["--version"], { cwd: process.cwd(), envOverlay: { PATH: binDir } }),
+        ).rejects.toThrow("spawn ENOENT");
+        await runGitCommand(["--version"], { cwd: process.cwd(), envOverlay: { PATH: binDir } });
+        expect(spawnMock.mock.calls.at(-1)?.[0]).toBe("git");
+      } finally {
+        removeTempDirSync(binDir);
+      }
+    },
+  );
 });

@@ -4752,12 +4752,21 @@ export async function resolveCheckoutDiffBase(
 
 // Git's working-tree diff ignores files absent from the index, even when they
 // exist in the comparison tree. Restore those entries only in a private index.
-export async function prepareAllChangesIndex(cwd: string, baseRef: string) {
-  const untracked = await runGitCommand(["ls-files", "-z", "--others", "--exclude-standard"], {
-    cwd,
-    envOverlay: READ_ONLY_GIT_ENV,
-  });
-  const paths = untracked.stdout.split("\0").filter(Boolean);
+export async function prepareAllChangesIndex(
+  cwd: string,
+  baseRef: string,
+  precomputedUntrackedPaths?: readonly string[],
+) {
+  const paths =
+    precomputedUntrackedPaths ??
+    (
+      await runGitCommand(["ls-files", "-z", "--others", "--exclude-standard"], {
+        cwd,
+        envOverlay: READ_ONLY_GIT_ENV,
+      })
+    ).stdout
+      .split("\0")
+      .filter(Boolean);
   if (paths.length === 0) return null;
   let entries = "";
   for (let start = 0; start < paths.length; start += TRACKED_DIFF_BATCH_SIZE) {

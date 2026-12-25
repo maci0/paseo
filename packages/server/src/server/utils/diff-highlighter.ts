@@ -37,10 +37,19 @@ export interface ParsedDiffFile {
   status?: "ok" | "too_large" | "binary";
 }
 
+export interface HighlightSourceNeed {
+  needOld: boolean;
+  needNew: boolean;
+}
+
 interface HighlightDiffWithFileContentOptions {
   signal?: AbortSignal;
   oldFileContent?: string | null;
   newFileContent?: string | null;
+  loadSource?: (need: HighlightSourceNeed) => Promise<{
+    oldFileContent: string | null;
+    newFileContent: string | null | undefined;
+  }>;
 }
 
 interface ParseAndHighlightDiffOptions {
@@ -327,9 +336,27 @@ function exceedsSourceBudget(content: string): boolean {
   );
 }
 
-async function buildBudgetedReconstructedTokens(file: ParsedDiffFile, signal?: AbortSignal) {
-  const newLines = reconstructNewFile(file.hunks);
-  const oldLines = reconstructOldFile(file.hunks);
+const EMPTY_TOKEN_MAP = new Map<number, HighlightToken[]>();
+
+function getDiffHighlightSides(file: ParsedDiffFile): HighlightSourceNeed {
+  let needOld = false;
+  let needNew = false;
+  for (const hunk of file.hunks) {
+    for (const line of hunk.lines) {
+      if (line.type === "remove") needOld = true;
+      else if (line.type === "add" || line.type === "context") needNew = true;
+      if (needOld && needNew) return { needOld, needNew };
+    }
+  }
+  return { needOld, needNew };
+}
+
+async function buildBudgetedReconstructedTokens(
+  file: ParsedDiffFile,
+  signal: AbortSignal | undefined,
+  needNew: boolean,
+  needOld: boolean,
+) {
   const build = async (lines: Map<number, string>) => {
     // Sparse hunks can be far apart. Admit the span before filling its gaps.
     const numbers = Array.from(lines.keys());
@@ -346,27 +373,32 @@ async function buildBudgetedReconstructedTokens(file: ParsedDiffFile, signal?: A
     });
     return highlighted ? buildTokenLookup(lines, highlighted) : null;
   };
-  const newTokensByLine = await build(newLines);
+  const newTokensByLine = needNew ? await build(reconstructNewFile(file.hunks)) : EMPTY_TOKEN_MAP;
   if (!newTokensByLine) return null;
-  const oldTokensByLine = await build(oldLines);
+  const oldTokensByLine = needOld ? await build(reconstructOldFile(file.hunks)) : EMPTY_TOKEN_MAP;
   return oldTokensByLine ? { newTokensByLine, oldTokensByLine } : null;
 }
 
-function buildReconstructedTokenLookups(file: ParsedDiffFile): {
+function buildReconstructedTokenLookups(
+  file: ParsedDiffFile,
+  need: HighlightSourceNeed,
+): {
   newTokensByLine: Map<number, HighlightToken[]>;
   oldTokensByLine: Map<number, HighlightToken[]>;
 } {
-  const newFileLines = reconstructNewFile(file.hunks);
-  const oldFileLines = reconstructOldFile(file.hunks);
-  const newFileContent = buildFileContent(newFileLines);
-  const oldFileContent = buildFileContent(oldFileLines);
-  const newHighlighted = highlightCode(newFileContent, file.path);
-  const oldHighlighted = highlightCode(oldFileContent, file.path);
-
-  return {
-    newTokensByLine: buildTokenLookup(newFileLines, newHighlighted),
-    oldTokensByLine: buildTokenLookup(oldFileLines, oldHighlighted),
-  };
+  let newTokensByLine = EMPTY_TOKEN_MAP;
+  if (need.needNew) {
+    const newFileLines = reconstructNewFile(file.hunks);
+    const newHighlighted = highlightCode(buildFileContent(newFileLines), file.path);
+    newTokensByLine = buildTokenLookup(newFileLines, newHighlighted);
+  }
+  let oldTokensByLine = EMPTY_TOKEN_MAP;
+  if (need.needOld) {
+    const oldFileLines = reconstructOldFile(file.hunks);
+    const oldHighlighted = highlightCode(buildFileContent(oldFileLines), file.path);
+    oldTokensByLine = buildTokenLookup(oldFileLines, oldHighlighted);
+  }
+  return { newTokensByLine, oldTokensByLine };
 }
 
 /**
@@ -377,13 +409,61 @@ export function highlightDiffFromHunks(file: ParsedDiffFile): ParsedDiffFile {
   if (!isLanguageSupported(file.path) || hasOversizedDiffLine(file)) {
     return file;
   }
+  const need = getDiffHighlightSides(file);
+  if (!need.needOld && !need.needNew) {
+    return file;
+  }
 
-  const reconstructedTokens = buildReconstructedTokenLookups(file);
+  const reconstructedTokens = buildReconstructedTokenLookups(file, need);
   return applyTokensToHunks(
     file,
     reconstructedTokens.newTokensByLine,
     reconstructedTokens.oldTokensByLine,
   );
+}
+
+async function resolveNewHighlightContent(
+  cwd: string,
+  filePath: string,
+  options: HighlightDiffWithFileContentOptions,
+  source: { newFileContent?: string | null | undefined },
+  needNew: boolean,
+): Promise<string | null> {
+  if (!needNew) return null;
+  if (
+    source.newFileContent === undefined ||
+    (!options.loadSource && source.newFileContent === null)
+  ) {
+    return readHighlightSource(resolve(cwd, filePath));
+  }
+  return source.newFileContent;
+}
+
+async function highlightSideTokens(
+  needed: boolean,
+  content: string | null | undefined,
+  path: string,
+  signal?: AbortSignal,
+): Promise<Map<number, HighlightToken[]> | null> {
+  if (!needed) return EMPTY_TOKEN_MAP;
+  return highlightAvailableSource(content, path, signal);
+}
+
+async function loadHighlightContents(
+  file: ParsedDiffFile,
+  cwd: string,
+  options: HighlightDiffWithFileContentOptions,
+  need: HighlightSourceNeed,
+): Promise<{ oldContent: string | null | undefined; newContent: string | null }> {
+  const source = options.loadSource ? await options.loadSource(need) : options;
+  const newContent = await resolveNewHighlightContent(
+    cwd,
+    file.path,
+    options,
+    source,
+    need.needNew,
+  );
+  return { oldContent: source.oldFileContent, newContent };
 }
 
 /**
@@ -396,23 +476,23 @@ export async function highlightDiffWithFileContent(
   options: HighlightDiffWithFileContentOptions = {},
 ): Promise<ParsedDiffFile> {
   if (!isDiffHighlightEligible(file, options)) return file;
+  const need = getDiffHighlightSides(file);
+  if (!need.needOld && !need.needNew) return file;
 
-  const newContent =
-    typeof options.newFileContent === "string"
-      ? options.newFileContent
-      : await readHighlightSource(resolve(cwd, file.path));
+  const { oldContent, newContent } = await loadHighlightContents(file, cwd, options, need);
   if (options.signal?.aborted) return file;
 
-  const oldTokens = await highlightAvailableSource(
-    options.oldFileContent,
-    file.path,
-    options.signal,
-  );
+  const oldTokens = await highlightSideTokens(need.needOld, oldContent, file.path, options.signal);
   if (options.signal?.aborted) return file;
-  const newTokens = await highlightAvailableSource(newContent, file.path, options.signal);
+  const newTokens = await highlightSideTokens(need.needNew, newContent, file.path, options.signal);
   if (options.signal?.aborted) return file;
   if (oldTokens && newTokens) return applyTokensToHunks(file, newTokens, oldTokens);
-  const reconstructed = await buildBudgetedReconstructedTokens(file, options.signal);
+  const reconstructed = await buildBudgetedReconstructedTokens(
+    file,
+    options.signal,
+    need.needNew && !newTokens,
+    need.needOld && !oldTokens,
+  );
   if (!reconstructed || options.signal?.aborted) return file;
   return applyTokensToHunks(
     file,
@@ -513,9 +593,14 @@ export async function parseAndHighlightDiff(
       highlightedFiles.push(file);
       continue;
     }
+    const need = getDiffHighlightSides(file);
+    if (!need.needOld && !need.needNew) {
+      highlightedFiles.push(file);
+      continue;
+    }
     const [oldFileContent, newFileContent] = await Promise.all([
-      options.getOldFileContent?.(file),
-      options.getNewFileContent?.(file),
+      need.needOld ? options.getOldFileContent?.(file) : undefined,
+      need.needNew ? options.getNewFileContent?.(file) : undefined,
     ]);
     highlightedFiles.push(
       await highlightDiffWithFileContent(file, cwd, {

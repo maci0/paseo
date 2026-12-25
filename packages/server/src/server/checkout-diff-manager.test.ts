@@ -334,3 +334,77 @@ test("cold many-file reads batch Git patches while matching the legacy reader", 
     expect(patches.length).toBeLessThanOrEqual(Math.ceil(count / 64));
   });
 }, 60000);
+
+test("one-shot read skips watchers and identity hashing while matching subscribe output", async () => {
+  const { startGitCommandMetrics, stopGitCommandMetrics } =
+    await import("../utils/run-git-command.js");
+  const { createTempDir, removeTempDir } = await import("../test-utils/temp-dir.js");
+  const cwd = await createTempDir("oneshot-diff-");
+  const subDir = join(cwd, "sub");
+  const nonRepo = await createTempDir("oneshot-nonrepo-");
+  const git = (...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+  let watchRequests = 0;
+  const manager = new CheckoutDiffManager({
+    logger: pino({ level: "silent" }),
+    paseoHome: cwd,
+    workspaceRuntimeStore: createWorkspaceRuntimeStore(),
+    workspaceGitService: {
+      async requestWorkingTreeWatch(root) {
+        watchRequests++;
+        return { repoRoot: root, unsubscribe: async () => {} };
+      },
+    },
+  });
+  try {
+    git("init", "-b", "main");
+    git("config", "user.email", "test@example.com");
+    git("config", "user.name", "Test");
+    await mkdir(subDir);
+    await writeFile(join(cwd, "a.ts"), "export const a = 1;\n");
+    git("add", ".");
+    git("-c", "commit.gpgsign=false", "commit", "-m", "base");
+    await writeFile(join(cwd, "a.ts"), "export const a = 1;\nexport const b = 2;\n");
+    await writeFile(join(cwd, "new.ts"), "export const n = 3;\n");
+
+    startGitCommandMetrics();
+    const oneShot = await manager.read({ cwd: subDir, compare: { mode: "uncommitted" } });
+    const metrics = stopGitCommandMetrics();
+
+    expect(watchRequests).toBe(0);
+    expect(manager.getMetrics().checkoutDiffTargetCount).toBe(0);
+    expect(metrics.commands.some((c) => c.args[0] === "check-attr")).toBe(false);
+    expect(metrics.commands.some((c) => c.args[0] === "hash-object")).toBe(false);
+    expect(metrics.commands.some((c) => c.args.includes("--no-index"))).toBe(false);
+    expect(
+      metrics.commands.filter((c) => c.args[0] === "rev-parse" && c.args.includes("HEAD^{commit}")),
+    ).toHaveLength(1);
+    expect(
+      metrics.commands.filter((c) => c.args[0] === "ls-files" && c.args.includes("--others")),
+    ).toHaveLength(1);
+    expect(metrics.commands.some((c) => c.args[0] === "cat-file")).toBe(false);
+
+    // Must match subscribe() output byte-for-byte
+    const sub = await manager.subscribe(
+      { cwd: subDir, compare: { mode: "uncommitted" } },
+      () => {},
+    );
+    try {
+      expect(watchRequests).toBe(1);
+      expect(oneShot).toEqual(sub.initial);
+      // With an active subscription, read() reuses it without creating a second watch.
+      const reused = await manager.read({ cwd: subDir, compare: { mode: "uncommitted" } });
+      expect(reused).toEqual(sub.initial);
+      expect(watchRequests).toBe(1);
+    } finally {
+      await sub.unsubscribe();
+    }
+
+    // Error parity on non-git repo
+    const nonRepoRead = await manager.read({ cwd: nonRepo, compare: { mode: "uncommitted" } });
+    expect(nonRepoRead.error?.code).toBe("NOT_GIT_REPO");
+  } finally {
+    await manager.dispose();
+    await removeTempDir(cwd);
+    await removeTempDir(nonRepo);
+  }
+}, 30_000);
