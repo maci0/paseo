@@ -184,14 +184,19 @@ export function createExtraListeners(http: HttpServer, retryMs = 2_000) {
 }
 
 function isTailnetIPv4(address: string) {
-  const [first, second = ""] = address.split(".");
-  return isIPv4(address) && first === "100" && Number(second) >= 64 && Number(second) <= 127;
+  if (!address.startsWith("100.")) return false;
+  const secondDot = address.indexOf(".", 4);
+  if (secondDot === -1) return false;
+  const second = Number(address.slice(4, secondDot));
+  return second >= 64 && second <= 127 && isIPv4(address);
 }
 
 export interface TailscaleNetwork {
   addresses: readonly string[];
   otherAddresses: ReadonlySet<string>;
 }
+
+const DEFAULT_TAILSCALE_NETWORK_CACHE_TTL_MS = 1_000;
 
 // A saved address can outlive its interface. An address assigned to a different
 // interface belongs to that interface even when it is in the shared IPv4 range.
@@ -202,22 +207,41 @@ function isTailscaleListener(target: ReturnType<typeof parseExtra>, network: Tai
   );
 }
 
+function isTailscaleIPv6(address: string): boolean {
+  if (address.length < 15) return false;
+  const first = address.charCodeAt(0);
+  if (first !== 102 && first !== 70) return false; // 'f' or 'F'
+  return address.slice(0, 15).toLowerCase() === "fd7a:115c:a1e0:";
+}
+
 export function inspectTailscaleNetwork(readInterfaces = networkInterfaces): TailscaleNetwork {
   const tailscaleAddresses: string[] = [];
   const otherAddresses = new Set<string>();
-  for (const [name, addresses] of Object.entries(readInterfaces())) {
-    if (!addresses) continue;
-    const isTailscale =
-      /^tailscale/i.test(name) ||
-      addresses.some(({ address }) => address.toLowerCase().startsWith("fd7a:115c:a1e0:"));
-    for (const { address } of addresses) {
+  const interfaces = readInterfaces();
+  for (const name of Object.keys(interfaces)) {
+    const addresses = interfaces[name];
+    if (!addresses || addresses.length === 0) continue;
+    let isTailscale = /^tailscale/i.test(name);
+    if (!isTailscale) {
+      for (let i = 0; i < addresses.length; i += 1) {
+        if (isTailscaleIPv6(addresses[i]!.address)) {
+          isTailscale = true;
+          break;
+        }
+      }
+    }
+    for (let i = 0; i < addresses.length; i += 1) {
+      const address = addresses[i]!.address;
       if (!isTailnetIPv4(address)) continue;
       if (isTailscale) tailscaleAddresses.push(address);
       else otherAddresses.add(address);
     }
   }
   return {
-    addresses: tailscaleAddresses.filter((address) => !otherAddresses.has(address)),
+    addresses:
+      otherAddresses.size === 0
+        ? tailscaleAddresses
+        : tailscaleAddresses.filter((address) => !otherAddresses.has(address)),
     otherAddresses,
   };
 }
@@ -245,19 +269,45 @@ export function createDaemonListeners(options: {
     getMain,
     getTailscaleNetwork = inspectTailscaleNetwork,
   } = options;
+  const usesDefaultNetworkProbe = options.getTailscaleNetwork === undefined;
   const [startupMain] = splitListen(listen);
   const extras = createExtraListeners(http, retryMs);
   let stopped = false;
+  let cachedTailscaleNetwork: { value: TailscaleNetwork; expiresAtMs: number } | null = null;
+
+  function readTailscaleNetwork(bypassCache: boolean): TailscaleNetwork {
+    if (!usesDefaultNetworkProbe || bypassCache) {
+      const network = getTailscaleNetwork();
+      if (usesDefaultNetworkProbe) {
+        cachedTailscaleNetwork = {
+          value: network,
+          expiresAtMs: Date.now() + DEFAULT_TAILSCALE_NETWORK_CACHE_TTL_MS,
+        };
+      }
+      return network;
+    }
+    const now = Date.now();
+    if (cachedTailscaleNetwork && now < cachedTailscaleNetwork.expiresAtMs) {
+      return cachedTailscaleNetwork.value;
+    }
+    const network = getTailscaleNetwork();
+    cachedTailscaleNetwork = {
+      value: network,
+      expiresAtMs: now + DEFAULT_TAILSCALE_NETWORK_CACHE_TTL_MS,
+    };
+    return network;
+  }
 
   async function applyLive(addresses: readonly string[]) {
     if (!stopped) await extras.apply(addresses);
   }
 
-  function describeTailscale() {
+  function describeTailscale(bypassNetworkCache = false) {
     const main = getMain();
-    const network = getTailscaleNetwork();
-    const ip = network.addresses[0] ?? null;
     const extraListeners = extras.status();
+    const hasWaiting = extraListeners.some((listener) => listener.state === "waiting");
+    const network = readTailscaleNetwork(bypassNetworkCache || hasWaiting);
+    const ip = network.addresses[0] ?? null;
     const configured = extraListeners.flatMap((listener) => {
       const target = parseExtra(listener.address);
       if (main?.type !== "tcp" || !isTailscaleListener(target, network)) return [];
@@ -307,7 +357,7 @@ export function createDaemonListeners(options: {
     try {
       const target = parseListenString(localEndpoint);
       if (target.type !== "tcp") return false;
-      const network = getTailscaleNetwork();
+      const network = readTailscaleNetwork(false);
       return !network.otherAddresses.has(target.host) && network.addresses.includes(target.host);
     } catch {
       return false;
@@ -322,6 +372,7 @@ export function createDaemonListeners(options: {
       return status(localEndpoint);
     },
     async apply(persisted: string | undefined) {
+      cachedTailscaleNetwork = null;
       const [main, ...addresses] = splitListen(overridden ? listen : (persisted ?? listen));
       const before = extras.status().map(({ address }) => address);
       const applicable = getMain()?.type === "tcp" ? addresses : [];
@@ -333,6 +384,7 @@ export function createDaemonListeners(options: {
     },
     stop() {
       stopped = true;
+      cachedTailscaleNetwork = null;
       return extras.apply([]);
     },
     prepareTailscaleChange(
@@ -341,7 +393,7 @@ export function createDaemonListeners(options: {
       localEndpoint: string | undefined,
       confirmed: boolean,
     ) {
-      const { main, network, tailscale, configured, extraListeners } = describeTailscale();
+      const { main, network, tailscale, configured, extraListeners } = describeTailscale(true);
       if (stopped || tailscale.lockedBy || main?.type !== "tcp") {
         throw new Error("Tailscale listen address cannot be changed");
       }

@@ -1,4 +1,4 @@
-import { Command, CommanderError, type Option } from "commander";
+import { Command, type Option } from "commander";
 import { selectDaemonTarget } from "./daemon-target.js";
 
 const JSON_OPTION_DESCRIPTION = "Output in JSON format";
@@ -48,85 +48,237 @@ export interface SubcommandSelectionQuery {
   allowDoubleDash?: boolean;
 }
 
-const DOUBLE_DASH_SENTINEL = "__PASEO_DOUBLE_DASH__";
+interface CompiledOptionLookup {
+  readonly byFlag: ReadonlyMap<string, Option>;
+}
 
-function runDrySubcommandParse(
-  argv: readonly string[],
-  query: Omit<SubcommandSelectionQuery, "argv" | "allowDoubleDash">,
+const optionLookupCache = new WeakMap<readonly Option[], CompiledOptionLookup>();
+const subcommandSetCache = new WeakMap<readonly string[], ReadonlySet<string>>();
+
+function getOptionLookup(options: readonly Option[]): CompiledOptionLookup {
+  let cached = optionLookupCache.get(options);
+  if (!cached) {
+    const byFlag = new Map<string, Option>();
+    for (const option of options) {
+      if (option.long === "--version") continue;
+      if (option.long) byFlag.set(option.long, option);
+      if (option.short) byFlag.set(option.short, option);
+    }
+    cached = { byFlag };
+    optionLookupCache.set(options, cached);
+  }
+  return cached;
+}
+
+function getSubcommandSet(names: readonly string[]): ReadonlySet<string> {
+  let cached = subcommandSetCache.get(names);
+  if (!cached) {
+    cached = new Set(names);
+    subcommandSetCache.set(names, cached);
+  }
+  return cached;
+}
+
+function maybeOption(arg: string): boolean {
+  return arg.length > 1 && arg.charCodeAt(0) === 45;
+}
+
+function hasShortOrLongHelp(tokens: readonly string[]): boolean {
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i]!;
+    if (token === "--") return false;
+    if (token === "-h" || token === "--help") return true;
+  }
+  return false;
+}
+
+interface ArgvCursor {
+  readonly argv: readonly string[];
+  index: number;
+  pushedBack: string | null;
+}
+
+function nextCursorArg(cursor: ArgvCursor): string | undefined {
+  if (cursor.pushedBack !== null) {
+    const token = cursor.pushedBack;
+    cursor.pushedBack = null;
+    return token;
+  }
+  return cursor.index < cursor.argv.length ? cursor.argv[cursor.index++] : undefined;
+}
+
+function peekCursorArg(cursor: ArgvCursor): string | undefined {
+  if (cursor.pushedBack !== null) return cursor.pushedBack;
+  return cursor.index < cursor.argv.length ? cursor.argv[cursor.index] : undefined;
+}
+
+function drainCursorTo(cursor: ArgvCursor, target: string[]): void {
+  if (cursor.pushedBack !== null) {
+    target.push(cursor.pushedBack);
+    cursor.pushedBack = null;
+  }
+  while (cursor.index < cursor.argv.length) {
+    target.push(cursor.argv[cursor.index++]!);
+  }
+}
+
+type OptionMatchOutcome = "none" | "abort" | "matched" | "matched-variadic";
+
+function matchOptionToken(
+  arg: string,
+  byFlag: ReadonlyMap<string, Option>,
+  hasVersion: boolean,
+  cursor: ArgvCursor,
+): OptionMatchOutcome {
+  if (maybeOption(arg)) {
+    if (hasVersion && (arg === "-v" || arg === "--version")) return "abort";
+    const option = byFlag.get(arg);
+    if (option) {
+      if (option.required) {
+        if (nextCursorArg(cursor) === undefined) return "abort";
+        return option.variadic ? "matched-variadic" : "matched";
+      }
+      if (option.optional) {
+        const next = peekCursorArg(cursor);
+        if (next !== undefined && !maybeOption(next)) {
+          nextCursorArg(cursor);
+        }
+      }
+      return option.variadic ? "matched-variadic" : "matched";
+    }
+  }
+  return matchShortClusterOrInlineLong(arg, byFlag, hasVersion, cursor);
+}
+
+function matchShortClusterOrInlineLong(
+  arg: string,
+  byFlag: ReadonlyMap<string, Option>,
+  hasVersion: boolean,
+  cursor: ArgvCursor,
+): OptionMatchOutcome {
+  if (arg.length > 2 && arg.charCodeAt(0) === 45 && arg.charCodeAt(1) !== 45) {
+    const shortFlag = arg.slice(0, 2);
+    if (hasVersion && shortFlag === "-v") return "abort";
+    const option = byFlag.get(shortFlag);
+    if (option) {
+      if (!option.required && !option.optional) {
+        cursor.pushedBack = `-${arg.slice(2)}`;
+      }
+      return "matched";
+    }
+  }
+  if (arg.length > 3 && arg.charCodeAt(0) === 45 && arg.charCodeAt(1) === 45) {
+    const eqIdx = arg.indexOf("=");
+    if (eqIdx > 2) {
+      const option = byFlag.get(arg.slice(0, eqIdx));
+      if (option && (option.required || option.optional)) {
+        return "matched";
+      }
+    }
+  }
+  return "none";
+}
+
+function tryStopPositionalSubcommand(
+  arg: string,
+  subcommands: ReadonlySet<string>,
+  cursor: ArgvCursor,
+  operands: string[],
+  unknown: string[],
+): boolean {
+  if (subcommands.has(arg)) {
+    operands.push(arg);
+    drainCursorTo(cursor, unknown);
+    return true;
+  }
+  if (arg === "help") {
+    operands.push(arg);
+    drainCursorTo(cursor, operands);
+    return true;
+  }
+  return false;
+}
+
+function resolveLeadingFromOperands(
+  operands: string[],
+  unknown: string[],
+  subcommands: ReadonlySet<string>,
+  keepStubHelp: boolean,
 ): ResolvedLeadingCommand | null {
-  const silent = { writeOut: () => {}, writeErr: () => {} };
-  let picked: string | null = null;
-  let restArgv: readonly string[] = [];
-
-  const dryParent = new Command(query.parentName)
-    .allowUnknownOption(true)
-    .exitOverride()
-    .configureOutput(silent)
-    .configureHelp({ formatHelp: () => "" });
-
-  if (query.enablePositional) {
-    dryParent.enablePositionalOptions();
-  }
-  if (query.version) {
-    dryParent.version(query.version, "-v, --version");
-  }
-  for (const option of query.options) {
-    if (option.long !== "--version") {
-      dryParent.addOption(option);
+  if (operands.length === 0) return null;
+  const leading = operands[0]!;
+  if (subcommands.has(leading)) {
+    if (keepStubHelp && hasShortOrLongHelp(unknown)) {
+      return { name: leading, restArgv: [] };
     }
+    const restArgv = operands.length === 1 ? unknown : operands.slice(1).concat(unknown);
+    return { name: leading, restArgv };
   }
-
-  for (const name of query.subcommandNames) {
-    const stub = new Command(name)
-      .allowUnknownOption(true)
-      .allowExcessArguments(true)
-      .exitOverride()
-      .configureOutput(silent)
-      .configureHelp({
-        formatHelp: (cmd) => {
-          picked = cmd.name();
-          restArgv = [];
-          return "";
-        },
-      })
-      .argument("[rest...]")
-      .action((args: string[], _opts, cmd: Command) => {
-        picked = cmd.name();
-        restArgv = args.map((token) => (token === DOUBLE_DASH_SENTINEL ? "--" : token));
-      });
-    if (!query.keepStubHelp) {
-      stub.helpOption(false);
-    }
-    if (query.enablePositional) {
-      stub.passThroughOptions();
-    }
-    dryParent.addCommand(stub);
+  if (leading === "help" && operands[1] !== undefined && subcommands.has(operands[1])) {
+    return { name: operands[1], restArgv: [] };
   }
-
-  try {
-    dryParent.parse(["node", query.parentName, ...argv]);
-  } catch (error) {
-    if (!(error instanceof CommanderError)) {
-      throw error;
-    }
-  }
-
-  return picked ? { name: picked, restArgv } : null;
+  return null;
 }
 
 /**
- * Use Commander itself on lightweight stubs to resolve which subcommand will be dispatched,
- * matching Commander's exact option, cluster, `--`, and `help` parsing behavior.
+ * Resolve which subcommand Commander will dispatch without constructing a dry-run
+ * Command tree, matching Commander's option, cluster, `--`, and `help` parsing rules.
  */
 export function selectSubcommandWithCommander({
   argv,
+  options,
+  subcommandNames,
+  version,
+  enablePositional = false,
+  keepStubHelp = false,
   allowDoubleDash = false,
-  ...restQuery
 }: SubcommandSelectionQuery): ResolvedLeadingCommand | null {
-  const scanArgv = allowDoubleDash
-    ? argv
-    : argv.map((token) => (token === "--" ? DOUBLE_DASH_SENTINEL : token));
-  return runDrySubcommandParse(scanArgv, restQuery);
+  const { byFlag } = getOptionLookup(options);
+  const subcommands = getSubcommandSet(subcommandNames);
+  const hasVersion = Boolean(version);
+
+  const operands: string[] = [];
+  const unknown: string[] = [];
+  const cursor: ArgvCursor = { argv, index: 0, pushedBack: null };
+  let inUnknown = false;
+  let activeVariadic = false;
+
+  for (let arg = nextCursorArg(cursor); arg !== undefined; arg = nextCursorArg(cursor)) {
+    if (arg === "--" && allowDoubleDash) {
+      if (inUnknown) unknown.push(arg);
+      drainCursorTo(cursor, inUnknown ? unknown : operands);
+      break;
+    }
+
+    if (activeVariadic && !maybeOption(arg)) {
+      continue;
+    }
+    activeVariadic = false;
+
+    const matched = matchOptionToken(arg, byFlag, hasVersion, cursor);
+    if (matched === "abort") return null;
+    if (matched !== "none") {
+      activeVariadic = matched === "matched-variadic";
+      continue;
+    }
+
+    if (maybeOption(arg)) {
+      inUnknown = true;
+    }
+
+    if (
+      enablePositional &&
+      operands.length === 0 &&
+      unknown.length === 0 &&
+      tryStopPositionalSubcommand(arg, subcommands, cursor, operands, unknown)
+    ) {
+      break;
+    }
+
+    (inUnknown ? unknown : operands).push(arg);
+  }
+
+  return resolveLeadingFromOperands(operands, unknown, subcommands, keepStubHelp);
 }
 
 export function collectMultiple(value: string, previous: string[]): string[] {

@@ -1638,8 +1638,50 @@ export class VoiceAssistantWebSocketServer {
     }
   }
 
+  private canDeliverJsonToSocket(
+    ws: WebSocketLike,
+    message: WSOutboundMessage,
+    reportRejection: boolean,
+  ): boolean {
+    if (
+      message.type === "session" &&
+      this.sessions.get(ws)?.session.delivery.permits(ws, message.message) !== true
+    ) {
+      this.incrementRuntimeCounter("applicationJsonRejected");
+      // Legacy broadcasts intentionally exclude modern sockets. Targeted failures are bugs.
+      if (reportRejection)
+        this.logger.warn(
+          {
+            messageType: message.message.type,
+            status: message.message.type === "status" ? message.message.payload.status : undefined,
+          },
+          "ws_application_delivery_denied",
+        );
+      return false;
+    }
+    return this.ensureOutboundCapacity(ws, 0);
+  }
+
+  private serializeOutboundJson(
+    message: WSOutboundMessage,
+  ): { payload: string; bytes: number } | null {
+    let payload: string;
+    try {
+      payload = JSON.stringify(message);
+    } catch (err) {
+      this.logger.warn({ err }, "ws_serialize_failed");
+      return null;
+    }
+    return { payload, bytes: outboundFrameByteLength(payload) };
+  }
+
   private sendToClient(ws: WebSocketLike, message: WSOutboundMessage): void {
-    this.sendMessageToSockets([ws], message, true);
+    if (!this.canDeliverJsonToSocket(ws, message, true)) return;
+    const serialized = this.serializeOutboundJson(message);
+    if (!serialized) return;
+    this.sendFrameToClient(ws, serialized.payload, serialized.bytes, () => {
+      this.runtimeMetrics.recordOutboundMessage(message, ws.bufferedAmount);
+    });
   }
 
   private sendMessageToSockets(
@@ -1661,39 +1703,22 @@ export class VoiceAssistantWebSocketServer {
     message: WSOutboundMessage,
     reportRejection: boolean,
   ): { sockets: WebSocketLike[]; payload: string; bytes: number } | null {
-    const writableSockets = [...sockets].filter((ws) => {
-      if (
-        message.type === "session" &&
-        this.sessions.get(ws)?.session.delivery.permits(ws, message.message) !== true
-      ) {
-        this.incrementRuntimeCounter("applicationJsonRejected");
-        // Legacy broadcasts intentionally exclude modern sockets. Targeted failures are bugs.
-        if (reportRejection)
-          this.logger.warn(
-            {
-              messageType: message.message.type,
-              status:
-                message.message.type === "status" ? message.message.payload.status : undefined,
-            },
-            "ws_application_delivery_denied",
-          );
-        return false;
+    const writableSockets: WebSocketLike[] = [];
+    for (const ws of sockets) {
+      if (this.canDeliverJsonToSocket(ws, message, reportRejection)) {
+        writableSockets.push(ws);
       }
-      return this.ensureOutboundCapacity(ws, 0);
-    });
+    }
     if (writableSockets.length === 0) {
       return null;
     }
 
-    let payload: string;
-    try {
-      payload = JSON.stringify(message);
-    } catch (err) {
-      this.logger.warn({ err }, "ws_serialize_failed");
+    const serialized = this.serializeOutboundJson(message);
+    if (!serialized) {
       return null;
     }
 
-    return { sockets: writableSockets, payload, bytes: outboundFrameByteLength(payload) };
+    return { sockets: writableSockets, payload: serialized.payload, bytes: serialized.bytes };
   }
 
   private sendHelloResponse(
@@ -1732,10 +1757,11 @@ export class VoiceAssistantWebSocketServer {
         onProtocolError: () => {
           ws.close(1002, "Invalid frame transport");
         },
-        send: (frame, waitForDrain) => {
+        send: (frame, waitForDrain, frameBytes) => {
           const params = {
             socket: ws,
             frame,
+            frameBytes,
             onHighWater: () => this.closeAtOutboundHighWater(ws),
           };
           if (waitForDrain)
@@ -1778,10 +1804,15 @@ export class VoiceAssistantWebSocketServer {
     ws: WebSocketLike,
     message: WSOutboundMessage,
   ): Promise<void> {
-    const prepared = this.prepareJsonDelivery([ws], message, true);
-    if (!prepared) throw new Error("Source message delivery unavailable");
+    if (!this.canDeliverJsonToSocket(ws, message, true)) {
+      throw new Error("Source message delivery unavailable");
+    }
+    const serialized = this.serializeOutboundJson(message);
+    if (!serialized) {
+      throw new Error("Source message delivery unavailable");
+    }
     try {
-      await this.sendSocketFrame(ws, prepared.payload, prepared.bytes, true);
+      await this.sendSocketFrame(ws, serialized.payload, serialized.bytes, true);
       this.runtimeMetrics.recordOutboundMessage(message, ws.bufferedAmount);
     } catch (err) {
       this.logger.warn({ err }, "ws_send_failed");

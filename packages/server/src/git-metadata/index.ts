@@ -18,8 +18,10 @@ import {
   type ValidatedGitDirs,
 } from "./internal/git-dir-layout.js";
 import {
+  createGitMetadataReadScope,
   createGlobalConfigSigner,
   hasGitConfigFileEnvOverride,
+  type GitMetadataReadScope,
 } from "./internal/global-config-signature.js";
 import {
   readRebaseHeadBranch,
@@ -46,6 +48,7 @@ import { createMergeBaseCache, type ReadMergeBaseInput } from "./internal/merge-
 import { createTopologyCache } from "./internal/topology-cache.js";
 
 export type {
+  GitMetadataReadScope,
   HeadFallbackReason,
   HeadState,
   ReadMergeBaseInput,
@@ -57,6 +60,7 @@ export type {
 };
 
 export {
+  createGitMetadataReadScope,
   GitConfigSnapshot,
   hasGitConfigFileEnvOverride,
   hasLegacyGitRemotesDir,
@@ -98,6 +102,7 @@ export interface GitMetadataReaderOptions {
 export interface GitMetadataReadOptions {
   readonly runGit: RunGitCommand;
   readonly force?: boolean;
+  readonly readScope?: GitMetadataReadScope;
 }
 
 export interface GitMetadataReader {

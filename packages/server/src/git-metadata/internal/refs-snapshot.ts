@@ -23,7 +23,7 @@ export interface RepoRefsSnapshot {
 export interface ReadRepoRefsSnapshotOptions {
   readonly cwd: string;
   readonly runGit: RunGitCommand;
-  readonly remotes?: readonly string[];
+  readonly remotes?: readonly string[] | Promise<readonly string[] | undefined>;
   readonly logger?: GitConfigLogger;
 }
 
@@ -138,30 +138,41 @@ async function executeRepoRefsRead(
   input: ReadRepoRefsSnapshotOptions,
 ): Promise<RepoRefsReadResult> {
   let refsResult: GitCommandResult;
-  let remotesResult: GitCommandResult | null;
+  let remotesOutcome: {
+    readonly remotes?: readonly string[];
+    readonly remotesResult: GitCommandResult | null;
+  };
   try {
-    [refsResult, remotesResult] = await Promise.all([
-      input.runGit([...FOR_EACH_REF_ARGS], {
+    const refsPromise = input.runGit([...FOR_EACH_REF_ARGS], {
+      cwd: input.cwd,
+      envOverlay: READ_ONLY_GIT_ENV,
+      logger: input.logger,
+    });
+    const runRemoteCommand = () =>
+      input.runGit(["remote"], {
         cwd: input.cwd,
         envOverlay: READ_ONLY_GIT_ENV,
         logger: input.logger,
-      }),
-      input.remotes !== undefined
-        ? Promise.resolve<GitCommandResult | null>(null)
-        : input.runGit(["remote"], {
-            cwd: input.cwd,
-            envOverlay: READ_ONLY_GIT_ENV,
-            logger: input.logger,
-          }),
-    ]);
+      });
+    const remotesWork =
+      input.remotes === undefined
+        ? runRemoteCommand().then((remotesResult) => ({ remotesResult }))
+        : Promise.resolve(input.remotes).then(async (remotes) =>
+            remotes !== undefined
+              ? { remotes, remotesResult: null }
+              : { remotesResult: await runRemoteCommand() },
+          );
+    [refsResult, remotesOutcome] = await Promise.all([refsPromise, remotesWork]);
   } catch (error) {
     return { kind: "failed", error };
   }
-  if (refsResult.truncated || remotesResult?.truncated) {
+  if (refsResult.truncated || remotesOutcome.remotesResult?.truncated) {
     return { kind: "truncated" };
   }
   const remotes =
-    input.remotes !== undefined ? input.remotes : parseRemoteNames(remotesResult?.stdout ?? "");
+    remotesOutcome.remotes !== undefined
+      ? remotesOutcome.remotes
+      : parseRemoteNames(remotesOutcome.remotesResult?.stdout ?? "");
   return {
     kind: "ok",
     snapshot: parseForEachRefOutput(refsResult.stdout, remotes),

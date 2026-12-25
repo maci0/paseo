@@ -130,21 +130,25 @@ function projectUsageScopeKey(agent: ManagedAgent): string | undefined {
   return usageSession ? `${usageSession.sessionKey}:${usageSession.model ?? ""}` : undefined;
 }
 
-function projectAgentStatusAndTurn(
+function assignOptionalAgentPayloadFields(
+  payload: AgentSnapshotPayload,
   agent: ManagedAgent,
-): Pick<AgentSnapshotPayload, "status" | "activeTurn" | "nextTurnPending"> {
-  const status = agent.lifecycle === "idle" && agent.pendingTurnClaim ? "running" : agent.lifecycle;
-  const activeTurn = agent.activeTurnId
-    ? {
-        turnId: agent.activeTurnId,
-        startedAt: agent.activeTurnStartedAt?.toISOString() ?? null,
-      }
-    : null;
-  return {
-    status,
-    activeTurn,
-    ...(agent.pendingTurnClaim ? { nextTurnPending: true } : {}),
-  };
+  runtimeInfo: AgentRuntimeInfo | undefined,
+): void {
+  if (agent.workspaceId) payload.workspaceId = agent.workspaceId;
+  if (runtimeInfo) payload.runtimeInfo = runtimeInfo;
+  if (agent.pendingTurnClaim) payload.nextTurnPending = true;
+  if (agent.effectiveOptions) payload.options = sanitizeEffectiveOptions(agent.effectiveOptions);
+  if (agent.internal) payload.internal = true;
+  if (agent.background) payload.background = true;
+  if (agent.sessionMetrics?.length) {
+    payload.sessionMetrics = agent.sessionMetrics.map((metric) => ({ ...metric }));
+  }
+  const usageScopeKey = projectUsageScopeKey(agent);
+  if (usageScopeKey !== undefined) payload.usageScopeKey = usageScopeKey;
+  const usage = sanitizeUsage(agent.lastUsage);
+  if (usage !== undefined) payload.lastUsage = usage;
+  if (agent.lastError !== undefined) payload.lastError = agent.lastError;
 }
 
 export function toAgentPayload(
@@ -157,28 +161,32 @@ export function toAgentPayload(
     runtimeInfo,
     configuredThinkingOptionId: thinkingOptionId,
   });
+  const status = agent.lifecycle === "idle" && agent.pendingTurnClaim ? "running" : agent.lifecycle;
+  const activeTurn = agent.activeTurnId
+    ? {
+        turnId: agent.activeTurnId,
+        startedAt: agent.activeTurnStartedAt?.toISOString() ?? null,
+      }
+    : null;
+  const requiresAttention = agent.attention.requiresAttention;
 
   const payload: AgentSnapshotPayload = {
     id: agent.id,
     provider: agent.provider,
     cwd: agent.cwd,
-    ...(agent.workspaceId ? { workspaceId: agent.workspaceId } : {}),
     model: agent.config.model ?? null,
     thinkingOptionId,
     effectiveThinkingOptionId,
-    ...(runtimeInfo ? { runtimeInfo } : {}),
     createdAt: agent.createdAt.toISOString(),
     updatedAt: agent.updatedAt.toISOString(),
     lastUserMessageAt: agent.lastUserMessageAt ? agent.lastUserMessageAt.toISOString() : null,
-    ...projectAgentStatusAndTurn(agent),
+    status,
+    activeTurn,
     capabilities: projectCapabilities(agent),
     currentModeId: agent.currentModeId,
     availableModes: cloneAvailableModes(agent.availableModes),
     // COMPAT(featureValues): added in v0.15.0, remove after 2027-05-01.
     features: featuresFromControls({ controls: agent.controls, options: agent.effectiveOptions }),
-    ...(agent.effectiveOptions
-      ? { options: sanitizeEffectiveOptions(agent.effectiveOptions) }
-      : {}),
     controls: normalizeControls(agent.controls),
     pendingPermissions: sanitizePendingPermissions(agent.pendingPermissions),
     persistence: projectPersistenceHandleForWire(agent.persistence),
@@ -186,34 +194,12 @@ export function toAgentPayload(
     labels: agent.labels,
     metadata: agent.metadata,
     archivedAt: options?.archivedAt ?? null,
-    ...visibilityFlags(agent),
-    ...projectSessionMetrics(agent.sessionMetrics),
+    requiresAttention,
+    attentionReason: requiresAttention ? agent.attention.attentionReason : null,
+    attentionTimestamp: requiresAttention ? agent.attention.attentionTimestamp.toISOString() : null,
   };
 
-  const usageScopeKey = projectUsageScopeKey(agent);
-  if (usageScopeKey !== undefined) {
-    payload.usageScopeKey = usageScopeKey;
-  }
-
-  const usage = sanitizeUsage(agent.lastUsage);
-  if (usage !== undefined) {
-    payload.lastUsage = usage;
-  }
-
-  if (agent.lastError !== undefined) {
-    payload.lastError = agent.lastError;
-  }
-
-  // Handle attention state
-  payload.requiresAttention = agent.attention.requiresAttention;
-  if (agent.attention.requiresAttention) {
-    payload.attentionReason = agent.attention.attentionReason;
-    payload.attentionTimestamp = agent.attention.attentionTimestamp.toISOString();
-  } else {
-    payload.attentionReason = null;
-    payload.attentionTimestamp = null;
-  }
-
+  assignOptionalAgentPayloadFields(payload, agent, runtimeInfo);
   return payload;
 }
 
@@ -870,14 +856,21 @@ function buildSerializableConfig(config: AgentSessionConfig): SerializableAgentC
 function sanitizePendingPermissions(
   pending: Map<string, AgentPermissionRequest>,
 ): AgentPermissionRequest[] {
-  return Array.from(pending.values()).map((request) =>
-    Object.assign({}, request, {
-      input: sanitizeMetadata(request.input),
-      suggestions: sanitizeMetadataArray(request.suggestions),
-      actions: request.actions?.map((action) => Object.assign({}, action)),
-      metadata: sanitizeMetadata(request.metadata),
-    }),
-  );
+  if (pending.size === 0) {
+    return [];
+  }
+  const result: AgentPermissionRequest[] = [];
+  for (const request of pending.values()) {
+    result.push(
+      Object.assign({}, request, {
+        input: sanitizeMetadata(request.input),
+        suggestions: sanitizeMetadataArray(request.suggestions),
+        actions: request.actions?.map((action) => Object.assign({}, action)),
+        metadata: sanitizeMetadata(request.metadata),
+      }),
+    );
+  }
+  return result;
 }
 
 function sanitizePersistenceHandle(
@@ -923,13 +916,27 @@ function projectCapabilities(agent: ManagedAgent): AgentCapabilityFlags {
 }
 
 function cloneAvailableModes(modes: AgentMode[]): AgentMode[] {
-  return modes.map((mode) => ({ ...mode }));
+  if (modes.length === 0) {
+    return [];
+  }
+  const cloned: AgentMode[] = [];
+  for (let i = 0; i < modes.length; i += 1) {
+    cloned.push({ ...modes[i]! });
+  }
+  return cloned;
 }
 
 function normalizeControls(
   controls: AgentOptionControl[] | null | undefined,
 ): AgentOptionControl[] {
-  return Array.isArray(controls) ? controls.map((control) => ({ ...control })) : [];
+  if (!Array.isArray(controls) || controls.length === 0) {
+    return [];
+  }
+  const normalized: AgentOptionControl[] = [];
+  for (let i = 0; i < controls.length; i += 1) {
+    normalized.push({ ...controls[i]! });
+  }
+  return normalized;
 }
 
 function sanitizeEffectiveOptions(options: Record<string, unknown>): ProviderOptions {

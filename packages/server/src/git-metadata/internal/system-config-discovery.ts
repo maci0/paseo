@@ -76,7 +76,10 @@ export function createSystemConfigDiscovery(options: {
   const discoveredSystemConfigs = new Map<string, string>();
   let gitBinaryLookup: CachedGitBinaryLookup | null = null;
 
-  const findGitBinaryOnPath = async (env: NodeJS.ProcessEnv): Promise<string | null> => {
+  const findGitBinaryOnPath = async (
+    env: NodeJS.ProcessEnv,
+    resolveRealpath: boolean,
+  ): Promise<string | null> => {
     const pathEnv = env.PATH ?? env.Path ?? "";
     const nowMs = options.now();
     if (
@@ -88,6 +91,9 @@ export function createSystemConfigDiscovery(options: {
         return null;
       }
       try {
+        if (resolveRealpath) {
+          return await realpath(gitBinaryLookup.candidate);
+        }
         await access(gitBinaryLookup.candidate);
         return gitBinaryLookup.candidate;
       } catch {
@@ -100,7 +106,10 @@ export function createSystemConfigDiscovery(options: {
       expiresAt: nowMs + GIT_PATH_LOOKUP_TTL_MS,
       candidate,
     };
-    return candidate;
+    if (!candidate) {
+      return null;
+    }
+    return resolveRealpath ? realpath(candidate).catch(() => candidate) : candidate;
   };
 
   const setDiscoveredSystemConfig = (key: string, filePath: string): void => {
@@ -131,7 +140,7 @@ export function createSystemConfigDiscovery(options: {
         return [...paths];
       }
       if (process.platform === "win32") {
-        const gitExe = await findGitBinaryOnPath(env);
+        const gitExe = await findGitBinaryOnPath(env, false);
         if (!gitExe || !isAbsolute(gitExe)) {
           return null;
         }
@@ -157,9 +166,8 @@ export function createSystemConfigDiscovery(options: {
         paths.add("/Library/Developer/CommandLineTools/usr/share/git-core/gitconfig");
         paths.add("/Applications/Xcode.app/Contents/Developer/usr/share/git-core/gitconfig");
       }
-      const gitBin = await findGitBinaryOnPath(env);
-      if (gitBin) {
-        const resolvedBin = await realpath(gitBin).catch(() => gitBin);
+      const resolvedBin = await findGitBinaryOnPath(env, true);
+      if (resolvedBin) {
         const prefix = dirname(dirname(resolvedBin));
         paths.add(join(prefix, "etc", "gitconfig"));
         paths.add(join(prefix, "share", "git-core", "gitconfig"));

@@ -51,14 +51,17 @@ import {
 } from "../services/forge-cli-command.js";
 import {
   createGitMetadataReader,
+  createGitMetadataReadScope,
   hasGitConfigFileEnvOverride,
   hasLegacyGitRemotesDir,
   parseObjectId,
   readGitConfigSnapshot,
   readRebaseHeadBranch,
+  readRepoRefsSnapshot,
   readValidatedRefOid,
   type GitConfigSnapshot,
   type GitMetadataReader,
+  type GitMetadataReadScope,
   type RepoRefsSnapshot,
   type ResolvedHeadState,
   type ValidatedGitDirs,
@@ -1556,9 +1559,11 @@ async function getRebaseHeadBranch(
 async function readCheckoutTopology(
   cwd: string,
   context?: CheckoutContext,
+  readScope?: GitMetadataReadScope,
 ): Promise<ValidatedGitDirs | null> {
   return getMetadataReader(context).readTopology(cwd, {
     runGit: getRunGitCommand(context),
+    ...(readScope ? { readScope } : {}),
   });
 }
 
@@ -3127,6 +3132,7 @@ async function readCheckoutRefs(input: {
   readonly configSnapshot?: GitConfigSnapshot | null;
   readonly gitCommonDir?: string | null;
   readonly hasLegacyRemotes?: boolean;
+  readonly readScope?: GitMetadataReadScope;
 }): Promise<{
   readonly refsSnapshot: RepoRefsSnapshot | undefined;
   readonly remotes: readonly string[] | undefined;
@@ -3136,11 +3142,12 @@ async function readCheckoutRefs(input: {
     input.configSnapshot !== undefined ? input.configSnapshot : context?.gitConfigSnapshot;
   let refsSnapshot: RepoRefsSnapshot | null = null;
   if (context?.metadataReader) {
-    const topology = input.topology ?? (await readCheckoutTopology(cwd, context));
+    const topology = input.topology ?? (await readCheckoutTopology(cwd, context, input.readScope));
     if (topology) {
       refsSnapshot = await context.metadataReader.readRefsSnapshot(cwd, topology, {
         runGit,
         config: configSnapshot,
+        ...(input.readScope ? { readScope: input.readScope } : {}),
       });
     }
   }
@@ -3161,12 +3168,64 @@ async function readCheckoutRefs(input: {
   };
 }
 
+function startCheckoutRefsRead(input: {
+  readonly cwd: string;
+  readonly runGit: RunGitCommand;
+  readonly context: CheckoutContext;
+  readonly topology: ValidatedGitDirs;
+  readonly configPromise: Promise<GitConfigSnapshot | null>;
+  readonly hasLegacyRemotesPromise: Promise<boolean>;
+  readonly readScope?: GitMetadataReadScope;
+}): Promise<{
+  readonly refsSnapshot: RepoRefsSnapshot | undefined;
+  readonly remotes: readonly string[] | undefined;
+}> {
+  const { cwd, runGit, context, topology, configPromise, hasLegacyRemotesPromise, readScope } =
+    input;
+  if (context.metadataReader) {
+    return Promise.all([configPromise, hasLegacyRemotesPromise]).then(
+      async ([configSnapshot, hasLegacyRemotes]) => {
+        const checkoutRefs = await readCheckoutRefs({
+          cwd,
+          runGit,
+          context,
+          topology,
+          configSnapshot,
+          hasLegacyRemotes,
+          readScope,
+        });
+        if (checkoutRefs.refsSnapshot !== undefined) {
+          return checkoutRefs;
+        }
+        const refsSnapshot = await readRepoRefsSnapshot({
+          cwd,
+          runGit,
+          remotes: checkoutRefs.remotes,
+        });
+        return { refsSnapshot, remotes: checkoutRefs.remotes };
+      },
+    );
+  }
+  return readRepoRefsSnapshot({
+    cwd,
+    runGit,
+    remotes: Promise.all([configPromise, hasLegacyRemotesPromise]).then(
+      ([configSnapshot, hasLegacyRemotes]) =>
+        !configSnapshot || hasLegacyRemotes || hasGitConfigFileEnvOverride(process.env)
+          ? undefined
+          : configSnapshot.getRemotes(),
+    ),
+  }).then((refsSnapshot) => ({ refsSnapshot, remotes: undefined }));
+}
+
 async function collectCheckoutSnapshotFacts(
   cwd: string,
   context: CheckoutContext,
+  options?: { readonly includeMetadataStatStamp?: boolean },
 ): Promise<CheckoutSnapshotFacts> {
   const runGit = getRunGitCommand(context);
-  const topology = await readCheckoutTopology(cwd, context);
+  const readScope = context.metadataReader ? createGitMetadataReadScope() : undefined;
+  const topology = await readCheckoutTopology(cwd, context, readScope);
   if (!topology) {
     return { isGit: false };
   }
@@ -3179,15 +3238,29 @@ async function collectCheckoutSnapshotFacts(
   }
 
   const includeWorktreeStatus = context.preservedWorktreeDirty === undefined;
-  const baseMetadataStampPromise = readGitMetadataStatStamp({
-    absoluteGitDir: topology.gitDir,
-    gitCommonDir: topology.commonDir,
+  const includeMetadataStatStamp = options?.includeMetadataStatStamp !== false;
+  const baseMetadataStampPromise = includeMetadataStatStamp
+    ? readGitMetadataStatStamp({
+        absoluteGitDir: topology.gitDir,
+        gitCommonDir: topology.commonDir,
+      })
+    : null;
+  const configPromise = context.metadataReader
+    ? context.metadataReader.readConfig(cwd, topology, { runGit, readScope })
+    : readGitConfigSnapshot(cwd, runGit, context.logger);
+  const hasLegacyRemotesPromise = hasLegacyGitRemotesDir(topology.commonDir);
+  const checkoutRefsPromise = startCheckoutRefsRead({
+    cwd,
+    runGit,
+    context,
+    topology,
+    configPromise,
+    hasLegacyRemotesPromise,
+    readScope,
   });
-  const [configSnapshot, statusV2, headOnlyState, paseoWorktree, mainRepoRoot, hasLegacyRemotes] =
+  const [configSnapshot, statusV2, headOnlyState, paseoWorktree, mainRepoRoot, checkoutRefs] =
     await Promise.all([
-      context.metadataReader
-        ? context.metadataReader.readConfig(cwd, topology, { runGit })
-        : readGitConfigSnapshot(cwd, runGit, context.logger),
+      configPromise,
       includeWorktreeStatus ? readGitStatusPorcelainV2(cwd, runGit, context.logger) : null,
       !includeWorktreeStatus ? readHeadStateWithoutStatus(cwd, runGit, topology, context) : null,
       getPaseoWorktreeForCwd(cwd, {
@@ -3201,7 +3274,7 @@ async function collectCheckoutSnapshotFacts(
         worktreeRoot: topology.worktreeRoot,
         context,
       }).catch(() => null),
-      hasLegacyGitRemotesDir(topology.commonDir),
+      checkoutRefsPromise,
     ]);
 
   const configContext: CheckoutContext = {
@@ -3228,14 +3301,6 @@ async function collectCheckoutSnapshotFacts(
     : null;
   const storedBaseRef = storedBaseRefFromMetadata(paseoWorktreeMetadata);
 
-  const checkoutRefs = await readCheckoutRefs({
-    cwd,
-    runGit,
-    context,
-    topology,
-    configSnapshot,
-    hasLegacyRemotes,
-  });
   const baseResolution = await resolveCheckoutBase(
     cwd,
     {
@@ -3314,11 +3379,12 @@ async function collectCheckoutSnapshotFacts(
     branchMergeRef,
   });
 
-  const metadataStatStamp = await appendWatchedRefStatStamp(
-    baseMetadataStampPromise,
-    topology.commonDir,
-    [comparisonBaseRef, defaultBaseRef],
-  );
+  const metadataStatStamp = baseMetadataStampPromise
+    ? await appendWatchedRefStatStamp(baseMetadataStampPromise, topology.commonDir, [
+        comparisonBaseRef,
+        defaultBaseRef,
+      ])
+    : undefined;
 
   return {
     isGit: true,
@@ -3596,7 +3662,13 @@ export async function getCheckoutStatus(
   cwd: string,
   context?: CheckoutContext,
 ): Promise<CheckoutStatusResult> {
-  const facts = await getCheckoutSnapshotFacts(cwd, context);
+  const facts =
+    context?.facts ??
+    (await collectCheckoutSnapshotFacts(
+      cwd,
+      { ...context, gitConfigReads: new Map() },
+      { includeMetadataStatStamp: false },
+    ));
   if (!facts.isGit) {
     return { isGit: false };
   }
@@ -3634,7 +3706,10 @@ export async function getCheckoutStatus(
     firstPushRemote: pushRemote === PUBLISH_REMOTE ? pushRemote : null,
   };
 
-  const worktreeRelativeCwd = await resolveWorktreeRelativeCwd({ worktreeRoot, cwd });
+  const worktreeRelativeCwd =
+    resolve(cwd) === resolve(worktreeRoot)
+      ? ""
+      : await resolveWorktreeRelativeCwd({ worktreeRoot, cwd });
 
   if (paseoWorktree.isPaseoOwnedWorktree && baseRef) {
     return {

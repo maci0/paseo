@@ -5,7 +5,7 @@ import type { ConfigSignatureScope, ConfigSigner } from "./config-signature.js";
 import { hasLegacyGitRemotesDir } from "./config-snapshot.js";
 import { stampFile } from "./file-stamp.js";
 import type { ValidatedGitDirs } from "./git-dir-layout.js";
-import { hasUnsignableGitConfigEnv } from "./global-config-signature.js";
+import { type GitMetadataReadScope, hasUnsignableGitConfigEnv } from "./global-config-signature.js";
 import { isMissingEntryError } from "./safe-file-read.js";
 
 export const MAX_LOOSE_REF_FILES = 512;
@@ -35,7 +35,7 @@ export interface RefsSignerOptions {
 export interface RefsSigner {
   computeSignature(
     dirs: ValidatedGitDirs,
-    options?: { readonly racyAnchorMs?: number },
+    options?: { readonly racyAnchorMs?: number; readonly readScope?: GitMetadataReadScope },
   ): Promise<RefsSignatureResult>;
 }
 
@@ -386,7 +386,10 @@ export function createRefsSigner(options: RefsSignerOptions): RefsSigner {
   return {
     async computeSignature(
       dirs: ValidatedGitDirs,
-      computeOptions?: { readonly racyAnchorMs?: number },
+      computeOptions?: {
+        readonly racyAnchorMs?: number;
+        readonly readScope?: GitMetadataReadScope;
+      },
     ): Promise<RefsSignatureResult> {
       const env = getEnv();
       if (hasUnsignableGitConfigEnv(env) || env.GIT_SHALLOW_FILE || env.GIT_GRAFT_FILE) {
@@ -395,12 +398,18 @@ export function createRefsSigner(options: RefsSignerOptions): RefsSigner {
 
       const stampedAtMs = now();
       const racyAnchorMs = computeOptions?.racyAnchorMs;
-      const [configSig, metadataResult] = await Promise.all([
+      const [configSig, metadataResult, looseResult] = await Promise.all([
         configSigner.computeSignature(dirs, {
           stampedAtMs,
           ...(racyAnchorMs !== undefined ? { racyAnchorMs } : {}),
+          ...(computeOptions?.readScope ? { readScope: computeOptions.readScope } : {}),
         }),
         stampRepoRefsMetadataFiles({ dirs, stampedAtMs, racyAnchorMs }),
+        walkAndStampLooseRefs({
+          commonDir: dirs.commonDir,
+          stampedAtMs,
+          racyAnchorMs,
+        }),
       ]);
       if (configSig === null) {
         return { kind: "unsigned", reason: "other", scope: "worktree" };
@@ -420,11 +429,6 @@ export function createRefsSigner(options: RefsSignerOptions): RefsSigner {
           ? "worktree"
           : "shared";
 
-      const looseResult = await walkAndStampLooseRefs({
-        commonDir: dirs.commonDir,
-        stampedAtMs,
-        racyAnchorMs,
-      });
       if (looseResult.kind === "unsigned") {
         return {
           kind: "unsigned",

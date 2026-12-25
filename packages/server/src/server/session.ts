@@ -8822,14 +8822,6 @@ export class Session {
       const payload = synced
         ? synced.payload
         : await this.listFetchAgentsEntries(request, backgroundVisibility);
-      const snapshotAgentIds = resolveAgentSubscriptionSnapshotIds(synced, payload, request);
-      const snapshotUpdatedAtByAgentId = new Map<string, number>();
-      for (const entry of payload.entries) {
-        const parsedUpdatedAt = Date.parse(entry.agent.updatedAt);
-        if (!Number.isNaN(parsedUpdatedAt)) {
-          snapshotUpdatedAtByAgentId.set(entry.agent.id, parsedUpdatedAt);
-        }
-      }
 
       this.emit({
         type: "fetch_agents_response",
@@ -8841,6 +8833,14 @@ export class Session {
       });
 
       if (subscriptionId) {
+        const snapshotAgentIds = resolveAgentSubscriptionSnapshotIds(synced, payload, request);
+        const snapshotUpdatedAtByAgentId = new Map<string, number>();
+        for (const entry of payload.entries) {
+          const parsedUpdatedAt = Date.parse(entry.agent.updatedAt);
+          if (!Number.isNaN(parsedUpdatedAt)) {
+            snapshotUpdatedAtByAgentId.set(entry.agent.id, parsedUpdatedAt);
+          }
+        }
         this.agentUpdates.flushBootstrapped(owner!.id, {
           snapshotUpdatedAtByAgentId,
           snapshotAgentIds,

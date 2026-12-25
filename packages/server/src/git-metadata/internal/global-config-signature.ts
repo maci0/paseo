@@ -41,9 +41,22 @@ export interface StampConfigTreesOptions {
   readonly racyAnchorMs?: number;
 }
 
+export interface GitMetadataReadScope {
+  readonly globalStamps: Map<string, Promise<GlobalAndSystemStampResult | null>>;
+  readonly configSignatures: Map<string, Promise<unknown>>;
+}
+
+export function createGitMetadataReadScope(): GitMetadataReadScope {
+  return {
+    globalStamps: new Map(),
+    configSignatures: new Map(),
+  };
+}
+
 export interface ReadGlobalAndSystemStampOptions {
   readonly stampedAtMs: number;
   readonly racyAnchorMs?: number;
+  readonly readScope?: GitMetadataReadScope;
 }
 
 export interface GlobalConfigSigner {
@@ -310,14 +323,12 @@ export function createGlobalConfigSigner(options: GlobalConfigSignerOptions): Gl
     return { entries, hasConditionalInclude, hasOnBranch, hasRacyHash };
   };
 
-  const readGlobalAndSystemStamp = async (
-    stampOptions: ReadGlobalAndSystemStampOptions,
+  const computeGlobalAndSystemStamp = async (
+    env: NodeJS.ProcessEnv,
+    envKey: string,
+    stampedAtMs: number,
+    racyAnchorMs: number | undefined,
   ): Promise<GlobalAndSystemStampResult | null> => {
-    const { stampedAtMs, racyAnchorMs } = stampOptions;
-    const env = options.getEnv();
-    if (hasUnsignableGitConfigEnv(env)) {
-      return null;
-    }
     const { home, xdgConfigHome } = resolveGitHomeDirectories(env);
     let globalPaths: string[];
     if (env.GIT_CONFIG_GLOBAL === undefined) {
@@ -349,7 +360,7 @@ export function createGlobalConfigSigner(options: GlobalConfigSignerOptions): Gl
       return null;
     }
     return {
-      envKey: buildConfigEnvSignatureKey(env),
+      envKey,
       home,
       entries: tree.entries,
       visitedKeys,
@@ -358,6 +369,27 @@ export function createGlobalConfigSigner(options: GlobalConfigSignerOptions): Gl
       hasOnBranch: tree.hasOnBranch,
       hasRacyHash: tree.hasRacyHash,
     };
+  };
+
+  const readGlobalAndSystemStamp = async (
+    stampOptions: ReadGlobalAndSystemStampOptions,
+  ): Promise<GlobalAndSystemStampResult | null> => {
+    const { stampedAtMs, racyAnchorMs, readScope } = stampOptions;
+    const env = options.getEnv();
+    if (hasUnsignableGitConfigEnv(env)) {
+      return null;
+    }
+    const envKey = buildConfigEnvSignatureKey(env);
+    if (readScope && racyAnchorMs === undefined) {
+      const existing = readScope.globalStamps.get(envKey);
+      if (existing) {
+        return existing;
+      }
+      const pending = computeGlobalAndSystemStamp(env, envKey, stampedAtMs, undefined);
+      readScope.globalStamps.set(envKey, pending);
+      return pending;
+    }
+    return computeGlobalAndSystemStamp(env, envKey, stampedAtMs, racyAnchorMs);
   };
 
   return {

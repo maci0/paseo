@@ -83,7 +83,11 @@ export class FrameTransport {
       supportsConcurrentWrites?: boolean;
       minCompressBytes?: number;
       maxMessageBytes?: number;
-      send: (frame: TransportFrame, waitForDrain: boolean) => void | Promise<void>;
+      send: (
+        frame: TransportFrame,
+        waitForDrain: boolean,
+        frameBytes?: number,
+      ) => void | Promise<void>;
       deliver: (frame: TransportFrame) => void;
       onActivity?: () => void;
       onFailure?: (error: unknown) => void;
@@ -125,7 +129,7 @@ export class FrameTransport {
           rawBytes ?? (typeof rawFrame === "string" ? textEncoder.encode(rawFrame) : rawFrame);
         return this.sendChunks(bytes, typeof rawFrame === "string", false);
       }
-      return this.io.send(rawFrame, options.waitForDrain === true);
+      return this.io.send(rawFrame, options.waitForDrain === true, byteLength);
     };
 
     const dispatchEncoded = (
@@ -144,7 +148,7 @@ export class FrameTransport {
         wire[2] = isText ? 0 : 1;
         wire[3] = FLAG_START | FLAG_END | FLAG_ENCODED;
         wire.set(encoded, HEADER);
-        return this.io.send(wire, options.waitForDrain === true);
+        return this.io.send(wire, options.waitForDrain === true, wire.byteLength);
       }
       needsBarrier = true;
       return this.sendChunks(encoded, isText, true);

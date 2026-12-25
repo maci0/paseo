@@ -2135,6 +2135,17 @@ export class AgentManager {
       .map((agent) => Object.assign({}, agent));
   }
 
+  listAgentsReadonly(options?: { includeInternal?: boolean }): ManagedAgent[] {
+    const includeInternal = options?.includeInternal === true;
+    const result: ManagedAgent[] = [];
+    for (const agent of this.agents.values()) {
+      if (includeInternal || !agent.internal) {
+        result.push(agent);
+      }
+    }
+    return result;
+  }
+
   /** Archived internal agents still readable by id; see getRetiredInternalAgent. */
   listRetiredInternalAgents(): RetiredInternalAgent[] {
     const now = Date.now();

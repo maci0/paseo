@@ -312,9 +312,13 @@ const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
   },
 ];
 
-export const KNOWN_CLI_COMMANDS: ReadonlySet<string> = new Set(
-  COMMAND_MANIFEST.map((entry) => entry.name),
+const KNOWN_CLI_COMMAND_NAMES: readonly string[] = COMMAND_MANIFEST.map((entry) => entry.name);
+
+const COMMAND_MANIFEST_BY_NAME: ReadonlyMap<string, CommandManifestEntry> = new Map(
+  COMMAND_MANIFEST.map((entry) => [entry.name, entry]),
 );
+
+export const KNOWN_CLI_COMMANDS: ReadonlySet<string> = new Set(KNOWN_CLI_COMMAND_NAMES);
 
 function createRootProgram(): Command {
   const program = new Command();
@@ -332,6 +336,23 @@ function createStubCommand(entry: CommandManifestEntry): Command {
     command.argument(arg);
   }
   return command;
+}
+
+function enforceSelectorDuplicates(command: Command): void {
+  for (const option of command.options) {
+    if (option.long !== "--home" && option.long !== "--host") continue;
+    option.argParser((value: string, previous: string | undefined) => {
+      if (previous !== undefined && previous !== value)
+        throw {
+          code: "TARGET_AMBIGUOUS",
+          message: `Conflicting duplicate ${option.long} selectors.`,
+        };
+      return value;
+    });
+  }
+  for (const subcommand of command.commands) {
+    enforceSelectorDuplicates(subcommand);
+  }
 }
 
 function finalizeProgram(program: Command): Command {
@@ -352,22 +373,16 @@ function finalizeProgram(program: Command): Command {
       command.version(VERSION, "-v, --version", "output the version number");
   }
 
-  const enforceSelectorDuplicates = (command: Command) => {
-    for (const option of command.options) {
-      if (option.long !== "--home" && option.long !== "--host") continue;
-      option.argParser((value: string, previous: string | undefined) => {
-        if (previous !== undefined && previous !== value)
-          throw {
-            code: "TARGET_AMBIGUOUS",
-            message: `Conflicting duplicate ${option.long} selectors.`,
-          };
-        return value;
-      });
-    }
-    command.commands.forEach(enforceSelectorDuplicates);
-  };
   enforceSelectorDuplicates(program);
   return program;
+}
+
+function formatStubSubcommandTerm(cmd: Command): string {
+  const args = cmd.registeredArguments
+    .map((arg) => (arg.required ? `<${arg.name()}>` : `[${arg.name()}]`))
+    .join(" ");
+  const hasOptions = cmd.options.length > 0 || COMMAND_MANIFEST_BY_NAME.has(cmd.name());
+  return cmd.name() + (hasOptions ? " [options]" : "") + (args ? ` ${args}` : "");
 }
 
 function resolveTargetCommand(
@@ -377,7 +392,7 @@ function resolveTargetCommand(
     argv: cliArgv,
     parentName: "paseo",
     options: getGlobalCliOptions(),
-    subcommandNames: [...KNOWN_CLI_COMMANDS],
+    subcommandNames: KNOWN_CLI_COMMAND_NAMES,
     version: VERSION,
     enablePositional: true,
     keepStubHelp: false,
@@ -395,24 +410,36 @@ export function resolveTargetCommandName(cliArgv: readonly string[]): string | n
 }
 
 /**
- * Build the CLI program for a single invocation, eagerly registering only lightweight
- * stubs for unmatched commands and dynamically importing only the matched command.
+ * Build the CLI program for a single invocation, hydrating only the matched command
+ * and registering root stubs only when no command matched (root help or unknown command).
  */
 export async function createCliForArgv(cliArgv: readonly string[]): Promise<Command> {
   const program = createRootProgram();
   const target = resolveTargetCommand(cliArgv);
 
+  if (target) {
+    const entry = COMMAND_MANIFEST_BY_NAME.get(target.name)!;
+    const command = await entry.load(target.subArgv);
+    if (entry.hidden) {
+      program.addCommand(command, { hidden: true });
+    } else {
+      program.addCommand(command);
+    }
+    return finalizeProgram(program);
+  }
+
   for (const entry of COMMAND_MANIFEST) {
-    const command =
-      entry.name === target?.name ? await entry.load(target.subArgv) : createStubCommand(entry);
+    const command = createStubCommand(entry);
     if (entry.hidden) {
       program.addCommand(command, { hidden: true });
     } else {
       program.addCommand(command);
     }
   }
-
-  return finalizeProgram(program);
+  program.enablePositionalOptions();
+  program.configureHelp({ subcommandTerm: formatStubSubcommandTerm });
+  enforceSelectorDuplicates(program);
+  return program;
 }
 
 /**

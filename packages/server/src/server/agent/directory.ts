@@ -634,7 +634,7 @@ export class AgentDirectory {
 
   constructor(
     private readonly deps: {
-      manager: Pick<AgentManager, "listAgents">;
+      manager: Pick<AgentManager, "listAgents"> & Partial<Pick<AgentManager, "listAgentsReadonly">>;
       storage: Pick<
         AgentStorage,
         "get" | "listActive" | "listByWorkspaces" | "lastUserMessageAtByWorkspace"
@@ -655,13 +655,19 @@ export class AgentDirectory {
     },
   ) {}
 
+  private listLiveAgents(): ManagedAgent[] {
+    return this.deps.manager.listAgentsReadonly
+      ? this.deps.manager.listAgentsReadonly()
+      : this.deps.manager.listAgents();
+  }
+
   /** Human prompt recency includes archived/unavailable agents without projecting their UI payloads. */
   async workspaceLastUserMessageTimes(
     workspaceIds?: Iterable<string>,
   ): Promise<Map<string, string>> {
     const requested =
       workspaceIds instanceof Set ? workspaceIds : workspaceIds && new Set(workspaceIds);
-    const live = this.deps.manager.listAgents();
+    const live = this.listLiveAgents();
     const times = new Map(
       await this.deps.storage.lastUserMessageAtByWorkspace(requested, {
         excludeAgentIds: live.map((agent) => agent.id),
@@ -750,7 +756,7 @@ export class AgentDirectory {
     const workspaceIds = filter?.workspaceIds;
     const requested =
       workspaceIds instanceof Set ? workspaceIds : workspaceIds && new Set(workspaceIds);
-    const live = this.deps.manager.listAgents();
+    const live = this.listLiveAgents();
     const records = requested
       ? await this.deps.storage.listByWorkspaces(requested, filter)
       : await this.deps.storage.listActive(filter);
@@ -802,7 +808,7 @@ export class AgentDirectory {
     batches: Iterable<StoredAgentRecord[]> | AsyncIterable<StoredAgentRecord[]>,
     filter: AgentDirectoryFilter | undefined,
     requested: Set<string> | null,
-    live = this.deps.manager.listAgents(),
+    live = this.listLiveAgents(),
   ): AsyncIterable<AgentDirectoryCandidate[]> {
     const liveIds = new Set(live.map((agent) => agent.id));
     const labels = Object.entries(filter?.labels ?? {});

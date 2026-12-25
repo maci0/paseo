@@ -17,7 +17,7 @@ import {
   type FileStampResult,
 } from "./file-stamp.js";
 import { resolveGitDirsFromAncestors, type ValidatedGitDirs } from "./git-dir-layout.js";
-import type { GlobalConfigSigner } from "./global-config-signature.js";
+import type { GitMetadataReadScope, GlobalConfigSigner } from "./global-config-signature.js";
 import { hasRelocatingGitRefEnv } from "./head-reader.js";
 import { ownRetainedString } from "./own-retained-string.js";
 import { READ_ONLY_GIT_ENV } from "./read-only-git-env.js";
@@ -58,6 +58,7 @@ export interface TopologyCacheOptions {
 export interface TopologyReadOptions {
   readonly runGit: RunGitCommand;
   readonly force?: boolean;
+  readonly readScope?: GitMetadataReadScope;
 }
 
 export interface TopologyCache {
@@ -395,20 +396,14 @@ export function createTopologyCache(options: TopologyCacheOptions): TopologyCach
     readonly normalizedCwd: string;
     readonly dirs: ValidatedGitDirs;
     readonly racyAnchorMs?: number;
+    readonly readScope?: GitMetadataReadScope;
   }): Promise<TopologyStamp | null> => {
-    const { normalizedCwd, dirs, racyAnchorMs } = input;
+    const { normalizedCwd, dirs, racyAnchorMs, readScope } = input;
     const stampedAtMs = options.now();
     const frozenNow = () => stampedAtMs;
-    const globalResult = await options.globalConfigSigner.readGlobalAndSystemStamp({
-      stampedAtMs,
-      racyAnchorMs,
-    });
-    if (globalResult === null) {
-      return null;
-    }
-    const globalConfigSig = `${globalResult.envKey}\0${[...globalResult.entries].sort().join("\0")}`;
     const dotGitPath = join(dirs.worktreeRoot, ".git");
     const [
+      globalResult,
       dotGitStamp,
       gitDirStamp,
       commonDirStamp,
@@ -416,6 +411,11 @@ export function createTopologyCache(options: TopologyCacheOptions): TopologyCach
       worktreeConfigStamp,
       interveningStamp,
     ] = await Promise.all([
+      options.globalConfigSigner.readGlobalAndSystemStamp({
+        stampedAtMs,
+        racyAnchorMs,
+        readScope,
+      }),
       readDotGitTopologyStamp({
         worktreeRoot: dirs.worktreeRoot,
         dotGitPath,
@@ -431,6 +431,7 @@ export function createTopologyCache(options: TopologyCacheOptions): TopologyCach
       readInterveningDirsStamp(normalizedCwd, dirs.worktreeRoot),
     ]);
     if (
+      globalResult === null ||
       dotGitStamp === null ||
       gitDirStamp === null ||
       !isUsableFileStamp(commonDirStamp) ||
@@ -440,6 +441,7 @@ export function createTopologyCache(options: TopologyCacheOptions): TopologyCach
     ) {
       return null;
     }
+    const globalConfigSig = `${globalResult.envKey}\0${[...globalResult.entries].sort().join("\0")}`;
     const hasRacyHash =
       globalResult.hasRacyHash ||
       dotGitStamp.racyHashed ||
@@ -475,14 +477,19 @@ export function createTopologyCache(options: TopologyCacheOptions): TopologyCach
       : readOptions.runGit;
 
     let beforeStampResult: TopologyStamp | null = null;
+    let bracketPass = 0;
     const readBracketStamp = async (): Promise<string | null> => {
       if (!effectiveCanCache || !preDirs) {
         return null;
       }
+      const isBeforePass = bracketPass === 0;
+      bracketPass += 1;
       const result = await computeTopologyStamp({
         normalizedCwd,
         dirs: preDirs,
         racyAnchorMs: getRacyAnchorMs(beforeStampResult),
+        // After-stamp must re-read fresh disk state to detect mid-flight edits.
+        ...(isBeforePass && readOptions.readScope ? { readScope: readOptions.readScope } : {}),
       });
       if (beforeStampResult === null) {
         beforeStampResult = result;
@@ -538,8 +545,9 @@ export function createTopologyCache(options: TopologyCacheOptions): TopologyCach
   const tryMatchCachedTopology = async (
     normalizedCwd: string,
     cached: CachedTopologyEntry,
+    readScope?: GitMetadataReadScope,
   ): Promise<ValidatedGitDirs | null> => {
-    const current = await computeTopologyStamp({ normalizedCwd, dirs: cached.dirs });
+    const current = await computeTopologyStamp({ normalizedCwd, dirs: cached.dirs, readScope });
     if (current !== null) {
       const match = await matchOrUpgradeAnchoredStamp({
         cached,
@@ -575,7 +583,7 @@ export function createTopologyCache(options: TopologyCacheOptions): TopologyCach
       if (!readOptions.force) {
         const cached = entries.get(normalizedCwd);
         if (cached) {
-          const hit = await tryMatchCachedTopology(normalizedCwd, cached);
+          const hit = await tryMatchCachedTopology(normalizedCwd, cached, readOptions.readScope);
           if (hit !== null) {
             return hit;
           }
