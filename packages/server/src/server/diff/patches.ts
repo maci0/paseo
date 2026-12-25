@@ -2,7 +2,7 @@ import { runGitWithLiteralPaths, type GitCommandOptions } from "../../utils/run-
 import { parseDiff } from "../utils/diff-highlighter.js";
 import type { ListedFile } from "./git.js";
 
-interface Patch {
+export interface Patch {
   stdout: string;
   truncated: boolean;
 }
@@ -16,6 +16,8 @@ export class Patches {
     private args: string[],
     private options: GitCommandOptions,
     files: ListedFile[],
+    private preloaded?: Map<string, Patch>,
+    private preloadedMaxBytes?: number,
   ) {
     this.files = files;
     this.rebuildIndex();
@@ -33,6 +35,9 @@ export class Patches {
     this.rebuildIndex();
   }
   async read(file: ListedFile, maxBytes: number): Promise<Patch> {
+    if (this.preloaded && maxBytes === this.preloadedMaxBytes) {
+      return this.preloaded.get(file.entry.path) ?? { stdout: "", truncated: false };
+    }
     const existing = this.pending.get(file.entry.path);
     if (existing) return (await existing).get(file.entry.path) ?? { stdout: "", truncated: false };
     const renamed = file.entry.oldPath !== null;

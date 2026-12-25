@@ -126,7 +126,7 @@ function* highlightLinesInSteps(
     );
     tokens.write(cursor, chunkTo, null);
     chunkFrom = chunkTo;
-    yield;
+    if (last < lineCount) yield;
   }
   tokens.flush();
 

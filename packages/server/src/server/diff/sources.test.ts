@@ -328,11 +328,13 @@ describe("HighlightSources.read", () => {
       const ctx = await sources.read(file, false, { needOld: false, needNew: true });
       const metrics = stopGitCommandMetrics();
 
-      expect(ctx).toEqual({ oldFileContent: null, newFileContent: undefined });
+      expect(ctx).toEqual({
+        oldFileContent: null,
+        newFileContent: "export const a = 1;\nexport const b = 2;\n",
+      });
       expect(metrics.commands.filter((c) => c.args[0] === "cat-file")).toHaveLength(0);
     } finally {
       await removeTempDir(cwd);
     }
   }, 30000);
 });
-

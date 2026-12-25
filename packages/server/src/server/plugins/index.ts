@@ -79,7 +79,7 @@ interface PluginRuntimePort {
   updateProvider?: PluginRuntime["updateProvider"];
   validatePlugin?(path: string): Promise<void>;
   startPlugin(pluginId: string, path: string, canPublish: () => boolean): Promise<void>;
-  startBuiltinPlugin?(plugin: BuiltinPlugin): Promise<void>;
+  startBuiltinPlugin?(plugin: BuiltinPlugin, publishTurn?: Promise<unknown>): Promise<void>;
   stopPluginById(pluginId: string): Promise<boolean>;
   stopAll(): Promise<void>;
   subscribe(listener: (pluginId: string, error?: string) => void): () => void;
@@ -355,15 +355,22 @@ export class PluginService {
       this.logger.fatal({ requiredPlugins: enabledRequired }, message);
       throw new Error(message);
     }
+    let earlierBuiltinPublished: Promise<unknown> = Promise.resolve();
     await this.builtinPlugins.load(async (plugin) => {
-      try {
-        await this.runtime.startBuiltinPlugin?.(plugin);
-        await this.publishProviderRegistrations(plugin.id, plugin.directory);
-        this.publishUsageSources(plugin.id);
-        this.publishTunnelProviders(plugin.id);
-      } catch (error) {
-        this.logger.error({ err: error, pluginId: plugin.id }, "Failed to start built-in plugin");
-      }
+      const publishTurn = earlierBuiltinPublished;
+      const starting = (async () => {
+        try {
+          await this.runtime.startBuiltinPlugin?.(plugin, publishTurn);
+          await publishTurn.catch(() => undefined);
+          await this.publishProviderRegistrations(plugin.id, plugin.directory);
+          this.publishUsageSources(plugin.id);
+          this.publishTunnelProviders(plugin.id);
+        } catch (error) {
+          this.logger.error({ err: error, pluginId: plugin.id }, "Failed to start built-in plugin");
+        }
+      })();
+      earlierBuiltinPublished = Promise.all([publishTurn, starting]);
+      await starting;
     });
     if (config.pluginsEnabled === true) {
       let earlierPublished: Promise<unknown> = Promise.resolve();

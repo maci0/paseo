@@ -890,6 +890,49 @@ export default function contribute(server) {
     await service.stopAllPlugins();
   });
 
+  it("starts built-in plugins concurrently while publishing in deterministic list order", async () => {
+    const home = await mkdtemp(path.join(tmpdir(), "paseo-plugin-home-"));
+    roots.push(home);
+    const begun: string[] = [];
+    const published: string[] = [];
+    const gates = new Map<string, PromiseWithResolvers<void>>();
+    const gated = createGatedRuntime();
+    const runtime: TestPluginRuntime = {
+      ...gated.runtime,
+      startBuiltinPlugin: async (plugin, publishTurn) => {
+        begun.push(plugin.id);
+        let gate = gates.get(plugin.id);
+        if (!gate) {
+          gate = Promise.withResolvers<void>();
+          gates.set(plugin.id, gate);
+        }
+        await gate.promise;
+        if (publishTurn) await publishTurn.catch(() => undefined);
+      },
+      getProviderRegistrations: (pluginId) => {
+        published.push(pluginId);
+        return [];
+      },
+    };
+    const service = createService(
+      home,
+      {},
+      {
+        runtime,
+        builtinPlugins: new BuiltinPluginLoader("/builtin", ["first-builtin", "second-builtin"]),
+      },
+    );
+    const starting = service.start();
+    await expect.poll(() => begun).toEqual(["first-builtin", "second-builtin"]);
+    gates.get("second-builtin")!.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(published).toEqual([]);
+    gates.get("first-builtin")!.resolve();
+    await starting;
+    expect(published).toEqual(["first-builtin", "second-builtin"]);
+    await service.stopAllPlugins();
+  });
+
   it("uses an explicit config key, exposes reload failure, and retries from disk", async () => {
     const home = await mkdtemp(path.join(tmpdir(), "paseo-plugin-home-"));
     roots.push(home);

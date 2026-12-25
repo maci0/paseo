@@ -3,6 +3,7 @@ import { constants } from "node:fs";
 import { setImmediate } from "node:timers/promises";
 import { resolve } from "node:path";
 import {
+  getParserForFile,
   highlightCode,
   highlightCodeWithBudget,
   HIGHLIGHT_MAX_SOURCE_BYTES,
@@ -650,9 +651,13 @@ async function buildBudgetedReconstructedTokens(
     });
     return highlighted ? buildTokenLookup(lines, highlighted) : null;
   };
-  const newTokensByLine = needNew ? await build(reconstructNewFile(file.hunks)) : EMPTY_TOKEN_LOOKUP;
+  const newTokensByLine = needNew
+    ? await build(reconstructNewFile(file.hunks))
+    : EMPTY_TOKEN_LOOKUP;
   if (!newTokensByLine) return null;
-  const oldTokensByLine = needOld ? await build(reconstructOldFile(file.hunks)) : EMPTY_TOKEN_LOOKUP;
+  const oldTokensByLine = needOld
+    ? await build(reconstructOldFile(file.hunks))
+    : EMPTY_TOKEN_LOOKUP;
   return oldTokensByLine ? { newTokensByLine, oldTokensByLine } : null;
 }
 
@@ -735,7 +740,13 @@ async function loadHighlightContents(
   const source = options.loadSource
     ? await options.loadSource(likelyLargeHighlightSource(file), need)
     : options;
-  const newContent = await resolveNewHighlightContent(cwd, file.path, options, source, need.needNew);
+  const newContent = await resolveNewHighlightContent(
+    cwd,
+    file.path,
+    options,
+    source,
+    need.needNew,
+  );
   return { oldContent: source.oldFileContent, newContent };
 }
 
@@ -795,6 +806,59 @@ function isDiffHighlightEligible(
   return !options.signal?.aborted && isLanguageSupported(file.path) && !hasOversizedDiffLine(file);
 }
 
+const HIGHLIGHT_CACHE_MAX_ENTRIES = 256;
+const HIGHLIGHT_CACHE_MAX_CONTENT_CHARS = 65_536;
+const HIGHLIGHT_CACHE_MAX_TOTAL_CHARS = 2 * 1024 * 1024;
+
+interface HighlightCacheEntry {
+  lines: HighlightToken[][];
+  weight: number;
+}
+
+const parserIds = new Map<object, number>();
+let nextParserId = 1;
+const highlightCache = new Map<string, HighlightCacheEntry>();
+let highlightCacheTotalChars = 0;
+
+function getHighlightCacheKey(path: string, content: string): string | null {
+  if (content.length > HIGHLIGHT_CACHE_MAX_CONTENT_CHARS) return null;
+  const parser = getParserForFile(path);
+  if (!parser) return null;
+  let id = parserIds.get(parser);
+  if (id === undefined) {
+    id = nextParserId++;
+    parserIds.set(parser, id);
+  }
+  return `${id}\0${content}`;
+}
+
+function getCachedHighlight(key: string): HighlightToken[][] | null {
+  const entry = highlightCache.get(key);
+  if (!entry) return null;
+  highlightCache.delete(key);
+  highlightCache.set(key, entry);
+  return entry.lines;
+}
+
+function setCachedHighlight(key: string, weight: number, lines: HighlightToken[][]): void {
+  const existing = highlightCache.get(key);
+  if (existing) {
+    highlightCacheTotalChars -= existing.weight;
+    highlightCache.delete(key);
+  }
+  highlightCache.set(key, { lines, weight });
+  highlightCacheTotalChars += weight;
+  while (
+    highlightCache.size > HIGHLIGHT_CACHE_MAX_ENTRIES ||
+    highlightCacheTotalChars > HIGHLIGHT_CACHE_MAX_TOTAL_CHARS
+  ) {
+    const oldest = highlightCache.entries().next().value;
+    if (!oldest) break;
+    highlightCache.delete(oldest[0]);
+    highlightCacheTotalChars -= oldest[1].weight;
+  }
+}
+
 async function highlightAvailableSource(
   content: string | null | undefined,
   path: string,
@@ -803,11 +867,23 @@ async function highlightAvailableSource(
   // Preserve the existing hunk-context fallback for oversized individual lines.
   if (typeof content !== "string" || exceedsSourceBudget(content) || hasOversizedLine(content))
     return null;
+  if (signal?.aborted) return null;
+  const cacheKey = getHighlightCacheKey(path, content);
+  if (cacheKey !== null) {
+    const cached = getCachedHighlight(cacheKey);
+    if (cached !== null) {
+      return (line) => cached[line - 1];
+    }
+  }
   const highlighted = await highlightCodeWithBudget(content, path, {
     yieldToEventLoop: setImmediate,
     signal,
   });
-  return highlighted ? (line) => highlighted[line - 1] : null;
+  if (!highlighted) return null;
+  if (cacheKey !== null) {
+    setCachedHighlight(cacheKey, content.length, highlighted);
+  }
+  return (line) => highlighted[line - 1];
 }
 
 function applyTokensToHunks(
@@ -854,16 +930,44 @@ function tokensForPatchLine(
   content: string,
 ): HighlightToken[] | undefined {
   if (!tokens) return undefined;
-  const source = tokens.map((token) => token.text).join("");
-  if (source === content) return tokens;
+  const contentLen = content.length;
+  let offset = 0;
+  let totalLen = 0;
+  for (let i = 0; i < tokens.length; i++) {
+    totalLen += tokens[i]!.text.length;
+  }
+  if (totalLen === contentLen) {
+    for (let i = 0; i < tokens.length; i++) {
+      const text = tokens[i]!.text;
+      if (text.length > 0 && !content.startsWith(text, offset)) return undefined;
+      offset += text.length;
+    }
+    return tokens;
+  }
   // Git can normalize a CRLF worktree while source highlighting retains its CR.
-  if (source !== `${content}\r`) return undefined;
+  if (totalLen !== contentLen + 1) return undefined;
   const aligned: HighlightToken[] = [];
-  let remaining = content.length;
-  for (const token of tokens) {
-    const text = token.text.slice(0, remaining);
-    if (text) aligned.push({ text, style: token.style });
-    remaining -= text.length;
+  let remaining = contentLen;
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i]!;
+    const text = token.text;
+    if (text.length === 0) continue;
+    if (remaining > 0) {
+      const keepLen = Math.min(text.length, remaining);
+      if (keepLen === text.length) {
+        if (!content.startsWith(text, offset)) return undefined;
+        aligned.push({ text, style: token.style });
+      } else {
+        const prefix = text.slice(0, keepLen);
+        if (!content.startsWith(prefix, offset)) return undefined;
+        if (text.charCodeAt(keepLen) !== 13) return undefined;
+        aligned.push({ text: prefix, style: token.style });
+      }
+      offset += keepLen;
+      remaining -= keepLen;
+    } else if (text.length !== 1 || text.charCodeAt(0) !== 13) {
+      return undefined;
+    }
   }
   return aligned;
 }

@@ -2,7 +2,7 @@ import { HIGHLIGHT_MAX_SOURCE_BYTES } from "@getpaseo/highlight";
 import { createGitOutputFields } from "../../utils/git-output-fields.js";
 import { parseGitRevParsePath } from "../../utils/git-rev-parse-path.js";
 import { readGitInputs } from "./inputs.js";
-import { Patches } from "./patches.js";
+import { Patches, splitGitPatchSections, type Patch } from "./patches.js";
 import { HighlightSources } from "./sources.js";
 import {
   prepareAllChangesIndex,
@@ -114,6 +114,33 @@ export async function worktreeRoot(cwd: string): Promise<string> {
   if (root === null) throw new DiffReadError("NOT_GIT_REPO", "Git returned no working tree root");
   return resolve(root);
 }
+
+const COMMIT_SHA_RE = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i;
+
+export async function resolveWorktreeRootAndRev(
+  cwd: string,
+  rev: string,
+): Promise<{ cwd: string; sha: string | null }> {
+  if (rev.length > 0 && !rev.startsWith("-") && !/\s/.test(rev)) {
+    const result = await runGitCommand(["rev-parse", "--show-toplevel", `${rev}^{commit}`], {
+      cwd,
+      acceptExitCodes: [0, 128],
+    });
+    if (result.exitCode === 0) {
+      const trimmed = result.stdout.replace(/\r?\n$/, "");
+      const lastNl = trimmed.lastIndexOf("\n");
+      if (lastNl > 0) {
+        const sha = trimmed.slice(lastNl + 1).trim();
+        const root = parseGitRevParsePath(trimmed.slice(0, lastNl));
+        if (root !== null && COMMIT_SHA_RE.test(sha)) {
+          return { cwd: resolve(root), sha };
+        }
+      }
+    }
+  }
+  return { cwd: await worktreeRoot(cwd), sha: null };
+}
+
 async function resolveEndpoint(
   cwd: string,
   endpoint: DiffEndpoint,
@@ -132,7 +159,10 @@ async function resolveEndpoint(
   }
   const ref = endpoint.kind === "rev" ? endpoint.rev : "HEAD";
   const cached = resolvedRefs?.get(ref);
-  if (cached !== undefined) return cached;
+  if (cached !== undefined) {
+    if (isMovingRevision(ref)) revisions?.refs.set(ref, cached === EMPTY ? null : cached);
+    return cached;
+  }
   const result = await runGitCommand(
     ["rev-parse", "--verify", "--end-of-options", `${ref}^{commit}`],
     {
@@ -361,6 +391,183 @@ async function readCommitPatch(
 export interface ListComparisonOptions {
   /** Skip per-file worktree/attribute/blob identity hashing when callers do not cache bodies. */
   skipIdentities?: boolean;
+  /** Commit SHAs already resolved by the caller to avoid duplicate git rev-parse spawns. */
+  preResolvedRefs?: ReadonlyMap<string, string>;
+}
+
+const BUNDLED_TRACKED_DIFF_MAX_BYTES = 8 * PER_FILE_DIFF_MAX_BYTES + COMMIT_METADATA_ALLOWANCE;
+
+interface BundledTrackedDiff {
+  tracked: {
+    files: ListedFile[];
+    worktreeInputs: Map<string, WorktreeInput>;
+    interpretationPaths: Set<string>;
+  };
+  patches: Map<string, Patch>;
+}
+
+function releaseUntrackedBuffers(files: readonly ListedFile[]): void {
+  for (const file of files) {
+    if (file.source.kind === "untracked") file.source.content = undefined;
+  }
+}
+
+async function readBundledTrackedDiff(
+  compare: Compare,
+  args: string[],
+  options: GitCommandOptions,
+  skipIdentities: boolean,
+): Promise<BundledTrackedDiff | null> {
+  if (compare.ignoreWhitespace || compare.commitPaths) return null;
+  const result = await runGitCommand([...args, ...REVISION_LIST_ARGS, "--patch"], {
+    ...options,
+    maxOutputBytes: BUNDLED_TRACKED_DIFF_MAX_BYTES,
+  });
+  if (result.truncated) return null;
+  if (result.stdout === "") {
+    return {
+      tracked: {
+        files: [],
+        worktreeInputs: new Map<string, WorktreeInput>(),
+        interpretationPaths: new Set<string>(),
+      },
+      patches: new Map<string, Patch>(),
+    };
+  }
+  const separator = result.stdout.indexOf("\0\0diff --git ");
+  if (separator < 0) return null;
+  const reader = revisionFileReader();
+  const metadata = result.stdout.slice(0, separator);
+  for (const field of metadata.split("\0")) reader.accept(field);
+  const tracked = reader.finish();
+  if (!tracked) return null;
+  let patches: Map<string, Patch>;
+  try {
+    patches = splitGitPatchSections(result.stdout.slice(separator + 2), PER_FILE_DIFF_MAX_BYTES);
+  } catch {
+    return null;
+  }
+  if (compare.head.kind === "worktree") {
+    const metadataReads: Array<() => Promise<void>> = [];
+    for (const file of tracked.files) {
+      if (!skipIdentities) {
+        const fields = file.identity.split(" ");
+        const code = fields[4]?.[0];
+        const input: WorktreeInput = {
+          oldMode: code === "A" ? null : fields[0]!,
+          oldBlob: code === "A" ? null : absentBlob(fields[2]!),
+          hashed: false,
+          literal: null,
+        };
+        if (code !== "D") {
+          metadataReads.push(() =>
+            diffMetadataIo(async () => {
+              const worktree = await readWorktreeContent({
+                path: file.entry.path,
+                header: fields,
+                text: file.entry.content !== "binary",
+                options,
+              });
+              input.hashed = worktree.hashed;
+              input.literal = worktree.literal;
+            }),
+          );
+        }
+        tracked.worktreeInputs.set(file.entry.path, input);
+      }
+      file.identity = "";
+    }
+    if (metadataReads.length > 0) await readDiffMetadata(metadataReads);
+  }
+  return { tracked, patches };
+}
+
+interface PreparedWorktreeComparison {
+  privateIndex: Awaited<ReturnType<typeof prepareAllChangesIndex>>;
+  precomputedUntracked?: Awaited<ReturnType<typeof listUntrackedFiles>>;
+  precomputedTracked: BundledTrackedDiff | null;
+}
+
+async function prepareWorktreeComparison(input: {
+  cwd: string;
+  compare: Compare;
+  comparisonBaseSha: string;
+  headSha: string;
+  skipIdentities: boolean;
+  untrackedPathsPromise: Promise<string[]>;
+}): Promise<PreparedWorktreeComparison> {
+  const { cwd, compare, comparisonBaseSha, headSha, skipIdentities, untrackedPathsPromise } = input;
+  const specOptions: GitCommandOptions = { cwd, envOverlay: PATHSPEC_READ_ENV };
+  const specTrackedPromise =
+    !compare.ignoreWhitespace && !compare.commitPaths
+      ? readBundledTrackedDiff(
+          compare,
+          diffArguments(compare, comparisonBaseSha, headSha),
+          specOptions,
+          skipIdentities,
+        )
+      : null;
+  let privateIndex: Awaited<ReturnType<typeof prepareAllChangesIndex>> = null;
+  let precomputedUntracked: Awaited<ReturnType<typeof listUntrackedFiles>> | undefined;
+  let precomputedTracked: BundledTrackedDiff | null = null;
+  try {
+    const untrackedPaths = await untrackedPathsPromise;
+    if (untrackedPaths.length === 0) {
+      precomputedUntracked = { files: [], worktreeInputs: new Map() };
+    } else {
+      const [indexResult, untrackedResult] = await Promise.allSettled([
+        prepareAllChangesIndex(cwd, comparisonBaseSha, untrackedPaths),
+        listUntrackedFiles(specOptions, untrackedPaths, skipIdentities),
+      ]);
+      if (indexResult.status === "rejected") {
+        if (untrackedResult.status === "fulfilled") {
+          releaseUntrackedBuffers(untrackedResult.value.files);
+        }
+        throw indexResult.reason;
+      }
+      privateIndex = indexResult.value;
+      if (privateIndex === null) {
+        if (untrackedResult.status === "rejected") throw untrackedResult.reason;
+        precomputedUntracked = untrackedResult.value;
+      } else if (untrackedResult.status === "fulfilled") {
+        releaseUntrackedBuffers(untrackedResult.value.files);
+      }
+    }
+    if (specTrackedPromise) {
+      if (privateIndex === null) precomputedTracked = await specTrackedPromise;
+      else await specTrackedPromise.catch(() => undefined);
+    }
+    return { privateIndex, precomputedUntracked, precomputedTracked };
+  } catch (error) {
+    await specTrackedPromise?.catch(() => undefined);
+    await privateIndex?.cleanup();
+    throw error;
+  }
+}
+
+async function resolveComparisonBase(input: {
+  cwd: string;
+  compare: Compare;
+  baseSha: string;
+  headSha: string;
+  indexFile: string | null;
+  revisions?: ComparisonRevisions;
+  resolvedRefs: Map<string, string>;
+}): Promise<{ mergeBaseSha: string; comparisonBaseSha: string }> {
+  const { cwd, compare, baseSha, headSha, indexFile, revisions, resolvedRefs } = input;
+  if (!compare.mergeBase) return { mergeBaseSha: "", comparisonBaseSha: baseSha };
+  const headCommit =
+    compare.head.kind === "index"
+      ? await resolveEndpoint(cwd, { kind: "rev", rev: "HEAD" }, indexFile, revisions, resolvedRefs)
+      : headSha;
+  if (headCommit === EMPTY) return { mergeBaseSha: "", comparisonBaseSha: EMPTY };
+  if (baseSha === EMPTY) return { mergeBaseSha: "", comparisonBaseSha: baseSha };
+  const result = await runGitCommand(["merge-base", baseSha, headCommit], {
+    cwd,
+    acceptExitCodes: [0, 1],
+  });
+  const mergeBaseSha = result.stdout.trim();
+  return { mergeBaseSha, comparisonBaseSha: mergeBaseSha || baseSha };
 }
 
 export async function listComparison(
@@ -384,49 +591,56 @@ export async function listComparison(
     if (compare.base.kind === "index" || compare.head.kind === "index")
       privateIndex = await snapshotComparisonIndex(cwd);
     const indexFile = privateIndex ? privateIndex.indexFile : null;
-    const resolvedRefs = new Map<string, string>();
-    const baseSha = await resolveEndpoint(cwd, compare.base, indexFile, revisions, resolvedRefs);
-    const headSha = await resolveEndpoint(cwd, compare.head, indexFile, revisions, resolvedRefs);
-    let mergeBaseSha = "";
-    let comparisonBaseSha = baseSha;
-    if (compare.mergeBase) {
-      const headCommit =
-        compare.head.kind === "index"
-          ? await resolveEndpoint(
-              cwd,
-              { kind: "rev", rev: "HEAD" },
-              indexFile,
-              revisions,
-              resolvedRefs,
-            )
-          : headSha;
-      if (headCommit === EMPTY) comparisonBaseSha = EMPTY;
-      else if (baseSha !== EMPTY) {
-        const result = await runGitCommand(["merge-base", baseSha, headCommit], {
-          cwd,
-          acceptExitCodes: [0, 1],
-        });
-        mergeBaseSha = result.stdout.trim();
-        if (mergeBaseSha) comparisonBaseSha = mergeBaseSha;
-      }
+    const resolvedRefs = new Map<string, string>(listOptions?.preResolvedRefs);
+    const needUntracked = compare.head.kind === "worktree" && compare.base.kind !== "index";
+    const untrackedPathsPromise = needUntracked
+      ? readUntrackedPaths({ cwd, envOverlay: PATHSPEC_READ_ENV })
+      : null;
+    let baseSha: string;
+    let headSha: string;
+    let mergeBaseSha: string;
+    let comparisonBaseSha: string;
+    try {
+      baseSha = await resolveEndpoint(cwd, compare.base, indexFile, revisions, resolvedRefs);
+      headSha = await resolveEndpoint(cwd, compare.head, indexFile, revisions, resolvedRefs);
+      ({ mergeBaseSha, comparisonBaseSha } = await resolveComparisonBase({
+        cwd,
+        compare,
+        baseSha,
+        headSha,
+        indexFile,
+        revisions,
+        resolvedRefs,
+      }));
+    } catch (error) {
+      await untrackedPathsPromise?.catch(() => undefined);
+      throw error;
     }
-    let precomputedUntrackedPaths: string[] | undefined;
-    if (compare.head.kind === "worktree" && compare.base.kind !== "index") {
-      const untrackedPaths = await readUntrackedPaths({ cwd, envOverlay: PATHSPEC_READ_ENV });
-      if (untrackedPaths.length > 0) {
-        privateIndex = await prepareAllChangesIndex(cwd, comparisonBaseSha, untrackedPaths);
-        // Only reuse untrackedPaths when no private index altered the tracked set.
-        if (privateIndex === null) precomputedUntrackedPaths = untrackedPaths;
-      } else {
-        precomputedUntrackedPaths = untrackedPaths;
-      }
+    let precomputedUntracked: Awaited<ReturnType<typeof listUntrackedFiles>> | undefined;
+    let precomputedTracked: BundledTrackedDiff | null = null;
+    if (needUntracked && untrackedPathsPromise) {
+      const prepared = await prepareWorktreeComparison({
+        cwd,
+        compare,
+        comparisonBaseSha,
+        headSha,
+        skipIdentities: listOptions?.skipIdentities === true || Boolean(compare.commitPaths),
+        untrackedPathsPromise,
+      });
+      privateIndex = prepared.privateIndex;
+      precomputedUntracked = prepared.precomputedUntracked;
+      precomputedTracked = prepared.precomputedTracked;
     }
     return await readComparisonList(
       compare,
       { baseSha, headSha, mergeBaseSha, comparisonBaseSha },
       privateIndex,
       undefined,
-      { skipIdentities: listOptions?.skipIdentities, precomputedUntrackedPaths },
+      {
+        skipIdentities: listOptions?.skipIdentities,
+        precomputedUntracked,
+        precomputedTracked,
+      },
     );
   } catch (error) {
     await privateIndex?.cleanup();
@@ -731,9 +945,7 @@ export function synthesizeUntrackedTextDiff(
     hunkHeader.length +
     1;
   const bodyBytes =
-    content.length +
-    lineCount +
-    (endsWithNewline ? 0 : 1 + UNTRACKED_NO_NEWLINE_MARKER_BYTES);
+    content.length + lineCount + (endsWithNewline ? 0 : 1 + UNTRACKED_NO_NEWLINE_MARKER_BYTES);
   const bytes = headerBytes + bodyBytes;
   if (bytes > remainingBytes || bytes > maxPatchBytes) {
     return { kind: "too_large" };
@@ -808,7 +1020,51 @@ function formatDiffBodyHunks(hunks: DiffHunk[]): DiffBody["hunks"] {
 
 interface ReadComparisonListOptions {
   skipIdentities?: boolean;
-  precomputedUntrackedPaths?: readonly string[];
+  precomputedUntracked?: Awaited<ReturnType<typeof listUntrackedFiles>>;
+  precomputedTracked?: BundledTrackedDiff | null;
+}
+
+async function loadComparisonTracked(input: {
+  compare: Compare;
+  args: string[];
+  options: GitCommandOptions;
+  skipIdentities: boolean;
+  bundled?: Awaited<ReturnType<typeof readCommitPatch>>;
+  precomputedTracked?: BundledTrackedDiff | null;
+}): Promise<{
+  tracked: BundledTrackedDiff["tracked"];
+  preloadedPatches?: Map<string, Patch>;
+}> {
+  if (input.bundled?.tracked) return { tracked: input.bundled.tracked };
+  if (input.precomputedTracked) {
+    return {
+      tracked: input.precomputedTracked.tracked,
+      preloadedPatches: input.precomputedTracked.patches,
+    };
+  }
+  const bundledTracked = await readBundledTrackedDiff(
+    input.compare,
+    input.args,
+    input.options,
+    input.skipIdentities,
+  );
+  if (bundledTracked) {
+    return { tracked: bundledTracked.tracked, preloadedPatches: bundledTracked.patches };
+  }
+  return {
+    tracked: await readTrackedFiles(input.compare, input.args, input.options, input.skipIdentities),
+  };
+}
+
+function loadComparisonUntracked(input: {
+  compare: Compare;
+  options: GitCommandOptions;
+  skipIdentities: boolean;
+  precomputedUntracked?: Awaited<ReturnType<typeof listUntrackedFiles>>;
+}): Promise<Awaited<ReturnType<typeof listUntrackedFiles>> | null> {
+  if (input.compare.head.kind !== "worktree") return Promise.resolve(null);
+  if (input.precomputedUntracked) return Promise.resolve(input.precomputedUntracked);
+  return listUntrackedFiles(input.options, undefined, input.skipIdentities);
 }
 
 async function readComparisonList(
@@ -829,20 +1085,30 @@ async function readComparisonList(
       ...(privateIndex ? { GIT_INDEX_FILE: privateIndex.indexFile } : {}),
     },
   };
-  const trackedPromise = bundled?.tracked
-    ? Promise.resolve(bundled.tracked)
-    : readTrackedFiles(compare, args, options, skipIdentities);
-  const untrackedPromise =
-    compare.head.kind === "worktree"
-      ? listUntrackedFiles(options, listOptions?.precomputedUntrackedPaths, skipIdentities)
-      : null;
   const [trackedResult, untrackedResult] = await Promise.allSettled([
-    trackedPromise,
-    untrackedPromise ?? Promise.resolve(null),
+    loadComparisonTracked({
+      compare,
+      args,
+      options,
+      skipIdentities,
+      bundled,
+      precomputedTracked: listOptions?.precomputedTracked,
+    }),
+    loadComparisonUntracked({
+      compare,
+      options,
+      skipIdentities,
+      precomputedUntracked: listOptions?.precomputedUntracked,
+    }),
   ]);
-  if (trackedResult.status === "rejected") throw trackedResult.reason;
+  if (trackedResult.status === "rejected") {
+    if (untrackedResult.status === "fulfilled" && untrackedResult.value) {
+      releaseUntrackedBuffers(untrackedResult.value.files);
+    }
+    throw trackedResult.reason;
+  }
   if (untrackedResult.status === "rejected") throw untrackedResult.reason;
-  const tracked = trackedResult.value;
+  const { tracked, preloadedPatches } = trackedResult.value;
   const files = tracked.files;
   const worktreeInputs = tracked.worktreeInputs;
   if (untrackedResult.value) {
@@ -861,7 +1127,13 @@ async function readComparisonList(
     ? null
     : await readComparisonInputs(compare, tracked, worktreeInputs, files, options);
   const metrics = { highlightCalls: 0 };
-  const patches = new Patches(args, options, files);
+  const patches = new Patches(
+    args,
+    options,
+    files,
+    preloadedPatches,
+    preloadedPatches ? PER_FILE_DIFF_MAX_BYTES : undefined,
+  );
   const sources = new HighlightSources({
     cwd,
     baseSha: comparisonBaseSha,
@@ -877,7 +1149,13 @@ async function readComparisonList(
     | { kind: "empty"; bytes: number }
     | { kind: "parsed"; parsed: ParsedDiffFile; bytes: number; inMemoryNewContent?: string | null }
   > {
-    if (canSynthesizeUntracked(file, Boolean(bundled?.patch), Boolean(gitInputs?.hasAttributes(file.entry.path)))) {
+    if (
+      canSynthesizeUntracked(
+        file,
+        Boolean(bundled?.patch),
+        Boolean(gitInputs?.hasAttributes(file.entry.path)),
+      )
+    ) {
       const synthesized = synthesizeUntrackedTextDiff(
         file.entry.path,
         file.source.content,

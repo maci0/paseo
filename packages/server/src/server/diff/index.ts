@@ -22,6 +22,7 @@ import {
   listComparison,
   listCommitPathComparison,
   isMovingRevision,
+  resolveWorktreeRootAndRev,
   validateCompare,
   worktreeRoot,
   DiffReadError,
@@ -143,6 +144,21 @@ export class DiffSubscriptions {
       await comparison.close();
     }
   }
+  private async resolveOneShotRoot(
+    compare: Compare,
+    preResolvedCheckoutBase: boolean | undefined,
+  ): Promise<{ cwd: string; preResolvedRefs?: Map<string, string> }> {
+    const expandedCwd = expandTilde(compare.cwd);
+    if (compare.base.kind === "rev" && (!compare.checkoutBase || preResolvedCheckoutBase)) {
+      const resolved = await resolveWorktreeRootAndRev(expandedCwd, compare.base.rev);
+      return {
+        cwd: resolved.cwd,
+        preResolvedRefs:
+          resolved.sha !== null ? new Map([[compare.base.rev, resolved.sha]]) : undefined,
+      };
+    }
+    return { cwd: await worktreeRoot(expandedCwd) };
+  }
   async readOnce(
     compare: Compare,
     options?: { preResolvedCheckoutBase?: boolean },
@@ -152,9 +168,13 @@ export class DiffSubscriptions {
     | { kind: "error"; error: DiffError; diffTooLarge: boolean }
   > {
     validateCompare(compare);
+    const { cwd: resolvedCwd, preResolvedRefs } = await this.resolveOneShotRoot(
+      compare,
+      options?.preResolvedCheckoutBase,
+    );
     const normalized: Compare = {
       ...compare,
-      cwd: await worktreeRoot(expandTilde(compare.cwd)),
+      cwd: resolvedCwd,
       mergeBase: compare.mergeBase === true,
       ignoreWhitespace: compare.ignoreWhitespace === true,
       highlight: compare.highlight !== false,
@@ -170,7 +190,10 @@ export class DiffSubscriptions {
         options?.preResolvedCheckoutBase && normalized.checkoutBase
           ? { ...normalized, checkoutBase: undefined }
           : normalized;
-      comparison = await listComparison(oneShotCompare, undefined, { skipIdentities: true });
+      comparison = await listComparison(oneShotCompare, undefined, {
+        skipIdentities: true,
+        preResolvedRefs,
+      });
       const files: ParsedDiffFile[] = [];
       if (comparison.files.length > 10000) {
         for (const file of comparison.files) {

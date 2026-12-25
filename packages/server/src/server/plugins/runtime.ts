@@ -86,6 +86,20 @@ const REQUEST_TIMEOUT_MS = 30_000;
 const WORKTREE_MANAGER_TIMEOUT_MS = 120_000;
 const TOOL_CALL_TIMEOUT_MS = 10 * 60_000;
 
+interface NativeBuiltinPluginRegistry {
+  builtinPluginContributions: Record<string, PluginServerContribution>;
+}
+
+let nativeBuiltinPluginRegistryPromise: Promise<NativeBuiltinPluginRegistry> | null = null;
+
+function loadNativeBuiltinPluginRegistry(): Promise<NativeBuiltinPluginRegistry> {
+  nativeBuiltinPluginRegistryPromise ??= import("./native-registry-loader.mjs").catch((error) => {
+    nativeBuiltinPluginRegistryPromise = null;
+    throw error;
+  }) as Promise<NativeBuiltinPluginRegistry>;
+  return nativeBuiltinPluginRegistryPromise;
+}
+
 const worktreeCreateResultSchema = z
   .object({ type: z.literal("created"), path: z.string().min(1) })
   .strip()
@@ -550,7 +564,10 @@ export class PluginRuntime {
     this.appendLog(pluginId, "stdout", "[paseo] Plugin ready");
   }
 
-  async startBuiltinPlugin(input: { id: string; directory: string }): Promise<void> {
+  async startBuiltinPlugin(
+    input: { id: string; directory: string },
+    publishTurn?: Promise<unknown>,
+  ): Promise<void> {
     if (this.plugins.has(input.id)) throw new Error(`Plugin is already running: ${input.id}`);
     this.appendLog(input.id, "stdout", "[paseo] Loading plugin");
     const directory = path.resolve(input.directory);
@@ -565,8 +582,7 @@ export class PluginRuntime {
       if (manifest.id !== input.id)
         throw new Error(`Built-in plugin ${input.id} has manifest ID ${manifest.id}`);
       assertPluginCompatibility({ ...manifest, version: this.daemonVersion, runtime: "daemon" });
-      const registry: { builtinPluginContributions: Record<string, PluginServerContribution> } =
-        await import("./native-registry-loader.mjs");
+      const registry = await loadNativeBuiltinPluginRegistry();
       const registered = registry.builtinPluginContributions[input.id];
       if (!registered)
         throw new Error(`Built-in plugin ${input.id} is missing from the native registry`);
@@ -585,6 +601,7 @@ export class PluginRuntime {
       bundle: "",
       clientBundle,
     });
+    if (publishTurn) await publishTurn.catch(() => undefined);
     this.registerPlugin(loaded);
     this.appendLog(input.id, "stdout", "[paseo] Plugin ready");
   }

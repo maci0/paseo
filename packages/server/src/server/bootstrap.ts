@@ -179,7 +179,10 @@ import {
 import { setupAutoArchiveOnMerge } from "./auto-archive-on-merge/index.js";
 import { wrapSessionMessage, type SessionOutboundMessage } from "./messages.js";
 import type { TerminalManager } from "../terminal/terminal-manager.js";
-import { startWorkerTerminalManager } from "../terminal/worker-terminal-manager.js";
+import {
+  startWorkerTerminalManager,
+  type DaemonTerminalManager,
+} from "../terminal/worker-terminal-manager.js";
 import { withTerminalCreateHook } from "../terminal/terminal-create-hook.js";
 import { applyTerminalAgentHookSetting } from "../terminal/agent-hooks/terminal-agent-hook-setting.js";
 import { daemonKeyFingerprint, loadOrCreateDaemonKeyPair } from "./daemon-keypair.js";
@@ -672,6 +675,9 @@ export async function createPaseoDaemon(
   });
   let database: DaemonDatabase | null = null;
   let timeline: AgentTimeline | null = null;
+  const createdTerminalManager: { current: Pick<DaemonTerminalManager, "detach"> | null } = {
+    current: null,
+  };
   try {
     // Start hardware detection at the beginning of bootstrap so it overlaps with disk/registry init
     // and does not hold up the listener when probes are slow.
@@ -711,9 +717,13 @@ export async function createPaseoDaemon(
       timeline,
       agentMessageQueueStore,
       releaseProcessLauncher,
+      onTerminalManagerCreated: (manager) => {
+        createdTerminalManager.current = manager;
+      },
     });
   } catch (error) {
     try {
+      await createdTerminalManager.current?.detach().catch(() => undefined);
       if (timeline) {
         await timeline.close();
       }
@@ -735,6 +745,7 @@ interface PaseoDaemonAssembly {
   timeline: AgentTimeline;
   agentMessageQueueStore: AgentMessageQueueStore;
   releaseProcessLauncher: () => Promise<void>;
+  onTerminalManagerCreated: (manager: Pick<DaemonTerminalManager, "detach">) => void;
 }
 
 async function assemblePaseoDaemon({
@@ -746,6 +757,7 @@ async function assemblePaseoDaemon({
   timeline,
   agentMessageQueueStore,
   releaseProcessLauncher,
+  onTerminalManagerCreated,
 }: PaseoDaemonAssembly): Promise<PaseoDaemon> {
   const bootstrapStart = performance.now();
   const elapsed = () => `${(performance.now() - bootstrapStart).toFixed(0)}ms`;
@@ -856,16 +868,21 @@ async function assemblePaseoDaemon({
   let boundListenTarget: ListenTarget | null = null;
   let loopbackAgentEndpoint: LoopbackAgentEndpoint | null = null;
   let workspaceRegistry: FileBackedWorkspaceRegistry | null = null;
+  let terminalWorkerReady: Promise<void> = Promise.resolve();
   const terminalManager = withTerminalCreateHook(
     await startWorkerTerminalManager({
       paseoHome: config.paseoHome,
       paseoVersion: daemonVersion,
       logger,
       getTerminalActivityUrl: () => loopbackAgentEndpoint?.getTerminalActivityUrl() ?? null,
-      eagerLaunch: !dependencies.lazyTerminalWorker,
+      eagerLaunch: dependencies.lazyTerminalWorker ? false : "background",
+      onEagerLaunchPromise: (ready) => {
+        terminalWorkerReady = ready;
+      },
     }),
     pluginRuntime,
   );
+  onTerminalManagerCreated(terminalManager);
   applyTerminalAgentHookSetting({ store: daemonConfigStore, logger });
 
   const scriptRuntimeStore = new WorkspaceScriptRuntimeStore();
@@ -2446,7 +2463,13 @@ async function assemblePaseoDaemon({
               projectIconStore,
             );
             pluginRuntime.bindPaseoSessionHost(wsServer);
-            await pluginRuntime.start();
+            const [pluginStartResult] = await Promise.allSettled([
+              pluginRuntime.start(),
+              terminalWorkerReady,
+            ]);
+            if (pluginStartResult.status === "rejected") {
+              throw pluginStartResult.reason;
+            }
             // Scheduled runs open agents, so dispatch waits until plugins have started.
             await scheduleService.start();
             providerSnapshotManager.settlePluginProviders();
@@ -2536,6 +2559,7 @@ async function assemblePaseoDaemon({
       unsubscribeRunningAgentInvalidation();
       runningAgentCwdById.clear();
       await pluginRuntime.stopAllPlugins().catch(() => undefined);
+      await terminalManager.detach().catch(() => undefined);
       await agentProviderRuntime.shutdown().catch(() => undefined);
       await listeners.stop();
       await loopbackAgentEndpoint?.stop().catch(() => undefined);
