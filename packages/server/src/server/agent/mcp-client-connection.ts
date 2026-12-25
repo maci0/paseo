@@ -1,15 +1,38 @@
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js";
-import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import {
-  StreamableHTTPClientTransport,
-  StreamableHTTPError,
-} from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { CallToolResultSchema, type Tool } from "@modelcontextprotocol/sdk/types.js";
+import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 import type { McpServerConfig } from "./agent-sdk-types.js";
 import { interpretingMcpJsonSchemaValidator } from "./json-schema-validator.js";
 import type { PaseoToolResult } from "./tools/types.js";
 import { applyLaunchWrap, type LaunchWrap } from "../../utils/launch-wrap.js";
+
+interface McpClientSdk {
+  Client: typeof import("@modelcontextprotocol/sdk/client/index.js").Client;
+  SSEClientTransport: typeof import("@modelcontextprotocol/sdk/client/sse.js").SSEClientTransport;
+  StdioClientTransport: typeof import("@modelcontextprotocol/sdk/client/stdio.js").StdioClientTransport;
+  StreamableHTTPClientTransport: typeof import("@modelcontextprotocol/sdk/client/streamableHttp.js").StreamableHTTPClientTransport;
+  StreamableHTTPError: typeof import("@modelcontextprotocol/sdk/client/streamableHttp.js").StreamableHTTPError;
+  CallToolResultSchema: typeof import("@modelcontextprotocol/sdk/types.js").CallToolResultSchema;
+}
+
+let mcpClientSdkPromise: Promise<McpClientSdk> | null = null;
+
+function loadMcpClientSdk(): Promise<McpClientSdk> {
+  mcpClientSdkPromise ??= Promise.all([
+    import("@modelcontextprotocol/sdk/client/index.js"),
+    import("@modelcontextprotocol/sdk/client/sse.js"),
+    import("@modelcontextprotocol/sdk/client/stdio.js"),
+    import("@modelcontextprotocol/sdk/client/streamableHttp.js"),
+    import("@modelcontextprotocol/sdk/types.js"),
+  ]).then(([clientMod, sseMod, stdioMod, httpMod, typesMod]) => ({
+    Client: clientMod.Client,
+    SSEClientTransport: sseMod.SSEClientTransport,
+    StdioClientTransport: stdioMod.StdioClientTransport,
+    StreamableHTTPClientTransport: httpMod.StreamableHTTPClientTransport,
+    StreamableHTTPError: httpMod.StreamableHTTPError,
+    CallToolResultSchema: typesMod.CallToolResultSchema,
+  }));
+  return mcpClientSdkPromise;
+}
 
 const SERVER_TIMEOUT_MS = 10_000;
 const TERMINATE_TIMEOUT_MS = 2_000;
@@ -44,14 +67,16 @@ export interface ConnectMcpServerInput {
 }
 
 export async function connectMcpServer(input: ConnectMcpServerInput): Promise<McpClientConnection> {
-  const { client, tools } = await openClient(input);
-  return createConnection(input, client, tools);
+  const sdk = await loadMcpClientSdk();
+  const { client, tools } = await openClient(input, sdk);
+  return createConnection(input, client, tools, sdk);
 }
 
 async function openClient(
   input: ConnectMcpServerInput,
+  sdk: McpClientSdk,
 ): Promise<{ client: Client; tools: McpClientTool[] }> {
-  const client = new Client(
+  const client = new sdk.Client(
     { name: input.clientName, version: "1.0.0" },
     // The SDK's default validator is ajv, which a Porffor binary cannot run.
     process.versions.v8 === "0.0.0"
@@ -62,7 +87,7 @@ async function openClient(
     // The SDK times out only the `initialize` request, not the `initialized` notification after it.
     return await withDeadline(
       (async () => {
-        await client.connect(createTransport(input));
+        await client.connect(createTransport(input, sdk));
         const listed = await client.listTools();
         return { client, tools: listed.tools };
       })(),
@@ -80,6 +105,7 @@ function createConnection(
   input: ConnectMcpServerInput,
   initial: Client,
   tools: readonly McpClientTool[],
+  sdk: McpClientSdk,
 ): McpClientConnection {
   let client = initial;
   let renewing: Promise<Client> | undefined;
@@ -88,14 +114,14 @@ function createConnection(
   // The protocol then asks the client to start a new session.
   function renew(stale: Client): Promise<Client> {
     if (client !== stale) return Promise.resolve(client);
-    renewing ??= openClient(input)
+    renewing ??= openClient(input, sdk)
       .then(async (next) => {
         if (closed) {
-          await terminate(next.client);
+          await terminate(next.client, sdk);
           throw new Error("MCP connection closed while it reconnected");
         }
         client = next.client;
-        void terminate(stale);
+        void terminate(stale, sdk);
         return client;
       })
       .finally(() => {
@@ -110,7 +136,7 @@ function createConnection(
     signal?: AbortSignal,
   ) {
     const raw = await target.callTool({ name, arguments: args }, undefined, { signal });
-    const result = CallToolResultSchema.parse(raw);
+    const result = sdk.CallToolResultSchema.parse(raw);
     return {
       content: result.content.map((item) => ({ ...item })),
       ...(result.structuredContent !== undefined
@@ -128,7 +154,7 @@ function createConnection(
       try {
         return await call(target, name, args, signal);
       } catch (error) {
-        if (!isExpiredSession(error)) throw error;
+        if (!isExpiredSession(error, sdk)) throw error;
         return await call(await renew(target), name, args, signal);
       }
     },
@@ -136,20 +162,20 @@ function createConnection(
       // A reconnect that is still running closes its own client once it sees `closed`.
       closed ??= (renewing ?? Promise.resolve())
         .catch(() => undefined)
-        .then(() => terminate(client));
+        .then(() => terminate(client, sdk));
       return closed;
     },
   };
 }
 
-function isExpiredSession(error: unknown): boolean {
-  return error instanceof StreamableHTTPError && error.code === 404;
+function isExpiredSession(error: unknown, sdk: McpClientSdk): boolean {
+  return error instanceof sdk.StreamableHTTPError && error.code === 404;
 }
 
-async function terminate(client: Client): Promise<void> {
+async function terminate(client: Client, sdk: McpClientSdk): Promise<void> {
   // A stateful HTTP server keeps the session until the client ends it explicitly. Closing the
   // client aborts a termination request that the server does not answer in time.
-  if (client.transport instanceof StreamableHTTPClientTransport)
+  if (client.transport instanceof sdk.StreamableHTTPClientTransport)
     await withDeadline(
       client.transport.terminateSession(),
       TERMINATE_TIMEOUT_MS,
@@ -175,10 +201,10 @@ async function withDeadline<T>(
   }
 }
 
-function createTransport({ config, cwd, env, wrap }: ConnectMcpServerInput) {
+function createTransport({ config, cwd, env, wrap }: ConnectMcpServerInput, sdk: McpClientSdk) {
   if (config.type === "stdio") {
     const launch = applyLaunchWrap({ command: config.command, args: config.args ?? [] }, wrap);
-    return new StdioClientTransport({
+    return new sdk.StdioClientTransport({
       command: launch.command,
       args: launch.args,
       cwd,
@@ -187,11 +213,11 @@ function createTransport({ config, cwd, env, wrap }: ConnectMcpServerInput) {
     });
   }
   if (config.type === "http") {
-    return new StreamableHTTPClientTransport(new URL(config.url), {
+    return new sdk.StreamableHTTPClientTransport(new URL(config.url), {
       requestInit: { headers: config.headers },
     });
   }
-  return new SSEClientTransport(new URL(config.url), {
+  return new sdk.SSEClientTransport(new URL(config.url), {
     requestInit: { headers: config.headers },
     eventSourceInit: {
       fetch: (url, init) =>

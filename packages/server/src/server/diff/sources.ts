@@ -1,4 +1,3 @@
-import { HIGHLIGHT_MAX_SOURCE_BYTES, isLanguageSupported } from "@getpaseo/highlight";
 import { constants } from "node:fs";
 import { lstat, open, readlink } from "node:fs/promises";
 import { resolve } from "node:path";
@@ -7,6 +6,7 @@ import {
   readGitFileContentsWithinBudget,
   readGitFileContentAtRef,
 } from "../../utils/git-file-contents.js";
+import { HIGHLIGHT_MAX_SOURCE_BYTES, loadHighlightModule } from "../utils/diff-highlighter.js";
 import type { ListedFile } from "./git.js";
 
 const WORKTREE_READ_CONCURRENCY = 8;
@@ -216,6 +216,8 @@ export class HighlightSources {
   ): Promise<Map<string, string | null> | null> {
     const { files, baseSha, headSha, cwd } = this.options;
     const end = Math.min(start + 64, files.length);
+    if (start >= end) return new Map();
+    const { isLanguageSupported } = await loadHighlightModule();
     const specs: string[] = [];
     for (let i = start; i < end; i++) {
       const file = files[i]!;
@@ -232,6 +234,8 @@ export class HighlightSources {
   private async loadWorktreePage(start: number): Promise<Map<string, string | null>> {
     const { files, cwd } = this.options;
     const end = Math.min(start + 64, files.length);
+    if (start >= end) return new Map();
+    const { isLanguageSupported } = await loadHighlightModule();
     const worktreePaths: string[] = [];
     for (let i = start; i < end; i++) {
       const file = files[i]!;

@@ -1,8 +1,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import express from "express";
 import type { Logger } from "pino";
-import { createMcpHandler, type McpServer } from "@modelcontextprotocol/server";
-import { toNodeHandler } from "@modelcontextprotocol/node";
+import type { McpServer, createMcpHandler } from "@modelcontextprotocol/server";
 import type { DaemonPermission, McpServerAuthKind } from "@getpaseo/protocol/messages";
 import { ApprovalLimitError, type Approvals } from "./approvals.js";
 import { CredentialLimitError, type CredentialStore } from "./credential-store.js";
@@ -16,6 +15,24 @@ import {
   type OAuthUrls,
 } from "./oauth.js";
 import { codePage, errorPage, sendPage, setPageSecurityHeaders, waitingPage } from "./pages.js";
+
+interface McpHttpModules {
+  createMcpHandler: typeof import("@modelcontextprotocol/server").createMcpHandler;
+  toNodeHandler: typeof import("@modelcontextprotocol/node").toNodeHandler;
+}
+
+let mcpHttpModulesPromise: Promise<McpHttpModules> | null = null;
+
+function loadMcpHttpModules(): Promise<McpHttpModules> {
+  mcpHttpModulesPromise ??= Promise.all([
+    import("@modelcontextprotocol/server"),
+    import("@modelcontextprotocol/node"),
+  ]).then(([serverMod, nodeMod]) => ({
+    createMcpHandler: serverMod.createMcpHandler,
+    toNodeHandler: nodeMod.toNodeHandler,
+  }));
+  return mcpHttpModulesPromise;
+}
 
 const MCP_BODY_LIMIT = "4mb";
 const FORM_BODY_LIMIT = "16kb";
@@ -230,12 +247,15 @@ export function createMcpServerRoutes(
     }
     let handler: ReturnType<typeof createMcpHandler> | null = null;
     try {
-      const server = await deps.createMcpServer(access.permissions);
-      handler = createMcpHandler(() => server, {
+      const [server, mcpHttp] = await Promise.all([
+        deps.createMcpServer(access.permissions),
+        loadMcpHttpModules(),
+      ]);
+      handler = mcpHttp.createMcpHandler(() => server, {
         legacy: "stateless",
         onerror: (err: Error) => deps.logger.warn({ err }, "MCP Server transport error"),
       });
-      await toNodeHandler(handler)(req, res, req.body);
+      await mcpHttp.toNodeHandler(handler)(req, res, req.body);
     } catch (err) {
       deps.logger.error({ err }, "MCP Server request failed");
       if (!res.headersSent) {

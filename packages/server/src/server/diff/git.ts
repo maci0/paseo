@@ -1,4 +1,3 @@
-import { HIGHLIGHT_MAX_SOURCE_BYTES } from "@getpaseo/highlight";
 import { createGitOutputFields } from "../../utils/git-output-fields.js";
 import { parseGitRevParsePath } from "../../utils/git-rev-parse-path.js";
 import { readGitInputs } from "./inputs.js";
@@ -24,6 +23,7 @@ import {
   type GitCommandOptions,
 } from "../../utils/run-git-command.js";
 import {
+  HIGHLIGHT_MAX_SOURCE_BYTES,
   parseDiff,
   highlightDiffWithFileContent,
   type DiffHunk,

@@ -26,54 +26,61 @@ import type {
   ReadableStream as NodeReadableStream,
   WritableStream as NodeWritableStream,
 } from "node:stream/web";
-import {
+import type {
   ClientSideConnection,
-  PROTOCOL_VERSION,
-  type AgentCapabilities as ACPAgentCapabilities,
-  type Error as ACPError,
-  type AnyMessage,
-  type Client as ACPClient,
-  type ClientCapabilities as ACPClientCapabilities,
-  type ConfigOptionUpdate,
-  type ContentBlock,
-  type CreateTerminalRequest,
-  type CurrentModeUpdate,
-  type EnvVariable,
-  type InitializeResponse,
-  type KillTerminalRequest,
-  type ListSessionsResponse,
-  type LoadSessionResponse,
-  type McpServer,
-  type NewSessionResponse,
-  type PermissionOption,
-  type Plan,
-  type PromptResponse,
-  type ReadTextFileRequest,
-  type RequestPermissionRequest,
-  type RequestPermissionResponse,
-  type ResumeSessionResponse,
-  type SessionConfigOption,
-  type SessionInfoUpdate,
-  type SessionMode,
-  type SessionModelState,
-  type SessionNotification,
-  type SessionUpdate,
-  type TerminalOutputRequest,
-  type TerminalOutputResponse,
-  type ToolCall,
-  type ToolCallContent,
-  type ToolCallLocation,
-  type ToolCallStatus,
-  type ToolCallUpdate,
-  type ToolKind,
-  type Usage,
-  type UsageUpdate,
-  type WaitForTerminalExitRequest,
-  type WriteTextFileRequest,
-  type Stream as ACPStream,
+  AgentCapabilities as ACPAgentCapabilities,
+  Error as ACPError,
+  AnyMessage,
+  Client as ACPClient,
+  ClientCapabilities as ACPClientCapabilities,
+  ConfigOptionUpdate,
+  ContentBlock,
+  CreateTerminalRequest,
+  CurrentModeUpdate,
+  EnvVariable,
+  InitializeResponse,
+  KillTerminalRequest,
+  ListSessionsResponse,
+  LoadSessionResponse,
+  McpServer,
+  NewSessionResponse,
+  PermissionOption,
+  Plan,
+  PromptResponse,
+  ReadTextFileRequest,
+  RequestPermissionRequest,
+  RequestPermissionResponse,
+  ResumeSessionResponse,
+  SessionConfigOption,
+  SessionInfoUpdate,
+  SessionMode,
+  SessionModelState,
+  SessionNotification,
+  SessionUpdate,
+  TerminalOutputRequest,
+  TerminalOutputResponse,
+  ToolCall,
+  ToolCallContent,
+  ToolCallLocation,
+  ToolCallStatus,
+  ToolCallUpdate,
+  ToolKind,
+  Usage,
+  UsageUpdate,
+  WaitForTerminalExitRequest,
+  WriteTextFileRequest,
+  Stream as ACPStream,
 } from "@agentclientprotocol/sdk";
 import type { Logger } from "pino";
 import { z } from "zod";
+
+type AcpSdkModule = typeof import("@agentclientprotocol/sdk");
+let acpSdkModulePromise: Promise<AcpSdkModule> | null = null;
+
+function loadAcpSdkModule(): Promise<AcpSdkModule> {
+  acpSdkModulePromise ??= import("@agentclientprotocol/sdk");
+  return acpSdkModulePromise;
+}
 
 import {
   getAgentStreamEventTurnId,
@@ -1806,6 +1813,7 @@ export class ACPAgentClient implements AgentClient {
         },
       },
     );
+    const { ClientSideConnection } = await loadAcpSdkModule();
     const connection = new ClientSideConnection(() => client, stream);
 
     return {
@@ -1834,6 +1842,7 @@ export class ACPAgentClient implements AgentClient {
     initializeTimeoutMs?: number,
     clientCapabilities?: ACPClientCapabilities,
   ): Promise<InitializeResponse> {
+    const { PROTOCOL_VERSION } = await loadAcpSdkModule();
     let timeout: ReturnType<typeof setTimeout> | null = null;
     const initializeTimeoutPromise = initializeTimeoutMs
       ? new Promise<never>((_, reject) => {
@@ -3728,6 +3737,7 @@ export class ACPAgentSession implements AgentSession, ACPClient {
         },
       },
     );
+    const { ClientSideConnection, PROTOCOL_VERSION } = await loadAcpSdkModule();
     const connection = new ClientSideConnection(() => this, stream);
     // Take ownership before initialize so the outer initialization guard can
     // close the process even when the ACP handshake itself rejects.

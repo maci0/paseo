@@ -2,17 +2,20 @@ import { open } from "node:fs/promises";
 import { constants } from "node:fs";
 import { setImmediate } from "node:timers/promises";
 import { resolve } from "node:path";
-import {
-  getParserForFile,
-  highlightCode,
-  highlightCodeWithBudget,
-  HIGHLIGHT_MAX_SOURCE_BYTES,
-  isLanguageSupported,
-  type HighlightToken,
-} from "@getpaseo/highlight";
+import type { HighlightToken } from "@getpaseo/highlight";
 import { unquoteGitPath } from "../../utils/git-quoted-path.js";
 
+// Mirrors @getpaseo/highlight HIGHLIGHT_MAX_SOURCE_BYTES without eagerly loading grammars at boot.
+export const HIGHLIGHT_MAX_SOURCE_BYTES = 768 * 1024;
 const MAX_DIFF_HIGHLIGHT_LINE_CHARS = 10_000;
+
+type HighlightModule = typeof import("@getpaseo/highlight");
+let highlightModulePromise: Promise<HighlightModule> | null = null;
+
+export function loadHighlightModule(): Promise<HighlightModule> {
+  highlightModulePromise ??= import("@getpaseo/highlight");
+  return highlightModulePromise;
+}
 
 export interface DiffLine {
   type: "add" | "remove" | "context" | "header";
@@ -630,6 +633,7 @@ function getDiffHighlightSides(file: ParsedDiffFile): HighlightSourceNeed {
 }
 
 async function buildBudgetedReconstructedTokens(
+  highlight: HighlightModule,
   file: ParsedDiffFile,
   signal: AbortSignal | undefined,
   needNew: boolean,
@@ -645,10 +649,14 @@ async function buildBudgetedReconstructedTokens(
       bytes += Buffer.byteLength(line) + 1;
       if (bytes > HIGHLIGHT_MAX_SOURCE_BYTES) return null;
     }
-    const highlighted = await highlightCodeWithBudget(buildFileContent(lines), file.path, {
-      yieldToEventLoop: setImmediate,
-      signal,
-    });
+    const highlighted = await highlight.highlightCodeWithBudget(
+      buildFileContent(lines),
+      file.path,
+      {
+        yieldToEventLoop: setImmediate,
+        signal,
+      },
+    );
     return highlighted ? buildTokenLookup(lines, highlighted) : null;
   };
   const newTokensByLine = needNew
@@ -662,6 +670,7 @@ async function buildBudgetedReconstructedTokens(
 }
 
 function buildReconstructedTokenLookups(
+  highlight: HighlightModule,
   file: ParsedDiffFile,
   need: HighlightSourceNeed,
 ): {
@@ -671,13 +680,13 @@ function buildReconstructedTokenLookups(
   let newTokensByLine: TokenLookup = EMPTY_TOKEN_LOOKUP;
   if (need.needNew) {
     const newFileLines = reconstructNewFile(file.hunks);
-    const newHighlighted = highlightCode(buildFileContent(newFileLines), file.path);
+    const newHighlighted = highlight.highlightCode(buildFileContent(newFileLines), file.path);
     newTokensByLine = buildTokenLookup(newFileLines, newHighlighted);
   }
   let oldTokensByLine: TokenLookup = EMPTY_TOKEN_LOOKUP;
   if (need.needOld) {
     const oldFileLines = reconstructOldFile(file.hunks);
-    const oldHighlighted = highlightCode(buildFileContent(oldFileLines), file.path);
+    const oldHighlighted = highlight.highlightCode(buildFileContent(oldFileLines), file.path);
     oldTokensByLine = buildTokenLookup(oldFileLines, oldHighlighted);
   }
   return { newTokensByLine, oldTokensByLine };
@@ -687,16 +696,20 @@ function buildReconstructedTokenLookups(
  * Apply syntax highlighting to diff hunks using reconstructed file content.
  * This is the fallback when actual file content is not available.
  */
-export function highlightDiffFromHunks(file: ParsedDiffFile): ParsedDiffFile {
-  if (!isLanguageSupported(file.path) || hasOversizedDiffLine(file)) {
+export async function highlightDiffFromHunks(file: ParsedDiffFile): Promise<ParsedDiffFile> {
+  if (hasOversizedDiffLine(file)) {
     return file;
   }
   const need = getDiffHighlightSides(file);
   if (!need.needOld && !need.needNew) {
     return file;
   }
+  const highlight = await loadHighlightModule();
+  if (!highlight.isLanguageSupported(file.path)) {
+    return file;
+  }
 
-  const reconstructedTokens = buildReconstructedTokenLookups(file, need);
+  const reconstructedTokens = buildReconstructedTokenLookups(highlight, file, need);
   return applyTokensToHunks(
     file,
     reconstructedTokens.newTokensByLine,
@@ -722,13 +735,14 @@ async function resolveNewHighlightContent(
 }
 
 async function highlightSideTokens(
+  highlight: HighlightModule,
   needed: boolean,
   content: string | null | undefined,
   path: string,
   signal?: AbortSignal,
 ): Promise<TokenLookup | null> {
   if (!needed) return EMPTY_TOKEN_LOOKUP;
-  return highlightAvailableSource(content, path, signal);
+  return highlightAvailableSource(highlight, content, path, signal);
 }
 
 async function loadHighlightContents(
@@ -750,6 +764,18 @@ async function loadHighlightContents(
   return { oldContent: source.oldFileContent, newContent };
 }
 
+async function resolveDiffHighlightSetup(
+  file: ParsedDiffFile,
+  options: HighlightDiffWithFileContentOptions,
+): Promise<{ highlight: HighlightModule; need: HighlightSourceNeed } | null> {
+  if (options.signal?.aborted || hasOversizedDiffLine(file)) return null;
+  const need = getDiffHighlightSides(file);
+  if (!need.needOld && !need.needNew) return null;
+  const highlight = await loadHighlightModule();
+  if (options.signal?.aborted || !highlight.isLanguageSupported(file.path)) return null;
+  return { highlight, need };
+}
+
 /**
  * Apply syntax highlighting to diff hunks using actual file content.
  * This provides better context for the parser.
@@ -759,19 +785,32 @@ export async function highlightDiffWithFileContent(
   cwd: string,
   options: HighlightDiffWithFileContentOptions = {},
 ): Promise<ParsedDiffFile> {
-  if (!isDiffHighlightEligible(file, options)) return file;
-  const need = getDiffHighlightSides(file);
-  if (!need.needOld && !need.needNew) return file;
+  const setup = await resolveDiffHighlightSetup(file, options);
+  if (!setup) return file;
+  const { highlight, need } = setup;
 
   const { oldContent, newContent } = await loadHighlightContents(file, cwd, options, need);
   if (options.signal?.aborted) return file;
 
-  const oldTokens = await highlightSideTokens(need.needOld, oldContent, file.path, options.signal);
+  const oldTokens = await highlightSideTokens(
+    highlight,
+    need.needOld,
+    oldContent,
+    file.path,
+    options.signal,
+  );
   if (options.signal?.aborted) return file;
-  const newTokens = await highlightSideTokens(need.needNew, newContent, file.path, options.signal);
+  const newTokens = await highlightSideTokens(
+    highlight,
+    need.needNew,
+    newContent,
+    file.path,
+    options.signal,
+  );
   if (options.signal?.aborted) return file;
   if (oldTokens && newTokens) return applyTokensToHunks(file, newTokens, oldTokens);
   const reconstructed = await buildBudgetedReconstructedTokens(
+    highlight,
     file,
     options.signal,
     need.needNew && !newTokens,
@@ -799,13 +838,6 @@ function likelyLargeHighlightSource(file: ParsedDiffFile): boolean {
   });
 }
 
-function isDiffHighlightEligible(
-  file: ParsedDiffFile,
-  options: HighlightDiffWithFileContentOptions,
-): boolean {
-  return !options.signal?.aborted && isLanguageSupported(file.path) && !hasOversizedDiffLine(file);
-}
-
 const HIGHLIGHT_CACHE_MAX_ENTRIES = 256;
 const HIGHLIGHT_CACHE_MAX_CONTENT_CHARS = 65_536;
 const HIGHLIGHT_CACHE_MAX_TOTAL_CHARS = 2 * 1024 * 1024;
@@ -820,9 +852,13 @@ let nextParserId = 1;
 const highlightCache = new Map<string, HighlightCacheEntry>();
 let highlightCacheTotalChars = 0;
 
-function getHighlightCacheKey(path: string, content: string): string | null {
+function getHighlightCacheKey(
+  highlight: HighlightModule,
+  path: string,
+  content: string,
+): string | null {
   if (content.length > HIGHLIGHT_CACHE_MAX_CONTENT_CHARS) return null;
-  const parser = getParserForFile(path);
+  const parser = highlight.getParserForFile(path);
   if (!parser) return null;
   let id = parserIds.get(parser);
   if (id === undefined) {
@@ -860,6 +896,7 @@ function setCachedHighlight(key: string, weight: number, lines: HighlightToken[]
 }
 
 async function highlightAvailableSource(
+  highlight: HighlightModule,
   content: string | null | undefined,
   path: string,
   signal?: AbortSignal,
@@ -868,14 +905,14 @@ async function highlightAvailableSource(
   if (typeof content !== "string" || exceedsSourceBudget(content) || hasOversizedLine(content))
     return null;
   if (signal?.aborted) return null;
-  const cacheKey = getHighlightCacheKey(path, content);
+  const cacheKey = getHighlightCacheKey(highlight, path, content);
   if (cacheKey !== null) {
     const cached = getCachedHighlight(cacheKey);
     if (cached !== null) {
       return (line) => cached[line - 1];
     }
   }
-  const highlighted = await highlightCodeWithBudget(content, path, {
+  const highlighted = await highlight.highlightCodeWithBudget(content, path, {
     yieldToEventLoop: setImmediate,
     signal,
   });

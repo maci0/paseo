@@ -48,8 +48,8 @@ import {
   ProviderUpdateReportSchema,
   ProviderUpdateResultSchema,
 } from "@getpaseo/plugin/server/provider";
-import { createPaseoApi, type PaseoApi } from "@getpaseo/client";
-import { DaemonClient } from "@getpaseo/client/internal/daemon-client";
+import type { PaseoApi } from "@getpaseo/client";
+import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import { CLIENT_CAPS } from "@getpaseo/protocol/client-capabilities";
 import { createPluginDaemonTransportFactory } from "./daemon-transport.js";
 import { createPluginClientId } from "./plugin-session-identity.js";
@@ -57,6 +57,24 @@ import { createPluginClientId } from "./plugin-session-identity.js";
 import { PluginSettingsStore } from "./settings/index.js";
 import { readPluginProviderIcon } from "./provider-icon.js";
 import { initializeEnvironmentProxy } from "../network/index.js";
+
+interface PluginClientRuntime {
+  createPaseoApi: typeof import("@getpaseo/client").createPaseoApi;
+  DaemonClient: typeof import("@getpaseo/client/internal/daemon-client").DaemonClient;
+}
+
+let pluginClientRuntimePromise: Promise<PluginClientRuntime> | null = null;
+
+function loadPluginClientRuntime(): Promise<PluginClientRuntime> {
+  pluginClientRuntimePromise ??= Promise.all([
+    import("@getpaseo/client"),
+    import("@getpaseo/client/internal/daemon-client"),
+  ]).then(([clientMod, daemonClientMod]) => ({
+    createPaseoApi: clientMod.createPaseoApi,
+    DaemonClient: daemonClientMod.DaemonClient,
+  }));
+  return pluginClientRuntimePromise;
+}
 function describeError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -593,6 +611,7 @@ export function createPluginWorker(options: {
   });
 
   async function initialize(message: Extract<PluginProcessRequest, { type: "initialize" }>) {
+    const { DaemonClient, createPaseoApi } = await loadPluginClientRuntime();
     daemonClient = new DaemonClient({
       url: `ipc://plugin/${encodeURIComponent(message.pluginId)}`,
       clientId: createPluginClientId(message.pluginId),
