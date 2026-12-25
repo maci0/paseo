@@ -267,11 +267,16 @@ fn main() {
                 *setup_child.lock().expect("UI host lock") = Some(process);
                 let (sender, receiver) = std::sync::mpsc::channel();
                 std::thread::spawn(move || {
+                    let mut ready = false;
                     for line in BufReader::new(output).lines().map_while(Result::ok) {
+                        if ready || !line.contains("paseo-ui-ready") {
+                            continue;
+                        }
                         if let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) {
                             if value["type"] == "paseo-ui-ready" {
                                 if let Some(url) = value["url"].as_str() {
                                     let _ = sender.send(url.to_owned());
+                                    ready = true;
                                 }
                             }
                         }
@@ -331,9 +336,6 @@ fn main() {
         Ok(app) => app.run(move |_, event| {
             if matches!(event, RunEvent::Exit) {
                 stop_host(&exit_child);
-                // A downloaded update waits until this process is gone, then
-                // replaces the directory that contains this executable.
-                std::thread::sleep(Duration::from_millis(300));
             }
         }),
         Err(error) => {

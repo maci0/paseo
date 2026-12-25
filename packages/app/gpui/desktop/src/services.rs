@@ -1,9 +1,14 @@
 use crate::{NativePaseoDesktopEvents, NativePaseoDesktopSpec};
 use rn_gpui_module::ModuleError;
-use std::io::Read;
+use std::io::{Read, Write};
+use std::sync::{Mutex, OnceLock};
+
+static TIMEZONE: OnceLock<String> = OnceLock::new();
+static LOCALE: OnceLock<String> = OnceLock::new();
+static URANDOM: Mutex<Option<std::fs::File>> = Mutex::new(None);
 
 pub struct PaseoDesktop {
-    database: std::sync::Mutex<Option<rusqlite::Connection>>,
+    database: Mutex<Option<rusqlite::Connection>>,
 }
 impl PaseoDesktop {
     fn database(
@@ -33,7 +38,7 @@ impl PaseoDesktop {
 impl NativePaseoDesktopSpec for PaseoDesktop {
     fn new(_events: NativePaseoDesktopEvents) -> Self {
         Self {
-            database: std::sync::Mutex::new(None),
+            database: Mutex::new(None),
         }
     }
     fn sqlite(&self, sql: String, params: String) -> Result<String, ModuleError> {
@@ -58,65 +63,66 @@ impl NativePaseoDesktopSpec for PaseoDesktop {
                 _ => rusqlite::types::Value::Text(v.to_string()),
             })
             .collect();
-        let mut stmt = db.prepare(&sql).map_err(fail)?;
-        let names: Vec<String> = stmt.column_names().into_iter().map(str::to_owned).collect();
+        let mut stmt = db.prepare_cached(&sql).map_err(fail)?;
+        let encoded_keys: Vec<String> = stmt
+            .column_names()
+            .into_iter()
+            .map(|name| {
+                let mut key = serde_json::to_string(name).expect("valid column name");
+                key.push(':');
+                key
+            })
+            .collect();
         let mut rows = stmt
             .query(rusqlite::params_from_iter(values))
             .map_err(fail)?;
-        let mut results = Vec::new();
+        let mut out = Vec::with_capacity(64);
+        out.push(b'[');
+        let mut first_row = true;
         while let Some(row) = rows.next().map_err(fail)? {
-            let mut object = serde_json::Map::new();
-            for (index, name) in names.iter().enumerate() {
-                let value = match row.get_ref(index).map_err(fail)? {
-                    rusqlite::types::ValueRef::Null => serde_json::Value::Null,
-                    rusqlite::types::ValueRef::Integer(v) => v.into(),
-                    rusqlite::types::ValueRef::Real(v) => serde_json::json!(v),
-                    rusqlite::types::ValueRef::Text(v) => {
-                        String::from_utf8_lossy(v).into_owned().into()
+            if !first_row {
+                out.push(b',');
+            }
+            first_row = false;
+            out.push(b'{');
+            for (index, key) in encoded_keys.iter().enumerate() {
+                if index > 0 {
+                    out.push(b',');
+                }
+                out.extend_from_slice(key.as_bytes());
+                match row.get_ref(index).map_err(fail)? {
+                    rusqlite::types::ValueRef::Null => out.extend_from_slice(b"null"),
+                    rusqlite::types::ValueRef::Integer(v) => {
+                        write!(&mut out, "{v}").map_err(|e| ModuleError::new(e.to_string()))?;
                     }
+                    rusqlite::types::ValueRef::Real(v) => match serde_json::Number::from_f64(v) {
+                        Some(n) => serde_json::to_writer(&mut out, &n)
+                            .map_err(|e| ModuleError::new(e.to_string()))?,
+                        None => out.extend_from_slice(b"null"),
+                    },
+                    rusqlite::types::ValueRef::Text(v) => match std::str::from_utf8(v) {
+                        Ok(s) => serde_json::to_writer(&mut out, s)
+                            .map_err(|e| ModuleError::new(e.to_string()))?,
+                        Err(_) => serde_json::to_writer(&mut out, &String::from_utf8_lossy(v))
+                            .map_err(|e| ModuleError::new(e.to_string()))?,
+                    },
                     rusqlite::types::ValueRef::Blob(_) => {
                         return Err(ModuleError::new(
                             "Replica store does not support blob columns",
                         ))
                     }
-                };
-                object.insert(name.clone(), value);
+                }
             }
-            results.push(object);
+            out.push(b'}');
         }
-        serde_json::to_string(&results).map_err(|e| ModuleError::new(e.to_string()))
+        out.push(b']');
+        String::from_utf8(out).map_err(|e| ModuleError::new(e.to_string()))
     }
     fn timezone(&self) -> Result<String, ModuleError> {
-        if let Ok(zone) = std::env::var("TZ") {
-            let trimmed = zone.trim();
-            if !trimmed.is_empty() {
-                if let Some(path) = trimmed.strip_prefix(':') {
-                    if let Some(iana) = zoneinfo_name(std::path::Path::new(path)) {
-                        return Ok(iana);
-                    }
-                    if let Ok(target) = std::fs::read_link(path) {
-                        if let Some(iana) = zoneinfo_name(&target) {
-                            return Ok(iana);
-                        }
-                    }
-                }
-                return Ok(trimmed.trim_start_matches(':').into());
-            }
-        }
-        if let Ok(path) = std::fs::read_link("/etc/localtime") {
-            if let Some(iana) = zoneinfo_name(&path) {
-                return Ok(iana);
-            }
-        }
-        Ok(std::fs::read_to_string("/etc/timezone")
-            .map(|s| s.trim().into())
-            .unwrap_or_else(|_| "UTC".into()))
+        Ok(TIMEZONE.get_or_init(resolve_timezone).clone())
     }
     fn locale(&self) -> Result<String, ModuleError> {
-        Ok(["LC_ALL", "LC_MESSAGES", "LANG"]
-            .iter()
-            .find_map(|key| std::env::var(key).ok().filter(|v| !v.is_empty()))
-            .unwrap_or_else(|| "en_US.UTF-8".into()))
+        Ok(LOCALE.get_or_init(resolve_locale).clone())
     }
     fn sha256(&self, text: String) -> Result<String, ModuleError> {
         use sha2::{Digest, Sha256};
@@ -126,12 +132,61 @@ impl NativePaseoDesktopSpec for PaseoDesktop {
         if !length.is_finite() || length < 0.0 || length > 65536.0 || length.fract() != 0.0 {
             return Err(ModuleError::new("Invalid random byte count"));
         }
-        let mut bytes = vec![0u8; length as usize];
-        std::fs::File::open("/dev/urandom")
-            .and_then(|mut source| source.read_exact(&mut bytes))
+        let count = length as usize;
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let mut bytes = vec![0u8; count];
+        let mut guard = URANDOM
+            .lock()
+            .map_err(|e| ModuleError::new(e.to_string()))?;
+        if guard.is_none() {
+            *guard = Some(
+                std::fs::File::open("/dev/urandom")
+                    .map_err(|error| ModuleError::new(error.to_string()))?,
+            );
+        }
+        guard
+            .as_mut()
+            .unwrap()
+            .read_exact(&mut bytes)
             .map_err(|error| ModuleError::new(error.to_string()))?;
         Ok(bytes.into_iter().map(f64::from).collect())
     }
+}
+
+fn resolve_timezone() -> String {
+    if let Ok(zone) = std::env::var("TZ") {
+        let trimmed = zone.trim();
+        if !trimmed.is_empty() {
+            if let Some(path) = trimmed.strip_prefix(':') {
+                if let Some(iana) = zoneinfo_name(std::path::Path::new(path)) {
+                    return iana;
+                }
+                if let Ok(target) = std::fs::read_link(path) {
+                    if let Some(iana) = zoneinfo_name(&target) {
+                        return iana;
+                    }
+                }
+            }
+            return trimmed.trim_start_matches(':').into();
+        }
+    }
+    if let Ok(path) = std::fs::read_link("/etc/localtime") {
+        if let Some(iana) = zoneinfo_name(&path) {
+            return iana;
+        }
+    }
+    std::fs::read_to_string("/etc/timezone")
+        .map(|s| s.trim().into())
+        .unwrap_or_else(|_| "UTC".into())
+}
+
+fn resolve_locale() -> String {
+    ["LC_ALL", "LC_MESSAGES", "LANG"]
+        .iter()
+        .find_map(|key| std::env::var(key).ok().filter(|v| !v.is_empty()))
+        .unwrap_or_else(|| "en_US.UTF-8".into())
 }
 
 fn zoneinfo_name(path: &std::path::Path) -> Option<String> {

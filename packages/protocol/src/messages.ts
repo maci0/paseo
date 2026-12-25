@@ -9,6 +9,7 @@ import {
   DaemonPermissionSchema,
   type DaemonPermission,
 } from "./daemon-permissions.js";
+import { HexColorSchema } from "./primitives.js";
 import {
   HelloClientInfoSchema,
   WSClientTypeSchema,
@@ -213,11 +214,7 @@ export {
 // Mutable daemon config schemas (shared between server store and client)
 // ---------------------------------------------------------------------------
 
-export { DAEMON_PERMISSIONS, DaemonPermissionSchema, type DaemonPermission };
-
-export const HexColorSchema = z
-  .string()
-  .regex(/^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/, "Must be a hex color");
+export { DAEMON_PERMISSIONS, DaemonPermissionSchema, type DaemonPermission, HexColorSchema };
 
 const MutableDaemonProviderModelSchema = z
   .object({
@@ -409,7 +406,6 @@ import type {
   AgentTimelineItem,
   AgentProviderNotice,
   ToolCallDetail,
-  ToolCallTimelineItem,
   AgentUsage,
   JsonValue,
 } from "./agent-types.js";
@@ -877,13 +873,12 @@ const ToolCallCanceledPayloadSchema = ToolCallBasePayloadSchema.extend({
   error: z.null(),
 });
 
-const ToolCallTimelineItemPayloadSchema: z.ZodType<ToolCallTimelineItem, unknown> =
-  z.discriminatedUnion("status", [
-    ToolCallRunningPayloadSchema,
-    ToolCallCompletedPayloadSchema,
-    ToolCallFailedPayloadSchema,
-    ToolCallCanceledPayloadSchema,
-  ]);
+const ToolCallTimelineItemPayloadSchema = z.discriminatedUnion("status", [
+  ToolCallRunningPayloadSchema,
+  ToolCallCompletedPayloadSchema,
+  ToolCallFailedPayloadSchema,
+  ToolCallCanceledPayloadSchema,
+]);
 
 export const UploadedImageSchema = z.object({
   id: z.string(),
@@ -893,78 +888,77 @@ export const UploadedImageSchema = z.object({
   path: z.string(),
 });
 
-// zod-aot 0.20.4 miscompiles this as a nested discriminated union by omitting
-// the inner tool_call branch from the generated outer dispatch.
-export const AgentTimelineItemPayloadSchema: z.ZodType<AgentTimelineItem, unknown> = z.union([
-  z.object({
-    type: z.literal("user_message"),
-    text: z.string(),
-    messageId: z.string().optional(),
-    clientMessageId: z.string().optional(),
-    images: z.array(UploadedImageSchema).optional(),
-  }),
-  z.object({
-    type: z.literal("assistant_message"),
-    text: z.string(),
-    messageId: z.string().optional(),
-  }),
-  z.object({
-    type: z.literal("reasoning"),
-    text: z.string(),
-  }),
-  ToolCallTimelineItemPayloadSchema,
-  z.object({
-    type: z.literal("todo"),
-    items: z.array(
-      z.object({
-        text: z.string(),
-        completed: z.boolean(),
-        id: z.string().optional(),
-        status: z.enum(["pending", "in_progress", "completed"]).optional(),
-        activeForm: z.string().optional(),
-      }),
-    ),
-  }),
-  z.object({
-    type: z.literal("error"),
-    message: z.string(),
-  }),
-  z.object({
-    type: z.literal("notification"),
-    level: z.enum(["info", "warning", "error"]),
-    message: z.string(),
-  }),
-  z.object({
-    type: z.literal("compaction"),
-    status: z.enum(["loading", "completed"]),
-    trigger: z.enum(["auto", "manual"]).optional(),
-    preTokens: z.number().optional(),
-  }),
-  z.object({
-    type: z.literal("plugin"),
-    id: z.string(),
-    pluginId: PluginIdSchema,
-    kind: z.string(),
-    version: z.number(),
-    data: JsonWireValueSchema,
-  }),
-  z.object({
-    type: z.literal("provider_switch"),
-    fromProvider: AgentProviderSchema,
-    toProvider: AgentProviderSchema,
-    fromModel: z.string().nullable().optional(),
-    toModel: z.string().nullable().optional(),
-    fromSessionId: z.string().nullable().optional(),
-    toSessionId: z.string().nullable().optional(),
-    context: z.object({
-      includedItems: z.number().int().nonnegative(),
-      truncated: z.boolean(),
-      charCount: z.number().int().nonnegative(),
-      budgetChars: z.number().int().nonnegative(),
-      omittedReasons: z.array(z.string()).optional(),
+export const AgentTimelineItemPayloadSchema: z.ZodType<AgentTimelineItem, unknown> =
+  z.discriminatedUnion("type", [
+    z.object({
+      type: z.literal("user_message"),
+      text: z.string(),
+      messageId: z.string().optional(),
+      clientMessageId: z.string().optional(),
+      images: z.array(UploadedImageSchema).optional(),
     }),
-  }),
-]);
+    z.object({
+      type: z.literal("assistant_message"),
+      text: z.string(),
+      messageId: z.string().optional(),
+    }),
+    z.object({
+      type: z.literal("reasoning"),
+      text: z.string(),
+    }),
+    ToolCallTimelineItemPayloadSchema,
+    z.object({
+      type: z.literal("todo"),
+      items: z.array(
+        z.object({
+          text: z.string(),
+          completed: z.boolean(),
+          id: z.string().optional(),
+          status: z.enum(["pending", "in_progress", "completed"]).optional(),
+          activeForm: z.string().optional(),
+        }),
+      ),
+    }),
+    z.object({
+      type: z.literal("error"),
+      message: z.string(),
+    }),
+    z.object({
+      type: z.literal("notification"),
+      level: z.enum(["info", "warning", "error"]),
+      message: z.string(),
+    }),
+    z.object({
+      type: z.literal("compaction"),
+      status: z.enum(["loading", "completed"]),
+      trigger: z.enum(["auto", "manual"]).optional(),
+      preTokens: z.number().optional(),
+    }),
+    z.object({
+      type: z.literal("plugin"),
+      id: z.string(),
+      pluginId: PluginIdSchema,
+      kind: z.string(),
+      version: z.number(),
+      data: JsonWireValueSchema,
+    }),
+    z.object({
+      type: z.literal("provider_switch"),
+      fromProvider: AgentProviderSchema,
+      toProvider: AgentProviderSchema,
+      fromModel: z.string().nullable().optional(),
+      toModel: z.string().nullable().optional(),
+      fromSessionId: z.string().nullable().optional(),
+      toSessionId: z.string().nullable().optional(),
+      context: z.object({
+        includedItems: z.number().int().nonnegative(),
+        truncated: z.boolean(),
+        charCount: z.number().int().nonnegative(),
+        budgetChars: z.number().int().nonnegative(),
+        omittedReasons: z.array(z.string()).optional(),
+      }),
+    }),
+  ]);
 
 export const AgentStreamEventPayloadSchema = z.discriminatedUnion("type", [
   z.object({

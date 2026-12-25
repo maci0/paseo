@@ -1,12 +1,29 @@
 use crate::model::{
-    argb_or, normalize_font_family, parse_font_weight, text_align_of, AstNode, BlockStyle,
-    LinkVariantStyle, MarkdownSnapshot, MarkdownStyle,
+    argb_or, parse_font_weight, text_align_of, AstNode, BlockStyle, LinkVariantStyle,
+    MarkdownSnapshot, MarkdownStyle,
 };
+use gpui::SharedUri;
 use react_native_gpui::host_component::{
     measure_rich_text, measure_text, rich_text_range_rects, RichParagraph, RichTextAlign,
     RichTextRun, TextStyle,
 };
 use std::ops::Range;
+
+fn normalize_font_family_str(family: &str) -> &str {
+    let first = family
+        .split(',')
+        .next()
+        .map(str::trim)
+        .unwrap_or("")
+        .trim_matches(|c| c == '"' || c == '\'');
+    match first {
+        "" | "normal" | "System" | "sans-serif" | "system-ui" | "-apple-system"
+        | "BlinkMacSystemFont" | "Segoe UI" | "Roboto" => "",
+        "monospace" | "ui-monospace" | "Menlo" | "Consolas" | "Monaco" | "Courier New"
+        | "Courier" => "monospace",
+        other => other,
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct LinkSpan {
@@ -70,6 +87,7 @@ pub enum BulletKind {
         weight: u16,
         family: String,
         line_height: f32,
+        paragraph: RichParagraph,
     },
     Checkbox {
         checked: bool,
@@ -78,6 +96,7 @@ pub enum BulletKind {
         checkmark_color: u32,
         size: f32,
         radius: f32,
+        checkmark_paragraph: Option<RichParagraph>,
     },
 }
 
@@ -105,6 +124,10 @@ pub struct LaidOutCodeBlock {
     pub inset: f32,
     pub header_height: f32,
     pub header_font_size: f32,
+    pub header_divider_y: f32,
+    pub header_label_y: f32,
+    pub header_label_h: f32,
+    pub header_paragraph: Option<RichParagraph>,
     pub language: String,
     pub display_language: String,
     pub code: String,
@@ -174,6 +197,8 @@ pub enum LaidOutItem {
         height: f32,
         url: String,
         alt_text: String,
+        shared_uri: Option<SharedUri>,
+        alt_paragraph: Option<RichParagraph>,
         border_radius: f32,
     },
 }
@@ -189,9 +214,9 @@ pub struct LaidOutDocument {
     pub images: Vec<InteractiveImageRect>,
 }
 
-#[derive(Clone, Debug)]
-struct InlineCtx {
-    family: String,
+#[derive(Clone, Copy, Debug)]
+struct InlineCtx<'a> {
+    family: &'a str,
     size: f32,
     weight: u16,
     italic: bool,
@@ -200,13 +225,13 @@ struct InlineCtx {
     line_height: f32,
     underline: bool,
     strikethrough: bool,
-    link_url: Option<String>,
-    link_source_type: Option<String>,
+    link_url: Option<&'a str>,
+    link_source_type: Option<&'static str>,
 }
 
-impl InlineCtx {
+impl<'a> InlineCtx<'a> {
     fn from_block(
-        block: &BlockStyle,
+        block: &'a BlockStyle,
         default_size: f32,
         default_weight: u16,
         fallback_color: u32,
@@ -227,7 +252,7 @@ impl InlineCtx {
             parse_font_weight(&block.font_weight)
         };
         Self {
-            family: normalize_font_family(&block.font_family),
+            family: normalize_font_family_str(&block.font_family),
             size,
             weight,
             italic: false,
@@ -259,7 +284,7 @@ impl<'a> InlineBuilder<'a> {
         }
     }
 
-    fn push_text(&mut self, text: &str, ctx: &InlineCtx) {
+    fn push_text(&mut self, text: &str, ctx: &InlineCtx<'_>) {
         if text.is_empty() {
             return;
         }
@@ -267,22 +292,22 @@ impl<'a> InlineBuilder<'a> {
         self.plain_text.push_str(text);
         let end = self.plain_text.len();
 
-        if let (Some(url), Some(src)) = (&ctx.link_url, &ctx.link_source_type) {
+        if let (Some(url), Some(src)) = (ctx.link_url, ctx.link_source_type) {
             if let Some(last) = self.links.last_mut() {
-                if last.byte_range.end == start && last.url == *url && last.source_type == *src {
+                if last.byte_range.end == start && last.url == url && last.source_type == src {
                     last.byte_range.end = end;
                 } else {
                     self.links.push(LinkSpan {
                         byte_range: start..end,
-                        url: url.clone(),
-                        source_type: src.clone(),
+                        url: url.to_string(),
+                        source_type: src.to_string(),
                     });
                 }
             } else {
                 self.links.push(LinkSpan {
                     byte_range: start..end,
-                    url: url.clone(),
-                    source_type: src.clone(),
+                    url: url.to_string(),
+                    source_type: src.to_string(),
                 });
             }
         }
@@ -305,7 +330,7 @@ impl<'a> InlineBuilder<'a> {
 
         self.runs.push(RichTextRun {
             text: text.to_string(),
-            family: ctx.family.clone(),
+            family: ctx.family.to_string(),
             size: ctx.size,
             weight: ctx.weight,
             italic: ctx.italic,
@@ -318,7 +343,10 @@ impl<'a> InlineBuilder<'a> {
         });
     }
 
-    fn walk(&mut self, node: &AstNode, ctx: &InlineCtx) {
+    fn walk<'b>(&mut self, node: &'b AstNode, ctx: &InlineCtx<'b>)
+    where
+        'a: 'b,
+    {
         match node.node_type.as_str() {
             "Text" => {
                 if let Some(content) = &node.content {
@@ -332,9 +360,9 @@ impl<'a> InlineBuilder<'a> {
                 self.push_text("\n", ctx);
             }
             "Strong" => {
-                let mut next = ctx.clone();
+                let mut next = *ctx;
                 if !self.style.strong.font_family.is_empty() {
-                    next.family = normalize_font_family(&self.style.strong.font_family);
+                    next.family = normalize_font_family_str(&self.style.strong.font_family);
                 }
                 next.weight = if self.style.strong.font_weight.is_empty() {
                     700
@@ -349,9 +377,9 @@ impl<'a> InlineBuilder<'a> {
                 }
             }
             "Emphasis" => {
-                let mut next = ctx.clone();
+                let mut next = *ctx;
                 if !self.style.em.font_family.is_empty() {
-                    next.family = normalize_font_family(&self.style.em.font_family);
+                    next.family = normalize_font_family_str(&self.style.em.font_family);
                 }
                 next.italic = self.style.em.font_style.is_empty()
                     || self.style.em.font_style.eq_ignore_ascii_case("italic");
@@ -363,7 +391,7 @@ impl<'a> InlineBuilder<'a> {
                 }
             }
             "Strikethrough" => {
-                let mut next = ctx.clone();
+                let mut next = *ctx;
                 next.strikethrough = true;
                 if self.style.strikethrough.color >> 24 != 0 {
                     next.color = self.style.strikethrough.color;
@@ -373,7 +401,7 @@ impl<'a> InlineBuilder<'a> {
                 }
             }
             "Underline" => {
-                let mut next = ctx.clone();
+                let mut next = *ctx;
                 next.underline = true;
                 if self.style.underline.color >> 24 != 0 {
                     next.color = self.style.underline.color;
@@ -383,7 +411,7 @@ impl<'a> InlineBuilder<'a> {
                 }
             }
             "Highlight" => {
-                let mut next = ctx.clone();
+                let mut next = *ctx;
                 if self.style.highlight.color >> 24 != 0 {
                     next.color = self.style.highlight.color;
                 }
@@ -393,10 +421,10 @@ impl<'a> InlineBuilder<'a> {
                 }
             }
             "Code" => {
-                let mut next = ctx.clone();
-                let code_family = normalize_font_family(&self.style.code.font_family);
+                let mut next = *ctx;
+                let code_family = normalize_font_family_str(&self.style.code.font_family);
                 next.family = if code_family.is_empty() {
-                    "monospace".to_string()
+                    "monospace"
                 } else {
                     code_family
                 };
@@ -423,8 +451,8 @@ impl<'a> InlineBuilder<'a> {
                 }
             }
             "Link" => {
-                let mut next = ctx.clone();
-                let url = node.attr("url").unwrap_or("").to_string();
+                let mut next = *ctx;
+                let url = node.attr("url").unwrap_or("");
                 let recognized = node.attr("recognizedLink") == Some("true");
                 let has_code_child = node.children_slice().iter().any(|c| c.node_type == "Code");
                 let source_type = if has_code_child {
@@ -444,7 +472,7 @@ impl<'a> InlineBuilder<'a> {
                     .and_then(|s| s.parse::<usize>().ok());
                 if let Some(variant) = variant_idx
                     .and_then(|idx| self.style.link_variants.get(idx))
-                    .or_else(|| matching_link_variant(&self.style.link_variants, &url))
+                    .or_else(|| matching_link_variant(&self.style.link_variants, url))
                 {
                     if !variant.font_family.is_empty() {
                         link_family = &variant.font_family;
@@ -458,7 +486,7 @@ impl<'a> InlineBuilder<'a> {
                     }
                 }
                 if !link_family.is_empty() {
-                    next.family = normalize_font_family(link_family);
+                    next.family = normalize_font_family_str(link_family);
                 }
                 next.color = link_color;
                 next.underline = link_underline;
@@ -467,7 +495,7 @@ impl<'a> InlineBuilder<'a> {
                 }
                 if !url.is_empty() {
                     next.link_url = Some(url);
-                    next.link_source_type = Some(source_type.to_string());
+                    next.link_source_type = Some(source_type);
                 }
                 for child in node.children_slice() {
                     self.walk(child, &next);
@@ -507,10 +535,23 @@ impl<'a> InlineBuilder<'a> {
     }
 }
 
+fn item_bottom(item: &LaidOutItem) -> f32 {
+    match item {
+        LaidOutItem::Paragraph(p) => p.y + p.height,
+        LaidOutItem::Bullet { y, line_height, .. } => y + line_height,
+        LaidOutItem::Rect { y, height, .. } => y + height,
+        LaidOutItem::CodeBlock(c) => c.y + c.height,
+        LaidOutItem::Table(t) => t.y + t.height,
+        LaidOutItem::Image { y, height, .. } => y + height,
+    }
+}
+
 struct LayoutEngine<'a> {
     snapshot: &'a MarkdownSnapshot,
     doc: LaidOutDocument,
     task_index: i32,
+    max_item_bottom: f32,
+    code_header_height_cache: Option<(u32, f32)>,
 }
 
 impl<'a> LayoutEngine<'a> {
@@ -519,7 +560,37 @@ impl<'a> LayoutEngine<'a> {
             snapshot,
             doc: LaidOutDocument::default(),
             task_index: 0,
+            max_item_bottom: 0.0,
+            code_header_height_cache: None,
         }
+    }
+
+    #[inline]
+    fn push_item(&mut self, item: LaidOutItem) {
+        self.max_item_bottom = self.max_item_bottom.max(item_bottom(&item));
+        self.doc.items.push(item);
+    }
+
+    fn code_header_label_height(cache: &mut Option<(u32, f32)>, header_font_size: f32) -> f32 {
+        let key = header_font_size.to_bits();
+        if let Some((cached_key, cached_h)) = *cache {
+            if cached_key == key {
+                return cached_h;
+            }
+        }
+        let label_h = measure_text(
+            "Ag",
+            &TextStyle {
+                size: header_font_size,
+                weight: 500,
+                ..Default::default()
+            },
+            None,
+        )
+        .map(|e| e.height.ceil())
+        .unwrap_or_else(|| (header_font_size * 1.25).ceil());
+        *cache = Some((key, label_h));
+        label_h
     }
 
     fn style(&self) -> &'a MarkdownStyle {
@@ -581,6 +652,7 @@ impl<'a> LayoutEngine<'a> {
         avail_width: Option<f32>,
         override_color: Option<u32>,
         strikethrough_all: bool,
+        need_plain_text: bool,
     ) -> (f32, f32, String) {
         let mut ctx = InlineCtx::from_block(
             base,
@@ -634,20 +706,23 @@ impl<'a> LayoutEngine<'a> {
             }
         }
 
+        let returned_text = if need_plain_text {
+            plain_text.clone()
+        } else {
+            String::new()
+        };
         if h > 0.0 || !paragraph.runs.is_empty() {
-            self.doc
-                .items
-                .push(LaidOutItem::Paragraph(LaidOutParagraph {
-                    x,
-                    y,
-                    width: box_w,
-                    height: h,
-                    paragraph,
-                    plain_text: plain_text.clone(),
-                    links,
-                }));
+            self.push_item(LaidOutItem::Paragraph(LaidOutParagraph {
+                x,
+                y,
+                width: box_w,
+                height: h,
+                paragraph,
+                plain_text,
+                links,
+            }));
         }
-        (w, h, plain_text)
+        (w, h, returned_text)
     }
 
     fn layout_children(
@@ -714,7 +789,7 @@ impl<'a> LayoutEngine<'a> {
                     y += p.margin_top.max(0.0);
                 }
                 let (w, h, _) =
-                    self.push_paragraph(node, p, 15.0, 400, x, y, avail_width, None, false);
+                    self.push_paragraph(node, p, 15.0, 400, x, y, avail_width, None, false, false);
                 y += h;
                 if keep_bottom_margin && !is_tight {
                     y += p.margin_bottom.max(0.0);
@@ -747,6 +822,7 @@ impl<'a> LayoutEngine<'a> {
                     avail_width,
                     None,
                     false,
+                    false,
                 );
                 y += h;
                 if keep_bottom_margin {
@@ -755,7 +831,7 @@ impl<'a> LayoutEngine<'a> {
                 (w, y)
             }
             "UnorderedList" | "OrderedList" => {
-                let ls = self.style().list.clone();
+                let ls = &self.snapshot.style.list;
                 if list_depth == 0 && !is_first {
                     y += ls.margin_top.max(0.0);
                 }
@@ -785,28 +861,51 @@ impl<'a> LayoutEngine<'a> {
                 } else {
                     font_size * 1.4
                 };
-                let marker_family = normalize_font_family(&ls.font_family);
+                let marker_family_str = normalize_font_family_str(&ls.font_family);
                 let marker_weight = parse_font_weight(&ls.marker_font_weight);
                 let marker_color = argb_or(
                     ls.marker_color,
                     argb_or(ls.bullet_color, self.default_text_color()),
                 );
                 let bullet_color = argb_or(ls.bullet_color, marker_color);
+                let ls_marker_min_width = ls.marker_min_width;
+                let ls_margin_bottom = ls.margin_bottom;
+                let ls_color = ls.color;
+                let ls_line_height = ls.line_height;
+                let ls_item_spacing = ls.item_spacing.max(2.0);
+                let ls_font_family = ls.font_family.as_str();
+                let ls_font_weight = ls.font_weight.as_str();
+                let list_block_style = BlockStyle {
+                    font_size,
+                    font_family: ls_font_family.to_string(),
+                    font_weight: ls_font_weight.to_string(),
+                    color: argb_or(ls_color, self.default_text_color()),
+                    margin_top: 0.0,
+                    margin_bottom: 4.0,
+                    line_height: ls_line_height,
+                    text_align: String::new(),
+                };
+                let task_style = &self.snapshot.style.task_list;
+                let checkbox_size = if task_style.checkbox_size > 0.0 {
+                    task_style.checkbox_size
+                } else {
+                    16.0
+                };
+                let checked_color = argb_or(task_style.checked_color, 0xFF25_63EB);
+                let checkbox_border_color = argb_or(task_style.border_color, 0xFF64_748B);
+                let checkmark_color = argb_or(task_style.checkmark_color, 0xFFFF_FFFF);
+                let checkbox_radius = task_style.checkbox_border_radius.max(3.0);
+                let checked_text_color = task_style.checked_text_color;
+                let checked_strikethrough = task_style.checked_strikethrough;
 
                 let items = node.children_slice();
                 let mut max_w = 0.0f32;
-                let item_spacing = ls.item_spacing.max(2.0);
                 for (idx, item) in items.iter().enumerate() {
                     if idx > 0 {
-                        y += item_spacing;
+                        y += ls_item_spacing;
                     }
                     let is_task = item.attr("isTask") == Some("true");
                     let checked = item.attr("taskChecked") == Some("true");
-                    let checkbox_size = if self.style().task_list.checkbox_size > 0.0 {
-                        self.style().task_list.checkbox_size
-                    } else {
-                        16.0
-                    };
                     let marker_label = if is_ordered {
                         format!("{}.", start_num + idx as i64)
                     } else {
@@ -818,7 +917,7 @@ impl<'a> LayoutEngine<'a> {
                         let measured = measure_text(
                             &marker_label,
                             &TextStyle {
-                                family: marker_family.clone(),
+                                family: marker_family_str.to_string(),
                                 size: font_size,
                                 weight: marker_weight,
                                 line_height: marker_lh,
@@ -828,38 +927,59 @@ impl<'a> LayoutEngine<'a> {
                         )
                         .map(|e| e.width)
                         .unwrap_or_else(|| marker_label.len() as f32 * font_size * 0.55);
-                        measured.max(ls.marker_min_width).max(14.0)
+                        measured.max(ls_marker_min_width).max(14.0)
                     } else {
-                        (bullet_size + 4.0).max(ls.marker_min_width).max(12.0)
+                        (bullet_size + 4.0).max(ls_marker_min_width).max(12.0)
                     };
 
                     let content_x = x + indent + marker_w + gap;
                     let content_avail =
                         avail_width.map(|w| (w - indent - marker_w - gap).max(40.0));
-                    let bullet_idx = self.doc.items.len();
                     let kind = if is_task {
+                        let checkmark_paragraph = checked.then(|| RichParagraph {
+                            runs: vec![RichTextRun {
+                                text: "✓".to_string(),
+                                size: (checkbox_size * 0.72).max(10.0),
+                                weight: 700,
+                                color: checkmark_color,
+                                line_height: checkbox_size,
+                                ..Default::default()
+                            }],
+                            text_align: RichTextAlign::Center,
+                            max_lines: 1,
+                        });
                         BulletKind::Checkbox {
                             checked,
-                            checked_color: argb_or(
-                                self.style().task_list.checked_color,
-                                0xFF25_63EB,
-                            ),
-                            border_color: argb_or(self.style().task_list.border_color, 0xFF64_748B),
-                            checkmark_color: argb_or(
-                                self.style().task_list.checkmark_color,
-                                0xFFFF_FFFF,
-                            ),
+                            checked_color,
+                            border_color: checkbox_border_color,
+                            checkmark_color,
                             size: checkbox_size,
-                            radius: self.style().task_list.checkbox_border_radius.max(3.0),
+                            radius: checkbox_radius,
+                            checkmark_paragraph,
                         }
                     } else if is_ordered {
+                        let family = marker_family_str.to_string();
+                        let paragraph = RichParagraph {
+                            runs: vec![RichTextRun {
+                                text: marker_label.clone(),
+                                family: family.clone(),
+                                size: font_size,
+                                weight: marker_weight,
+                                color: marker_color,
+                                line_height: marker_lh,
+                                ..Default::default()
+                            }],
+                            text_align: RichTextAlign::Left,
+                            max_lines: 1,
+                        };
                         BulletKind::Number {
                             label: marker_label,
                             color: marker_color,
                             size: font_size,
                             weight: marker_weight,
-                            family: marker_family.clone(),
+                            family,
                             line_height: marker_lh,
+                            paragraph,
                         }
                     } else {
                         BulletKind::Disc {
@@ -868,7 +988,7 @@ impl<'a> LayoutEngine<'a> {
                             size: bullet_size,
                         }
                     };
-                    self.doc.items.push(LaidOutItem::Bullet {
+                    self.push_item(LaidOutItem::Bullet {
                         x: x + indent,
                         y,
                         width: marker_w,
@@ -878,23 +998,12 @@ impl<'a> LayoutEngine<'a> {
 
                     let item_start_y = y;
                     let mut item_text = String::new();
-                    let list_block_style = BlockStyle {
-                        font_size,
-                        font_family: ls.font_family.clone(),
-                        font_weight: ls.font_weight.clone(),
-                        color: if is_task
-                            && checked
-                            && self.style().task_list.checked_text_color >> 24 != 0
-                        {
-                            self.style().task_list.checked_text_color
-                        } else {
-                            argb_or(ls.color, self.default_text_color())
-                        },
-                        margin_top: 0.0,
-                        margin_bottom: 4.0,
-                        line_height: ls.line_height,
-                        text_align: String::new(),
+                    let override_color = if is_task && checked && checked_text_color >> 24 != 0 {
+                        Some(checked_text_color)
+                    } else {
+                        None
                     };
+                    let need_task_text = is_task && self.snapshot.enable_task_list_item_toggle;
 
                     let children = item.children_slice();
                     for (c_idx, child) in children.iter().enumerate() {
@@ -909,10 +1018,11 @@ impl<'a> LayoutEngine<'a> {
                                 content_x,
                                 y,
                                 content_avail,
-                                None,
-                                is_task && checked && self.style().task_list.checked_strikethrough,
+                                override_color,
+                                is_task && checked && checked_strikethrough,
+                                need_task_text && item_text.is_empty(),
                             );
-                            if item_text.is_empty() {
+                            if item_text.is_empty() && !plain.is_empty() {
                                 item_text = plain;
                             }
                             max_w = max_w.max(indent + marker_w + gap + cw);
@@ -951,13 +1061,11 @@ impl<'a> LayoutEngine<'a> {
                                 text: item_text,
                             });
                         }
-                    } else if let Some(LaidOutItem::Bullet { .. }) = self.doc.items.get(bullet_idx)
-                    {
                     }
                 }
 
                 if list_depth == 0 && keep_bottom_margin {
-                    y += ls.margin_bottom.max(0.0);
+                    y += ls_margin_bottom.max(0.0);
                 }
                 (max_w, y)
             }
@@ -1021,6 +1129,9 @@ impl<'a> LayoutEngine<'a> {
                     border_radius: bar_w * 0.5,
                 });
 
+                let prev_max_bottom = self.max_item_bottom;
+                self.max_item_bottom = 0.0;
+
                 y += pad;
                 let mut inner_max_w = 0.0f32;
                 if is_admonition {
@@ -1034,7 +1145,7 @@ impl<'a> LayoutEngine<'a> {
                     let title_para = RichParagraph {
                         runs: vec![RichTextRun {
                             text: title.to_string(),
-                            family: normalize_font_family(&bq.font_family),
+                            family: normalize_font_family_str(&bq.font_family).to_string(),
                             size: if bq.font_size > 0.0 {
                                 bq.font_size
                             } else {
@@ -1048,17 +1159,15 @@ impl<'a> LayoutEngine<'a> {
                         ..Default::default()
                     };
                     let (tw, th) = self.measure_para(&title_para, inner_avail);
-                    self.doc
-                        .items
-                        .push(LaidOutItem::Paragraph(LaidOutParagraph {
-                            x: inner_x,
-                            y,
-                            width: inner_avail.unwrap_or(tw).max(tw),
-                            height: th,
-                            paragraph: title_para,
-                            plain_text: title.to_string(),
-                            links: Vec::new(),
-                        }));
+                    self.push_item(LaidOutItem::Paragraph(LaidOutParagraph {
+                        x: inner_x,
+                        y,
+                        width: inner_avail.unwrap_or(tw).max(tw),
+                        height: th,
+                        paragraph: title_para,
+                        plain_text: title.to_string(),
+                        links: Vec::new(),
+                    }));
                     inner_max_w = inner_max_w.max(tw);
                     y += th + 4.0;
                 }
@@ -1072,7 +1181,8 @@ impl<'a> LayoutEngine<'a> {
                     false,
                 );
                 inner_max_w = inner_max_w.max(cw);
-                y = self.doc_bottom_after(bar_idx).max(y) + pad;
+                let inner_bottom = self.max_item_bottom;
+                y = inner_bottom.max(y) + pad;
 
                 let box_w = avail_width.unwrap_or(bar_w + gap + pad * 2.0 + inner_max_w);
                 let box_h = (y - box_top).max(bar_w);
@@ -1092,6 +1202,7 @@ impl<'a> LayoutEngine<'a> {
                 if let Some(LaidOutItem::Rect { height, .. }) = self.doc.items.get_mut(bar_idx) {
                     *height = (box_h - pad * 2.0).max(bar_w);
                 }
+                self.max_item_bottom = prev_max_bottom.max(inner_bottom).max(box_top + box_h);
 
                 if keep_bottom_margin {
                     y += bq.margin_bottom.max(0.0);
@@ -1099,7 +1210,7 @@ impl<'a> LayoutEngine<'a> {
                 (box_w, y)
             }
             "CodeBlock" => {
-                let cb = &self.style().code_block;
+                let cb = &self.snapshot.style.code_block;
                 if !is_first {
                     y += cb.margin_top.max(0.0);
                 }
@@ -1125,9 +1236,9 @@ impl<'a> LayoutEngine<'a> {
                     19.0
                 };
                 let family = {
-                    let norm = normalize_font_family(&cb.font_family);
+                    let norm = normalize_font_family_str(&cb.font_family);
                     if norm.is_empty() {
-                        "monospace".to_string()
+                        "monospace"
                     } else {
                         norm
                     }
@@ -1142,19 +1253,19 @@ impl<'a> LayoutEngine<'a> {
                 };
                 let pad = if cb.padding > 0.0 { cb.padding } else { 12.0 };
                 let inset = pad + border_width;
+                let border_radius = if cb.border_radius > 0.0 {
+                    cb.border_radius
+                } else {
+                    8.0
+                };
+                let margin_bottom = cb.margin_bottom;
+                let syntax_colors = cb.syntax_colors.clone();
                 let header_font_size = font_size * 0.85;
                 let header_h = if self.snapshot.is_gfm {
-                    let label_h = measure_text(
-                        "Ag",
-                        &TextStyle {
-                            size: header_font_size,
-                            weight: 500,
-                            ..Default::default()
-                        },
-                        None,
-                    )
-                    .map(|e| e.height.ceil())
-                    .unwrap_or_else(|| (header_font_size * 1.25).ceil());
+                    let label_h = Self::code_header_label_height(
+                        &mut self.code_header_height_cache,
+                        header_font_size,
+                    );
                     inset + label_h
                 } else {
                     0.0
@@ -1162,8 +1273,43 @@ impl<'a> LayoutEngine<'a> {
 
                 let mut runs = Vec::new();
                 if let Some(tokens) = &node.tokens {
+                    runs.reserve(tokens.len().saturating_mul(2) + 1);
                     let mut cursor = 0usize;
                     let code_len = code.len();
+                    let mut pending: Option<(usize, usize, u32)> = None;
+                    let flush_run = |runs: &mut Vec<RichTextRun>,
+                                     pending: &mut Option<(usize, usize, u32)>| {
+                        if let Some((rs, re, color)) = pending.take() {
+                            if re > rs {
+                                runs.push(RichTextRun {
+                                    text: code[rs..re].to_string(),
+                                    family: family.to_string(),
+                                    size: font_size,
+                                    weight: 400,
+                                    color,
+                                    line_height,
+                                    ..Default::default()
+                                });
+                            }
+                        }
+                    };
+                    let push_span = |runs: &mut Vec<RichTextRun>,
+                                     pending: &mut Option<(usize, usize, u32)>,
+                                     start: usize,
+                                     end: usize,
+                                     color: u32| {
+                        if end <= start {
+                            return;
+                        }
+                        if let Some((_ps, pe, pcolor)) = pending.as_mut() {
+                            if *pe == start && *pcolor == color {
+                                *pe = end;
+                                return;
+                            }
+                        }
+                        flush_run(runs, pending);
+                        *pending = Some((start, end, color));
+                    };
                     for &(raw_start, raw_end, token_type) in tokens {
                         let start = raw_start.min(code_len);
                         let end = raw_end.min(code_len);
@@ -1174,42 +1320,20 @@ impl<'a> LayoutEngine<'a> {
                             continue;
                         }
                         if start > cursor {
-                            runs.push(RichTextRun {
-                                text: code[cursor..start].to_string(),
-                                family: family.clone(),
-                                size: font_size,
-                                weight: 400,
-                                color: default_fg,
-                                line_height,
-                                ..Default::default()
-                            });
+                            push_span(&mut runs, &mut pending, cursor, start, default_fg);
                         }
-                        runs.push(RichTextRun {
-                            text: code[start..end].to_string(),
-                            family: family.clone(),
-                            size: font_size,
-                            weight: 400,
-                            color: cb.syntax_colors.color_for(token_type, default_fg),
-                            line_height,
-                            ..Default::default()
-                        });
+                        let color = syntax_colors.color_for(token_type, default_fg);
+                        push_span(&mut runs, &mut pending, start, end, color);
                         cursor = end;
                     }
                     if cursor < code_len {
-                        runs.push(RichTextRun {
-                            text: code[cursor..].to_string(),
-                            family: family.clone(),
-                            size: font_size,
-                            weight: 400,
-                            color: default_fg,
-                            line_height,
-                            ..Default::default()
-                        });
+                        push_span(&mut runs, &mut pending, cursor, code_len, default_fg);
                     }
+                    flush_run(&mut runs, &mut pending);
                 } else {
                     runs.push(RichTextRun {
                         text: code.clone(),
-                        family: family.clone(),
+                        family: family.to_string(),
                         size: font_size,
                         weight: 400,
                         color: default_fg,
@@ -1248,38 +1372,65 @@ impl<'a> LayoutEngine<'a> {
 
                 let header_text_color = (default_fg & 0x00FF_FFFF) | 0x9900_0000;
                 let divider_color = (default_fg & 0x00FF_FFFF) | 0x3300_0000;
+                let header_divider_y = if header_h > 0.0 {
+                    header_h + inset * 0.5
+                } else {
+                    0.0
+                };
+                let header_label_h = if header_h > 0.0 {
+                    (header_h - inset).max(12.0)
+                } else {
+                    0.0
+                };
+                let header_label_y = if header_h > 0.0 {
+                    ((header_divider_y - header_label_h) * 0.5).max(0.0)
+                } else {
+                    0.0
+                };
+                let header_paragraph = (header_h > 0.0 && !display_language.is_empty()).then(|| {
+                    RichParagraph {
+                        runs: vec![RichTextRun {
+                            text: display_language.clone(),
+                            size: header_font_size,
+                            weight: 500,
+                            color: header_text_color,
+                            line_height: header_label_h,
+                            ..Default::default()
+                        }],
+                        text_align: RichTextAlign::Left,
+                        max_lines: 1,
+                    }
+                });
 
-                self.doc
-                    .items
-                    .push(LaidOutItem::CodeBlock(LaidOutCodeBlock {
-                        x,
-                        y,
-                        width: box_w,
-                        height: box_h,
-                        content_width: content_w,
-                        content_height: code_h.max(line_height),
-                        inset,
-                        header_height: header_h,
-                        header_font_size,
-                        language,
-                        display_language,
-                        code,
-                        paragraph,
-                        bg_color,
-                        border_color,
-                        border_width,
-                        border_radius: if cb.border_radius > 0.0 {
-                            cb.border_radius
-                        } else {
-                            8.0
-                        },
-                        header_text_color,
-                        divider_color,
-                    }));
+                self.push_item(LaidOutItem::CodeBlock(LaidOutCodeBlock {
+                    x,
+                    y,
+                    width: box_w,
+                    height: box_h,
+                    content_width: content_w,
+                    content_height: code_h.max(line_height),
+                    inset,
+                    header_height: header_h,
+                    header_font_size,
+                    header_divider_y,
+                    header_label_y,
+                    header_label_h,
+                    header_paragraph,
+                    language,
+                    display_language,
+                    code,
+                    paragraph,
+                    bg_color,
+                    border_color,
+                    border_width,
+                    border_radius,
+                    header_text_color,
+                    divider_color,
+                }));
 
                 y += box_h;
                 if keep_bottom_margin {
-                    y += cb.margin_bottom.max(0.0);
+                    y += margin_bottom.max(0.0);
                 }
                 (box_w, y)
             }
@@ -1366,7 +1517,7 @@ impl<'a> LayoutEngine<'a> {
                             .map(text_align_of)
                             .unwrap_or(RichTextAlign::Left);
                         let ctx = InlineCtx {
-                            family: normalize_font_family(
+                            family: normalize_font_family_str(
                                 if is_header && !tb.header_font_family.is_empty() {
                                     &tb.header_font_family
                                 } else {
@@ -1508,7 +1659,7 @@ impl<'a> LayoutEngine<'a> {
                 }
 
                 let table_h = (cur_y - y).max(0.0);
-                self.doc.items.push(LaidOutItem::Table(LaidOutTable {
+                self.push_item(LaidOutItem::Table(LaidOutTable {
                     x,
                     y,
                     width: box_w,
@@ -1534,7 +1685,7 @@ impl<'a> LayoutEngine<'a> {
                 }
                 let h = hr.height.max(1.0);
                 let w = avail_width.unwrap_or(200.0);
-                self.doc.items.push(LaidOutItem::Rect {
+                self.push_item(LaidOutItem::Rect {
                     x,
                     y,
                     width: w,
@@ -1578,13 +1729,27 @@ impl<'a> LayoutEngine<'a> {
                         alt_text: alt_text.clone(),
                     });
                 }
-                self.doc.items.push(LaidOutItem::Image {
+                let is_remote = url.starts_with("http://") || url.starts_with("https://");
+                let shared_uri = is_remote.then(|| SharedUri::from(url.clone()));
+                let alt_paragraph = (!is_remote && !alt_text.is_empty()).then(|| RichParagraph {
+                    runs: vec![RichTextRun {
+                        text: alt_text.clone(),
+                        size: 13.0,
+                        color: 0xFF64_748B,
+                        ..Default::default()
+                    }],
+                    text_align: RichTextAlign::Center,
+                    max_lines: 2,
+                });
+                self.push_item(LaidOutItem::Image {
                     x,
                     y,
                     width: w,
                     height: h,
                     url,
                     alt_text,
+                    shared_uri,
+                    alt_paragraph,
                     border_radius: im.border_radius,
                 });
                 y += h;
@@ -1605,22 +1770,6 @@ impl<'a> LayoutEngine<'a> {
                 (w, y + h)
             }
         }
-    }
-
-    fn doc_bottom_after(&self, from_idx: usize) -> f32 {
-        let mut max_y = 0.0f32;
-        for item in self.doc.items.iter().skip(from_idx + 1) {
-            let bottom = match item {
-                LaidOutItem::Paragraph(p) => p.y + p.height,
-                LaidOutItem::Bullet { y, line_height, .. } => y + line_height,
-                LaidOutItem::Rect { y, height, .. } => y + height,
-                LaidOutItem::CodeBlock(c) => c.y + c.height,
-                LaidOutItem::Table(t) => t.y + t.height,
-                LaidOutItem::Image { y, height, .. } => y + height,
-            };
-            max_y = max_y.max(bottom);
-        }
-        max_y
     }
 
     fn run(mut self, max_width: Option<f32>) -> LaidOutDocument {
@@ -1680,6 +1829,7 @@ pub fn layout_document(snapshot: &MarkdownSnapshot, max_width: Option<f32>) -> L
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::normalize_font_family;
 
     fn sample_snapshot() -> MarkdownSnapshot {
         serde_json::from_value(serde_json::json!({

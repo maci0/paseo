@@ -270,6 +270,7 @@ export class SqliteTimelineBackend implements AgentTimelineBackend {
 
   private searchIndexWritable = true;
   private readonly searchPageWindows: SearchPageWindow[] = [];
+  private readonly activeTextHints = new Map<number, TextCompactHint>();
 
   private rememberSearchPageWindow(window: SearchPageWindow): void {
     this.searchPageWindows.push(window);
@@ -278,11 +279,13 @@ export class SqliteTimelineBackend implements AgentTimelineBackend {
 
   create(scope: TimelineScope, seed: TimelineSeed): TimelineHead {
     this.searchPageWindows.length = 0;
+    this.activeTextHints.clear();
     return this.database.write((sql) => describe(createScope(sql, scope, seed)));
   }
 
   delete(scope: TimelineScope): void {
     this.searchPageWindows.length = 0;
+    this.activeTextHints.clear();
     this.database.write((sql) => {
       if (scope.subagentId === undefined) {
         sql.run("DELETE FROM timeline_scopes WHERE agent_id = ?", scope.agentId);
@@ -307,12 +310,14 @@ export class SqliteTimelineBackend implements AgentTimelineBackend {
     return this.database.write((sql) => {
       const record = requireScope(sql, scope);
       const timestamp = new Date().toISOString();
+      const prevHint = this.activeTextHints.get(record.id);
       // Only this transaction changes source coverage and tail rows while the batch is folded.
       const state: BatchFoldState = {
         lastRange: entries.length ? lastSourceRange(sql, record.id) : undefined,
         lastRangeDirty: false,
         lastActiveText: undefined,
         pendingRow: undefined,
+        textHint: prevHint ? { ...prevHint } : undefined,
       };
       const rows = entries.map((entry) => {
         const row = buildSourceRow(entry, record.next_seq, timestamp);
@@ -323,6 +328,8 @@ export class SqliteTimelineBackend implements AgentTimelineBackend {
       });
       flushBatchFoldState(sql, record.id, state);
       saveScopeCounters(sql, record);
+      if (state.textHint) this.activeTextHints.set(record.id, state.textHint);
+      else this.activeTextHints.delete(record.id);
       // The rows are built for this call, so the caller can own them.
       return { rows, head: describe(record) };
     });
@@ -423,11 +430,13 @@ export class SqliteTimelineBackend implements AgentTimelineBackend {
       const record = requireScope(sql, scope);
       const timestamp = new Date().toISOString();
       const row = buildSourceRow(input.markerEntry, record.next_seq, timestamp);
+      const prevHint = this.activeTextHints.get(record.id);
       const state: BatchFoldState = {
         lastRange: lastSourceRange(sql, record.id),
         lastRangeDirty: false,
         lastActiveText: undefined,
         pendingRow: undefined,
+        textHint: prevHint ? { ...prevHint } : undefined,
       };
       foldSourceRow(sql, record, row, state);
       flushBatchFoldState(sql, record.id, state);
@@ -442,6 +451,8 @@ export class SqliteTimelineBackend implements AgentTimelineBackend {
         record.provider_switch,
         record.id,
       );
+      if (state.textHint) this.activeTextHints.set(record.id, state.textHint);
+      else this.activeTextHints.delete(record.id);
       return { row, head: describe(record) };
     });
   }
@@ -537,6 +548,7 @@ export class SqliteTimelineBackend implements AgentTimelineBackend {
       record.rewind = null;
       saveScopeCounters(sql, record);
       sql.run("UPDATE timeline_scopes SET rewind = NULL WHERE id = ?", record.id);
+      this.activeTextHints.delete(record.id);
       return { retirement, retiredChildIds, head: describe(record) };
     });
   }
@@ -623,6 +635,11 @@ export class SqliteTimelineBackend implements AgentTimelineBackend {
       )!;
       const row = { ...parseRow(record), turnMetrics: metrics };
       saveRow(sql, id, row);
+      const hint = this.activeTextHints.get(id);
+      if (hint && (hint.count > 1 || hint.compacted)) {
+        compactTextRow(sql, id, hint.seqStart);
+      }
+      this.activeTextHints.delete(id);
       return withText(sql, id, row);
     });
   }
@@ -966,17 +983,27 @@ function readAssistantTextBySeq(
       );
   const assistantText = new Map<number, string>();
   let currentSeq = -1;
-  let parts: string[] = [];
+  let first = "";
+  let parts: string[] | undefined;
   for (let i = 0; i < chunks.length; i++) {
     const chunk = chunks[i];
+    const parsed = JSON.parse(chunk.text_json) as string;
     if (chunk.seq_start !== currentSeq) {
-      if (currentSeq !== -1) assistantText.set(currentSeq, parts.join(""));
+      if (currentSeq !== -1) {
+        assistantText.set(currentSeq, parts ? parts.join("") : first);
+      }
       currentSeq = chunk.seq_start;
-      parts = [];
+      first = parsed;
+      parts = undefined;
+    } else if (parts === undefined) {
+      parts = [first, parsed];
+    } else {
+      parts.push(parsed);
     }
-    parts.push(JSON.parse(chunk.text_json) as string);
   }
-  if (currentSeq !== -1) assistantText.set(currentSeq, parts.join(""));
+  if (currentSeq !== -1) {
+    assistantText.set(currentSeq, parts ? parts.join("") : first);
+  }
   return assistantText;
 }
 
@@ -1048,6 +1075,15 @@ function createScope(sql: WriteSql, scope: TimelineScope, seed: TimelineSeed): S
   return record;
 }
 
+const TEXT_COMPACT_THRESHOLD = 32;
+
+interface TextCompactHint {
+  seqStart: number;
+  count: number;
+  tailFromSeq: number;
+  compacted: boolean;
+}
+
 interface BatchFoldState {
   lastRange: SourceRangeRecord | undefined;
   lastRangeDirty: boolean;
@@ -1055,6 +1091,80 @@ interface BatchFoldState {
   lastActiveText: ProjectedTimelineRow | null | undefined;
   /** Deferred `saveRow()` for the tail text row modified by adjacent chunk coalescing. */
   pendingRow: ProjectedTimelineRow | undefined;
+  textHint: TextCompactHint | undefined;
+}
+
+function compactTextRow(sql: WriteSql, scopeId: number, seqStart: number, fromSeq?: number): void {
+  const chunks =
+    fromSeq === undefined
+      ? sql.all<{ seq: number; text_json: string }>(
+          "SELECT seq, text_json FROM timeline_text WHERE scope_id = ? AND seq_start = ? ORDER BY seq",
+          scopeId,
+          seqStart,
+        )
+      : sql.all<{ seq: number; text_json: string }>(
+          "SELECT seq, text_json FROM timeline_text WHERE scope_id = ? AND seq_start = ? AND seq >= ? ORDER BY seq",
+          scopeId,
+          seqStart,
+          fromSeq,
+        );
+  if (chunks.length <= 1) return;
+  let combined = "";
+  for (let i = 0; i < chunks.length; i++) {
+    combined += JSON.parse(chunks[i]!.text_json) as string;
+  }
+  const keepSeq = chunks[0]!.seq;
+  sql.run(
+    "UPDATE timeline_text SET text_json = ? WHERE scope_id = ? AND seq_start = ? AND seq = ?",
+    JSON.stringify(combined),
+    scopeId,
+    seqStart,
+    keepSeq,
+  );
+  sql.run(
+    "DELETE FROM timeline_text WHERE scope_id = ? AND seq_start = ? AND seq > ?",
+    scopeId,
+    seqStart,
+    keepSeq,
+  );
+}
+
+function closeActiveTextHint(sql: WriteSql, scopeId: number, state: BatchFoldState): void {
+  const hint = state.textHint;
+  if (!hint) return;
+  if (hint.count > 1 || hint.compacted) {
+    compactTextRow(sql, scopeId, hint.seqStart);
+  }
+  state.textHint = undefined;
+}
+
+function recordTextChunk(
+  sql: WriteSql,
+  scopeId: number,
+  seqStart: number,
+  seq: number,
+  isNewRow: boolean,
+  state: BatchFoldState,
+): void {
+  if (isNewRow) {
+    closeActiveTextHint(sql, scopeId, state);
+    state.textHint = { seqStart, count: 1, tailFromSeq: seq, compacted: false };
+    return;
+  }
+  const hint = state.textHint;
+  if (!hint || hint.seqStart !== seqStart) {
+    closeActiveTextHint(sql, scopeId, state);
+    // Cold hint (e.g. reopened DB or continuation after a notification): compact all on close.
+    state.textHint = { seqStart, count: 2, tailFromSeq: seq, compacted: true };
+    return;
+  }
+  hint.count += 1;
+  if (hint.count >= TEXT_COMPACT_THRESHOLD) {
+    compactTextRow(sql, scopeId, seqStart, hint.tailFromSeq);
+    hint.count = 0;
+    hint.tailFromSeq = seq + 1;
+    hint.compacted = true;
+  }
 }
 
 function flushPendingRow(sql: WriteSql, scopeId: number, state: BatchFoldState): void {
@@ -1131,6 +1241,7 @@ function foldSourceRow(
   if (fold.kind === "adjacent") {
     // `lastRow` has no text, so the merged text is this chunk alone.
     insertText(sql, record.id, fold.row.seqStart, row.seq, fold.row);
+    recordTextChunk(sql, record.id, fold.row.seqStart, row.seq, false, state);
     state.lastActiveText = withoutText(fold.row);
     state.pendingRow = state.lastActiveText;
     coverSourceSeq(sql, record, row.seq, fold.row, state);
@@ -1146,6 +1257,7 @@ function foldSourceRow(
     const updated: ProjectedTimelineRow = { ...merged, seq: merged.seqEnd };
     // `continuingAssistant` has no text, so `updated` carries only the new chunk.
     insertText(sql, record.id, updated.seqStart, row.seq, updated);
+    recordTextChunk(sql, record.id, updated.seqStart, row.seq, false, state);
     saveRow(sql, record.id, updated);
     sql.run(
       `UPDATE timeline_rows SET span_start = 0 WHERE ${ACTIVE} AND span_start = 1 ` +
@@ -1158,6 +1270,7 @@ function foldSourceRow(
     coverSourceSeq(sql, record, row.seq, updated, state);
     return;
   }
+  closeActiveTextHint(sql, record.id, state);
   if (fold.row.item.type === "provider_switch") {
     record.active_segment_start_seq = fold.row.seqStart;
     sql.run(
@@ -1181,6 +1294,7 @@ function foldSourceRow(
   });
   if (isTextItemType(fold.row.item.type)) {
     insertText(sql, record.id, fold.row.seqStart, row.seq, fold.row);
+    recordTextChunk(sql, record.id, fold.row.seqStart, row.seq, true, state);
     state.lastActiveText = withoutText(fold.row);
   } else {
     state.lastActiveText = null;
@@ -1429,7 +1543,17 @@ function hydrateTextRows(
     return records.map((record) => {
       const row = parseRow(record);
       if (row.item.type !== "assistant_message" && row.item.type !== "reasoning") return row;
-      const text: string[] = [];
+      if (chunk.done || chunk.value.seq_start !== row.seqStart) {
+        row.item.text = "";
+        return row;
+      }
+      const first = JSON.parse(chunk.value.text_json) as string;
+      chunk = chunks.next();
+      if (chunk.done || chunk.value.seq_start !== row.seqStart) {
+        row.item.text = first;
+        return row;
+      }
+      const text: string[] = [first];
       while (!chunk.done && chunk.value.seq_start === row.seqStart) {
         text.push(JSON.parse(chunk.value.text_json) as string);
         chunk = chunks.next();

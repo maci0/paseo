@@ -25,6 +25,7 @@
 #include <cstring>
 #include <deque>
 #include <limits>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -209,21 +210,80 @@ boost::regex_constants::syntax_option_type boostFlagsForJs(bool caseInsensitive,
   return syntax;
 }
 
-std::optional<boost::wregex> compileJsRegex(
+std::shared_ptr<const boost::wregex> compileJsRegex(
     std::string_view pattern,
     bool caseInsensitive,
     bool dotAll) {
   if (pattern.empty()) {
-    return std::nullopt;
+    return nullptr;
   }
   try {
     std::wstring widePattern;
     std::vector<size_t> dummy;
     utf8ToWideWithUtf16Offsets(pattern, widePattern, dummy);
-    return boost::wregex(widePattern, boostFlagsForJs(caseInsensitive, dotAll));
+    return std::make_shared<boost::wregex>(
+        widePattern, boostFlagsForJs(caseInsensitive, dotAll));
   } catch (...) {
-    return std::nullopt;
+    return nullptr;
   }
+}
+
+class CompiledRegexCache {
+public:
+  std::shared_ptr<const boost::wregex> getOrCompile(
+      std::string_view pattern,
+      bool caseInsensitive,
+      bool dotAll) {
+    if (pattern.empty()) {
+      return nullptr;
+    }
+    std::string key;
+    key.reserve(pattern.size() + 2);
+    key.push_back(caseInsensitive ? '1' : '0');
+    key.push_back(dotAll ? '1' : '0');
+    key.append(pattern);
+
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      auto it = map_.find(key);
+      if (it != map_.end()) {
+        lru_.splice(lru_.end(), lru_, it->second);
+        return it->second->second;
+      }
+    }
+
+    auto compiled = compileJsRegex(pattern, caseInsensitive, dotAll);
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = map_.find(key);
+    if (it != map_.end()) {
+      lru_.splice(lru_.end(), lru_, it->second);
+      return it->second->second;
+    }
+    if (lru_.size() >= kMaxEntries) {
+      map_.erase(lru_.front().first);
+      lru_.pop_front();
+    }
+    lru_.emplace_back(std::move(key), compiled);
+    auto last = std::prev(lru_.end());
+    map_.emplace(last->first, last);
+    return compiled;
+  }
+
+private:
+  static constexpr size_t kMaxEntries = 128;
+  using Entry = std::pair<std::string, std::shared_ptr<const boost::wregex>>;
+  std::mutex mutex_;
+  std::list<Entry> lru_;
+  std::unordered_map<std::string, std::list<Entry>::iterator> map_;
+};
+
+std::shared_ptr<const boost::wregex> compileJsRegexCached(
+    std::string_view pattern,
+    bool caseInsensitive,
+    bool dotAll) {
+  static CompiledRegexCache cache;
+  return cache.getOrCompile(pattern, caseInsensitive, dotAll);
 }
 
 struct HighlightedCodeEntry {
@@ -287,7 +347,7 @@ void collectCodeHighlights(const Markdown::MarkdownASTNode& node, HighlightMap& 
 
 folly::dynamic astToDynamic(
     const Markdown::MarkdownASTNode& node,
-    const std::vector<std::optional<boost::wregex>>& linkVariants,
+    const std::vector<std::shared_ptr<const boost::wregex>>& linkVariants,
     const HighlightMap* prehighlighted) {
   folly::dynamic obj = folly::dynamic::object("type", nodeTypeName(node.type));
 
@@ -687,17 +747,17 @@ std::shared_ptr<const std::string> buildSnapshotJson(
 
   if (ast && (textActive || codeActive)) {
     auto textRegex = textActive
-                         ? compileJsRegex(
+                         ? compileJsRegexCached(
                                props.linkRecognition.text.pattern,
                                props.linkRecognition.text.caseInsensitive,
                                props.linkRecognition.text.dotAll)
-                         : std::nullopt;
+                         : nullptr;
     auto codeRegex = codeActive
-                         ? compileJsRegex(
+                         ? compileJsRegexCached(
                                props.linkRecognition.inlineCode.pattern,
                                props.linkRecognition.inlineCode.caseInsensitive,
                                props.linkRecognition.inlineCode.dotAll)
-                         : std::nullopt;
+                         : nullptr;
     if (textRegex || codeRegex) {
       Markdown::TextLinkMatchers matchers;
       if (textRegex) {
@@ -763,10 +823,10 @@ std::shared_ptr<const std::string> buildSnapshotJson(
     }
   }
 
-  std::vector<std::optional<boost::wregex>> variantRegexes;
+  std::vector<std::shared_ptr<const boost::wregex>> variantRegexes;
   variantRegexes.reserve(props.markdownStyle.linkVariants.size());
   for (const auto& entry : props.markdownStyle.linkVariants) {
-    variantRegexes.push_back(compileJsRegex(entry.pattern, false, false));
+    variantRegexes.push_back(compileJsRegexCached(entry.pattern, false, false));
   }
 
   folly::dynamic snapshot = folly::dynamic::object();
@@ -850,7 +910,7 @@ extern "C" int rn_gpui_markdown_bench_stages(
   auto t2 = clock::now();
 
   folly::dynamic styleDyn = folly::parseJson(style_json);
-  std::vector<std::optional<boost::wregex>> noVariants;
+  std::vector<std::shared_ptr<const boost::wregex>> noVariants;
   folly::dynamic snapshot = folly::dynamic::object();
   snapshot["ast"] = ast ? astToDynamic(*ast, noVariants, &highlights)
                         : folly::dynamic::object("type", "Document");

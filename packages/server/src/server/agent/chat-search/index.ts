@@ -74,7 +74,30 @@ function searchableBlocks(text: string): string[] {
   return blocks;
 }
 
-function compileSearchQuery(trimmedQuery: string) {
+interface CompiledSearchQuery {
+  readonly terms: readonly string[];
+  readonly asciiNeedle: string | null;
+  readonly source: string;
+  pattern: RegExp | null;
+}
+
+const COMPILED_QUERY_CACHE_MAX = 64;
+const compiledQueryCache = new Map<string, CompiledSearchQuery>();
+
+function getQueryPattern(compiled: CompiledSearchQuery): RegExp {
+  if (compiled.pattern === null) {
+    compiled.pattern = new RegExp(compiled.source, "giu");
+  }
+  return compiled.pattern;
+}
+
+function compileSearchQuery(trimmedQuery: string): CompiledSearchQuery {
+  const cached = compiledQueryCache.get(trimmedQuery);
+  if (cached !== undefined) {
+    compiledQueryCache.delete(trimmedQuery);
+    compiledQueryCache.set(trimmedQuery, cached);
+    return cached;
+  }
   const rawTerms = trimmedQuery.split(WHITESPACE_RE);
   const escaped: string[] = [];
   const terms: string[] = [];
@@ -83,9 +106,20 @@ function compileSearchQuery(trimmedQuery: string) {
     escaped.push(term.replace(REGEX_META_RE, "\\$&"));
     terms.push(term.toLowerCase());
   }
-  const pattern = new RegExp(escaped.join("\\s+"), "giu");
+  const source = escaped.join("\\s+");
   const asciiNeedle = terms.length === 1 && !NON_ASCII_RE.test(terms[0]!) ? terms[0]! : null;
-  return { pattern, terms, asciiNeedle };
+  const compiled: CompiledSearchQuery = {
+    terms,
+    asciiNeedle,
+    source,
+    pattern: asciiNeedle === null ? new RegExp(source, "giu") : null,
+  };
+  if (compiledQueryCache.size >= COMPILED_QUERY_CACHE_MAX) {
+    const oldest = compiledQueryCache.keys().next().value;
+    if (oldest !== undefined) compiledQueryCache.delete(oldest);
+  }
+  compiledQueryCache.set(trimmedQuery, compiled);
+  return compiled;
 }
 
 // A match needs every query term in one rendered block. Most messages contain
@@ -104,7 +138,8 @@ function mayContainQuery(raw: string, terms: readonly string[]): boolean {
   return true;
 }
 
-function countMatches(text: string, pattern: RegExp, asciiNeedle: string | null = null): number {
+function countMatches(text: string, compiled: CompiledSearchQuery): number {
+  const { asciiNeedle } = compiled;
   if (asciiNeedle !== null && !NON_ASCII_RE.test(text)) {
     const folded = text.toLowerCase();
     const step = asciiNeedle.length;
@@ -116,6 +151,7 @@ function countMatches(text: string, pattern: RegExp, asciiNeedle: string | null 
     }
     return count;
   }
+  const pattern = getQueryPattern(compiled);
   let count = 0;
   pattern.lastIndex = 0;
   while (pattern.exec(text) !== null) {
@@ -124,23 +160,18 @@ function countMatches(text: string, pattern: RegExp, asciiNeedle: string | null 
   return count;
 }
 
-function countMessageMatches(
-  raw: string,
-  type: string,
-  pattern: RegExp,
-  asciiNeedle: string | null,
-): number {
+function countMessageMatches(raw: string, type: string, compiled: CompiledSearchQuery): number {
   // Single-line letters, digits, and spaces cannot introduce markup, and
   // stripping an indented code block's leading spaces cannot change a trimmed query.
   if (type === "assistant_message" && NON_PLAIN_TEXT_RE.test(raw)) {
     const blocks = searchableBlocks(raw);
     let count = 0;
     for (let i = 0; i < blocks.length; i++) {
-      count += countMatches(blocks[i]!, pattern, asciiNeedle);
+      count += countMatches(blocks[i]!, compiled);
     }
     return count;
   }
-  return countMatches(raw, pattern, asciiNeedle);
+  return countMatches(raw, compiled);
 }
 
 export async function searchTimeline(input: SearchInput) {
@@ -148,7 +179,8 @@ export async function searchTimeline(input: SearchInput) {
   const locations: SearchLocation[] = [];
   const trimmedQuery = query.trim();
   if (!trimmedQuery) return { locations, nextCursor: null };
-  const { pattern, terms, asciiNeedle } = compileSearchQuery(trimmedQuery);
+  const compiled = compileSearchQuery(trimmedQuery);
+  const { terms } = compiled;
   let lastYield = performance.now();
   let inspected = 0;
   const batches =
@@ -170,7 +202,7 @@ export async function searchTimeline(input: SearchInput) {
         lastYield = performance.now();
       }
       if (!candidate) continue;
-      const count = countMessageMatches(raw, item.type, pattern, asciiNeedle);
+      const count = countMessageMatches(raw, item.type, compiled);
       if (!count) continue;
       if (locations.length === pageSize) {
         return { locations, nextCursor: locations[pageSize - 1]!.seq };

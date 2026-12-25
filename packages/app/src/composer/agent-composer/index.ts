@@ -144,8 +144,30 @@ export function createAgentComposer(
   }
 
   function watchStores() {
+    const initialSession = useSessionStore.getState().sessions[serverId];
+    let prevAgent =
+      initialSession?.agents.get(agentId) ?? initialSession?.agentDetails.get(agentId) ?? null;
+    let prevClient = initialSession?.client ?? null;
+    let prevProvidersSnapshot = initialSession?.serverInfo?.features?.providersSnapshot === true;
     const stops = [
-      useSessionStore.subscribe(() => {
+      useSessionStore.subscribe((state, previous) => {
+        if (state.sessions === previous.sessions) return;
+        const session = state.sessions[serverId];
+        if (session === previous.sessions[serverId]) return;
+        const nextAgent =
+          session?.agents.get(agentId) ?? session?.agentDetails.get(agentId) ?? null;
+        const nextClient = session?.client ?? null;
+        const nextProvidersSnapshot = session?.serverInfo?.features?.providersSnapshot === true;
+        if (
+          nextAgent === prevAgent &&
+          nextClient === prevClient &&
+          nextProvidersSnapshot === prevProvidersSnapshot
+        ) {
+          return;
+        }
+        prevAgent = nextAgent;
+        prevClient = nextClient;
+        prevProvidersSnapshot = nextProvidersSnapshot;
         observeCatalog();
         notify();
       }),
@@ -363,7 +385,13 @@ function sameCatalog(left: Catalog, right: Catalog): boolean {
   );
 }
 
-const composers = new Map<string, ManagedAgentComposer>();
+interface ComposerEntry {
+  serverId: string;
+  agentId: string;
+  composer: ManagedAgentComposer;
+}
+
+const composers = new Map<string, ComposerEntry>();
 let stopReleasing: (() => void) | null = null;
 
 /**
@@ -373,22 +401,51 @@ let stopReleasing: (() => void) | null = null;
  * session changes and when the last holder lets go.
  */
 export function agentComposer(serverId: string, agentId: string): AgentComposer {
-  stopReleasing ??= useSessionStore.subscribe(releaseReleasableComposers);
+  stopReleasing ??= useSessionStore.subscribe(releaseReleasableComposersOnSessionChange);
   const key = `${serverId}:${agentId}`;
-  let composer = composers.get(key);
-  if (!composer) {
-    composer = createAgentComposer(serverId, agentId, {
+  let entry = composers.get(key);
+  if (!entry) {
+    const composer = createAgentComposer(serverId, agentId, {
       queryClient: singletonQueryClient,
       onUnheld: releaseReleasableComposers,
       reveal: () => navigateToAgent({ serverId, agentId, asTab: true }),
     });
-    composers.set(key, composer);
+    entry = { serverId, agentId, composer };
+    composers.set(key, entry);
   }
-  return composer;
+  return entry.composer;
+}
+
+type SessionState = ReturnType<typeof useSessionStore.getState>["sessions"][string];
+
+function readSessionAgent(session: SessionState, agentId: string): Agent | null {
+  return session?.agents.get(agentId) ?? session?.agentDetails.get(agentId) ?? null;
+}
+
+function releaseReleasableComposersOnSessionChange(
+  state: ReturnType<typeof useSessionStore.getState>,
+  previous: ReturnType<typeof useSessionStore.getState>,
+) {
+  if (composers.size === 0 || state.sessions === previous.sessions) return;
+  for (const [key, entry] of composers) {
+    const session = state.sessions[entry.serverId];
+    const prevSession = previous.sessions[entry.serverId];
+    if (session === prevSession) continue;
+    if (
+      session?.agents === prevSession?.agents &&
+      session?.agentDetails === prevSession?.agentDetails
+    ) {
+      continue;
+    }
+    if (readSessionAgent(session, entry.agentId) === readSessionAgent(prevSession, entry.agentId)) {
+      continue;
+    }
+    if (entry.composer.isReleasable()) composers.delete(key);
+  }
 }
 
 function releaseReleasableComposers() {
-  for (const [key, composer] of composers) {
-    if (composer.isReleasable()) composers.delete(key);
+  for (const [key, entry] of composers) {
+    if (entry.composer.isReleasable()) composers.delete(key);
   }
 }

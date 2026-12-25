@@ -15,7 +15,7 @@ import { lineNumberGutterWidth } from "@/components/code-insets";
 import { buildUnifiedDiffLines } from "@/utils/diff-layout";
 import { compactHighlightTokens, formatDiffContentText } from "@/utils/diff-rendering";
 import { DocumentFileHeader } from "./document-file-header";
-import { horizontalOffsetForPath, retainHorizontalOffsetsForPaths } from "./horizontal-offsets";
+import { retainHorizontalOffsetMapForPaths } from "./horizontal-offsets";
 import type { DiffPalette, DiffSurfaceProps } from "./types";
 
 // GPUI has no Skia canvas, so this surface lays each diff line out with plain React Native
@@ -31,19 +31,54 @@ interface CodeStyle {
   lineHeight: number;
 }
 
-interface LineCell {
-  type: LineType;
-  content: string;
-  lineNumber: number | null;
-  tokens?: ParsedDiffFile["hunks"][number]["lines"][number]["tokens"];
+interface CompactToken {
+  text: string;
+  style: string | null;
 }
 
+interface LineCell {
+  type: LineType;
+  lineNumber: number | null;
+  tokens: readonly CompactToken[];
+  displayText: string;
+}
+
+interface BodyStyles {
+  bodyStyle: ViewStyle;
+  statusTextStyle: TextStyle;
+  rowStyles: Record<LineType, ViewStyle>;
+  headerTextStyle: TextStyle;
+  bodyTextStyle: TextStyle;
+  gutterStyles: Record<Exclude<LineType, "header">, TextStyle>;
+  defaultTokenStyle: TextStyle;
+  syntaxStyles: Map<string, TextStyle>;
+}
+
+const EMPTY_TOKENS: readonly CompactToken[] = Object.freeze([]);
+const EMPTY_STYLE: ViewStyle = {};
 const MONOSPACE = "monospace";
 const CODE_PADDING = 8;
 
 export function DiffSurface(props: DiffSurfaceProps) {
-  const { displayPreferences, palette, scrollStateRef } = props;
+  const {
+    files,
+    mode,
+    displayPreferences,
+    palette,
+    collapsedFilePaths,
+    onToggleFile,
+    selectedPath,
+    onSelectPath,
+    scrollStateRef,
+    contentInsetBottom,
+  } = props;
   const scrollRef = useRef<ScrollView>(null);
+  const horizontalOffsetsRef = useRef<Map<string, number> | null>(null);
+  if (horizontalOffsetsRef.current === null) {
+    horizontalOffsetsRef.current = new Map(
+      Object.entries(scrollStateRef?.current.horizontalOffsets ?? {}),
+    );
+  }
   const pendingScrollRestoreRef = useRef<number | null>(
     scrollStateRef && scrollStateRef.current.verticalOffset > 0
       ? scrollStateRef.current.verticalOffset
@@ -58,16 +93,19 @@ export function DiffSurface(props: DiffSurfaceProps) {
     [displayPreferences.monoFontFamily, displayPreferences.codeFontSize],
   );
   const contentStyle = useMemo<ViewStyle>(
-    () => ({ paddingBottom: props.contentInsetBottom ?? 0 }),
-    [props.contentInsetBottom],
+    () => ({ paddingBottom: contentInsetBottom ?? 0 }),
+    [contentInsetBottom],
   );
   useLayoutEffect(() => {
-    if (!scrollStateRef) return;
-    scrollStateRef.current.horizontalOffsets = retainHorizontalOffsetsForPaths(
-      scrollStateRef.current.horizontalOffsets,
-      props.files.map((file) => file.path),
+    const retained = retainHorizontalOffsetMapForPaths(
+      horizontalOffsetsRef.current!,
+      files.map((file) => file.path),
     );
-  }, [props.files, scrollStateRef]);
+    horizontalOffsetsRef.current = retained;
+    if (scrollStateRef) {
+      scrollStateRef.current.horizontalOffsets = Object.fromEntries(retained);
+    }
+  }, [files, scrollStateRef]);
   const handleScroll = useCallback(
     (event: NativeSyntheticEvent<NativeScrollEvent>) => {
       if (scrollStateRef) {
@@ -78,11 +116,14 @@ export function DiffSurface(props: DiffSurfaceProps) {
   );
   const handleHorizontalScroll = useCallback(
     (path: string, offset: number) => {
+      horizontalOffsetsRef.current!.set(path, offset);
       if (!scrollStateRef) return;
-      scrollStateRef.current.horizontalOffsets = {
-        ...scrollStateRef.current.horizontalOffsets,
-        [path]: offset,
-      };
+      Object.defineProperty(scrollStateRef.current.horizontalOffsets, path, {
+        configurable: true,
+        enumerable: true,
+        value: offset,
+        writable: true,
+      });
     },
     [scrollStateRef],
   );
@@ -93,6 +134,7 @@ export function DiffSurface(props: DiffSurfaceProps) {
       scrollRef.current?.scrollTo({ y: pendingRestore, animated: false });
     }
   }, []);
+  const horizontalOffsets = horizontalOffsetsRef.current;
   return (
     <ScrollView
       ref={scrollRef}
@@ -103,17 +145,20 @@ export function DiffSurface(props: DiffSurfaceProps) {
       onContentSizeChange={handleContentSizeChange}
       scrollEventThrottle={16}
     >
-      {props.files.map((file, fileIndex) => (
+      {files.map((file, fileIndex) => (
         <FileSection
           key={file.path}
           file={file}
           fileIndex={fileIndex}
-          surface={props}
+          isCollapsed={collapsedFilePaths.has(file.path)}
+          isSelected={selectedPath === file.path}
+          mode={mode}
+          wrapLines={displayPreferences.wrapLines}
+          palette={palette}
           code={code}
-          initialHorizontalOffset={horizontalOffsetForPath(
-            scrollStateRef?.current.horizontalOffsets ?? {},
-            file.path,
-          )}
+          initialHorizontalOffset={horizontalOffsets.get(file.path) ?? 0}
+          onToggleFile={onToggleFile}
+          onSelectPath={onSelectPath}
           onHorizontalScroll={handleHorizontalScroll}
         />
       ))}
@@ -124,21 +169,32 @@ export function DiffSurface(props: DiffSurfaceProps) {
 interface FileSectionProps {
   file: ParsedDiffFile;
   fileIndex: number;
-  surface: DiffSurfaceProps;
+  isCollapsed: boolean;
+  isSelected: boolean;
+  mode: DiffSurfaceProps["mode"];
+  wrapLines: boolean;
+  palette: DiffPalette;
   code: CodeStyle;
   initialHorizontalOffset: number;
+  onToggleFile: (path: string) => void;
+  onSelectPath: (path: string) => void;
   onHorizontalScroll: (path: string, offset: number) => void;
 }
 
-function FileSection({
+const FileSection = memo(function FileSection({
   file,
   fileIndex,
-  surface,
+  isCollapsed,
+  isSelected,
+  mode,
+  wrapLines,
+  palette,
   code,
   initialHorizontalOffset,
+  onToggleFile,
+  onSelectPath,
   onHorizontalScroll,
 }: FileSectionProps) {
-  const isCollapsed = surface.collapsedFilePaths.has(file.path);
   const section = useMemo(
     () => ({ file, fileIndex, path: file.path, isCollapsed }),
     [file, fileIndex, isCollapsed],
@@ -147,23 +203,63 @@ function FileSection({
     <View>
       <DocumentFileHeader
         file={section}
-        selectedPath={surface.selectedPath}
-        mode={surface.mode}
-        onToggleFile={surface.onToggleFile}
-        onSelectPath={surface.onSelectPath}
+        selectedPath={isSelected ? file.path : null}
+        mode={mode}
+        onToggleFile={onToggleFile}
+        onSelectPath={onSelectPath}
       />
       {isCollapsed ? null : (
         <FileBody
           file={file}
           fileIndex={fileIndex}
-          wrapLines={surface.displayPreferences.wrapLines}
-          palette={surface.palette}
+          wrapLines={wrapLines}
+          palette={palette}
           code={code}
           initialHorizontalOffset={initialHorizontalOffset}
           onHorizontalScroll={onHorizontalScroll}
         />
       )}
     </View>
+  );
+}, fileSectionPropsEqual);
+
+function fileSectionPropsEqual(previous: FileSectionProps, next: FileSectionProps): boolean {
+  if (!fileSectionIdentityMatches(previous, next)) return false;
+  return sameDiffMode(previous.mode, next.mode);
+}
+
+function fileSectionIdentityMatches(previous: FileSectionProps, next: FileSectionProps): boolean {
+  return (
+    previous.file === next.file &&
+    previous.fileIndex === next.fileIndex &&
+    previous.isCollapsed === next.isCollapsed &&
+    previous.isSelected === next.isSelected &&
+    previous.wrapLines === next.wrapLines &&
+    previous.palette === next.palette &&
+    previous.code === next.code &&
+    previous.initialHorizontalOffset === next.initialHorizontalOffset &&
+    previous.onToggleFile === next.onToggleFile &&
+    previous.onSelectPath === next.onSelectPath &&
+    previous.onHorizontalScroll === next.onHorizontalScroll
+  );
+}
+
+function sameDiffMode(previous: DiffSurfaceProps["mode"], next: DiffSurfaceProps["mode"]): boolean {
+  if (previous.kind !== next.kind) return false;
+  if (previous.kind === "commit" || next.kind === "commit") return true;
+  return (
+    previous.onFilePress === next.onFilePress &&
+    previous.workspaceFileDragScope === next.workspaceFileDragScope &&
+    previous.onOpenFile === next.onOpenFile &&
+    previous.onOpenToSide === next.onOpenToSide &&
+    previous.onAddToChat === next.onAddToChat &&
+    previous.onCopyPath === next.onCopyPath &&
+    previous.onCopyRelativePath === next.onCopyRelativePath &&
+    previous.onReveal === next.onReveal &&
+    previous.revealTargetName === next.revealTargetName &&
+    previous.onDownload === next.onDownload &&
+    previous.onDuplicate === next.onDuplicate &&
+    previous.onRevert === next.onRevert
   );
 }
 
@@ -187,10 +283,6 @@ const FileBody = memo(function FileBody({
   onHorizontalScroll,
 }: FileBodyProps) {
   const { t } = useTranslation();
-  const bodyStyle = useMemo<ViewStyle>(
-    () => ({ borderTopWidth: StyleSheet.hairlineWidth, borderColor: palette.border }),
-    [palette.border],
-  );
   const rows = useMemo(
     () => (file.status === "binary" || file.status === "too_large" ? [] : bodyRows(file)),
     [file],
@@ -199,6 +291,33 @@ const FileBody = memo(function FileBody({
     () => lineNumberGutterWidth(maxLineNumber(file), code.fontSize),
     [file, code.fontSize],
   );
+  const bodyStyles = useMemo<BodyStyles>(() => {
+    const headerTextStyle: TextStyle = { ...code, color: palette.foregroundMuted };
+    const bodyTextStyle: TextStyle = { ...code, color: palette.foreground };
+    const syntaxStyles = new Map<string, TextStyle>();
+    for (const [tokenStyle, color] of Object.entries(palette.syntax)) {
+      syntaxStyles.set(tokenStyle, { color });
+    }
+    return {
+      bodyStyle: { borderTopWidth: StyleSheet.hairlineWidth, borderColor: palette.border },
+      statusTextStyle: { color: palette.foregroundMuted, fontFamily: code.fontFamily },
+      rowStyles: {
+        add: { backgroundColor: palette.additionBackground },
+        remove: { backgroundColor: palette.deletionBackground },
+        context: EMPTY_STYLE,
+        header: EMPTY_STYLE,
+      },
+      headerTextStyle,
+      bodyTextStyle,
+      gutterStyles: {
+        add: { width: gutterWidth, color: palette.addition },
+        remove: { width: gutterWidth, color: palette.deletion },
+        context: { width: gutterWidth, color: palette.foregroundMuted },
+      },
+      defaultTokenStyle: { color: palette.foreground },
+      syntaxStyles,
+    };
+  }, [palette, code, gutterWidth]);
 
   if (file.status === "binary" || file.status === "too_large") {
     const label =
@@ -206,30 +325,21 @@ const FileBody = memo(function FileBody({
         ? t("workspace.git.diff.binaryFile")
         : t("workspace.git.diff.tooLarge");
     return (
-      <View style={[bodyStyle, styles.status]} testID="diff-status">
-        <ColoredText color={palette.foregroundMuted} fontFamily={code.fontFamily}>
-          {label}
-        </ColoredText>
+      <View style={[bodyStyles.bodyStyle, styles.status]} testID="diff-status">
+        <Text style={bodyStyles.statusTextStyle}>{label}</Text>
       </View>
     );
   }
 
   const lines = rows.map((row) => (
-    <LineRow
-      key={row.key}
-      cell={row.cell}
-      palette={palette}
-      code={code}
-      gutterWidth={gutterWidth}
-      wrapLines={wrapLines}
-    />
+    <LineRow key={row.key} cell={row.cell} bodyStyles={bodyStyles} wrapLines={wrapLines} />
   ));
-  if (wrapLines) return <View style={bodyStyle}>{lines}</View>;
+  if (wrapLines) return <View style={bodyStyles.bodyStyle}>{lines}</View>;
   return (
     <UnwrappedFileScroll
       fileIndex={fileIndex}
       path={file.path}
-      bodyStyle={bodyStyle}
+      bodyStyle={bodyStyles.bodyStyle}
       initialOffset={initialHorizontalOffset}
       onScrollOffset={onHorizontalScroll}
     >
@@ -285,15 +395,20 @@ function UnwrappedFileScroll({
 }
 
 function bodyRows(file: ParsedDiffFile): Array<{ key: string; cell: LineCell }> {
-  return buildUnifiedDiffLines(file).map((entry) => ({
-    key: entry.key,
-    cell: {
-      type: entry.line.type,
-      content: entry.line.content,
-      lineNumber: entry.lineNumber,
-      tokens: entry.line.tokens,
-    },
-  }));
+  return buildUnifiedDiffLines(file).map((entry) => {
+    const isHeader = entry.line.type === "header";
+    const tokens =
+      isHeader || !entry.line.tokens ? EMPTY_TOKENS : compactHighlightTokens(entry.line.tokens);
+    return {
+      key: entry.key,
+      cell: {
+        type: entry.line.type,
+        lineNumber: entry.lineNumber,
+        tokens,
+        displayText: tokens.length > 0 ? "" : formatDiffContentText(entry.line.content),
+      },
+    };
+  });
 }
 
 function maxLineNumber(file: ParsedDiffFile): number {
@@ -303,96 +418,50 @@ function maxLineNumber(file: ParsedDiffFile): number {
   );
 }
 
-interface CellProps {
-  palette: DiffPalette;
-  code: CodeStyle;
-  gutterWidth: number;
+interface LineRowProps {
+  cell: LineCell;
+  bodyStyles: BodyStyles;
   wrapLines: boolean;
 }
 
-function LineRow({ cell, ...rest }: CellProps & { cell: LineCell }) {
-  return (
-    <View testID={`diff-line-${cell.type}`} style={rowStyle(cell.type, rest.palette)}>
-      <LineCellContent cell={cell} {...rest} />
-    </View>
-  );
-}
-
-function LineCellContent({
-  cell,
-  palette,
-  code,
-  gutterWidth,
-  wrapLines,
-}: CellProps & { cell: LineCell }) {
+const LineRow = memo(function LineRow({ cell, bodyStyles, wrapLines }: LineRowProps) {
   const isHeader = cell.type === "header";
-  const textStyle = useMemo<TextStyle>(
-    () => ({
-      ...code,
-      color: isHeader ? palette.foregroundMuted : palette.foreground,
-    }),
-    [code, isHeader, palette.foreground, palette.foregroundMuted],
-  );
-  const tokens = isHeader || !cell.tokens ? [] : compactHighlightTokens(cell.tokens);
+  const textStyle = isHeader ? bodyStyles.headerTextStyle : bodyStyles.bodyTextStyle;
   return (
-    <View style={styles.cell}>
-      {isHeader ? null : (
+    <View testID={`diff-line-${cell.type}`} style={bodyStyles.rowStyles[cell.type]}>
+      <View style={styles.cell}>
+        {cell.type === "header" ? null : (
+          <Text
+            numberOfLines={1}
+            style={[textStyle, styles.gutter, bodyStyles.gutterStyles[cell.type]]}
+          >
+            {cell.lineNumber == null ? " " : cell.lineNumber}
+          </Text>
+        )}
         <Text
-          numberOfLines={1}
-          style={[
-            textStyle,
-            styles.gutter,
-            { width: gutterWidth, color: lineNumberColor(cell.type, palette) },
-          ]}
+          numberOfLines={wrapLines ? undefined : 1}
+          style={[styles.code, textStyle, isHeader ? undefined : styles.codeInset]}
         >
-          {cell.lineNumber == null ? " " : cell.lineNumber}
+          {cell.tokens.length > 0
+            ? cell.tokens.map((token, index) => (
+                <Text
+                  // Tokens carry no identity beyond their position in the line.
+                  // eslint-disable-next-line react/no-array-index-key
+                  key={index}
+                  style={
+                    (token.style && bodyStyles.syntaxStyles.get(token.style)) ||
+                    bodyStyles.defaultTokenStyle
+                  }
+                >
+                  {token.text}
+                </Text>
+              ))
+            : cell.displayText}
         </Text>
-      )}
-      <Text
-        numberOfLines={wrapLines ? undefined : 1}
-        style={[styles.code, textStyle, isHeader ? undefined : styles.codeInset]}
-      >
-        {tokens.length > 0
-          ? tokens.map((token, index) => (
-              <ColoredText
-                // Tokens carry no identity beyond their position in the line.
-                // eslint-disable-next-line react/no-array-index-key
-                key={index}
-                color={(token.style && palette.syntax[token.style]) || palette.foreground}
-              >
-                {token.text}
-              </ColoredText>
-            ))
-          : formatDiffContentText(cell.content)}
-      </Text>
+      </View>
     </View>
   );
-}
-
-function ColoredText({
-  color,
-  fontFamily,
-  children,
-}: {
-  color: string;
-  fontFamily?: string;
-  children: string;
-}) {
-  const style = useMemo<TextStyle>(() => ({ color, fontFamily }), [color, fontFamily]);
-  return <Text style={style}>{children}</Text>;
-}
-
-function rowStyle(type: LineType, palette: DiffPalette): ViewStyle {
-  if (type === "add") return { backgroundColor: palette.additionBackground };
-  if (type === "remove") return { backgroundColor: palette.deletionBackground };
-  return {};
-}
-
-function lineNumberColor(type: LineType, palette: DiffPalette): string {
-  if (type === "add") return palette.addition;
-  if (type === "remove") return palette.deletion;
-  return palette.foregroundMuted;
-}
+});
 
 const styles = StyleSheet.create({
   fill: { flex: 1 },

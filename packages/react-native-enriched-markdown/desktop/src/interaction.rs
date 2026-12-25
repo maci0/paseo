@@ -58,11 +58,20 @@ pub enum PressTarget {
     },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HitTargetRef {
+    Link(usize),
+    TableLink { table_idx: usize, link_idx: usize },
+    Task(usize),
+    Image(usize),
+    Copy(usize),
+}
+
+#[derive(Clone, Copy, Debug)]
 struct PendingPress {
     start_x: f32,
     start_y: f32,
-    target: PressTarget,
+    target: HitTargetRef,
 }
 
 #[derive(Default)]
@@ -72,6 +81,127 @@ pub struct InteractionState {
 
 fn contains(rx: f32, ry: f32, rw: f32, rh: f32, x: f32, y: f32) -> bool {
     x >= rx && x <= rx + rw && y >= ry && y <= ry + rh
+}
+
+fn hit_test_link_ref_with_scroll<F>(
+    doc: &LaidOutDocument,
+    x: f32,
+    y: f32,
+    mut table_scroll_x: F,
+) -> Option<HitTargetRef>
+where
+    F: FnMut(usize) -> f32,
+{
+    if let Some(idx) = doc
+        .links
+        .iter()
+        .position(|r| contains(r.x, r.y, r.width, r.height, x, y))
+    {
+        return Some(HitTargetRef::Link(idx));
+    }
+    for (table_idx, item) in doc.items.iter().enumerate() {
+        let LaidOutItem::Table(table) = item else {
+            continue;
+        };
+        if !contains(table.x, table.y, table.width, table.height, x, y) {
+            continue;
+        }
+        let scrolled_x = x + table_scroll_x(table_idx);
+        if let Some(link_idx) = table
+            .links
+            .iter()
+            .position(|r| contains(r.x, r.y, r.width, r.height, scrolled_x, y))
+        {
+            return Some(HitTargetRef::TableLink {
+                table_idx,
+                link_idx,
+            });
+        }
+    }
+    None
+}
+
+fn hit_test_target_ref_with_scroll<F>(
+    doc: &LaidOutDocument,
+    x: f32,
+    y: f32,
+    table_scroll_x: F,
+) -> Option<HitTargetRef>
+where
+    F: FnMut(usize) -> f32,
+{
+    if let Some(link_ref) = hit_test_link_ref_with_scroll(doc, x, y, table_scroll_x) {
+        return Some(link_ref);
+    }
+    if let Some(idx) = doc
+        .task_toggles
+        .iter()
+        .position(|r| contains(r.x, r.y, r.width, r.height, x, y))
+    {
+        return Some(HitTargetRef::Task(idx));
+    }
+    if let Some(idx) = doc
+        .images
+        .iter()
+        .position(|r| contains(r.x, r.y, r.width, r.height, x, y))
+    {
+        return Some(HitTargetRef::Image(idx));
+    }
+    if let Some(idx) = doc
+        .code_copies
+        .iter()
+        .position(|r| contains(r.x, r.y, r.width, r.height, x, y))
+    {
+        return Some(HitTargetRef::Copy(idx));
+    }
+    None
+}
+
+fn resolve_target_ref(doc: &LaidOutDocument, target_ref: HitTargetRef) -> Option<PressTarget> {
+    match target_ref {
+        HitTargetRef::Link(idx) => {
+            let link = doc.links.get(idx)?;
+            Some(PressTarget::Link {
+                url: link.url.clone(),
+                source_type: link.source_type.clone(),
+            })
+        }
+        HitTargetRef::TableLink {
+            table_idx,
+            link_idx,
+        } => {
+            let LaidOutItem::Table(table) = doc.items.get(table_idx)? else {
+                return None;
+            };
+            let link = table.links.get(link_idx)?;
+            Some(PressTarget::Link {
+                url: link.url.clone(),
+                source_type: link.source_type.clone(),
+            })
+        }
+        HitTargetRef::Task(idx) => {
+            let task = doc.task_toggles.get(idx)?;
+            Some(PressTarget::Task {
+                index: task.index,
+                checked: !task.checked,
+                text: task.text.clone(),
+            })
+        }
+        HitTargetRef::Image(idx) => {
+            let img = doc.images.get(idx)?;
+            Some(PressTarget::Image {
+                url: img.url.clone(),
+                alt_text: img.alt_text.clone(),
+            })
+        }
+        HitTargetRef::Copy(idx) => {
+            let cb = doc.code_copies.get(idx)?;
+            Some(PressTarget::Copy {
+                code: cb.code.clone(),
+                language: cb.language.clone(),
+            })
+        }
+    }
 }
 
 pub fn hit_test_link<'a>(
@@ -88,31 +218,22 @@ pub fn hit_test_link_with_scroll<'a, F>(
     doc: &'a LaidOutDocument,
     x: f32,
     y: f32,
-    mut table_scroll_x: F,
+    table_scroll_x: F,
 ) -> Option<&'a InteractiveLinkRect>
 where
     F: FnMut(usize) -> f32,
 {
-    if let Some(link) = hit_test_link(doc, x, y) {
-        return Some(link);
+    match hit_test_link_ref_with_scroll(doc, x, y, table_scroll_x)? {
+        HitTargetRef::Link(idx) => doc.links.get(idx),
+        HitTargetRef::TableLink {
+            table_idx,
+            link_idx,
+        } => match doc.items.get(table_idx)? {
+            LaidOutItem::Table(table) => table.links.get(link_idx),
+            _ => None,
+        },
+        _ => None,
     }
-    for (idx, item) in doc.items.iter().enumerate() {
-        let LaidOutItem::Table(table) = item else {
-            continue;
-        };
-        if !contains(table.x, table.y, table.width, table.height, x, y) {
-            continue;
-        }
-        let scrolled_x = x + table_scroll_x(idx);
-        if let Some(link) = table
-            .links
-            .iter()
-            .find(|r| contains(r.x, r.y, r.width, r.height, scrolled_x, y))
-        {
-            return Some(link);
-        }
-    }
-    None
 }
 
 pub fn hit_test_task<'a>(
@@ -158,32 +279,8 @@ pub fn hit_test_target_with_scroll<F>(
 where
     F: FnMut(usize) -> f32,
 {
-    if let Some(link) = hit_test_link_with_scroll(doc, x, y, table_scroll_x) {
-        return Some(PressTarget::Link {
-            url: link.url.clone(),
-            source_type: link.source_type.clone(),
-        });
-    }
-    if let Some(task) = hit_test_task(doc, x, y) {
-        return Some(PressTarget::Task {
-            index: task.index,
-            checked: !task.checked,
-            text: task.text.clone(),
-        });
-    }
-    if let Some(img) = hit_test_image(doc, x, y) {
-        return Some(PressTarget::Image {
-            url: img.url.clone(),
-            alt_text: img.alt_text.clone(),
-        });
-    }
-    if let Some(cb) = hit_test_copy(doc, x, y) {
-        return Some(PressTarget::Copy {
-            code: cb.code.clone(),
-            language: cb.language.clone(),
-        });
-    }
-    None
+    let target_ref = hit_test_target_ref_with_scroll(doc, x, y, table_scroll_x)?;
+    resolve_target_ref(doc, target_ref)
 }
 
 impl InteractionState {
@@ -238,7 +335,9 @@ impl InteractionState {
         }
         let x = f32::from(event.local.x);
         let y = f32::from(event.local.y);
-        let Some(target) = hit_test_target_with_scroll(doc, x, y, |idx| self.table_scroll_x(tag, idx)) else {
+        let Some(target) =
+            hit_test_target_ref_with_scroll(doc, x, y, |idx| self.table_scroll_x(tag, idx))
+        else {
             return Propagation::Continue;
         };
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -275,7 +374,7 @@ impl InteractionState {
             return Propagation::Stop;
         }
         let Some(released_target) =
-            hit_test_target_with_scroll(doc, x, y, |idx| self.table_scroll_x(tag, idx))
+            hit_test_target_ref_with_scroll(doc, x, y, |idx| self.table_scroll_x(tag, idx))
         else {
             return Propagation::Stop;
         };
@@ -284,30 +383,50 @@ impl InteractionState {
         }
 
         match press.target {
-            PressTarget::Link { url, source_type } => {
-                cx.dispatch_event(
-                    "topLinkPress",
-                    &json!({ "url": url, "sourceType": source_type }),
-                );
+            HitTargetRef::Link(idx) => {
+                if let Some(link) = doc.links.get(idx) {
+                    cx.dispatch_event(
+                        "topLinkPress",
+                        &json!({ "url": link.url.as_str(), "sourceType": link.source_type.as_str() }),
+                    );
+                }
             }
-            PressTarget::Task {
-                index,
-                checked,
-                text,
+            HitTargetRef::TableLink {
+                table_idx,
+                link_idx,
             } => {
-                cx.dispatch_event(
-                    "topTaskListItemPress",
-                    &json!({ "index": index, "checked": checked, "text": text }),
-                );
+                if let Some(LaidOutItem::Table(table)) = doc.items.get(table_idx) {
+                    if let Some(link) = table.links.get(link_idx) {
+                        cx.dispatch_event(
+                            "topLinkPress",
+                            &json!({ "url": link.url.as_str(), "sourceType": link.source_type.as_str() }),
+                        );
+                    }
+                }
             }
-            PressTarget::Image { url, alt_text } => {
-                cx.dispatch_event("topImagePress", &json!({ "url": url, "altText": alt_text }));
+            HitTargetRef::Task(idx) => {
+                if let Some(task) = doc.task_toggles.get(idx) {
+                    cx.dispatch_event(
+                        "topTaskListItemPress",
+                        &json!({ "index": task.index, "checked": !task.checked, "text": task.text.as_str() }),
+                    );
+                }
             }
-            PressTarget::Copy { code, language } => {
-                cx.dispatch_event(
-                    "topCodeBlockPress",
-                    &json!({ "code": code, "language": language }),
-                );
+            HitTargetRef::Image(idx) => {
+                if let Some(img) = doc.images.get(idx) {
+                    cx.dispatch_event(
+                        "topImagePress",
+                        &json!({ "url": img.url.as_str(), "altText": img.alt_text.as_str() }),
+                    );
+                }
+            }
+            HitTargetRef::Copy(idx) => {
+                if let Some(cb) = doc.code_copies.get(idx) {
+                    cx.dispatch_event(
+                        "topCodeBlockPress",
+                        &json!({ "code": cb.code.as_str(), "language": cb.language.as_str() }),
+                    );
+                }
             }
         }
         Propagation::Stop

@@ -2,7 +2,7 @@ import { z } from "zod";
 import type { PluginThemeContribution } from "@getpaseo/plugin";
 import type { PluginMessage, PluginText } from "@getpaseo/plugin/client";
 import { isPluginMessage } from "@getpaseo/plugin/client/host";
-import { HexColorSchema } from "@getpaseo/protocol/messages";
+import { HexColorSchema } from "@getpaseo/protocol/primitives";
 import {
   buildDarkSemanticColors,
   buildDarkTheme,
