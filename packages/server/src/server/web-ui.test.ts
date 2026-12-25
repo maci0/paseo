@@ -466,4 +466,94 @@ describe("daemon web UI route module", () => {
     expect(res.status).toBe(200);
     expect(res.body).toBe("");
   });
+
+  test("sets Content-Length on index.html and invalidates cache when index.html changes", async () => {
+    const { brotliDecompressSync } = await import("node:zlib");
+    const app = createApp({ enabled: true, distDir });
+
+    const first = await request(app, "GET", "/", { host: "a.example.test:8080" });
+    expect(first.status).toBe(200);
+    expect(first.headers["content-length"]).toBe(String(Buffer.byteLength(first.body, "utf-8")));
+    expect(first.headers["transfer-encoding"]).toBeUndefined();
+    expect(first.body).toContain('"listen":"a.example.test:8080"');
+
+    const secondHost = await request(app, "GET", "/", { host: "b.example.test:9090" });
+    expect(secondHost.status).toBe(200);
+    expect(secondHost.body).toContain('"listen":"b.example.test:9090"');
+    expect(secondHost.body).not.toContain("a.example.test");
+
+    const brFirst = await request(app, "GET", "/", {
+      host: "a.example.test:8080",
+      "accept-encoding": "br",
+    });
+    expect(brFirst.status).toBe(200);
+    expect(brFirst.headers["content-encoding"]).toBe("br");
+    expect(brFirst.headers["content-length"]).toBe(String(brFirst.body.length));
+
+    await writeFile(
+      path.join(distDir, "index.html"),
+      "<!DOCTYPE html><html><HEAD></HEAD><body>updated-app-v2</body></html>",
+    );
+
+    const updated = await request(app, "GET", "/", { host: "a.example.test:8080" });
+    expect(updated.status).toBe(200);
+    expect(updated.body).toContain("updated-app-v2");
+    expect(updated.body).toMatch(/window\.__PASEO_INITIAL_DAEMON_CONNECTION__.*<\/head>/);
+
+    const brUpdated = await request(app, "GET", "/", {
+      host: "a.example.test:8080",
+      "accept-encoding": "br",
+    });
+    expect(brUpdated.headers["content-encoding"]).toBe("br");
+    expect(brotliDecompressSync(Buffer.from(brUpdated.body, "binary")).toString("utf-8")).toContain(
+      "updated-app-v2",
+    );
+  });
+
+  test("prepends connection hint when index.html has no closing head tag", async () => {
+    await writeFile(path.join(distDir, "index.html"), "<html><body>no-head</body></html>");
+    const app = createApp({ enabled: true, distDir });
+
+    const res = await request(app, "GET", "/");
+
+    expect(res.status).toBe(200);
+    expect(res.body.startsWith("<script>window.__PASEO_INITIAL_DAEMON_CONNECTION__=")).toBe(true);
+    expect(res.body).toContain("no-head");
+  });
+
+  test("caches hashed static assets with Content-Length and invalidates on file change", async () => {
+    const assetPath = path.join(distDir, "_expo", "static", "js", "web", "index-abc123def4567890.js");
+    const app = createApp({ enabled: true, distDir });
+
+    const first = await request(app, "GET", "/_expo/static/js/web/index-abc123def4567890.js");
+    expect(first.status).toBe(200);
+    expect(first.headers["content-length"]).toBe(String("console.log('uncompressed');".length));
+    expect(first.headers["transfer-encoding"]).toBeUndefined();
+    expect(first.body).toBe("console.log('uncompressed');");
+
+    const hit = await request(app, "GET", "/_expo/static/js/web/index-abc123def4567890.js");
+    expect(hit.status).toBe(200);
+    expect(hit.body).toBe("console.log('uncompressed');");
+
+    await writeFile(assetPath, "console.log('updated-uncompressed-payload');");
+    const refreshed = await request(app, "GET", "/_expo/static/js/web/index-abc123def4567890.js");
+    expect(refreshed.status).toBe(200);
+    expect(refreshed.body).toBe("console.log('updated-uncompressed-payload');");
+  });
+
+  test("streams hashed static assets larger than the in-memory entry cap with Content-Length", async () => {
+    const largePayload = Buffer.alloc(4 * 1024 * 1024 + 128, 0x61);
+    await writeFile(
+      path.join(distDir, "_expo", "static", "js", "web", "chunk-fedcba9876543210.js"),
+      largePayload,
+    );
+    const app = createApp({ enabled: true, distDir });
+
+    const res = await request(app, "GET", "/_expo/static/js/web/chunk-fedcba9876543210.js");
+
+    expect(res.status).toBe(200);
+    expect(res.headers["content-length"]).toBe(String(largePayload.byteLength));
+    expect(res.headers["transfer-encoding"]).toBeUndefined();
+    expect(res.body.length).toBe(largePayload.byteLength);
+  });
 });

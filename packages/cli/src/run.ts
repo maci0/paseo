@@ -1,4 +1,5 @@
 import { classifyInvocation } from "./classify.js";
+import { resolveCliVersion } from "./version.js";
 
 const FALLBACK_KNOWN_CLI_COMMANDS: ReadonlySet<string> = new Set([
   "host",
@@ -85,8 +86,7 @@ export async function runCli(argv: string[], options: RunCliOptions = {}): Promi
     process.stdout.on("error", ignoreClosedStdout);
   }
 
-  if (argv.length === 1 && (argv[0] === "--version" || argv[0] === "-v" || argv[0] === "-V")) {
-    const { resolveCliVersion } = await import("./version.js");
+  if (argv.length === 1 && (argv[0] === "--version" || argv[0] === "-v")) {
     process.stdout.write(`${resolveCliVersion()}\n`);
     return typeof process.exitCode === "number" ? process.exitCode : 0;
   }
