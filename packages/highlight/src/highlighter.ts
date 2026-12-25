@@ -62,7 +62,7 @@ function* highlightInSteps(
       if (first === previewLines) {
         yield previewOf(writer.finish(previewLines), lines);
       }
-      yield;
+      if (first < lines.length) yield;
     }
   } finally {
     tokenizer.dispose();

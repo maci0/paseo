@@ -1005,9 +1005,11 @@ export interface StartWorkerTerminalManagerOptions {
   requestTimeoutMs?: number;
   /**
    * When false, skip launching a fresh terminal worker until the first terminal
-   * is created (existing workers are still adopted). Production leaves this true.
+   * is created (existing workers are still adopted). "background" starts the
+   * worker immediately without blocking return; pass onEagerLaunchPromise to await it.
    */
-  eagerLaunch?: boolean;
+  eagerLaunch?: boolean | "background";
+  onEagerLaunchPromise?: (ready: Promise<void>) => void;
   /** Probes whether a drained worker's record is still there. Defaults to `fs.access`. */
   checkRecordAccess?: (recordPath: string) => Promise<void>;
 }
@@ -1292,26 +1294,15 @@ export async function startWorkerTerminalManager(
   };
 
   await prune();
-  if (!current && options.eagerLaunch !== false) {
-    try {
-      current = await startCurrent();
-    } catch (error) {
-      if (error instanceof NoTerminalWorkerAvailableError) {
-        logger.warn(error.message);
-      } else {
-        // The daemon starts without terminals rather than not at all. A worker that cannot start
-        // here is launched again by the first terminal creation, which reports the same error
-        // if it still cannot.
-        logger.error(
-          { err: error },
-          "Terminal worker did not start; terminals are unavailable until one starts",
-        );
-      }
-    }
-  }
+  const initial = await resolveInitialTerminalWorker({
+    current,
+    eagerLaunch: options.eagerLaunch,
+    startCurrent,
+    logger,
+  });
 
   return createTerminalWorkerPool({
-    current,
+    current: initial.current,
     draining,
     incompatible: null,
     startCurrent,
@@ -1325,7 +1316,49 @@ export async function startWorkerTerminalManager(
         );
       });
     },
+    eagerStart: initial.eagerStart,
+    onEagerStartError: initial.onEagerStartError,
+    onEagerStartPromise: options.onEagerLaunchPromise,
   });
+}
+
+async function resolveInitialTerminalWorker(input: {
+  current: TerminalWorkerPoolMember | null;
+  eagerLaunch: boolean | "background" | undefined;
+  startCurrent: () => Promise<TerminalWorkerPoolMember>;
+  logger: Logger;
+}): Promise<{
+  current: TerminalWorkerPoolMember | null;
+  eagerStart: boolean;
+  onEagerStartError: (error: unknown) => void;
+}> {
+  const onEagerStartError = (error: unknown) => logEagerTerminalLaunchError(input.logger, error);
+  if (input.current || input.eagerLaunch === false) {
+    return { current: input.current, eagerStart: false, onEagerStartError };
+  }
+  if (input.eagerLaunch === "background") {
+    return { current: null, eagerStart: true, onEagerStartError };
+  }
+  try {
+    return { current: await input.startCurrent(), eagerStart: false, onEagerStartError };
+  } catch (error) {
+    onEagerStartError(error);
+    return { current: null, eagerStart: false, onEagerStartError };
+  }
+}
+
+function logEagerTerminalLaunchError(logger: Logger, error: unknown): void {
+  if (error instanceof NoTerminalWorkerAvailableError) {
+    logger.warn(error.message);
+    return;
+  }
+  // The daemon starts without terminals rather than not at all. A worker that cannot start
+  // here is launched again by the first terminal creation, which reports the same error
+  // if it still cannot.
+  logger.error(
+    { err: error },
+    "Terminal worker did not start; terminals are unavailable until one starts",
+  );
 }
 
 // Every worker that may still run in this home, one per record: a worker and its cleanup record

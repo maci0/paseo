@@ -854,3 +854,36 @@ test("an uninitialized submodule below a bare repository layout does not fail th
     await rm(cwd, { recursive: true, force: true });
   }
 });
+
+test("resolveWorktreeRootAndRev resolves root and SHA together and falls back on unborn or invalid refs", async () => {
+  const { resolveWorktreeRootAndRev } = await import("./git.js");
+  const cwd = await mkdtemp(join(tmpdir(), "diff-resolve-root-rev-"));
+  const git = (...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+  try {
+    git("init", "-b", "main");
+    git("config", "user.email", "test@example.com");
+    git("config", "user.name", "Test");
+    // Unborn HEAD returns root with null sha
+    const unborn = await resolveWorktreeRootAndRev(cwd, "HEAD");
+    expect(unborn.sha).toBeNull();
+    expect(unborn.cwd).toBeTruthy();
+
+    await writeFile(join(cwd, "a.ts"), "export const a = 1;\n");
+    git("add", ".");
+    git("-c", "commit.gpgsign=false", "commit", "-m", "init");
+    const headSha = git("rev-parse", "HEAD");
+
+    const resolved = await resolveWorktreeRootAndRev(cwd, "HEAD");
+    expect(resolved.sha).toBe(headSha);
+
+    const missing = await resolveWorktreeRootAndRev(cwd, "does-not-exist");
+    expect(missing.cwd).toBe(resolved.cwd);
+    expect(missing.sha).toBeNull();
+
+    const dashed = await resolveWorktreeRootAndRev(cwd, "--verify");
+    expect(dashed.cwd).toBe(resolved.cwd);
+    expect(dashed.sha).toBeNull();
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});

@@ -1,10 +1,12 @@
-import { highlightCodeInSteps } from "./highlighter.js";
+import { highlightCode, highlightCodeInSteps } from "./highlighter.js";
 import type { HighlightToken } from "./types.js";
 
 // Full source, rather than patch size, bounds parser and token allocation work.
 // Each token consumes a source code unit or an empty line: at most the byte cap + 1 records.
 export const HIGHLIGHT_MAX_SOURCE_BYTES = 768 * 1024;
 const SLICE_MS = 4;
+// Sources up to 4 KiB highlight well within a single SLICE_MS turn; skip generator frame overhead.
+const SMALL_SYNC_HIGHLIGHT_CHARS = 4096;
 
 /**
  * Returns null when source exceeds the budget or the request is cancelled.
@@ -22,6 +24,9 @@ export async function highlightCodeWithBudget(
   },
 ): Promise<HighlightToken[][] | null> {
   if (options.signal?.aborted || exceedsSourceBudget(code)) return null;
+  if (code.length <= SMALL_SYNC_HIGHLIGHT_CHARS) {
+    return highlightCode(code, filename);
+  }
   const now = options.now ?? (() => performance.now());
   const steps = highlightCodeInSteps(code, filename);
   let sliceStarted = now();

@@ -3680,3 +3680,30 @@ it.skipIf(!isPlatform("win32"))(
   },
   30000,
 );
+
+it("supports background eagerLaunch and shares the in-flight worker with createTerminal", async () => {
+  const paseoHome = createTemporaryHome();
+  let eagerReady: Promise<void> | null = null;
+  manager = await startWorkerTerminalManager({
+    paseoHome,
+    paseoVersion: "0.0.0-test",
+    logger: pino({ level: "silent" }),
+    eagerLaunch: "background",
+    onEagerLaunchPromise: (ready) => {
+      eagerReady = ready;
+    },
+  });
+  expect(eagerReady).not.toBeNull();
+  const [session] = await Promise.all([
+    manager.createTerminal({
+      workspaceId: "ws-bg-eager",
+      cwd: paseoHome,
+      ...echoTerminalCommand("bg:"),
+    }),
+    eagerReady,
+  ]);
+  trackTerminal(session);
+  await expectEcho(session, "bg:", "hello");
+  const records = await workerRecords(paseoHome);
+  expect(records).toHaveLength(1);
+}, 30000);

@@ -2,7 +2,7 @@ import { runGitWithLiteralPaths, type GitCommandOptions } from "../../utils/run-
 import { parseDiff } from "../utils/diff-highlighter.js";
 import type { ListedFile } from "./git.js";
 
-interface Patch {
+export interface Patch {
   stdout: string;
   truncated: boolean;
 }
@@ -15,6 +15,8 @@ export class Patches {
     private args: string[],
     private options: GitCommandOptions,
     files: ListedFile[],
+    private preloaded?: Map<string, Patch>,
+    private preloadedMaxBytes?: number,
   ) {
     this.files = files.filter((file) => file.source.kind === "tracked" && file.entry.body);
   }
@@ -22,6 +24,9 @@ export class Patches {
     this.files = this.files.filter((file) => paths.has(file.entry.path));
   }
   async read(file: ListedFile, maxBytes: number): Promise<Patch> {
+    if (this.preloaded && maxBytes === this.preloadedMaxBytes) {
+      return this.preloaded.get(file.entry.path) ?? { stdout: "", truncated: false };
+    }
     const existing = this.pending.get(file.entry.path);
     if (existing) return (await existing).get(file.entry.path) ?? { stdout: "", truncated: false };
     const renamed = file.entry.oldPath !== null;
@@ -61,15 +66,38 @@ export class Patches {
         ...(await this.load(files.slice(middle), maxBytes)),
       ]);
     }
-    const patches = new Map<string, Patch>();
-    for (const section of result.stdout.split(/(?=^diff --git )/m).filter(Boolean)) {
-      const hunkStart = section.indexOf("\n@@ ");
-      const parsed = parseDiff(hunkStart < 0 ? section : section.slice(0, hunkStart))[0];
-      if (!parsed) throw new Error("Git returned an invalid patch header");
-      const previous = patches.get(parsed.path)?.stdout ?? "";
-      const stdout = previous + section;
-      patches.set(parsed.path, { stdout, truncated: Buffer.byteLength(stdout) > maxBytes });
-    }
-    return patches;
+    return splitGitPatchSections(result.stdout, maxBytes);
   }
+}
+
+const NL_DIFF_GIT_PREFIX = "\ndiff --git ";
+
+function exceedsUtf8ByteLimit(text: string, maxBytes: number): boolean {
+  if (text.length > maxBytes) return true;
+  if (text.length * 3 <= maxBytes) return false;
+  return Buffer.byteLength(text) > maxBytes;
+}
+
+export function splitGitPatchSections(rawStdout: string, maxBytes: number): Map<string, Patch> {
+  const patches = new Map<string, Patch>();
+  const len = rawStdout.length;
+  let sectionStart = 0;
+
+  while (sectionStart < len) {
+    const nextSep = rawStdout.indexOf(NL_DIFF_GIT_PREFIX, sectionStart);
+    const sectionEnd = nextSep === -1 ? len : nextSep + 1;
+    const hunkStart = rawStdout.indexOf("\n@@ ", sectionStart);
+    const headerEnd = hunkStart !== -1 && hunkStart < sectionEnd ? hunkStart : sectionEnd;
+    const parsed = parseDiff(rawStdout.slice(sectionStart, headerEnd))[0];
+    if (!parsed) throw new Error("Git returned an invalid patch header");
+
+    const section = rawStdout.slice(sectionStart, sectionEnd);
+    const existing = patches.get(parsed.path);
+    const stdout = existing ? existing.stdout + section : section;
+    patches.set(parsed.path, { stdout, truncated: exceedsUtf8ByteLimit(stdout, maxBytes) });
+
+    sectionStart = sectionEnd;
+  }
+
+  return patches;
 }

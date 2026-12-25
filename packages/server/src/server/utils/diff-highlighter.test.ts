@@ -967,3 +967,49 @@ it("highlights a one-line hunk from an over-budget JSON source without blocking 
     rmSync(cwd, { recursive: true, force: true });
   }
 });
+
+it("caches highlighted tokens per language without cross-language collision and preserves CRLF stripping", async () => {
+  const sharedContent = "const x = 1;\n";
+  const tsFile = parseDiff(`diff --git a/sample.ts b/sample.ts
+--- a/sample.ts
++++ b/sample.ts
+@@ -1 +1 @@
+-const x = 0;
++const x = 1;
+`)[0]!;
+  const pyFile = parseDiff(`diff --git a/sample.py b/sample.py
+--- a/sample.py
++++ b/sample.py
+@@ -1 +1 @@
+-const x = 0;
++const x = 1;
+`)[0]!;
+
+  const tsFirst = await highlightDiffWithFileContent(tsFile, ".", {
+    oldFileContent: "const x = 0;\n",
+    newFileContent: sharedContent,
+  });
+  const tsSecond = await highlightDiffWithFileContent(tsFile, ".", {
+    oldFileContent: "const x = 0;\n",
+    newFileContent: sharedContent,
+  });
+  expect(JSON.stringify(tsSecond)).toBe(JSON.stringify(tsFirst));
+
+  const pyHighlighted = await highlightDiffWithFileContent(pyFile, ".", {
+    oldFileContent: "const x = 0;\n",
+    newFileContent: sharedContent,
+  });
+  const tsAddTokens = tsFirst.hunks[0]!.lines.find((l) => l.type === "add")!.tokens;
+  const pyAddTokens = pyHighlighted.hunks[0]!.lines.find((l) => l.type === "add")!.tokens;
+  expect(tsAddTokens).toEqual(highlightCode(sharedContent, "sample.ts")[0]);
+  expect(pyAddTokens).toEqual(highlightCode(sharedContent, "sample.py")[0]);
+  expect(pyAddTokens).not.toEqual(tsAddTokens);
+
+  const crlfHighlighted = await highlightDiffWithFileContent(tsFile, ".", {
+    oldFileContent: "const x = 0;\r\n",
+    newFileContent: "const x = 1;\r\n",
+  });
+  const crlfAdd = crlfHighlighted.hunks[0]!.lines.find((l) => l.type === "add")!;
+  expect(crlfAdd.tokens?.map((t) => t.text).join("")).toBe("const x = 1;");
+  expect(crlfAdd.tokens).toEqual(tsAddTokens);
+});

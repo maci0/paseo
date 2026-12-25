@@ -21,6 +21,7 @@ import type { WorkspaceGitService } from "../workspace-git-service.js";
 import {
   listComparison,
   isMovingRevision,
+  resolveWorktreeRootAndRev,
   validateCompare,
   worktreeRoot,
   DiffReadError,
@@ -46,6 +47,7 @@ interface Target {
   listeners: Set<Listener>;
   revision: number;
   revisions: ComparisonRevisions | null;
+  initialPreResolvedRefs?: Map<string, string>;
   committed: number;
   cache: Map<string, RecordCache>;
   entries: DiffEntry[];
@@ -123,9 +125,21 @@ export class DiffSubscriptions {
   }
   async subscribe(compare: Compare, emit: Listener["emit"]): Promise<DiffSubscription> {
     validateCompare(compare);
+    const expandedCwd = expandTilde(compare.cwd);
+    let resolvedCwd: string;
+    let initialPreResolvedRefs: Map<string, string> | undefined;
+    if (compare.base.kind === "rev" && !compare.checkoutBase) {
+      const resolved = await resolveWorktreeRootAndRev(expandedCwd, compare.base.rev);
+      resolvedCwd = resolved.cwd;
+      if (resolved.sha !== null) {
+        initialPreResolvedRefs = new Map([[compare.base.rev, resolved.sha]]);
+      }
+    } else {
+      resolvedCwd = await worktreeRoot(expandedCwd);
+    }
     compare = {
       ...compare,
-      cwd: await worktreeRoot(expandTilde(compare.cwd)),
+      cwd: resolvedCwd,
       mergeBase: compare.mergeBase === true,
       ignoreWhitespace: compare.ignoreWhitespace === true,
       highlight: compare.highlight !== false,
@@ -148,6 +162,7 @@ export class DiffSubscriptions {
         listeners: new Set(),
         revision: 0,
         revisions: null,
+        initialPreResolvedRefs,
         committed: 0,
         cache: new Map(),
         entries: [],
@@ -268,6 +283,7 @@ export class DiffSubscriptions {
   }
   private invalidate(target: Target): void {
     if (target.closed) return;
+    target.initialPreResolvedRefs = undefined;
     target.dirty = true;
     if (target.listeners.size === 0) return;
     if (target.timer) clearTimeout(target.timer);
@@ -338,7 +354,13 @@ export class DiffSubscriptions {
         this.computations++;
         const revisions: ComparisonRevisions = { refs: new Map() };
         target.revisions = revisions;
-        comparison = await listComparison(target.compare, revisions);
+        const preResolvedRefs = target.initialPreResolvedRefs;
+        target.initialPreResolvedRefs = undefined;
+        comparison = await listComparison(
+          target.compare,
+          revisions,
+          preResolvedRefs ? { preResolvedRefs } : undefined,
+        );
         target.checkInterpretation = comparison.hasInterpretationChanged;
         const resolved = {
           baseSha: comparison.baseSha,
