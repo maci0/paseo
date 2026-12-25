@@ -5133,12 +5133,21 @@ const ALL_CHANGES_LS_TREE_CONCURRENCY = 8;
 
 // Git's working-tree diff ignores files absent from the index, even when they
 // exist in the comparison tree. Restore those entries only in a private index.
-export async function prepareAllChangesIndex(cwd: string, baseRef: string) {
-  const untracked = await runGitCommand(["ls-files", "-z", "--others", "--exclude-standard"], {
-    cwd,
-    envOverlay: READ_ONLY_GIT_ENV,
-  });
-  const paths = untracked.stdout.split("\0").filter(Boolean);
+export async function prepareAllChangesIndex(
+  cwd: string,
+  baseRef: string,
+  precomputedUntrackedPaths?: readonly string[],
+) {
+  const paths =
+    precomputedUntrackedPaths ??
+    (
+      await runGitCommand(["ls-files", "-z", "--others", "--exclude-standard"], {
+        cwd,
+        envOverlay: READ_ONLY_GIT_ENV,
+      })
+    ).stdout
+      .split("\0")
+      .filter(Boolean);
   if (paths.length === 0) return null;
   // Leave room for the executable, fixed arguments and Windows command-line quoting.
   const maxArgumentBytes = 24 * 1024;
@@ -5159,7 +5168,6 @@ export async function prepareAllChangesIndex(cwd: string, baseRef: string) {
   if (batch.length) batches.push(batch);
 
   const entries = Array.from<string>({ length: batches.length });
-  const snapshotPromise = snapshotComparisonIndex(cwd);
   let nextBatch = 0;
   const runWorker = async () => {
     for (;;) {
@@ -5178,18 +5186,13 @@ export async function prepareAllChangesIndex(cwd: string, baseRef: string) {
     }
   };
   const workerCount = Math.min(ALL_CHANGES_LS_TREE_CONCURRENCY, batches.length);
-  let snapshot: Awaited<ReturnType<typeof snapshotComparisonIndex>> | null = null;
+  await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+  const indexEntries = entries.join("");
+  if (!indexEntries) {
+    return null;
+  }
+  const snapshot = await snapshotComparisonIndex(cwd);
   try {
-    const [resolvedSnapshot] = await Promise.all([
-      snapshotPromise,
-      ...Array.from({ length: workerCount }, () => runWorker()),
-    ]);
-    snapshot = resolvedSnapshot;
-    const indexEntries = entries.join("");
-    if (!indexEntries) {
-      await snapshot.cleanup();
-      return null;
-    }
     await runGitCommand(["update-index", "-z", "--index-info"], {
       cwd,
       input: indexEntries,
@@ -5197,12 +5200,7 @@ export async function prepareAllChangesIndex(cwd: string, baseRef: string) {
     });
     return snapshot;
   } catch (error) {
-    if (snapshot) {
-      await snapshot.cleanup();
-    } else {
-      const settled = await snapshotPromise.catch(() => null);
-      await settled?.cleanup();
-    }
+    await snapshot.cleanup();
     throw error;
   }
 }

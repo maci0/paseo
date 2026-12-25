@@ -52,6 +52,9 @@ export async function readGitInputs({
         ? computeInputIdentity(quotedConfig, serializedAttributes, content)
         : defaultIdentity;
     },
+    hasAttributes(path: string) {
+      return interpretation.serializedAttributes.has(path);
+    },
     hasInterpretationChanged: interpretationCheck(paths, options.cwd, interpretation.fingerprint),
   };
 }

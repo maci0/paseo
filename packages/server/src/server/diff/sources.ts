@@ -60,22 +60,36 @@ export class HighlightSources {
   private fallbackLookups = 0;
   constructor(private options: SourceOptions) {}
 
-  async read(file: ListedFile, checkSizes = false): Promise<HighlightContext> {
+  async read(
+    file: ListedFile,
+    checkSizes = false,
+    need: { needOld: boolean; needNew: boolean } = { needOld: true, needNew: true },
+  ): Promise<HighlightContext> {
     const index = this.findIndex(file);
     if (index < 0) throw new Error("Unknown comparison file");
-    const page = Math.floor(index / 64) * 64;
-    if (this.pending === null || this.page !== page) {
-      this.page = page;
-      this.pending = this.load(page, checkSizes);
+    const needBase = need.needOld && file.entry.change !== "added";
+    const needHead =
+      need.needNew && this.options.headSha !== null && file.entry.change !== "deleted";
+    let contents: Map<string, string | null> | null = null;
+    if (needBase || needHead) {
+      const page = Math.floor(index / 64) * 64;
+      if (this.pending === null || this.page !== page) {
+        this.page = page;
+        this.pending = this.load(page, checkSizes);
+      }
+      contents = await this.pending;
     }
-    const contents = await this.pending;
-    const oldFileContent =
-      file.entry.change === "added"
-        ? null
-        : await this.content(contents, this.options.baseSha, file.entry.oldPath ?? file.entry.path);
+    const oldFileContent = !needBase
+      ? null
+      : await this.content(contents, this.options.baseSha, file.entry.oldPath ?? file.entry.path);
     let newFileContent: string | null | undefined;
-    if (this.options.headSha !== null) {
-      newFileContent = await this.content(contents, this.options.headSha, file.entry.path);
+    if (!need.needNew) {
+      newFileContent = null;
+    } else if (this.options.headSha !== null) {
+      newFileContent =
+        file.entry.change === "deleted"
+          ? null
+          : await this.content(contents, this.options.headSha, file.entry.path);
     } else if (file.entry.change !== "deleted") {
       const path = resolve(this.options.cwd, file.entry.path);
       newFileContent = await readWorktreeLink(path);
@@ -168,10 +182,12 @@ export class HighlightSources {
     for (let i = start; i < end; i++) {
       const file = files[i]!;
       if (file.entry.content === "binary") continue;
-      if (file.entry.change !== "added")
+      if (file.entry.change !== "added" && file.entry.deletions > 0)
         specs.push(`${baseSha}:${file.entry.oldPath ?? file.entry.path}`);
-      if (headSha !== null) specs.push(`${headSha}:${file.entry.path}`);
+      if (headSha !== null && file.entry.change !== "deleted")
+        specs.push(`${headSha}:${file.entry.path}`);
     }
+    if (specs.length === 0) return new Map();
     return checkSizes
       ? readGitFileContentsWithinBudget(this.options.cwd, specs, HIGHLIGHT_MAX_SOURCE_BYTES)
       : readGitFileContents(this.options.cwd, specs);
@@ -183,7 +199,7 @@ export class HighlightSources {
   ): Promise<string | null> {
     if (contents === null) return readGitFileContentAtRef(this.options.cwd, ref, path);
     const content = contents.get(`${ref}:${path}`);
-    if (content === undefined) throw new Error("Missing comparison source");
+    if (content === undefined) return readGitFileContentAtRef(this.options.cwd, ref, path);
     return content;
   }
 }

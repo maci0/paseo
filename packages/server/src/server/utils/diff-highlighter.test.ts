@@ -1259,4 +1259,55 @@ describe("diff-highlighter budget and reconstruction helpers", () => {
     ]);
     expect(buildFileContent(sparse)).toBe("line7\n\nline9\nline10");
   });
+
+  it("skips unneeded source side on addition-only and deletion-only hunks with byte-identical tokens", async () => {
+    const addOnlyDiff = `diff --git a/example.ts b/example.ts
+--- a/example.ts
++++ b/example.ts
+@@ -1,2 +1,3 @@
+ const a = 1;
+ const b = 2;
++const c = 3;
+`;
+    const delOnlyDiff = `diff --git a/example.ts b/example.ts
+--- a/example.ts
++++ b/example.ts
+@@ -1,2 +0,0 @@
+-const legacy = true;
+-export { legacy };
+`;
+    const newContent = "const a = 1;\nconst b = 2;\nconst c = 3;\n";
+    const oldContent = "const legacy = true;\nexport { legacy };\n";
+
+    const addFile = parseDiff(addOnlyDiff)[0]!;
+    let addNeed: { needOld: boolean; needNew: boolean } | undefined;
+    const addHighlighted = await highlightDiffWithFileContent(addFile, ".", {
+      loadSource: async (_checkSizes, need) => {
+        addNeed = need;
+        return { oldFileContent: null, newFileContent: newContent };
+      },
+    });
+    expect(addNeed).toEqual({ needOld: false, needNew: true });
+    const addBaseline = await highlightDiffWithFileContent(addFile, ".", {
+      oldFileContent: "const a = 1;\nconst b = 2;\n",
+      newFileContent: newContent,
+    });
+    expect(JSON.stringify(addHighlighted)).toBe(JSON.stringify(addBaseline));
+
+    const delFile = parseDiff(delOnlyDiff)[0]!;
+    let delNeed: { needOld: boolean; needNew: boolean } | undefined;
+    const delHighlighted = await highlightDiffWithFileContent(delFile, ".", {
+      loadSource: async (_checkSizes, need) => {
+        delNeed = need;
+        return { oldFileContent: oldContent, newFileContent: null };
+      },
+    });
+    expect(delNeed).toEqual({ needOld: true, needNew: false });
+    const delBaseline = await highlightDiffWithFileContent(delFile, ".", {
+      oldFileContent: oldContent,
+      newFileContent: "",
+    });
+    expect(JSON.stringify(delHighlighted)).toBe(JSON.stringify(delBaseline));
+  });
 });
+
